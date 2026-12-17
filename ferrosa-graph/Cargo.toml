@@ -7,6 +7,9 @@ license.workspace = true
 description = "Graph query engine for ferrosa — Cypher/GQL endpoint"
 
 [dependencies]
+regex = "1"
+time = { version = "0.3", features = ["parsing", "macros"] }
+ferrosa-row-bridge = { path = "../ferrosa-row-bridge" }
 ferrosa-common = { path = "../ferrosa-common" }
 ferrosa-schema = { path = "../ferrosa-schema" }
 ferrosa-sstable = { path = "../ferrosa-sstable" }

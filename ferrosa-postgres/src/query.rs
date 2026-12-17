@@ -2078,8 +2078,7 @@ pub(crate) fn write_error_response(error: &ferrosa_common::Error) -> BackendMess
     }
 }
 
-/// Whether `stmt` is a utility statement the extended protocol may prepare: DDL, which
-/// takes no `$N` parameters and returns no rows. Exhaustive, so a new statement kind must
+/// Whether `stmt` is a utility statement the extended protocol may prepare without parameters. Exhaustive, so a new statement kind must
 /// be classified here before it compiles.
 pub(crate) fn is_utility(stmt: &Statement) -> bool {
     match stmt {
@@ -2088,9 +2087,13 @@ pub(crate) fn is_utility(stmt: &Statement) -> bool {
         | Statement::AlterTable(_)
         | Statement::Lock(_)
         | Statement::Comment(_)
+        | Statement::CreateExtension { .. }
         | Statement::CreateType(_)
         | Statement::AlterType(_)
         | Statement::CreateIndex(_)
+        | Statement::Set { .. }
+        | Statement::Reset { .. }
+        | Statement::Show { .. }
         | Statement::DropIndex(_) => true,
         Statement::Select(_)
         | Statement::SelectExprs(_)
@@ -2098,8 +2101,6 @@ pub(crate) fn is_utility(stmt: &Statement) -> bool {
         | Statement::Begin { .. }
         | Statement::Commit
         | Statement::Rollback
-        | Statement::Set { .. }
-        | Statement::Reset { .. }
         | Statement::Insert(_)
         | Statement::Update(_)
         | Statement::Delete(_)
@@ -2194,17 +2195,19 @@ async fn execute_statement(
                 "transaction control requires a session; this path has no transaction state",
             )]
         }
-        // Session GUCs are not modeled yet.
-        Statement::Set { .. } | Statement::Reset { .. } => vec![error_response(
-            "0A000",
-            "SET/RESET session statements are not yet implemented",
-        )],
+        Statement::Set { .. } | Statement::Show { .. } | Statement::Reset { .. } => {
+            vec![error_response(
+                "0A000",
+                "session settings require a connection",
+            )]
+        }
         // DDL (T-132a): through the same schema-change path CQL DDL uses — applied now in
         // autocommit, buffered until COMMIT inside a transaction block (`ddl_txn`).
         stmt @ (Statement::CreateTable(_)
         | Statement::DropTable(_)
         | Statement::AlterTable(_)
         | Statement::Comment(_)
+        | Statement::CreateExtension { .. }
         | Statement::CreateType(_)
         | Statement::AlterType(_)
         | Statement::CreateIndex(_)
@@ -3515,6 +3518,17 @@ pub(crate) fn value_to_cql(
         // This sits AFTER the specific text arms above (varchar/ascii/decimal/jsonb), which keep
         // their own meaning, and BEFORE the catch-all, which still refuses a NON-text value whose
         // type does not match.
+        (CqlType::Vector(inner, dim), SqlValue::Text(text)) if **inner == CqlType::Float => {
+            let elements =
+                ferrosa_sql::vector::parse(text).map_err(|e| error_response("22P02", e))?;
+            if elements.len() != *dim {
+                return Err(error_response(
+                    "22000",
+                    &format!("expected {dim} dimensions, not {}", elements.len()),
+                ));
+            }
+            CqlValue::Vector(elements.into_iter().map(f32::to_bits).collect())
+        }
         (ty, SqlValue::Text(text)) => {
             value_to_cql(&text_to_sql_value(ty, text)?, ty, jsonb_limits)?
         }
@@ -3659,6 +3673,11 @@ pub(crate) async fn execute_insert(
         }
     };
 
+    let columns = match insert_columns(ins, meta) {
+        Ok(columns) => columns,
+        Err(error) => return vec![error],
+    };
+
     // `ON CONFLICT`: the validated action, the keys this statement has already claimed
     // (a later proposed row with the same key conflicts with the earlier one, as in
     // PostgreSQL), and the count of rows inserted or updated.
@@ -3693,7 +3712,15 @@ pub(crate) async fn execute_insert(
     // atomicity (see the function doc).
     let mut mutations: Vec<PgWrite> = Vec::with_capacity(ins.rows.len());
     // The omitted columns' bigserial ids and DEFAULTs, compiled once for every row.
-    let defaults = match crate::insert_defaults::InsertDefaults::compile(meta, &ins.columns) {
+    let mut defaults = match crate::insert_defaults::InsertDefaults::compile(
+        engine,
+        schema,
+        ins.rows.len(),
+        meta,
+        &columns,
+    )
+    .await
+    {
         Ok(defaults) => defaults,
         Err(error) => return vec![error],
     };
@@ -3719,7 +3746,7 @@ pub(crate) async fn execute_insert(
         let mut col_values: HashMap<String, CqlValue> = HashMap::new();
         let mut sql_values: HashMap<String, SqlValue> = HashMap::new();
         let mut regular_cells: Vec<(u16, CqlValue)> = Vec::new();
-        for (i, col_name) in ins.columns.iter().enumerate() {
+        for (i, col_name) in columns.iter().enumerate() {
             let (col_meta, sql_value, value) = match resolve_dml_value(
                 meta,
                 schema,
@@ -4436,12 +4463,40 @@ fn innermost_cast_param(value: &ScalarValue, ty: ColumnType) -> Option<(usize, i
     }
 }
 
+/// Resolve the same positional targets for Describe and Execute. Like COPY,
+/// use catalog order, skipping reserved columns. A short row leaves trailing
+/// columns to the usual default/serial handling.
+fn insert_columns<'a>(
+    ins: &'a InsertStmt,
+    meta: &ferrosa_schema::TableMetadata,
+) -> Result<std::borrow::Cow<'a, [String]>, BackendMessage> {
+    use std::borrow::Cow;
+    if !ins.columns.is_empty() {
+        return Ok(Cow::Borrowed(&ins.columns));
+    }
+    let width = ins.rows.first().map_or(0, Vec::len);
+    let columns: Vec<_> = meta
+        .columns
+        .keys()
+        .filter(|name| !ferrosa_common::timeuuid::is_reserved_column_name(name))
+        .take(width)
+        .cloned()
+        .collect();
+    if columns.len() != width {
+        return Err(error_response(
+            "42601",
+            "INSERT has more expressions than target columns",
+        ));
+    }
+    Ok(Cow::Owned(columns))
+}
+
 /// `(placeholder index, target column name)` pairs for an `INSERT`: each `$N` in
 /// VALUES is bound to the column at the same position in the column list.
-fn insert_param_targets(ins: &InsertStmt) -> Vec<(usize, &str)> {
+fn insert_param_targets<'a>(ins: &InsertStmt, columns: &'a [String]) -> Vec<(usize, &'a str)> {
     ins.rows
         .iter()
-        .flat_map(|row| ins.columns.iter().zip(row.iter()))
+        .flat_map(|row| columns.iter().zip(row.iter()))
         .filter_map(|(col, sv)| scalar_param_index(sv).map(|n| (n, col.as_str())))
         .collect()
 }
@@ -4539,7 +4594,13 @@ pub(crate) fn infer_insert_param_oids(
         return dml_param_oids(&insert_placeholders(ins), declared);
     };
     let mut oids = dml_param_oids(&insert_placeholders(ins), declared)?;
-    refine_param_oids(&mut oids, &insert_param_targets(ins), meta, schema)?;
+    let columns = insert_columns(ins, meta)?;
+    refine_param_oids(
+        &mut oids,
+        &insert_param_targets(ins, &columns),
+        meta,
+        schema,
+    )?;
     if let Some(sets) = conflict_sets(ins) {
         let update = compile_conflict_update(meta, schema, ks, &ins.table.table, sets)?;
         let types = update.param_types();
@@ -6190,6 +6251,10 @@ pub(crate) fn read_current_row_for_update(
 ) -> Result<Option<Row>, BackendMessage> {
     use std::collections::HashMap;
 
+    // A miss in the private COPY batch rules out pending writes only. Always
+    // probe committed storage, even when the client sends a row per frame.
+    let decorated = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
+        .map_err(|e| error_response("22000", &e.to_string()))?;
     // The SQL key tuple the write-set overlay is keyed by: pk ++ ck, in key order.
     let mut key: Vec<SqlValue> = Vec::with_capacity(pk_values.len() + ck_values.len());
     for v in pk_values.iter().chain(ck_values.iter()) {
@@ -6201,7 +6266,7 @@ pub(crate) fn read_current_row_for_update(
     // Rows this transaction has already written, merged over their committed base —
     // so an earlier `UPDATE` in the same transaction is seen, not the stale base.
     let mut overlay: HashMap<Vec<SqlValue>, Option<Row>> = HashMap::new();
-    if let Some(buffer) = txn {
+    if let Some(buffer) = txn.filter(|b| b.may_contain_partition(decorated.token.0)) {
         let writes = buffer.pending_writes().map_err(|e| {
             error_response(
                 "58000",
@@ -6233,8 +6298,6 @@ pub(crate) fn read_current_row_for_update(
         let partition = match fetched {
             Some(found) => found.cloned(),
             None => {
-                let decorated = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
-                    .map_err(|e| error_response("22000", &e.to_string()))?;
                 let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
                 let table_id = ferrosa_storage::TableId::new(ks, table);
                 engine
@@ -6805,7 +6868,7 @@ fn eval_scalar_func(name: &str, default_schema: &str) -> Result<SqlValue, Backen
     match name {
         // Keep in step with the `server_version` ParameterStatus (connection.rs).
         "VERSION" => Ok(SqlValue::Text(
-            "PostgreSQL 16.0 (ferrosa)".to_string().into(),
+            ferrosa_sql::POSTGRES_VERSION.to_string().into(),
         )),
         "CURRENT_DATABASE" | "CURRENT_CATALOG" | "CURRENT_SCHEMA" => {
             Ok(SqlValue::Text(default_schema.to_string().into()))
@@ -6942,6 +7005,70 @@ pub(crate) async fn load_catalog(
         None,
     )
     .await
+}
+
+/// Only prune a simple single-table ORDER BY L2 with an explicit positive
+/// bound. SQL evaluates the original expression and ordering on the winners.
+fn ivf_lookup(
+    stmt: &ferrosa_sql::SelectStmt,
+    schema: &ferrosa_schema::SchemaSnapshot,
+    keyspace: &str,
+    params: &[SqlValue],
+) -> Option<crate::storage_provider::IvfLookup> {
+    use ferrosa_sql::{Projection, ScalarExpr, SelectItem, SortDir};
+    let [order] = stmt.order_by.as_slice() else {
+        return None;
+    };
+    if order.dir != SortDir::Asc
+        || stmt.distinct
+        || stmt.join.is_some()
+        || !stmt.joins.is_empty()
+        || !stmt.ctes.is_empty()
+        || stmt.filter.is_some()
+        || stmt.having.is_some()
+        || !stmt.group_by.is_empty()
+        || stmt.offset.is_some()
+        || stmt.offset_param.is_some()
+        || stmt.lock.is_some()
+    {
+        return None;
+    }
+    if let Projection::Items(items) = &stmt.projection {
+        if !items.iter().all(|i| matches!(i, SelectItem::Column { .. })) {
+            return None;
+        }
+    }
+    let k = usize::try_from(stmt.limit?).ok().filter(|&n| n > 0)?;
+    let ScalarExpr::Func { name, args } = order.distance.as_ref()? else {
+        return None;
+    };
+    if name != "l2_distance" {
+        return None;
+    }
+    let [ScalarExpr::Column(col), query] = args.as_slice() else {
+        return None;
+    };
+    let index = schema.indexes.values().find(|idx| {
+        idx.keyspace == keyspace
+            && idx.table == stmt.from.table
+            && idx.target_columns.as_slice() == std::slice::from_ref(&col.name)
+            && idx.filter_predicate.is_none()
+            && idx.options.get("method").is_some_and(|m| m == "ivfflat")
+    })?;
+    let val = match query {
+        ScalarExpr::Literal(v) => v,
+        ScalarExpr::Param(n) => params.get(n.checked_sub(1)?)?,
+        _ => return None,
+    };
+    let SqlValue::Text(text) = val else {
+        return None;
+    };
+    let query = ferrosa_sql::vector::parse(text).ok()?;
+    Some(crate::storage_provider::IvfLookup {
+        index: index.name.clone(),
+        query,
+        k,
+    })
 }
 
 /// Narrow only a complete, canonically encodable scalar primary-key equality.
@@ -7090,6 +7217,18 @@ pub(crate) async fn load_catalog_with_mvcc(
     };
     for table_ref in referenced {
         let keyspace = table_ref.schema.as_deref().unwrap_or(default_schema);
+        if keyspace == "information_schema" {
+            let table = crate::catalog::information_schema(schema, &table_ref.table)
+                .map_err(|e| error_response("42704", &e.to_string()))?
+                .ok_or_else(|| {
+                    error_response(
+                        "42P01",
+                        &format!("relation {keyspace}.{} does not exist", table_ref.table),
+                    )
+                })?;
+            catalog = catalog.with_table(keyspace, &table_ref.table, Arc::new(table));
+            continue;
+        }
         if keyspace == PG_CATALOG {
             if let Some(streamed) =
                 crate::catalog_stream::streamed_catalog_table(&table_ref.table, schema)
@@ -7172,7 +7311,13 @@ pub(crate) async fn load_catalog_with_mvcc(
                 let point = bindings.and_then(|(params, limits)| {
                     exact_point_lookup(stmt, schema, default_schema, params, limits)
                 });
-                let table = table.with_point_lookup(point);
+                let lookup = ivf_lookup(
+                    stmt,
+                    &schema_snapshot,
+                    keyspace,
+                    bindings.map_or(&[], |(params, _)| params),
+                );
+                let table = table.with_point_lookup(point).with_ivf_lookup(lookup);
                 let table = match view {
                     Some(view) => table.with_mvcc_view(view),
                     None => table,

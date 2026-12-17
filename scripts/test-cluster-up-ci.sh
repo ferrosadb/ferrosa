@@ -77,7 +77,7 @@ pull_image() {
     return 1
 }
 
-pull_image alpine
+pull_image downloads.ferrosa.ai/alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
 # Ours, pinned by digest: mirrored or built by ferrosa-installer and served from
 # downloads.ferrosa.ai (see https://downloads.ferrosa.ai/images/services/index.json).
 pull_image downloads.ferrosa.ai/rustfs@sha256:58c589bedfab28d001fc6176735872ac84323dddc6c5313cc95260600ed1ae8d

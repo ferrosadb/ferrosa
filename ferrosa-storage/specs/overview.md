@@ -948,3 +948,30 @@ the view install. Behind the warm switches it first calls
 `Partitions.db`/`Rows.db` is `mlock`ed whole from free index budget, nothing
 evicted, so the generation's first resident-only reads pass the mapped-index
 gate. Then it warms the data chunks, then seeds the reader pool.
+
+### Vector metric registration
+
+Creation, replication and schema reload use the same metric resolver. The
+metric feeds the memtable and flushed HNSW sidecars. The restart regression
+uses three vectors giving three different nearest neighbors for the same query.
+
+## Local clustering slices
+
+The write path validates a versioned mutation before logging it. An otherwise
+invalid negative TTL tag keeps its encoding distinct from ordinary clustering
+keys. The admitted write and WAL replay install a content-addressed,
+fsynced range record beside the table's local SSTables. Merged reads apply
+the highest covering timestamp to each row before counting or returning it.
+The records outlive ordinary compaction and must stay with the table directory.
+A configured local file backend mirrors the records and reloads them on registration. Remote object stores and snapshot export are refused. See the storage README for operational
+limits.
+
+## Single-list IVFFlat
+
+A vector declaration with `method=ivfflat`, `lists=1` and Euclidean distance
+builds full-precision global and per-key lists on flush or backfill. For an
+exact single-row SQL search, the metadata merger enumerates live keys of one
+stable generation. Each live key must have one scored posting. A bounded heap
+selects the keys for base reads. Missing coverage, concurrent publication,
+multiple generations or pending writes require the regular scan. This first
+implementation still opens each scoped posting and has linear scan cost.

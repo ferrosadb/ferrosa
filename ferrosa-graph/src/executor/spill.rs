@@ -651,6 +651,15 @@ pub(super) fn distinct_then_limit<'a>(
     if return_clause.distinct {
         rows = super::stream::dedup_stream(rows);
     }
+    if return_clause.skip > 0 {
+        use futures::TryStreamExt as _;
+        let mut remaining = return_clause.skip;
+        rows = Box::pin(rows.try_skip_while(move |_| {
+            let skip = remaining > 0;
+            remaining = remaining.saturating_sub(1);
+            futures::future::ready(Ok(skip))
+        }));
+    }
     if let Some(limit) = return_clause.limit {
         use futures::StreamExt as _;
         rows = Box::pin(rows.take(limit.max(0) as usize));
@@ -781,6 +790,7 @@ impl RowRun {
             distinct: false,
             items: Vec::new(),
             order_by: Vec::new(),
+            skip: 0,
             limit: None,
         }
     }
@@ -937,6 +947,7 @@ mod tests {
             }],
             distinct: false,
             order_by: vec![],
+            skip: 0,
             limit: None,
         }
     }
@@ -1203,6 +1214,7 @@ mod tests {
                 },
                 direction: crate::parser::SortDir::Desc,
             }],
+            skip: 0,
             limit: None,
         };
         let columns = vec!["n.name".to_string()];
@@ -1242,6 +1254,7 @@ mod tests {
         let config = spilling_config(TempDirReserver::new(dir.path()));
         let clause = ReturnClause {
             distinct: true,
+            skip: 0,
             limit: Some(2),
             order_by: vec![crate::parser::OrderItem {
                 expr: crate::parser::Expr::Var("k".to_string()),

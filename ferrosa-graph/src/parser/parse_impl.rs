@@ -138,6 +138,168 @@ impl<'input> Parser<'input> {
         }
     }
 
+    /// Elide the list only if UNWIND immediately restores the same distinct
+    /// vertex stream. Leave the lexer untouched for all other pipelines.
+    fn unwind_distinct_vertices(
+        &mut self,
+        item: &mut ReturnItem,
+        alias: &str,
+    ) -> ParseResult<bool> {
+        let Expr::Function { name, args } = &item.expr else {
+            return Ok(false);
+        };
+        let [Expr::Distinct(expr)] = args.as_slice() else {
+            return Ok(false);
+        };
+        if !name.eq_ignore_ascii_case("collect") || !matches!(&**expr, Expr::Var(_)) {
+            return Ok(false);
+        }
+        let mut probe = self.lexer.clone();
+        probe.next_token()?;
+        if !matches!(probe.next_token()?.kind,TokenKind::Ident(v) if v==alias)
+            || !probe.eat(&TokenKind::Keyword(Keyword::As))?
+        {
+            return Ok(false);
+        }
+        let TokenKind::Ident(var) = probe.next_token()?.kind else {
+            return Ok(false);
+        };
+        if probe.peek()?.kind != TokenKind::Keyword(Keyword::Match) {
+            return Ok(false);
+        }
+        self.lexer = probe;
+        item.expr = (**expr).clone();
+        item.alias = Some(var.to_string());
+        Ok(true)
+    }
+
+    /// A single grouped list drives an UNWIND just as an imported
+    /// variable drives a correlated subquery. Slice after the collection.
+    fn parse_grouped_unwind(
+        &mut self,
+        pattern: Vec<Pattern>,
+        where_clause: Option<Expr>,
+        pipeline: WithPipeline,
+    ) -> ParseResult<Statement> {
+        let mut clause = pipeline.clause;
+        let [item] = clause.items.as_mut_slice() else {
+            return Err(ParseError::new(
+                "WITH UNWIND needs a single collection",
+                self.lexer.peek()?.span,
+            ));
+        };
+        let alias = item.alias.clone().ok_or_else(|| {
+            ParseError::new("WITH UNWIND needs an alias", Span { start: 0, end: 0 })
+        })?;
+        if pipeline.where_clause.is_none()
+            && clause.order_by.is_empty()
+            && clause.skip == 0
+            && clause.limit.is_none()
+            && self.unwind_distinct_vertices(item, &alias)?
+        {
+            clause.distinct = true;
+            return self.parse_following_match(
+                pattern,
+                where_clause,
+                WithPipeline {
+                    clause,
+                    where_clause: None,
+                },
+            );
+        }
+        let mut inner = self.parse_unwind_statement()?;
+        let Statement::Unwind {
+            expr, write: None, ..
+        } = &mut inner
+        else {
+            return Err(ParseError::new(
+                "expected read-only UNWIND",
+                self.lexer.peek()?.span,
+            ));
+        };
+        if pipeline.where_clause.is_some() || !matches!(expr,Expr::Var(v) if v==&alias) {
+            return Err(ParseError::new(
+                "expected UNWIND over WITH alias",
+                self.lexer.peek()?.span,
+            ));
+        }
+        if let Expr::Slice { target, start, end } = &item.expr {
+            *expr = Expr::Slice {
+                target: Box::new(Expr::Var(alias.clone())),
+                start: start.clone(),
+                end: end.clone(),
+            };
+            item.expr = *target.clone();
+        }
+        let outer = Statement::Match {
+            pattern,
+            where_clause,
+            return_clause: clause,
+        };
+        Ok(Statement::CallSubquery {
+            outer: Box::new(outer),
+            inner: Box::new(inner),
+            imports: vec![alias],
+            return_clause: None,
+        })
+    }
+
+    /// A checked import aggregates successful writes, not the input list.
+    fn parse_write_count(
+        &mut self,
+        write: Option<&mut Statement>,
+        with_pipeline: &mut Option<WithPipeline>,
+    ) -> ParseResult<()> {
+        let span = self.lexer.peek()?.span;
+        let pipeline = self.parse_with_pipeline()?;
+        let [ReturnItem {
+            expr: Expr::Function { name, args },
+            alias: Some(_),
+        }] = pipeline.clause.items.as_slice()
+        else {
+            return Err(ParseError::new(
+                "expected WITH count(*) AS name after write",
+                span,
+            ));
+        };
+        if with_pipeline.is_some()
+            || !name.eq_ignore_ascii_case("count")
+            || !(args.is_empty() || matches!(args.as_slice(),[Expr::Var(v)] if v=="*"))
+        {
+            return Err(ParseError::new(
+                "expected WITH count(*) AS name after write",
+                span,
+            ));
+        }
+        // One unit per successful input row, including zero for unmatched endpoints.
+        let Some(
+            Statement::Create {
+                return_clause: rc, ..
+            }
+            | Statement::MatchCreate {
+                return_clause: rc, ..
+            },
+        ) = write
+        else {
+            return Err(ParseError::new("expected CREATE before WITH", span));
+        };
+        if rc.is_some() {
+            return Err(ParseError::new("unexpected WITH after RETURN", span));
+        }
+        *rc = Some(ReturnClause {
+            distinct: false,
+            items: vec![ReturnItem {
+                expr: Expr::Literal(Literal::Integer(1)),
+                alias: None,
+            }],
+            order_by: vec![],
+            skip: 0,
+            limit: None,
+        });
+        *with_pipeline = Some(pipeline);
+        Ok(())
+    }
+
     fn parse_unwind_statement(&mut self) -> ParseResult<Statement> {
         self.lexer.expect(&TokenKind::Keyword(Keyword::Unwind))?;
         let expr = self.parse_expr()?;
@@ -152,20 +314,22 @@ impl<'input> Parser<'input> {
                 ));
             }
         };
-        let with_pipeline = if matches!(self.lexer.peek()?.kind, TokenKind::Keyword(Keyword::With))
-        {
-            Some(self.parse_with_pipeline()?)
-        } else {
-            None
-        };
+        let mut with_pipeline =
+            if matches!(self.lexer.peek()?.kind, TokenKind::Keyword(Keyword::With)) {
+                Some(self.parse_with_pipeline()?)
+            } else {
+                None
+            };
         // Optional update clause: the write-side counterpart of UNWIND. Each list
         // element is bound to `var` and the clause runs once per element, in list
         // order, uniting the rows every iteration projects (each inner clause
         // carries its own optional trailing RETURN). This is the batch-load
         // shape: `UNWIND $rows AS row CREATE (n:Person {name: row.name})`.
-        let write = if matches!(
+        let starts_match = self.lexer.peek()?.kind == TokenKind::Keyword(Keyword::Match);
+        let mut write = if matches!(
             self.lexer.peek()?.kind,
-            TokenKind::Keyword(Keyword::Create)
+            TokenKind::Keyword(Keyword::Match)
+                | TokenKind::Keyword(Keyword::Create)
                 | TokenKind::Keyword(Keyword::Merge)
                 | TokenKind::Keyword(Keyword::Set)
                 | TokenKind::Keyword(Keyword::Remove)
@@ -178,16 +342,27 @@ impl<'input> Parser<'input> {
         };
         // A writing UNWIND takes its projection from the inner clause, so the
         // trailing RETURN here belongs to that clause, not to the UNWIND.
-        let return_clause = if write.is_some() {
-            ReturnClause {
-                distinct: false,
-                items: vec![],
-                order_by: vec![],
-                limit: None,
-            }
-        } else {
-            self.parse_return_clause()?
-        };
+        if starts_match && !matches!(write.as_deref(), Some(Statement::MatchCreate { .. })) {
+            return Err(ParseError::new(
+                "UNWIND MATCH requires an update clause",
+                tok.span,
+            ));
+        }
+        let return_clause =
+            if write.is_some() && self.lexer.peek()?.kind == TokenKind::Keyword(Keyword::With) {
+                self.parse_write_count(write.as_deref_mut(), &mut with_pipeline)?;
+                self.parse_return_clause()?
+            } else if write.is_some() {
+                ReturnClause {
+                    distinct: false,
+                    items: vec![],
+                    order_by: vec![],
+                    skip: 0,
+                    limit: None,
+                }
+            } else {
+                self.parse_return_clause()?
+            };
         Ok(Statement::Unwind {
             expr,
             var,
@@ -232,7 +407,21 @@ impl<'input> Parser<'input> {
 
     /// The tail shared by every MERGE form: `[SET assignment_list] [RETURN ...]`.
     fn parse_merge_tail(&mut self) -> ParseResult<(Vec<Assignment>, Option<ReturnClause>)> {
-        let set_clause = if self.lexer.eat(&TokenKind::Keyword(Keyword::Set))? {
+        let mut conditional = Vec::new();
+        while matches!(&self.lexer.peek()?.kind,TokenKind::Ident(name) if name.eq_ignore_ascii_case("ON"))
+        {
+            self.lexer.next_token()?;
+            let create = self.lexer.eat(&TokenKind::Keyword(Keyword::Create))?;
+            if !create {
+                self.lexer.expect(&TokenKind::Keyword(Keyword::Match))?;
+            }
+            self.lexer.expect(&TokenKind::Keyword(Keyword::Set))?;
+            for mut item in self.parse_assignment_list()? {
+                item.on_create = Some(create);
+                conditional.push(item);
+            }
+        }
+        let mut set_clause = if self.lexer.eat(&TokenKind::Keyword(Keyword::Set))? {
             self.parse_assignment_list()?
         } else {
             vec![]
@@ -244,7 +433,8 @@ impl<'input> Parser<'input> {
             None
         };
 
-        Ok((set_clause, return_clause))
+        conditional.append(&mut set_clause);
+        Ok((conditional, return_clause))
     }
 
     /// Parse `MATCH <pattern-list> MERGE <pattern> [MERGE <pattern>] [SET ...] [RETURN ...]`,
@@ -315,9 +505,124 @@ impl<'input> Parser<'input> {
         })
     }
 
+    fn connected_path(paths: Vec<Pattern>, span: Span) -> ParseResult<Vec<Pattern>> {
+        let unsupported = || ParseError::new("expected consecutive connected path segments", span);
+        let mut segments = paths.into_iter();
+        let Some(Pattern::Path(mut parts)) = segments.next() else {
+            return Err(unsupported());
+        };
+        for segment in segments {
+            let Pattern::Path(tail) = segment else {
+                return Err(unsupported());
+            };
+            if !matches!((parts.last(),tail.first()),(Some(Pattern::Node{var:Some(a),..}),Some(Pattern::Node{var:Some(b),label:None,props})) if a==b && props.is_empty())
+            {
+                return Err(unsupported());
+            }
+            parts.extend(tail.into_iter().skip(1));
+        }
+        Ok(parts)
+    }
+
+    // Preserve the WITH projection (including its global ordering and limit)
+    // as the driving input to a correlated read. The final RETURN belongs
+    // outside that loop, just like a trailing RETURN after CALL.
+    fn parse_following_match(
+        &mut self,
+        pattern: Vec<Pattern>,
+        where_clause: Option<Expr>,
+        pipeline: WithPipeline,
+    ) -> ParseResult<Statement> {
+        let span = self.lexer.next_token()?.span;
+        let unsupported =
+            || ParseError::new("expected a connected path rooted at a WITH vertex", span);
+        if pipeline.where_clause.is_some() {
+            return Err(unsupported());
+        }
+        let parts = Self::connected_path(self.parse_pattern_list()?, span)?;
+        let Some(Pattern::Node {
+            var: Some(root),
+            label: None,
+            props,
+        }) = parts.first()
+        else {
+            return Err(unsupported());
+        };
+        if !props.is_empty()
+            || !pipeline.clause.items.iter().any(
+                |item| matches!(&item.expr,Expr::Var(v) if item.alias.as_ref().unwrap_or(v)==root),
+            )
+        {
+            return Err(unsupported());
+        }
+        let mut items = vec![];
+        for part in &parts[1..] {
+            if let Pattern::Node {
+                var: Some(name), ..
+            }
+            | Pattern::Rel {
+                var: Some(name), ..
+            } = part
+            {
+                if pipeline.clause.items.iter().any(|i| {
+                    i.alias.as_ref() == Some(name) || matches!(&i.expr,Expr::Var(v) if v==name)
+                }) {
+                    return Err(unsupported());
+                }
+                items.push(ReturnItem {
+                    expr: Expr::Var(name.clone()),
+                    alias: None,
+                });
+            }
+        }
+        if items.is_empty() {
+            return Err(unsupported());
+        }
+        Ok(Statement::CallSubquery {
+            imports: vec![root.clone()],
+            outer: Box::new(Statement::Match {
+                pattern,
+                where_clause,
+                return_clause: pipeline.clause,
+            }),
+            inner: Box::new(Statement::Match {
+                pattern: vec![Pattern::Path(parts)],
+                where_clause: if self.lexer.eat(&TokenKind::Keyword(Keyword::Where))? {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                },
+                return_clause: ReturnClause {
+                    items,
+                    distinct: false,
+                    order_by: vec![],
+                    limit: None,
+                    skip: 0,
+                },
+            }),
+            return_clause: Some(self.parse_return_clause()?),
+        })
+    }
+
     fn parse_match(&mut self) -> ParseResult<Statement> {
         self.lexer.expect(&TokenKind::Keyword(Keyword::Match))?;
-        let pattern = self.parse_pattern_list()?;
+        let mut pattern = Vec::new();
+        let mut path = None;
+        loop {
+            let mut probe = self.lexer.clone();
+            if let TokenKind::Ident(name) = probe.next_token()?.kind {
+                probe.expect(&TokenKind::Eq)?;
+                let shortest = matches!(probe.peek()?.kind,TokenKind::Ident(w) if w.eq_ignore_ascii_case("shortestPath"));
+                path = Some((name, shortest));
+            }
+            pattern.push(self.parse_pattern()?);
+            if !self.lexer.eat(&TokenKind::Comma)? {
+                break;
+            }
+        }
+        if matches!(path, Some((_, true))) {
+            fold_path_endpoints(&mut pattern);
+        }
 
         // Optional WHERE.
         let where_clause = if self.lexer.eat(&TokenKind::Keyword(Keyword::Where))? {
@@ -334,7 +639,12 @@ impl<'input> Parser<'input> {
         let tok = self.lexer.peek()?.clone();
         match &tok.kind {
             TokenKind::Keyword(Keyword::Return) => {
-                let return_clause = self.parse_return_clause()?;
+                let mut return_clause = self.parse_return_clause()?;
+                if let (Some((name, shortest)), [Pattern::Path(elements)]) =
+                    (path, pattern.as_mut_slice())
+                {
+                    project_path(elements, name, shortest, &mut return_clause);
+                }
                 Ok(Statement::Match {
                     pattern,
                     where_clause,
@@ -343,6 +653,31 @@ impl<'input> Parser<'input> {
             }
             TokenKind::Keyword(Keyword::With) => {
                 let with_pipeline = self.parse_with_pipeline()?;
+                if self.lexer.peek()?.kind == TokenKind::Keyword(Keyword::With) && path.is_none() {
+                    let mut stages = vec![with_pipeline];
+                    while self.lexer.peek()?.kind == TokenKind::Keyword(Keyword::With) {
+                        stages.push(self.parse_with_pipeline()?);
+                    }
+                    if pattern.len() > 1 {
+                        pattern = vec![Pattern::Path(Self::connected_path(pattern, tok.span)?)];
+                    }
+                    let source = Statement::Match {
+                        pattern,
+                        where_clause,
+                        return_clause: stages[0].clause.clone(),
+                    };
+                    return Ok(Statement::WithChain {
+                        source: Box::new(source),
+                        stages,
+                        return_clause: self.parse_return_clause()?,
+                    });
+                }
+                if self.lexer.peek()?.kind == TokenKind::Keyword(Keyword::Match) && path.is_none() {
+                    return self.parse_following_match(pattern, where_clause, with_pipeline);
+                }
+                if self.lexer.peek()?.kind == TokenKind::Keyword(Keyword::Unwind) {
+                    return self.parse_grouped_unwind(pattern, where_clause, with_pipeline);
+                }
                 let return_clause = self.parse_return_clause()?;
                 Ok(Statement::MatchWith {
                     pattern,
@@ -392,6 +727,7 @@ impl<'input> Parser<'input> {
                 self.lexer.next_token()?;
                 let items = self.parse_remove_items()?;
                 Ok(Statement::Remove {
+                    return_clause: self.optional_return()?,
                     pattern,
                     where_clause,
                     items,
@@ -401,6 +737,7 @@ impl<'input> Parser<'input> {
                 self.lexer.next_token()?;
                 let variables = self.parse_var_list()?;
                 Ok(Statement::Delete {
+                    return_clause: self.optional_return()?,
                     pattern,
                     where_clause,
                     detach: false,
@@ -412,6 +749,7 @@ impl<'input> Parser<'input> {
                 self.lexer.expect(&TokenKind::Keyword(Keyword::Delete))?;
                 let variables = self.parse_var_list()?;
                 Ok(Statement::Delete {
+                    return_clause: self.optional_return()?,
                     pattern,
                     where_clause,
                     detach: true,
@@ -426,6 +764,7 @@ impl<'input> Parser<'input> {
                         distinct: false,
                         items: vec![],
                         order_by: vec![],
+                        skip: 0,
                         limit: None,
                     },
                 };
@@ -446,14 +785,8 @@ impl<'input> Parser<'input> {
             TokenKind::Keyword(Keyword::Create) => {
                 self.lexer.next_token()?;
                 let create = self.parse_pattern_list()?;
-                let next = self.lexer.peek()?.clone();
-                if next.kind == TokenKind::Keyword(Keyword::Return) {
-                    return Err(ParseError::new(
-                        "RETURN after MATCH ... CREATE is not supported".to_string(),
-                        next.span,
-                    ));
-                }
                 Ok(Statement::MatchCreate {
+                    return_clause: self.optional_return()?,
                     pattern,
                     where_clause,
                     create,
@@ -716,7 +1049,7 @@ impl<'input> Parser<'input> {
             }
             TokenKind::Colon => {
                 // Label only: (:Person)
-                label = Some(self.parse_label()?);
+                label = Some(self.parse_node_labels()?);
                 if self.lexer.peek()?.kind == TokenKind::LBrace {
                     props = self.parse_prop_map()?;
                 }
@@ -728,7 +1061,7 @@ impl<'input> Parser<'input> {
                     var = Some(name.to_string());
                 }
                 if self.lexer.peek()?.kind == TokenKind::Colon {
-                    label = Some(self.parse_label()?);
+                    label = Some(self.parse_node_labels()?);
                 }
                 if self.lexer.peek()?.kind == TokenKind::LBrace {
                     props = self.parse_prop_map()?;
@@ -748,13 +1081,6 @@ impl<'input> Parser<'input> {
             }
         }
 
-        if self.lexer.peek()?.kind == TokenKind::Colon {
-            let tok = self.lexer.peek()?;
-            return Err(ParseError::new(
-                "multi-label node patterns are not yet supported".to_string(),
-                tok.span,
-            ));
-        }
         self.lexer.expect(&TokenKind::RParen)?;
 
         Ok(Pattern::Node { var, label, props })
@@ -896,30 +1222,49 @@ impl<'input> Parser<'input> {
         if self.lexer.eat(&TokenKind::Star)? {
             let tok = self.lexer.peek()?;
             match &tok.kind {
+                TokenKind::Dot => {
+                    self.lexer.next_token()?;
+                    self.lexer.expect(&TokenKind::Dot)?;
+                    let tok = self.lexer.next_token()?;
+                    let TokenKind::Integer(max) = tok.kind else {
+                        return Err(ParseError::new("expected maximum length", tok.span));
+                    };
+                    length_range = Some((
+                        1,
+                        Some(
+                            u32::try_from(max)
+                                .map_err(|_| ParseError::new("invalid maximum length", tok.span))?,
+                        ),
+                    ));
+                }
                 TokenKind::Integer(_) => {
                     let num_tok = self.lexer.next_token()?;
-                    let min = if let TokenKind::Integer(n) = num_tok.kind {
-                        n as u32
-                    } else {
+                    let TokenKind::Integer(min) = num_tok.kind else {
                         unreachable!()
                     };
-                    // Check for `..max`
-                    if self.lexer.peek()?.kind == TokenKind::Dot {
-                        self.lexer.next_token()?; // consume first dot
-                        self.lexer.expect(&TokenKind::Dot)?; // consume second dot
-                        let max_tok = self.lexer.next_token()?;
-                        let max = if let TokenKind::Integer(n) = max_tok.kind {
-                            n as u32
-                        } else {
-                            return Err(ParseError::new(
-                                format!(
-                                    "expected integer after '..' in variable-length path, got {:?}",
-                                    max_tok.kind
-                                ),
-                                max_tok.span,
-                            ));
+                    let min = u32::try_from(min)
+                        .map_err(|_| ParseError::new("invalid minimum length", num_tok.span))?;
+                    if self.lexer.eat(&TokenKind::Dot)? {
+                        self.lexer.expect(&TokenKind::Dot)?;
+                        let max = match self.lexer.peek()?.kind {
+                            TokenKind::Integer(n) => {
+                                let end = self.lexer.next_token()?;
+                                Some(u32::try_from(n).map_err(|_| {
+                                    ParseError::new("invalid maximum length", end.span)
+                                })?)
+                            }
+                            TokenKind::BracketArrow
+                            | TokenKind::BracketDash
+                            | TokenKind::RBracket
+                            | TokenKind::LBrace => None,
+                            _ => {
+                                return Err(ParseError::new(
+                                    "expected maximum length or end of relationship",
+                                    self.lexer.peek()?.span,
+                                ))
+                            }
                         };
-                        length_range = Some((min, Some(max)));
+                        length_range = Some((min, max));
                     } else {
                         // Exact hop count: *3 means exactly 3 hops.
                         length_range = Some((min, Some(min)));
@@ -937,6 +1282,21 @@ impl<'input> Parser<'input> {
         }
 
         Ok((var, rel_type, props, length_range))
+    }
+
+    /// Canonicalize the conjunction once. Colons are not legal in a label name.
+    fn parse_node_labels(&mut self) -> ParseResult<String> {
+        let first = self.parse_label()?;
+        if self.lexer.peek()?.kind != TokenKind::Colon {
+            return Ok(first);
+        }
+        let mut labels = vec![first];
+        while self.lexer.peek()?.kind == TokenKind::Colon {
+            labels.push(self.parse_label()?);
+        }
+        labels.sort_by_cached_key(|s| s.to_ascii_lowercase());
+        labels.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        Ok(labels.join(":"))
     }
 
     /// Parse `:Label` — consume colon and return the label name.
@@ -1125,6 +1485,18 @@ impl<'input> Parser<'input> {
                     return self.parse_pattern_predicate_from_start(start_var, next_span, true);
                 }
 
+                if let Expr::PatternPredicate {
+                    start_var,
+                    hops,
+                    negated,
+                } = inner
+                {
+                    return Ok(Expr::PatternPredicate {
+                        start_var,
+                        hops,
+                        negated: !negated,
+                    });
+                }
                 return Ok(Expr::Not(Box::new(inner)));
             }
 
@@ -1171,6 +1543,7 @@ impl<'input> Parser<'input> {
                 ));
             }
             let Pattern::Node {
+                var: target_var,
                 label: target_label,
                 props: target_props,
                 ..
@@ -1179,6 +1552,7 @@ impl<'input> Parser<'input> {
                 unreachable!("parse_node_pattern returns Pattern::Node")
             };
             hops.push(PatternPredicateHop {
+                target_var,
                 rel_type,
                 direction,
                 target_label,
@@ -1202,6 +1576,19 @@ impl<'input> Parser<'input> {
     fn parse_comparison(&mut self) -> ParseResult<Expr> {
         let left = self.parse_addition()?;
 
+        if let TokenKind::Ident(word) = self.lexer.peek()?.kind {
+            let name = word.to_ascii_lowercase();
+            if matches!(name.as_str(), "starts" | "ends" | "contains") {
+                self.lexer.next_token()?;
+                if name != "contains" {
+                    self.lexer.expect(&TokenKind::Keyword(Keyword::With))?;
+                }
+                return Ok(Expr::Function {
+                    name,
+                    args: vec![left, self.parse_addition()?],
+                });
+            }
+        }
         // Check for IS NULL / IS NOT NULL.
         if self.lexer.eat(&TokenKind::Keyword(Keyword::Is))? {
             if self.lexer.eat(&TokenKind::Keyword(Keyword::Not))? {
@@ -1221,28 +1608,58 @@ impl<'input> Parser<'input> {
             });
         }
 
-        let tok = self.lexer.peek()?;
-        let op = match &tok.kind {
-            TokenKind::Eq => Some(CompareOp::Eq),
-            TokenKind::Neq => Some(CompareOp::Neq),
-            TokenKind::Lt => Some(CompareOp::Lt),
-            TokenKind::Gt => Some(CompareOp::Gt),
-            TokenKind::LtEq => Some(CompareOp::LtEq),
-            TokenKind::GtEq => Some(CompareOp::GtEq),
-            _ => None,
+        if self.lexer.eat(&TokenKind::Regex)? {
+            return Ok(Expr::Function {
+                name: "regex".into(),
+                args: vec![left, self.parse_addition()?],
+            });
+        }
+        let Some(op) = self.comparison_operator()? else {
+            return Ok(left);
         };
-
-        if let Some(op) = op {
-            self.lexer.next_token()?;
-            let right = self.parse_addition()?;
-            Ok(Expr::Comparison {
+        let right = self.parse_addition()?;
+        let Some(next) = self.comparison_operator()? else {
+            return Ok(Expr::Comparison {
                 left: Box::new(left),
                 op,
                 right: Box::new(right),
-            })
-        } else {
-            Ok(left)
+            });
+        };
+        // Reuse only a direct binding or property. Re-evaluating a volatile
+        // expression twice would change its meaning.
+        if !matches!(right, Expr::Property { .. } | Expr::Var(_)) {
+            return Err(ParseError::new(
+                "expected a variable or property between comparisons",
+                self.lexer.peek()?.span,
+            ));
         }
+        let last = self.parse_addition()?;
+        Ok(Expr::And(
+            Box::new(Expr::Comparison {
+                left: Box::new(left),
+                op,
+                right: Box::new(right.clone()),
+            }),
+            Box::new(Expr::Comparison {
+                left: Box::new(right),
+                op: next,
+                right: Box::new(last),
+            }),
+        ))
+    }
+
+    fn comparison_operator(&mut self) -> ParseResult<Option<CompareOp>> {
+        let op = match self.lexer.peek()?.kind {
+            TokenKind::Eq => CompareOp::Eq,
+            TokenKind::Neq => CompareOp::Neq,
+            TokenKind::Lt => CompareOp::Lt,
+            TokenKind::Gt => CompareOp::Gt,
+            TokenKind::LtEq => CompareOp::LtEq,
+            TokenKind::GtEq => CompareOp::GtEq,
+            _ => return Ok(None),
+        };
+        self.lexer.next_token()?;
+        Ok(Some(op))
     }
 
     fn parse_addition(&mut self) -> ParseResult<Expr> {
@@ -1270,17 +1687,18 @@ impl<'input> Parser<'input> {
     }
 
     fn parse_multiplication(&mut self) -> ParseResult<Expr> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_power()?;
         loop {
             let tok = self.lexer.peek()?;
             let op = match &tok.kind {
                 TokenKind::Star => Some(ArithOp::Mul),
                 TokenKind::Slash => Some(ArithOp::Div),
+                TokenKind::Percent => Some(ArithOp::Mod),
                 _ => None,
             };
             if let Some(op) = op {
                 self.lexer.next_token()?;
-                let right = self.parse_unary()?;
+                let right = self.parse_power()?;
                 left = Expr::Arithmetic {
                     left: Box::new(left),
                     op,
@@ -1293,6 +1711,17 @@ impl<'input> Parser<'input> {
         Ok(left)
     }
 
+    fn parse_power(&mut self) -> ParseResult<Expr> {
+        let mut left = self.parse_unary()?;
+        while self.lexer.eat(&TokenKind::Caret)? {
+            left = Expr::Arithmetic {
+                left: Box::new(left),
+                op: ArithOp::Pow,
+                right: Box::new(self.parse_unary()?),
+            };
+        }
+        Ok(left)
+    }
     fn parse_unary(&mut self) -> ParseResult<Expr> {
         if self.lexer.eat(&TokenKind::Minus)? {
             // Unary minus recurses — check depth.
@@ -1366,6 +1795,16 @@ impl<'input> Parser<'input> {
                         index: Box::new(index),
                     };
                 }
+            } else if matches!(
+                expr,
+                Expr::Function { .. } | Expr::Index { .. } | Expr::Property { .. }
+            ) && self.lexer.eat(&TokenKind::Dot)?
+            {
+                let name = self.parse_label_name()?;
+                expr = Expr::Index {
+                    target: Box::new(expr),
+                    index: Box::new(Expr::Literal(Literal::String(name))),
+                };
             } else {
                 break;
             }
@@ -1408,7 +1847,7 @@ impl<'input> Parser<'input> {
 
         // Pattern comprehension begins with a node pattern `(`.
         if self.lexer.peek()?.kind == TokenKind::LParen {
-            return self.parse_pattern_comprehension();
+            return self.parse_pattern_comprehension(false);
         }
 
         // List comprehension begins with `ident IN`. Snapshot the lexer so a
@@ -1466,7 +1905,7 @@ impl<'input> Parser<'input> {
 
     /// Parse a pattern comprehension `[ (start)-[...]->(...) [WHERE p] | proj ]`.
     /// The leading `[` has already been consumed.
-    fn parse_pattern_comprehension(&mut self) -> ParseResult<Expr> {
+    fn parse_pattern_comprehension(&mut self, count: bool) -> ParseResult<Expr> {
         let span = self.lexer.peek()?.span;
         let start = self.parse_node_pattern()?;
         let Pattern::Node {
@@ -1536,6 +1975,18 @@ impl<'input> Parser<'input> {
         } else {
             None
         };
+        if count {
+            self.lexer.expect(&TokenKind::RBrace)?;
+            return Ok(Expr::Function {
+                name: "size".into(),
+                args: vec![Expr::PatternComprehension {
+                    start_var,
+                    hops,
+                    filter,
+                    projection: Box::new(Expr::Literal(Literal::Integer(1))),
+                }],
+            });
+        }
         // The projection `| expr` is mandatory for pattern comprehensions.
         self.lexer.expect(&TokenKind::Pipe)?;
         let projection = Box::new(self.parse_expr()?);
@@ -1549,7 +2000,101 @@ impl<'input> Parser<'input> {
         })
     }
 
+    fn eat_word(&mut self, expected: &str) -> ParseResult<bool> {
+        if matches!(self.lexer.peek()?.kind,TokenKind::Ident(word) if word.eq_ignore_ascii_case(expected))
+        {
+            self.lexer.next_token()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn parse_case(&mut self) -> ParseResult<Expr> {
+        let mut args = Vec::new();
+        let selector = if matches!(self.lexer.peek()?.kind,TokenKind::Ident(w) if w.eq_ignore_ascii_case("when"))
+        {
+            None
+        } else {
+            Some(self.parse_expr()?)
+        };
+        while self.eat_word("WHEN")? {
+            let condition = self.parse_expr()?;
+            args.push(if let Some(value) = &selector {
+                Expr::Comparison {
+                    left: Box::new(value.clone()),
+                    op: CompareOp::Eq,
+                    right: Box::new(condition),
+                }
+            } else {
+                condition
+            });
+            if !self.eat_word("THEN")? {
+                return Err(ParseError::new("expected THEN", self.lexer.peek()?.span));
+            }
+            args.push(self.parse_expr()?);
+        }
+        if args.is_empty() {
+            return Err(ParseError::new("expected WHEN", self.lexer.peek()?.span));
+        }
+        args.push(if self.eat_word("ELSE")? {
+            self.parse_expr()?
+        } else {
+            Expr::Literal(Literal::Null)
+        });
+        if !self.eat_word("END")? {
+            return Err(ParseError::new("expected END", self.lexer.peek()?.span));
+        }
+        Ok(Expr::Function {
+            name: "CASE".into(),
+            args,
+        })
+    }
+
+    fn parse_reduce(&mut self) -> ParseResult<Expr> {
+        self.lexer.expect(&TokenKind::LParen)?;
+        let acc = self.parse_label_name()?;
+        self.lexer.expect(&TokenKind::Eq)?;
+        let initial = self.parse_expr()?;
+        self.lexer.expect(&TokenKind::Comma)?;
+        let var = self.parse_label_name()?;
+        self.lexer.expect(&TokenKind::Keyword(Keyword::In))?;
+        let list = self.parse_expr()?;
+        self.lexer.expect(&TokenKind::Pipe)?;
+        let body = self.parse_expr()?;
+        self.lexer.expect(&TokenKind::RParen)?;
+        Ok(Expr::Function {
+            name: "reduce".into(),
+            args: vec![
+                Expr::Literal(Literal::String(acc)),
+                initial,
+                Expr::Literal(Literal::String(var)),
+                list,
+                body,
+            ],
+        })
+    }
+
+    // Keep non-recursive token handling off the recursive parenthesis stack.
     fn parse_primary(&mut self) -> ParseResult<Expr> {
+        if self.lexer.peek()?.kind != TokenKind::LParen {
+            return self.parse_atom();
+        }
+        // Parenthesized expression — recursion depth is tracked
+        // via parse_expr's enter_expr/exit_expr.
+        self.lexer.next_token()?;
+        let expr = self.parse_expr()?;
+        self.lexer.expect(&TokenKind::RParen)?;
+        if let Expr::Var(ref var) = expr {
+            let next = self.lexer.peek()?;
+            if matches!(next.kind, TokenKind::DashBracket | TokenKind::ArrowLeft) {
+                let span = next.span;
+                return self.parse_pattern_predicate_from_start(var.clone(), span, false);
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_atom(&mut self) -> ParseResult<Expr> {
         let tok = self.lexer.peek()?;
         match &tok.kind {
             TokenKind::Integer(_) => {
@@ -1621,14 +2166,6 @@ impl<'input> Parser<'input> {
             }
             TokenKind::LBracket => self.parse_bracket_expr(),
             TokenKind::LBrace => Ok(Expr::Map(self.parse_prop_map()?)),
-            TokenKind::LParen => {
-                // Parenthesized expression — recursion depth is tracked
-                // via parse_expr's enter_expr/exit_expr.
-                self.lexer.next_token()?;
-                let expr = self.parse_expr()?;
-                self.lexer.expect(&TokenKind::RParen)?;
-                Ok(expr)
-            }
             TokenKind::Ident(_) => {
                 let tok = self.lexer.next_token()?;
                 let name = if let TokenKind::Ident(s) = tok.kind {
@@ -1637,67 +2174,92 @@ impl<'input> Parser<'input> {
                     unreachable!()
                 };
 
-                // Common list predicates use scoped syntax: any(x IN list WHERE pred).
-                if name.eq_ignore_ascii_case("any") && self.lexer.peek()?.kind == TokenKind::LParen
-                {
-                    return self.parse_list_predicate_call(ListPredicateKind::Any);
-                }
-
-                // Check for property access (var.prop) or function call (fn(...)).
-                let next = self.lexer.peek()?.clone();
-                match &next.kind {
-                    TokenKind::Dot => {
-                        self.lexer.next_token()?;
-                        let prop_tok = self.lexer.next_token()?;
-                        let prop = match prop_tok.kind {
-                            TokenKind::Ident(p) => p.to_string(),
-                            _ => {
-                                return Err(ParseError::new(
-                                    format!(
-                                        "expected property name after '.', got {:?}",
-                                        prop_tok.kind
-                                    ),
-                                    prop_tok.span,
-                                ));
-                            }
-                        };
-                        Ok(Expr::Property {
-                            var: name,
-                            name: prop,
-                        })
-                    }
-                    TokenKind::LParen => {
-                        self.lexer.next_token()?;
-                        let mut args = vec![];
-                        if self.lexer.peek()?.kind != TokenKind::RParen {
-                            loop {
-                                let distinct_arg =
-                                    self.lexer.eat(&TokenKind::Keyword(Keyword::Distinct))?;
-                                let arg = if self.lexer.eat(&TokenKind::Star)? {
-                                    Expr::Var("*".to_string())
-                                } else {
-                                    self.parse_expr()?
-                                };
-                                args.push(if distinct_arg {
-                                    Expr::Distinct(Box::new(arg))
-                                } else {
-                                    arg
-                                });
-                                if !self.lexer.eat(&TokenKind::Comma)? {
-                                    break;
-                                }
-                            }
-                        }
-                        self.lexer.expect(&TokenKind::RParen)?;
-                        Ok(Expr::Function { name, args })
-                    }
-                    _ => Ok(Expr::Var(name)),
-                }
+                self.parse_identifier(name)
             }
             _ => Err(ParseError::new(
                 format!("expected expression, got {:?}", tok.kind),
                 tok.span,
             )),
+        }
+    }
+
+    // Keep identifier dispatch out of the recursive parenthesis frame.
+    fn parse_identifier(&mut self, mut name: String) -> ParseResult<Expr> {
+        if matches!(name.to_ascii_lowercase().as_str(), "point" | "duration") {
+            let mut probe = self.lexer.clone();
+            if probe.eat(&TokenKind::Dot)? {
+                let token = probe.next_token()?;
+                if let TokenKind::Ident(part) = token.kind {
+                    if probe.peek()?.kind == TokenKind::LParen {
+                        name.push('.');
+                        name.push_str(part);
+                        self.lexer = probe;
+                    }
+                }
+            }
+        }
+        if name.eq_ignore_ascii_case("case")
+            && matches!(self.lexer.peek()?.kind, TokenKind::Ident(_))
+        {
+            return self.parse_case();
+        }
+        if name.eq_ignore_ascii_case("reduce") && self.lexer.peek()?.kind == TokenKind::LParen {
+            return self.parse_reduce();
+        }
+        if name.eq_ignore_ascii_case("count") && self.lexer.eat(&TokenKind::LBrace)? {
+            return self.parse_pattern_comprehension(true);
+        }
+        // Common list predicates use scoped syntax: any(x IN list WHERE pred).
+        if name.eq_ignore_ascii_case("any") && self.lexer.peek()?.kind == TokenKind::LParen {
+            return self.parse_list_predicate_call(ListPredicateKind::Any);
+        }
+
+        // Check for property access (var.prop) or function call (fn(...)).
+        let next = self.lexer.peek()?.clone();
+        match &next.kind {
+            TokenKind::Dot => {
+                self.lexer.next_token()?;
+                let prop_tok = self.lexer.next_token()?;
+                let prop = match prop_tok.kind {
+                    TokenKind::Ident(p) => p.to_string(),
+                    _ => {
+                        return Err(ParseError::new(
+                            format!("expected property name after '.', got {:?}", prop_tok.kind),
+                            prop_tok.span,
+                        ));
+                    }
+                };
+                Ok(Expr::Property {
+                    var: name,
+                    name: prop,
+                })
+            }
+            TokenKind::LParen => {
+                self.lexer.next_token()?;
+                let mut args = vec![];
+                if self.lexer.peek()?.kind != TokenKind::RParen {
+                    loop {
+                        let distinct_arg =
+                            self.lexer.eat(&TokenKind::Keyword(Keyword::Distinct))?;
+                        let arg = if self.lexer.eat(&TokenKind::Star)? {
+                            Expr::Var("*".to_string())
+                        } else {
+                            self.parse_expr()?
+                        };
+                        args.push(if distinct_arg {
+                            Expr::Distinct(Box::new(arg))
+                        } else {
+                            arg
+                        });
+                        if !self.lexer.eat(&TokenKind::Comma)? {
+                            break;
+                        }
+                    }
+                }
+                self.lexer.expect(&TokenKind::RParen)?;
+                Ok(Expr::Function { name, args })
+            }
+            _ => Ok(Expr::Var(name)),
         }
     }
 
@@ -1744,10 +2306,19 @@ impl<'input> Parser<'input> {
                 distinct,
                 items,
                 order_by,
+                skip: 0,
                 limit,
             },
             where_clause,
         })
+    }
+
+    fn optional_return(&mut self) -> ParseResult<Option<ReturnClause>> {
+        if self.lexer.peek()?.kind == TokenKind::Keyword(Keyword::Return) {
+            Ok(Some(self.parse_return_clause()?))
+        } else {
+            Ok(None)
+        }
     }
 
     fn parse_return_clause(&mut self) -> ParseResult<ReturnClause> {
@@ -1771,6 +2342,20 @@ impl<'input> Parser<'input> {
             vec![]
         };
 
+        let skip = if self.eat_word("SKIP")? {
+            let tok = self.lexer.next_token()?;
+            match tok.kind {
+                TokenKind::Integer(v) if v >= 0 => v as usize,
+                _ => {
+                    return Err(ParseError::new(
+                        "expected nonnegative integer after SKIP",
+                        tok.span,
+                    ))
+                }
+            }
+        } else {
+            0
+        };
         let limit = if self.lexer.eat(&TokenKind::Keyword(Keyword::Limit))? {
             let tok = self.lexer.next_token()?;
             match tok.kind {
@@ -1790,11 +2375,13 @@ impl<'input> Parser<'input> {
             distinct,
             items,
             order_by,
+            skip,
             limit,
         })
     }
 
     fn parse_return_item(&mut self) -> ParseResult<ReturnItem> {
+        let start = self.lexer.peek()?.span.start;
         let expr = self.parse_expr()?;
         let alias = if self.lexer.eat(&TokenKind::Keyword(Keyword::As))? {
             let tok = self.lexer.next_token()?;
@@ -1807,6 +2394,15 @@ impl<'input> Parser<'input> {
                     ));
                 }
             }
+        } else if matches!(&expr, Expr::Function{name,..} if name=="CASE")
+            || matches!(
+                &expr,
+                Expr::PatternComprehension { .. } | Expr::ListComprehension { .. }
+            )
+            || matches!(&expr,Expr::Function{args,..} if args.iter().any(|a|matches!(a,Expr::Literal(_)|Expr::List(_))))
+        {
+            let end = self.lexer.peek()?.span.start;
+            Some(self.lexer.input[start..end].trim_end().to_owned())
         } else {
             None
         };
@@ -1827,14 +2423,14 @@ impl<'input> Parser<'input> {
     // --- SET and DELETE helpers ---
 
     fn parse_assignment_list(&mut self) -> ParseResult<Vec<Assignment>> {
-        let mut assignments = vec![self.parse_assignment()?];
+        let mut assignments = self.parse_assignment()?;
         while self.lexer.eat(&TokenKind::Comma)? {
-            assignments.push(self.parse_assignment()?);
+            assignments.extend(self.parse_assignment()?);
         }
         Ok(assignments)
     }
 
-    fn parse_assignment(&mut self) -> ParseResult<Assignment> {
+    fn parse_assignment(&mut self) -> ParseResult<Vec<Assignment>> {
         let tok = self.lexer.next_token()?;
         let var = match tok.kind {
             TokenKind::Ident(name) => name.to_string(),
@@ -1845,6 +2441,19 @@ impl<'input> Parser<'input> {
                 ));
             }
         };
+        if self.lexer.eat(&TokenKind::Plus)? {
+            self.lexer.expect(&TokenKind::Eq)?;
+            return Ok(self
+                .parse_prop_map()?
+                .into_iter()
+                .map(|(property, value)| Assignment {
+                    var: var.clone(),
+                    property,
+                    value,
+                    on_create: None,
+                })
+                .collect());
+        }
         self.lexer.expect(&TokenKind::Dot)?;
         let prop_tok = self.lexer.next_token()?;
         let property = match prop_tok.kind {
@@ -1858,11 +2467,12 @@ impl<'input> Parser<'input> {
         };
         self.lexer.expect(&TokenKind::Eq)?;
         let value = self.parse_expr()?;
-        Ok(Assignment {
+        Ok(vec![Assignment {
+            on_create: None,
             var,
             property,
             value,
-        })
+        }])
     }
 
     fn parse_remove_items(&mut self) -> ParseResult<Vec<RemoveItem>> {
@@ -2088,9 +2698,233 @@ fn ensure_merge_endpoints_identified(patterns: &[Pattern], span: Span) -> ParseR
     }
 }
 
+/// Fold two prebound nodes into their named path without dropping either predicate.
+fn fold_path_endpoints(pattern: &mut Vec<Pattern>) {
+    let [first @ Pattern::Node { var: Some(a), .. }, second @ Pattern::Node { var: Some(b), .. }, Pattern::Path(parts)] =
+        pattern.as_slice()
+    else {
+        return;
+    };
+    let [Pattern::Node {
+        var: Some(x),
+        label: None,
+        props: px,
+    }, rel, Pattern::Node {
+        var: Some(y),
+        label: None,
+        props: py,
+    }] = parts.as_slice()
+    else {
+        return;
+    };
+    if !px.is_empty() || !py.is_empty() || a == b {
+        return;
+    }
+    let (src, dst) = if a == x && b == y {
+        (first, second)
+    } else if a == y && b == x {
+        (second, first)
+    } else {
+        return;
+    };
+    *pattern = vec![Pattern::Path(vec![src.clone(), rel.clone(), dst.clone()])];
+}
+
+// The BFS projects only reachable endpoints. A matched path is non-null
+// even when its length is zero. Keep the depth private to projection.
+fn project_depth(expr: &mut Expr, path: &str) -> bool {
+    match expr {
+        Expr::Function { name, args }
+            if name.eq_ignore_ascii_case("length")
+                && matches!(args.as_slice(),[Expr::Var(v)] if v==path) =>
+        {
+            *expr = Expr::Function {
+                name: " path_depth".into(),
+                args: vec![],
+            };
+            true
+        }
+        Expr::IsNull(v) | Expr::IsNotNull(v) if matches!(v.as_ref(),Expr::Var(n) if n==path) => {
+            *expr = Expr::Literal(Literal::Bool(matches!(expr, Expr::IsNotNull(_))));
+            true
+        }
+        Expr::Comparison { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
+            project_depth(left, path) | project_depth(right, path)
+        }
+        Expr::Function { args, .. } => args
+            .iter_mut()
+            .fold(false, |seen, e| project_depth(e, path) | seen),
+        _ => false,
+    }
+}
+
+/// A fixed-length named path is a projection of its alternating node and
+/// relationship bindings. Expand a bounded exact repetition before planning.
+fn project_path(
+    elements: &mut Vec<Pattern>,
+    name: &str,
+    shortest: bool,
+    clause: &mut ReturnClause,
+) {
+    if shortest {
+        for item in &mut clause.items {
+            let original = item.expr.clone();
+            if project_depth(&mut item.expr, name) {
+                item.alias
+                    .get_or_insert_with(|| crate::executor::expand::expr_to_column_name(&original));
+                item.expr = Expr::Function {
+                    name: " shortest_length".into(),
+                    args: vec![item.expr.clone()],
+                };
+            }
+        }
+        return;
+    }
+    if let [_, Pattern::Rel {
+        length_range: Some((min, Some(max))),
+        var: None,
+        ..
+    }, _] = elements.as_slice()
+    {
+        if min == max && (1..=crate::planner::physical::MAX_VAR_HOPS).contains(min) {
+            let n = *min;
+            let mut rel = elements[1].clone();
+            if let Pattern::Rel { length_range, .. } = &mut rel {
+                *length_range = None;
+            }
+            let last = elements[2].clone();
+            elements.truncate(1);
+            for index in 0..n {
+                elements.push(rel.clone());
+                elements.push(if index + 1 == n {
+                    last.clone()
+                } else {
+                    Pattern::Node {
+                        var: None,
+                        label: None,
+                        props: vec![],
+                    }
+                });
+            }
+        }
+    }
+    let mut args = vec![];
+    for (i, part) in elements.iter_mut().enumerate() {
+        let var = match part {
+            Pattern::Node { var, .. }
+            | Pattern::Rel {
+                var,
+                length_range: None,
+                ..
+            } => var,
+            _ => return,
+        };
+        args.push(Expr::Var(
+            var.get_or_insert_with(|| format!(" path{i}")).clone(),
+        ));
+    }
+    let path = Expr::Function {
+        name: " path".into(),
+        args,
+    };
+    for item in &mut clause.items {
+        let original = item.expr.clone();
+        item.expr = crate::engine::subst_var_expr(original.clone(), name, &path);
+        if original != item.expr && item.alias.is_none() {
+            item.alias = Some(crate::executor::expand::expr_to_column_name(&original));
+        }
+    }
+}
+
 /// Parse a complete Cypher statement from source text.
 pub fn parse(input: &str) -> ParseResult<Statement> {
     let mut parser = Parser::new(input);
+    let statement = if parser.lexer.peek()?.kind == TokenKind::Keyword(Keyword::With) {
+        let with_pipeline = Some(parser.parse_with_pipeline()?);
+        Statement::Unwind {
+            expr: Expr::List(vec![Expr::Literal(Literal::Integer(1))]),
+            var: ":seed".into(),
+            with_pipeline,
+            write: None,
+            return_clause: parser.parse_return_clause()?,
+        }
+    } else if parser.lexer.eat(&TokenKind::Keyword(Keyword::Call))? {
+        if !parser.lexer.eat(&TokenKind::LBrace)? {
+            let namespace = parser.parse_label_name()?;
+            parser.lexer.expect(&TokenKind::Dot)?;
+            let proc = parser.parse_label_name()?;
+            parser.lexer.expect(&TokenKind::LParen)?;
+            parser.lexer.expect(&TokenKind::RParen)?;
+            let expected = match (namespace.as_str(), proc.as_str()) {
+                ("db", "labels") => "label",
+                ("db", "relationshipTypes") => "relationshipType",
+                _ => {
+                    return Err(ParseError::new(
+                        "unknown procedure",
+                        parser.lexer.peek()?.span,
+                    ))
+                }
+            };
+            if !parser.eat_word("YIELD")? {
+                return Err(ParseError::new(
+                    "unsupported Cypher clause: Keyword(Call)",
+                    parser.lexer.peek()?.span,
+                ));
+            }
+            let var = parser.parse_label_name()?;
+            if var != expected {
+                return Err(ParseError::new(
+                    "invalid procedure yield column",
+                    parser.lexer.peek()?.span,
+                ));
+            }
+            Statement::Unwind {
+                expr: Expr::Function {
+                    name: format!("{namespace}.{proc}"),
+                    args: vec![],
+                },
+                var,
+                with_pipeline: None,
+                write: None,
+                return_clause: parser.parse_return_clause()?,
+            }
+        } else {
+            let inner = parse_union(&mut parser)?;
+            parser.lexer.expect(&TokenKind::RBrace)?;
+            // An uncorrelated subquery runs once against a single empty binding.
+            let outer = Statement::Return {
+                return_clause: ReturnClause {
+                    items: vec![],
+                    distinct: false,
+                    order_by: vec![],
+                    skip: 0,
+                    limit: None,
+                },
+            };
+            Statement::CallSubquery {
+                outer: Box::new(outer),
+                imports: vec![],
+                inner: Box::new(inner),
+                return_clause: parser.optional_return()?,
+            }
+        }
+    } else {
+        parse_union(&mut parser)?
+    };
+    let tok = parser.lexer.next_token()?;
+    if tok.kind != TokenKind::Eof {
+        let message = match &tok.kind {
+            TokenKind::Keyword(Keyword::With) | TokenKind::Keyword(Keyword::Unwind) => {
+                format!("unsupported Cypher clause: {:?}", tok.kind)
+            }
+            _ => format!("unexpected token after statement: {:?}", tok.kind),
+        };
+        return Err(ParseError::new(message, tok.span));
+    }
+    Ok(statement)
+}
+
+fn parse_union(parser: &mut Parser<'_>) -> ParseResult<Statement> {
     let first = parser.parse_statement()?;
     let mut arms = vec![first];
     let mut union_all = false;
@@ -2109,16 +2943,6 @@ pub fn parse(input: &str) -> ParseResult<Statement> {
         }
         union_all = this_all;
         arms.push(parser.parse_statement()?);
-    }
-    let tok = parser.lexer.next_token()?;
-    if tok.kind != TokenKind::Eof {
-        let message = match &tok.kind {
-            TokenKind::Keyword(Keyword::With) | TokenKind::Keyword(Keyword::Unwind) => {
-                format!("unsupported Cypher clause: {:?}", tok.kind)
-            }
-            _ => format!("unexpected token after statement: {:?}", tok.kind),
-        };
-        return Err(ParseError::new(message, tok.span));
     }
     if arms.len() == 1 {
         Ok(arms.pop().expect("one arm"))
@@ -2884,6 +3708,32 @@ mod tests {
     // --- Variable-length path parsing ---
 
     #[test]
+    fn ldbc_minimum_hops_and_quoted_names() {
+        let stmt = parse("MATCH (a)-[:REPLY_OF*0..]->(b) RETURN b").unwrap();
+        let Statement::Match { pattern, .. } = stmt else {
+            panic!()
+        };
+        let Pattern::Path(path) = &pattern[0] else {
+            panic!()
+        };
+        assert!(matches!(
+            path[1],
+            Pattern::Rel {
+                length_range: Some((0, None)),
+                ..
+            }
+        ));
+        let stmt = parse("MATCH (a)-[`predicate`]-(b) RETURN `predicate`").unwrap();
+        assert_eq!(
+            stmt,
+            parse("MATCH (a)-[predicate]-(b) RETURN predicate").unwrap()
+        );
+        assert!(parse("MATCH (a)-[:REL*1..oops]->(b) RETURN b").is_err());
+        assert!(parse("MATCH (a)-[:REL*4294967296..]->(b) RETURN b").is_err());
+        assert!(parse("MATCH (a:`Bad:Label`) RETURN a").is_err());
+    }
+
+    #[test]
     fn parse_varpath_unbounded() {
         let stmt = parse("MATCH (a)-[*]->(b) RETURN b").unwrap();
         if let Statement::Match { pattern, .. } = stmt {
@@ -3098,10 +3948,6 @@ mod tests {
             (
                 "OPTIONAL MATCH (n) RETURN n",
                 "unsupported statement keyword: Keyword(Optional)",
-            ),
-            (
-                "WITH 1 AS x RETURN x",
-                "unsupported Cypher clause: Keyword(With)",
             ),
             (
                 "MATCH (n) RETURN n WITH n RETURN n",

@@ -96,7 +96,7 @@
 //! than showing a non-NULL stored value as SQL `NULL`.
 //!
 //! - Temporal: `Duration` (no clean Postgres-scalar mapping)
-//! - Collections / composites: `List`, `Set`, `Map`, `Tuple`, `Udt`, `Vector`
+//! - Collections / composites: `List`, `Set`, `Map`, `Tuple`, `Udt`, non-float vectors
 
 use std::fmt;
 use std::future::Future;
@@ -161,6 +161,9 @@ pub fn cql_to_value(v: &CqlValue) -> Result<Value, String> {
         // the query instead of returning NULL for a non-NULL stored value.
         // A frozen list is an array column (`pg_array`); its element type follows the items.
         // (An empty list's element type is taken from the column at encoding time.)
+        CqlValue::Vector(bits) => Value::Text(
+            ferrosa_sql::vector::render(bits.iter().copied().map(f32::from_bits)).into(),
+        ),
         CqlValue::List(items) => {
             let elem = items
                 .iter()
@@ -176,10 +179,7 @@ pub fn cql_to_value(v: &CqlValue) -> Result<Value, String> {
         | CqlValue::Set(_)
         | CqlValue::Map(_)
         | CqlValue::Tuple(_)
-        | CqlValue::Udt(_)
-        | CqlValue::Vector(_) => {
-            return Err(format!("unsupported CQL value for PostgreSQL: {v:?}"))
-        }
+        | CqlValue::Udt(_) => return Err(format!("unsupported CQL value for PostgreSQL: {v:?}")),
         // The validated cell moves across unchanged (T-160): no re-parse, no
         // text detour, so a scale variant like `1.0` keeps its bytes.
         CqlValue::Jsonb(doc) => Value::Jsonb(doc.clone()),
@@ -573,8 +573,15 @@ struct ScanContext {
     /// Complete key for a single-row table. The relational executor still
     /// evaluates the predicate; this only narrows physical I/O and MVCC tails.
     point: Option<PointLookup>,
+    ivf: Option<IvfLookup>,
     /// One logical row per partition permits key-only MVCC reconciliation.
     metadata_countable: bool,
+}
+
+pub(crate) struct IvfLookup {
+    pub index: String,
+    pub query: Vec<f32>,
+    pub k: usize,
 }
 
 pub(crate) struct PointLookup {
@@ -594,7 +601,10 @@ pub(crate) struct PointLookup {
 /// A failure here is an `Err` that the caller records into [`ScanFailure`]; it is
 /// **never** downgraded to a local-only scan, because the whole point is that an
 /// under-return must not look like a small table.
-async fn open_partition_stream(ctx: &Arc<ScanContext>) -> Result<ScanPartitionStream, ScanCause> {
+async fn open_partition_stream(
+    ctx: &Arc<ScanContext>,
+    view: Option<&crate::mvcc::MvccTableView>,
+) -> Result<ScanPartitionStream, ScanCause> {
     match &ctx.cluster_read {
         Some(reader) => {
             let cl = read_consistency().map_err(|error| {
@@ -632,6 +642,19 @@ async fn open_partition_stream(ctx: &Arc<ScanContext>) -> Result<ScanPartitionSt
                 return Ok(Box::pin(futures::stream::iter(partition.map(Ok))));
             }
 
+            if let Some(ivf) = &ctx.ivf {
+                let rows = ctx
+                    .engine
+                    .exact_ivfflat(&ctx.table_id, &ivf.index, &ivf.query, ivf.k)
+                    .map_err(ScanCause::from_storage)?;
+                // Check historical images after materializing the bounded set.
+                // A transaction with any before-image needs full reconciliation.
+                if let Some(rows) = rows {
+                    if view.is_none_or(|v| v.rows().is_ok_and(|mut r| r.next().is_none())) {
+                        return Ok(Box::pin(futures::stream::iter(rows.into_iter().map(Ok))));
+                    }
+                }
+            }
             let stream = ctx
                 .engine
                 .range_iter(&ctx.table_id, None, None)
@@ -738,7 +761,7 @@ async fn produce_scan(
     failure: ScanFailure,
     view: Option<crate::mvcc::MvccTableView>,
 ) {
-    let mut stream = match open_partition_stream(&ctx).await {
+    let mut stream = match open_partition_stream(&ctx, view.as_ref()).await {
         Ok(stream) => stream,
         Err(message) => {
             // Fail loud: a cluster read that cannot be served at the consistency
@@ -963,6 +986,18 @@ impl StreamingTable {
         rx
     }
 
+    pub(crate) fn with_ivf_lookup(mut self, lookup: Option<IvfLookup>) -> Self {
+        if self.ctx.metadata_countable
+            && self.ctx.overlay.is_empty()
+            && self.ctx.cluster_read.is_none()
+        {
+            Arc::get_mut(&mut self.ctx)
+                .expect("unpublished scan context")
+                .ivf = lookup;
+        }
+        self
+    }
+
     pub(crate) fn with_point_lookup(mut self, point: Option<PointLookup>) -> Self {
         // Providers are uniquely owned until installed in the catalog.
         Arc::get_mut(&mut self.ctx)
@@ -1126,6 +1161,7 @@ pub(crate) async fn load_table_with_overlay(
             cluster_read,
             replication,
             point: None,
+            ivf: None,
         }),
         handle: Handle::current(),
         failure,

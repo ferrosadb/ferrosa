@@ -113,6 +113,21 @@ fn split_map_types(s: &str) -> Option<(&str, &str)> {
 /// Written by `to_storage_schema`; caller-provided values are overwritten.
 pub const TABLE_ID_EXTENSION: &str = "ferrosa.table_id";
 
+/// Internal storage metadata, separate from the declared CQL name.
+pub const UDT_LAYOUT_PREFIX: &str = "ferrosa.udt.layout.";
+
+/// Match both column and declared type so dropping the column and reusing its
+/// name for another type never gives that type a complex layout. Borrow keys
+/// to avoid allocating on prepared writes.
+pub fn udt_layout<'a>(table: &'a TableMetadata, column: &crate::ColumnMetadata) -> Option<&'a str> {
+    table.extensions.iter().find_map(|(key, value)| {
+        if key.strip_prefix(UDT_LAYOUT_PREFIX)? != column.name {
+            return None;
+        }
+        value.strip_prefix(&column.column_type)?.strip_prefix(':')
+    })
+}
+
 impl TableMetadata {
     /// Convert this table metadata to a `TableSchema` suitable for the storage layer.
     ///
@@ -220,7 +235,9 @@ impl TableMetadata {
             .iter()
             .map(|c| ColumnDefinition {
                 name: c.name.clone(),
-                type_name: cql_to_marshal_type(&c.column_type),
+                type_name: udt_layout(self, c)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| cql_to_marshal_type(&c.column_type)),
             })
             .collect();
 
@@ -235,7 +252,9 @@ impl TableMetadata {
             .iter()
             .map(|c| ColumnDefinition {
                 name: c.name.clone(),
-                type_name: cql_to_marshal_type(&c.column_type),
+                type_name: udt_layout(self, c)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| cql_to_marshal_type(&c.column_type)),
             })
             .collect();
 

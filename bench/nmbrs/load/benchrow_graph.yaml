@@ -1,0 +1,186 @@
+# deploy/lab-nb/workloads/bolt/bench/benchrow_graph.yaml
+#
+# BenchRow over Bolt (Cypher). The records are the BenchRow fixture of
+# deploy/fly-bench/pipeline/validated_multimetric_bench.py: a node
+# (:BenchRow {pk, bucket = pk % 64, payload}) with a 96-character
+# alphabetic payload, one of 512 indexed by pk % 512. The payload
+# characters come from a seeded generator here, not the Python
+# fixture's RNG, so the strings differ while sizes and distinctness
+# match.
+#
+# On ferrosa a Bolt database is a CQL keyspace and must exist first.
+# Adapter connection settings (host, port) apply to the whole run, so
+# a Bolt run cannot also reach the CQL port; create (or empty) the keyspace and label tables with
+# ../../cql/bench/graph_schema.yaml before each run. Indexes on BenchRow
+# properties are created by the server on first access.
+#
+# Phases:
+#   clear      delete every BenchRow node and its edges
+#   rampup     one node per pk in [0, rows)
+#   link_next  (pk)-[:NEXT]->(pk + 1)
+#   link_peer  (pk)-[:BUCKET_PEER]->(pk + 64); with link_next this
+#              gives 1- and 2-hop walks a fixed answer
+#   verify     every sampled pk read back with its payload checked by
+#              the server, plus a 2-hop walk whose end node must exist
+#   main       time-boxed mix: point read 4, point update 2,
+#              1-hop 2, 2-hop 2
+#
+# Smoke (functional check, concurrency 1, ~5k ops; not a throughput
+# run) against a local node:
+#   nmbrs run workload=../../cql/bench/graph_schema.yaml host=127.0.0.1 port=19142 keyspace=bench
+#   nmbrs run workload=benchrow_graph.yaml scenario=smoke host=127.0.0.1 port=17787
+
+description: |
+  BenchRow nodes over Bolt: rampup, NEXT and BUCKET_PEER links, a
+  server-checked read-back, then a time-boxed mix of point reads,
+  point updates and 1-2 hop traversals.
+
+params:
+  host: localhost
+  adapter: bolt
+  port: "7687"
+  database: bench
+  label: BenchRow
+  rows: "100000"
+  concurrency: "64"
+  verify_count: "1000"
+  main_ms: "60000"
+  main_chunk: "10000"
+
+scenarios:
+  default:
+    - clear
+    - rampup
+    - link_next
+    - link_peer
+    - verify
+    - main
+  load_only:
+    - clear
+    - rampup
+    - link_next
+    - link_peer
+  verify_only:
+    - verify
+  main_only:
+    - main
+  smoke:
+    - clear
+    - set: { concurrency: 1, rows: 1000, verify_count: 100, main_ms: 2000, main_chunk: 500 }
+      phases:
+        - rampup
+        - link_next
+        - link_peer
+        - verify
+        - main
+
+phases:
+
+  clear:
+    concurrency: 1
+    ops:
+      delete_all:
+        cypher: "MATCH (n:{label}) DETACH DELETE n"
+
+  rampup:
+    concurrency: "{concurrency}"
+    errors: ".*Timeout.*:retry,warn;.*:stop"
+    bindings: |
+      cursor stream_pk = range(0, assert_positive(rows))
+      pk := stream_pk.ordinal
+      bucket  := u64_mod(pk, 64)
+      payload := char_buf(u64_mod(pk, 512), "a-zA-Z", 96)
+    ops:
+      create_row:
+        cypher: |
+          CREATE (:{label} \{pk: {pk}, bucket: {bucket}, payload: {payload}\})
+
+  # One op per phase: a phase runs one op per cycle, so two ops in
+  # one phase would each link only half the rows.
+  link_next:
+    concurrency: "{concurrency}"
+    errors: ".*Timeout.*:retry,warn;.*:stop"
+    bindings: |
+      const n := assert_positive(rows)
+      cursor stream_pk = range(0, n)
+      pk := stream_pk.ordinal
+      next_pk := u64_mod(add(pk, 1), n)
+    ops:
+      link_next:
+        cypher: |
+          MATCH (a:{label} \{pk: {pk}\}), (b:{label} \{pk: {next_pk}\})
+          CREATE (a)-[:NEXT]->(b)
+
+  link_peer:
+    concurrency: "{concurrency}"
+    errors: ".*Timeout.*:retry,warn;.*:stop"
+    bindings: |
+      const n := assert_positive(rows)
+      cursor stream_pk = range(0, n)
+      pk := stream_pk.ordinal
+      peer_pk := u64_mod(add(pk, 64), n)
+    ops:
+      link_peer:
+        cypher: |
+          MATCH (a:{label} \{pk: {pk}\}), (b:{label} \{pk: {peer_pk}\})
+          CREATE (a)-[:BUCKET_PEER]->(b)
+
+  verify:
+    concurrency: "{concurrency}"
+    bindings: |
+      const n := assert_positive(rows)
+      cursor stream_i = range(0, assert_in_range(verify_count, 1, 100000000))
+      i := stream_i.ordinal
+      pk      := u64_mod(u64_mul(i, 7919), n)
+      bucket  := u64_mod(pk, 64)
+      payload := char_buf(u64_mod(pk, 512), "a-zA-Z", 96)
+      hop2_pk := u64_mod(add(pk, 65), n)
+    # read_back and two_hop_back alternate, so each checks half the
+    # sampled rows.
+    ops:
+      read_back:
+        cypher: |
+          MATCH (n:{label} \{pk: {pk}\})
+          WHERE n.bucket = {bucket} AND n.payload = {payload}
+          RETURN n.pk AS pk
+        verify:
+          min_rows: 1
+        strict: true
+      two_hop_back:
+        cypher: |
+          MATCH (a:{label} \{pk: {pk}\})-[:NEXT]->()-[:BUCKET_PEER]->(c:{label})
+          WHERE c.pk = {hop2_pk}
+          RETURN c.pk AS pk
+        verify:
+          min_rows: 1
+        strict: true
+
+  main:
+    concurrency: "{concurrency}"
+    bindings: |
+      const n := assert_positive(rows)
+      cursor stream_op = until_elapsed(main_chunk, main_ms)
+      op := stream_op.ordinal
+      pk          := u64_mod(hash(op), n)
+      new_payload := char_buf(hash(op), "a-zA-Z", 96)
+    ops:
+      point_read:
+        ratio: 4
+        cypher: |
+          MATCH (n:{label} \{pk: {pk}\})
+          RETURN n.pk AS pk, n.bucket AS bucket, n.payload AS payload
+      point_update:
+        ratio: 2
+        cypher: |
+          MATCH (n:{label} \{pk: {pk}\}) SET n.payload = {new_payload}
+          RETURN n.pk AS pk
+      one_hop:
+        ratio: 2
+        cypher: |
+          MATCH (:{label} \{pk: {pk}\})-[:NEXT|BUCKET_PEER]->(m)
+          RETURN m.pk AS pk
+      two_hop:
+        ratio: 2
+        cypher: |
+          MATCH (:{label} \{pk: {pk}\})-[:NEXT]->()-[:BUCKET_PEER]->(m)
+          RETURN m.pk AS pk

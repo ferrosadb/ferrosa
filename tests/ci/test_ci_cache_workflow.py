@@ -42,6 +42,7 @@ RELEASE_WORKFLOWS = {
 # Jobs in CI workflows that build a binary or image standing in for a shipped
 # one. --all-features would put test-only / live-infra features into it.
 RELEASE_SHAPED_JOBS = {
+    ("ci.yml", "nmbrs"): "only builds the external driver with its default Rust adapters. All features require the optional Cassandra C++ SDK",
     ("ci.yml", "musl"): "the shipped static musl binary, built once",
     ("ci.yml", "glibc"): "the shipped glibc binary, built once in Ubuntu 22.04; build-node-image packages it",
     ("ci.yml", "aarch64-musl"): "checks release.yml's aarch64 packages and features",

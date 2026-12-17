@@ -1,0 +1,614 @@
+# deploy/lab-nb/workloads/cql/coverage/cql_coverage.yaml
+#
+# CQL feature coverage. Every op runs once, in order, against ferrosa and
+# against the reference implementation (Apache Cassandra 5.0, container
+# docker.io/library/cassandra:5.0), each run writing every op's answer to
+# its own `record_file`. tools/coverage.py diffs the two files op by op.
+#
+# Op names are `<feature>__<case>`; the feature is the row of the support
+# matrix. Ops whose answer the reference cannot give (a feature Cassandra
+# 5.0 lacks, such as Accord transactions) are judged against
+# ../../../coverage/expected.json instead.
+#
+# Errors never stop a phase (`.*:warn,count`): a refused op is an answer.
+# Both servers refusing the same malformed statement is a PASS.
+#
+#   nmbrs run workload=cql_coverage.yaml host=127.0.0.1 port=9042 \
+#     username=... password_file=... record_file=/tmp/cql.ferrosa.jsonl
+#
+# Functional check only: concurrency 1, about 150 ops, no timings.
+
+description: |
+  CQL coverage: every type, null vs unset, TTL and USING TIMESTAMP, LWT,
+  Accord transactions, BATCH, counters, collections, paging, prepared
+  statements, secondary and vector indexes, compaction DDL, system tables
+  and the tables a driver reads at connect.
+
+params:
+  host: localhost
+  adapter: cql
+  port: "9042"
+  connect_keyspace: ""
+  record_file: ""
+  concurrency: "1"
+  errors: ".*:warn,count"
+
+scenarios:
+  default:
+    - reset
+    - schema
+    - write
+    - nu_seed
+    - nu_unset
+    - nu_read
+    - page_load
+    - reads
+    - ttl_wait
+    - ttl_read
+    - system
+  # The schema only, for the restart-durability check: schema, rows,
+  # stop, start, then `durable_read`.
+  durable_write:
+    - reset
+    - schema
+    - write
+  durable_read:
+    - reads
+
+phases:
+
+  reset:
+    ops:
+      ks__drop_if_exists:
+        raw: |
+          DROP KEYSPACE IF EXISTS cov
+
+  schema:
+    ops:
+      ks__create:
+        raw: |
+          CREATE KEYSPACE cov WITH replication = \{'class': 'SimpleStrategy', 'replication_factor': '1'\}
+      ks__create_again_refused:
+        raw: |
+          CREATE KEYSPACE cov WITH replication = \{'class': 'SimpleStrategy', 'replication_factor': '1'\}
+      ks__create_if_not_exists:
+        raw: |
+          CREATE KEYSPACE IF NOT EXISTS cov WITH replication = \{'class': 'SimpleStrategy', 'replication_factor': '1'\}
+      udt__create_type:
+        raw: |
+          CREATE TYPE cov.address (street text, zip int, tags frozen<set<text>>)
+      types__create_table:
+        raw: |
+          CREATE TABLE cov.all_types (
+            k int PRIMARY KEY,
+            a ascii, bi bigint, bl blob, bo boolean, d date, dc decimal,
+            db double, du duration, f float, i inet, n int, si smallint,
+            t text, tm time, ts timestamp, tu timeuuid, ti tinyint,
+            u uuid, vc varchar, vi varint,
+            l list<int>, s set<text>, m map<text, int>,
+            fl frozen<list<int>>, fs frozen<set<int>>, fm frozen<map<int, text>>,
+            tup tuple<int, text, boolean>,
+            ad frozen<address>,
+            nad address,
+            v vector<float, 3>
+          )
+      types__create_unknown_type_refused:
+        raw: |
+          CREATE TABLE cov.bad_type (k int PRIMARY KEY, x notatype)
+      counter__create:
+        raw: |
+          CREATE TABLE cov.counters (k text PRIMARY KEY, c counter, d counter)
+      counter__mixed_refused:
+        raw: |
+          CREATE TABLE cov.bad_counter (k text PRIMARY KEY, c counter, t text)
+      clustering__create:
+        raw: |
+          CREATE TABLE cov.events (p int, c int, v text, PRIMARY KEY (p, c))
+          WITH CLUSTERING ORDER BY (c DESC)
+      static__create:
+        raw: |
+          CREATE TABLE cov.st (p int, c int, s text static, v text, PRIMARY KEY (p, c))
+      nullunset__create:
+        raw: |
+          CREATE TABLE cov.nu (k int PRIMARY KEY, a text, b text)
+      accord__create:
+        raw: |
+          CREATE TABLE cov.ledger (id text PRIMARY KEY, balance int)
+      lwt__create:
+        raw: |
+          CREATE TABLE cov.accounts (id text PRIMARY KEY, balance int, owner text)
+      index__create_table:
+        raw: |
+          CREATE TABLE cov.people (id int PRIMARY KEY, name text, city text, age int)
+      index__create_secondary:
+        raw: |
+          CREATE INDEX people_city ON cov.people (city)
+      index__create_on_missing_column_refused:
+        raw: |
+          CREATE INDEX people_nope ON cov.people (nope)
+      vector__create_table:
+        raw: |
+          CREATE TABLE cov.vecs (id int PRIMARY KEY, label text, v vector<float, 3>)
+      vector__create_index:
+        raw: |
+          CREATE INDEX vecs_v ON cov.vecs (v) USING 'sai'
+          WITH OPTIONS = \{'similarity_function': 'euclidean'\}
+      compaction__default_table:
+        raw: |
+          CREATE TABLE cov.default_compaction (id int PRIMARY KEY, data text)
+      compaction__stcs_explicit:
+        raw: |
+          CREATE TABLE cov.stcs_events (id int PRIMARY KEY, data text)
+          WITH compaction = \{'class': 'SizeTieredCompactionStrategy', 'min_threshold': '4'\}
+      compaction__ucs_fan_factor:
+        raw: |
+          CREATE TABLE cov.ucs_events (id uuid PRIMARY KEY, data text)
+          WITH compaction = \{'class': 'UnifiedCompactionStrategy', 'fan_factor': '4'\}
+      alter__add_column:
+        raw: |
+          ALTER TABLE cov.people ADD email text
+      alter__drop_column:
+        raw: |
+          ALTER TABLE cov.people DROP email
+      demo__create_users:
+        raw: |
+          CREATE TABLE cov.users (user_id uuid PRIMARY KEY, name text, email text)
+
+  write:
+    ops:
+      types__insert_literals:
+        raw: |
+          INSERT INTO cov.all_types (k, a, bi, bl, bo, d, dc, db, du, f, i, n, si, t, tm, ts, tu, ti, u, vc, vi,
+            l, s, m, fl, fs, fm, tup, ad, nad, v)
+          VALUES (1, 'ascii', 9223372036854775807, 0xCAFE, true, '2024-02-29', 12345.678901234567890,
+            3.141592653589793, 1y2mo3d4h5m6s7ms, 1.5, '192.168.0.1', -2147483648, 32767,
+            'text ünïcödé', '13:30:54.234', '2024-01-02T03:04:05.678Z',
+            50554d6e-29bb-11e5-b345-feff819cdc9f, -128, 5132b130-ae79-11e4-ab27-0800200c9a66, 'varchar',
+            42,
+            [3, 1, 2], \{'b', 'a'\}, \{'x': 1, 'y': 2\}, [1, 2], \{3, 4\}, \{1: 'one'\},
+            (7, 'seven', false),
+            \{street: 'Main', zip: 12345, tags: \{'home'\}\},
+            \{street: 'Side', zip: 54321, tags: \{'work', 'po'\}\},
+            [0.5, -1.25, 3.0])
+      types__varint_beyond_bigint:
+        # A varint literal wider than 64 bits, kept out of the row insert
+        # above so a refusal here costs only this column.
+        raw: |
+          UPDATE cov.all_types SET vi = 123456789012345678901234567890 WHERE k = 1
+      types__insert_only_key:
+        raw: |
+          INSERT INTO cov.all_types (k) VALUES (2)
+      types__insert_wrong_type_refused:
+        raw: |
+          INSERT INTO cov.all_types (k, n) VALUES (3, 'not an int')
+      types__insert_vector_wrong_dim_refused:
+        raw: |
+          INSERT INTO cov.all_types (k, v) VALUES (4, [1.0, 2.0])
+      types__insert_json:
+        raw: |
+          INSERT INTO cov.all_types JSON '\{"k": 5, "t": "from json", "l": [9, 8], "m": \{"j": 1\}, "bo": false\}'
+      types__insert_json_default_unset:
+        raw: |
+          INSERT INTO cov.all_types JSON '\{"k": 5, "n": 55\}' DEFAULT UNSET
+      collections__list_append:
+        raw: |
+          UPDATE cov.all_types SET l = l + [4] WHERE k = 1
+      collections__list_prepend:
+        raw: |
+          UPDATE cov.all_types SET l = [0] + l WHERE k = 1
+      collections__list_set_index:
+        raw: |
+          UPDATE cov.all_types SET l[1] = 100 WHERE k = 1
+      collections__list_remove:
+        raw: |
+          UPDATE cov.all_types SET l = l - [2] WHERE k = 1
+      collections__set_add:
+        raw: |
+          UPDATE cov.all_types SET s = s + \{'c'\} WHERE k = 1
+      collections__set_remove:
+        raw: |
+          UPDATE cov.all_types SET s = s - \{'a'\} WHERE k = 1
+      collections__map_put:
+        raw: |
+          UPDATE cov.all_types SET m['z'] = 26 WHERE k = 1
+      collections__map_delete_key:
+        raw: |
+          DELETE m['x'] FROM cov.all_types WHERE k = 1
+      collections__frozen_element_update_refused:
+        raw: |
+          UPDATE cov.all_types SET fl[0] = 9 WHERE k = 1
+      udt__update_field:
+        raw: |
+          UPDATE cov.all_types SET nad.zip = 99999 WHERE k = 1
+      udt__update_frozen_field_refused:
+        raw: |
+          UPDATE cov.all_types SET ad.zip = 1 WHERE k = 1
+      timestamp__write_newer:
+        raw: |
+          INSERT INTO cov.nu (k, a, b) VALUES (10, 'newer', 'n') USING TIMESTAMP 2000
+      timestamp__write_older_loses:
+        raw: |
+          INSERT INTO cov.nu (k, a, b) VALUES (10, 'older', 'o') USING TIMESTAMP 1000
+      timestamp__delete_older_loses:
+        raw: |
+          DELETE FROM cov.nu USING TIMESTAMP 1500 WHERE k = 10
+      ttl__write_short:
+        raw: |
+          INSERT INTO cov.nu (k, a) VALUES (20, 'expires') USING TTL 2
+      ttl__write_long:
+        raw: |
+          INSERT INTO cov.nu (k, a) VALUES (21, 'stays') USING TTL 86400
+      ttl__update_cell_short:
+        raw: |
+          UPDATE cov.nu USING TTL 2 SET b = 'cell expires' WHERE k = 21
+      ttl__negative_refused:
+        raw: |
+          INSERT INTO cov.nu (k, a) VALUES (22, 'x') USING TTL -1
+      counter__increment:
+        raw: |
+          UPDATE cov.counters SET c = c + 5, d = d + 1 WHERE k = 'a'
+      counter__decrement:
+        raw: |
+          UPDATE cov.counters SET c = c - 2 WHERE k = 'a'
+      counter__insert_refused:
+        raw: |
+          INSERT INTO cov.counters (k, c) VALUES ('b', 1)
+      static__write_rows:
+        raw: |
+          BEGIN BATCH
+            INSERT INTO cov.st (p, c, s, v) VALUES (1, 1, 'static-1', 'a');
+            INSERT INTO cov.st (p, c, v) VALUES (1, 2, 'b');
+          APPLY BATCH
+      static__update_static_only:
+        raw: |
+          UPDATE cov.st SET s = 'static-2' WHERE p = 1
+      lwt__insert_if_not_exists:
+        raw: |
+          INSERT INTO cov.accounts (id, balance, owner) VALUES ('acct-1', 1000, 'alice') IF NOT EXISTS
+      lwt__insert_if_not_exists_again:
+        raw: |
+          INSERT INTO cov.accounts (id, balance, owner) VALUES ('acct-1', 1, 'mallory') IF NOT EXISTS
+      lwt__seed_second:
+        raw: |
+          INSERT INTO cov.accounts (id, balance, owner) VALUES ('acct-2', 0, 'bob') IF NOT EXISTS
+      lwt__update_if_match:
+        raw: |
+          UPDATE cov.accounts SET owner = 'alice2' WHERE id = 'acct-1' IF owner = 'alice'
+      lwt__update_if_mismatch:
+        raw: |
+          UPDATE cov.accounts SET owner = 'eve' WHERE id = 'acct-1' IF owner = 'alice'
+      lwt__update_if_exists_missing:
+        raw: |
+          UPDATE cov.accounts SET owner = 'ghost' WHERE id = 'nope' IF EXISTS
+      lwt__update_if_comparison:
+        raw: |
+          UPDATE cov.accounts SET owner = 'rich' WHERE id = 'acct-1' IF balance >= 100
+      lwt__delete_if_exists_missing:
+        raw: |
+          DELETE FROM cov.accounts WHERE id = 'nope' IF EXISTS
+      lwt__batch_conditional:
+        raw: |
+          BEGIN BATCH
+            UPDATE cov.st SET v = 'cas' WHERE p = 1 AND c = 1 IF v = 'a';
+            UPDATE cov.st SET v = 'cas2' WHERE p = 1 AND c = 2;
+          APPLY BATCH
+      accord__seed:
+        raw: |
+          INSERT INTO cov.ledger (id, balance) VALUES ('acct-a', 1000)
+      accord__seed_second:
+        raw: |
+          INSERT INTO cov.ledger (id, balance) VALUES ('acct-b', 0)
+      accord__multi_partition_transaction:
+        raw: |
+          BEGIN TRANSACTION
+            UPDATE cov.ledger SET balance = balance - 100 WHERE id = 'acct-a' IF balance >= 100;
+            UPDATE cov.ledger SET balance = balance + 100 WHERE id = 'acct-b';
+          COMMIT TRANSACTION
+      batch__logged_multi_partition:
+        raw: |
+          BEGIN BATCH
+            INSERT INTO cov.people (id, name, city, age) VALUES (1, 'Ana', 'Paris', 31);
+            INSERT INTO cov.people (id, name, city, age) VALUES (2, 'Bo', 'Oslo', 25);
+            INSERT INTO cov.people (id, name, city, age) VALUES (3, 'Cy', 'Paris', 47);
+          APPLY BATCH
+      batch__unlogged:
+        raw: |
+          BEGIN UNLOGGED BATCH
+            INSERT INTO cov.people (id, name, city, age) VALUES (4, 'Di', 'Lima', 38);
+            INSERT INTO cov.people (id, name, city, age) VALUES (5, 'Ed', 'Oslo', 52);
+          APPLY BATCH
+      batch__using_timestamp:
+        raw: |
+          BEGIN BATCH USING TIMESTAMP 5000
+            INSERT INTO cov.nu (k, a) VALUES (30, 'batch-ts');
+            INSERT INTO cov.nu (k, a) VALUES (31, 'batch-ts');
+          APPLY BATCH
+      batch__counter:
+        raw: |
+          BEGIN COUNTER BATCH
+            UPDATE cov.counters SET c = c + 1 WHERE k = 'x';
+            UPDATE cov.counters SET c = c + 2 WHERE k = 'y';
+          APPLY BATCH
+      batch__counter_in_logged_refused:
+        raw: |
+          BEGIN BATCH
+            UPDATE cov.counters SET c = c + 1 WHERE k = 'x';
+          APPLY BATCH
+      vector__insert:
+        raw: |
+          BEGIN BATCH
+            INSERT INTO cov.vecs (id, label, v) VALUES (1, 'origin', [0.0, 0.0, 0.0]);
+            INSERT INTO cov.vecs (id, label, v) VALUES (2, 'x', [1.0, 0.0, 0.0]);
+            INSERT INTO cov.vecs (id, label, v) VALUES (3, 'y', [0.0, 2.0, 0.0]);
+            INSERT INTO cov.vecs (id, label, v) VALUES (4, 'z', [0.0, 0.0, 3.0]);
+            INSERT INTO cov.vecs (id, label, v) VALUES (5, 'far', [9.0, 9.0, 9.0]);
+          APPLY BATCH
+      demo__insert_user:
+        raw: |
+          INSERT INTO cov.users (user_id, name, email)
+          VALUES (8d1fb1b6-3d5c-4a6e-9a0b-2f8c8f0d1e01, 'Alice', 'alice@example.com')
+      demo__lwt_insert_bob:
+        raw: |
+          INSERT INTO cov.users (user_id, name, email)
+          VALUES (8d1fb1b6-3d5c-4a6e-9a0b-2f8c8f0d1e02, 'Bob', 'bob@example.com') IF NOT EXISTS
+      demo__lwt_compare_and_set:
+        raw: |
+          UPDATE cov.users SET email = 'newemail@example.com'
+          WHERE user_id = 8d1fb1b6-3d5c-4a6e-9a0b-2f8c8f0d1e02 IF email = 'bob@example.com'
+
+  # null vs unset: a prepared INSERT whose `b` is sent UNSET leaves b as
+  # it was; a later write of null clears it.
+  nu_seed:
+    ops:
+      nullunset__seed:
+        raw: |
+          INSERT INTO cov.nu (k, a, b) VALUES (1, 'a0', 'b0')
+
+  nu_unset:
+    bindings: |
+      k := add(u64_mod(cycle, 1), 1)
+      a := char_buf(u64_mod(cycle, 1), "a-z", 4)
+      b := char_buf(u64_mod(cycle, 1), "A-Z", 4)
+    ops:
+      nullunset__prepared_insert_b_unset:
+        prepared: |
+          INSERT INTO cov.nu (k, a, b) VALUES ({k:*}, {a:*}, {b:*})
+        unset: b
+
+  nu_read:
+    ops:
+      nullunset__read_after_unset:
+        raw: |
+          SELECT a, b FROM cov.nu WHERE k = 1
+      nullunset__write_null:
+        raw: |
+          UPDATE cov.nu SET b = null WHERE k = 1
+      nullunset__read_after_null:
+        raw: |
+          SELECT a, b FROM cov.nu WHERE k = 1
+
+  # 25 clustering rows in one partition, for paging and range reads.
+  page_load:
+    bindings: |
+      cursor row = range(0, 25)
+      c := row.ordinal
+      p := u64_mod(c, 1)
+      v := char_buf(c, "a-z", 6)
+    ops:
+      paging__load_row:
+        prepared: |
+          INSERT INTO cov.events (p, c, v) VALUES ({p:*}, {c:*}, {v:*})
+
+  reads:
+    bindings: |
+      p := u64_mod(cycle, 1)
+    ops:
+      types__read_full_row:
+        raw: |
+          SELECT * FROM cov.all_types WHERE k = 1
+      types__read_only_key_row:
+        raw: |
+          SELECT * FROM cov.all_types WHERE k = 2
+      types__read_json_row:
+        raw: |
+          SELECT * FROM cov.all_types WHERE k = 5
+      types__select_json:
+        raw: |
+          SELECT JSON k, t, l, m, bo FROM cov.all_types WHERE k = 5
+      types__read_in_list:
+        raw: |
+          SELECT k, n, t FROM cov.all_types WHERE k IN (1, 2, 5)
+      types__token_matches_murmur3:
+        raw: |
+          SELECT k, token(k) FROM cov.all_types WHERE k IN (1, 2, 5)
+      types__cast_and_blob_functions:
+        raw: |
+          SELECT CAST(n AS text), blobAsText(textAsBlob(t)), toJson(tup) FROM cov.all_types WHERE k = 1
+      types__map_element_selection:
+        raw: |
+          SELECT m['y'], l, s FROM cov.all_types WHERE k = 1
+      types__writetime_and_ttl_of_untimed:
+        raw: |
+          SELECT TTL(t) FROM cov.all_types WHERE k = 1
+      timestamp__read_winner:
+        raw: |
+          SELECT a, b, WRITETIME(a) FROM cov.nu WHERE k = 10
+      batch__read_using_timestamp:
+        raw: |
+          SELECT k, a, WRITETIME(a) FROM cov.nu WHERE k IN (30, 31)
+      counter__read:
+        raw: |
+          SELECT k, c, d FROM cov.counters
+      static__read_partition:
+        raw: |
+          SELECT p, c, s, v FROM cov.st WHERE p = 1
+      static__read_distinct_static:
+        raw: |
+          SELECT DISTINCT p, s FROM cov.st
+      lwt__read_accounts:
+        raw: |
+          SELECT id, balance, owner FROM cov.accounts
+      accord__read_after_transaction:
+        raw: |
+          SELECT id, balance FROM cov.ledger WHERE id IN ('acct-a', 'acct-b')
+      demo__read_users:
+        raw: |
+          SELECT name, email FROM cov.users
+      batch__read_people:
+        raw: |
+          SELECT id, name, city, age FROM cov.people
+      index__secondary_lookup:
+        raw: |
+          SELECT id, name FROM cov.people WHERE city = 'Paris'
+      index__secondary_prepared:
+        prepared: |
+          SELECT id, name FROM cov.people WHERE city = 'Oslo' AND id > {p:*} ALLOW FILTERING
+      filtering__without_allow_refused:
+        raw: |
+          SELECT id FROM cov.people WHERE age > 30
+      filtering__allow_filtering:
+        raw: |
+          SELECT id, age FROM cov.people WHERE age > 30 ALLOW FILTERING
+      aggregates__count_min_max_sum_avg:
+        raw: |
+          SELECT count(*), min(age), max(age), sum(age), avg(age) FROM cov.people
+      aggregates__group_by_partition:
+        raw: |
+          SELECT p, count(*) FROM cov.events GROUP BY p
+      vector__ann_euclidean:
+        raw: |
+          SELECT id, label FROM cov.vecs ORDER BY v ANN OF [0.9, 0.1, 0.0] LIMIT 3
+      vector__ann_with_similarity:
+        raw: |
+          SELECT id, similarity_euclidean(v, [0.9, 0.1, 0.0]) FROM cov.vecs
+          ORDER BY v ANN OF [0.9, 0.1, 0.0] LIMIT 2
+      vector__similarity_cosine_function:
+        raw: |
+          SELECT id, similarity_cosine(v, [1.0, 1.0, 1.0]) FROM cov.vecs WHERE id IN (2, 5)
+      vector__ann_without_limit_refused:
+        raw: |
+          SELECT id FROM cov.vecs ORDER BY v ANN OF [0.9, 0.1, 0.0]
+      paging__clustering_order_desc:
+        raw: |
+          SELECT c FROM cov.events WHERE p = 0 LIMIT 5
+      paging__reversed_order:
+        raw: |
+          SELECT c FROM cov.events WHERE p = 0 ORDER BY c ASC LIMIT 5
+      paging__clustering_range:
+        raw: |
+          SELECT c, v FROM cov.events WHERE p = 0 AND c >= 10 AND c < 14
+      paging__raw_paged_page_size_7:
+        raw: |
+          SELECT c, v FROM cov.events WHERE p = 0
+        page_size: 7
+        paged: true
+      paging__prepared_paged_page_size_4:
+        prepared: |
+          SELECT c FROM cov.events WHERE p = {p:*}
+        page_size: 4
+        paged: true
+      paging__per_partition_limit:
+        raw: |
+          SELECT p, c FROM cov.events PER PARTITION LIMIT 2
+      prepared__select_with_marker:
+        prepared: |
+          SELECT c, v FROM cov.events WHERE p = {p:*} AND c = 3
+      prepared__missing_table_refused:
+        prepared: |
+          SELECT * FROM cov.no_such_table WHERE k = {p:*}
+      delete__range_tombstone:
+        raw: |
+          DELETE FROM cov.events WHERE p = 0 AND c > 20
+      delete__count_after_range_delete:
+        raw: |
+          SELECT count(*) FROM cov.events WHERE p = 0
+      delete__row:
+        raw: |
+          DELETE FROM cov.people WHERE id = 5
+      delete__read_after_row_delete:
+        raw: |
+          SELECT id FROM cov.people WHERE id = 5
+      errors__missing_keyspace_refused:
+        raw: |
+          SELECT * FROM nosuchks.t
+      errors__syntax_error_refused:
+        raw: |
+          SELEKT * FROM cov.people
+      errors__missing_partition_key_refused:
+        raw: |
+          SELECT * FROM cov.events WHERE c = 1
+
+  # TTL 2 s writes expire before ttl_read.
+  ttl_wait:
+    bindings: |
+      wait_ms := 3000.0
+    ops:
+      ttl__wait_3s:
+        raw: |
+          SELECT k FROM cov.nu WHERE k = 21
+        delay:
+          before: wait_ms
+
+  ttl_read:
+    ops:
+      ttl__row_expired:
+        raw: |
+          SELECT k, a FROM cov.nu WHERE k = 20
+      ttl__cell_expired_row_kept:
+        raw: |
+          SELECT k, a, b FROM cov.nu WHERE k = 21
+
+  system:
+    ops:
+      system__local_partitioner:
+        raw: |
+          SELECT key, bootstrapped, partitioner FROM system.local
+      system__local_has_tokens:
+        raw: |
+          SELECT data_center, rack FROM system.local
+      system__peers_empty:
+        raw: |
+          SELECT peer FROM system.peers
+      system__peers_v2_empty:
+        raw: |
+          SELECT peer, peer_port, native_address, native_port FROM system.peers_v2
+      system__schema_keyspace:
+        raw: |
+          SELECT keyspace_name, durable_writes, replication FROM system_schema.keyspaces WHERE keyspace_name = 'cov'
+      system__schema_tables:
+        raw: |
+          SELECT table_name FROM system_schema.tables WHERE keyspace_name = 'cov'
+      system__schema_columns_types:
+        raw: |
+          SELECT column_name, kind, position, type, clustering_order FROM system_schema.columns
+          WHERE keyspace_name = 'cov' AND table_name = 'all_types'
+      system__schema_columns_clustering:
+        raw: |
+          SELECT column_name, kind, position, type, clustering_order FROM system_schema.columns
+          WHERE keyspace_name = 'cov' AND table_name = 'events'
+      system__schema_types:
+        raw: |
+          SELECT type_name, field_names, field_types FROM system_schema.types WHERE keyspace_name = 'cov'
+      system__schema_indexes:
+        raw: |
+          SELECT table_name, index_name, kind FROM system_schema.indexes WHERE keyspace_name = 'cov'
+      compaction__default_is_stcs:
+        raw: |
+          SELECT compaction FROM system_schema.tables
+          WHERE keyspace_name = 'cov' AND table_name = 'default_compaction'
+      compaction__ucs_read_back:
+        raw: |
+          SELECT compaction FROM system_schema.tables
+          WHERE keyspace_name = 'cov' AND table_name = 'ucs_events'
+      system__prepared_keyspace_lookup:
+        prepared: |
+          SELECT keyspace_name FROM system_schema.keyspaces WHERE keyspace_name = 'cov'
+      truncate__table:
+        raw: |
+          TRUNCATE cov.default_compaction
+      drop__table:
+        raw: |
+          DROP TABLE cov.stcs_events
+      drop__missing_table_refused:
+        raw: |
+          DROP TABLE cov.stcs_events

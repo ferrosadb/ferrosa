@@ -80,8 +80,11 @@ pub enum TokenKind<'input> {
     Plus,     // +
     Minus,    // -
     Star,     // *
-    Slash,    // /
-    Pipe,     // |
+    Regex,
+    Percent,
+    Caret,
+    Slash, // /
+    Pipe,  // |
 
     // Relationship arrows
     ArrowRight,   // ->

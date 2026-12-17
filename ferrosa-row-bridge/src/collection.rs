@@ -62,6 +62,20 @@ pub fn list_cell_path(write_ts: Timestamp, seq: u16) -> Vec<u8> {
     let uuid_ts = (write_ts.max(0) as u64)
         .wrapping_mul(10)
         .wrapping_add(UUID_EPOCH_OFFSET);
+    uuid_path(uuid_ts, seq)
+}
+
+/// Mirror append time around the Unix epoch. Prepend batches sort newest
+/// first before ordinary list paths, retaining element order inside a batch.
+pub fn prepend_path(write_ts: Timestamp, seq: u16) -> Option<Vec<u8>> {
+    let ticks = u64::try_from(write_ts)
+        .ok()?
+        .checked_add(1)?
+        .checked_mul(10)?;
+    Some(uuid_path(UUID_EPOCH_OFFSET.checked_sub(ticks)?, seq))
+}
+
+fn uuid_path(uuid_ts: u64, seq: u16) -> Vec<u8> {
     let time_low = (uuid_ts & 0xFFFF_FFFF) as u32;
     let time_mid = ((uuid_ts >> 32) & 0xFFFF) as u16;
     let time_hi = ((uuid_ts >> 48) & 0x0FFF) as u16 | 0x1000; // version 1
@@ -556,6 +570,9 @@ pub fn assemble_column_cells(
         // A non-frozen UDT is a complex column too, but its cell paths are
         // 2-byte field positions and its fields have distinct types.
         if let CqlType::Udt { fields, .. } = col_type {
+            if live.is_empty() {
+                return Ok(None);
+            }
             return Ok(Some(assemble_udt(fields, &live)?));
         }
         // No surviving element means the column is EMPTY, and Cassandra reports an

@@ -392,8 +392,15 @@ enum ConnectionPhase {
 /// connection. Pausing reads is the default; clients can opt into rejection.
 #[derive(Debug, Default)]
 struct NegotiatedOptions {
+    native_vector_metadata: bool,
     pending_compression: Option<Compression>,
     throw_on_overload: bool,
+}
+
+tokio::task_local! {
+    // Scoped to a single request, including concurrent EXECUTE requests.
+    // Internal callers and old clients default to blob compatibility.
+    pub(crate) static NATIVE_VECTOR_METADATA: bool;
 }
 
 /// RAII guard that deregisters a connection from the tracker on drop.
@@ -777,7 +784,7 @@ pub(crate) async fn handle_connection<S>(
                 // multiplexed one (matching CQL native protocol semantics).
                 if was_ready && dispatches_concurrently(maybe_frame.header.opcode) {
                     let permit = acquired_permit.expect("permit acquired above for request opcode");
-                    task_pool.spawn(concurrent_request(ConcurrentRequest {
+                    let request = concurrent_request(ConcurrentRequest {
                         opcode: maybe_frame.header.opcode,
                         stream_id,
                         proto_version: client_protocol_version,
@@ -791,7 +798,12 @@ pub(crate) async fn handle_connection<S>(
                         peer,
                         conn_txn: conn_txn.clone(),
                         permit,
-                    }));
+                    });
+                    if negotiated.native_vector_metadata {
+                        task_pool.spawn(NATIVE_VECTOR_METADATA.scope(true, request));
+                    } else {
+                        task_pool.spawn(request);
+                    }
                     continue;
                 }
 
@@ -812,23 +824,24 @@ pub(crate) async fn handle_connection<S>(
                 // control opcodes have no kind and are not counted).
                 let request_timer =
                     RequestKind::from_opcode(maybe_frame.header.opcode).map(request_metrics::start);
-                let handled = (async {
-                    handle_frame(
-                        &mut phase,
-                        &mut auth_context,
-                        &mut current_keyspace,
-                        &state,
-                        auth_disabled,
-                        &maybe_frame,
-                        &mut negotiated,
-                        peer,
-                        task_pool.clone(),
-                        &conn_txn,
-                    )
-                    .await
-                })
-                .instrument(request_span)
-                .await;
+                let handled = NATIVE_VECTOR_METADATA
+                    .scope(negotiated.native_vector_metadata, async {
+                        handle_frame(
+                            &mut phase,
+                            &mut auth_context,
+                            &mut current_keyspace,
+                            &state,
+                            auth_disabled,
+                            &maybe_frame,
+                            &mut negotiated,
+                            peer,
+                            task_pool.clone(),
+                            &conn_txn,
+                        )
+                        .await
+                    })
+                    .instrument(request_span)
+                    .await;
                 if let Some(timer) = request_timer {
                     timer.finish(request_outcome(&handled));
                 }
@@ -1601,6 +1614,8 @@ fn handle_startup(
 
     let mut cql_version: Option<String> = None;
     let mut compression_name: Option<String> = None;
+    let mut scylla_rust = false;
+    let mut supports_vector = false;
     let mut throw_on_overload = false;
     for _ in 0..n_pairs {
         if cursor.remaining() < 2 {
@@ -1628,6 +1643,15 @@ fn handle_startup(
         cursor.advance(val_len);
 
         match key {
+            "DRIVER_NAME" => scylla_rust = val == "ScyllaDB Rust Driver",
+            "DRIVER_VERSION" => {
+                let mut parts = val.split('.');
+                let mut number = || parts.next().and_then(|s| s.parse::<u32>().ok());
+                supports_vector = matches!(
+                    (number(), number(), number()),
+                    (Some(1), Some(10..), Some(_)) | (Some(2..), Some(_), Some(_))
+                );
+            }
             "CQL_VERSION" => cql_version = Some(val.to_string()),
             "COMPRESSION" => compression_name = Some(val.to_string()),
             key if key.eq_ignore_ascii_case("THROW_ON_OVERLOAD") => {
@@ -1669,6 +1693,7 @@ fn handle_startup(
     }
 
     // Malformed/unsupported STARTUP attempts never commit the overload policy.
+    negotiated.native_vector_metadata = scylla_rust && supports_vector;
     negotiated.throw_on_overload = throw_on_overload;
     if auth_disabled {
         *phase = ConnectionPhase::Ready;
@@ -2819,8 +2844,11 @@ pub(crate) fn analyze_prepared_columns(
             }
 
             // Build result columns from the SELECT column list
-            let result_columns =
-                build_result_columns(&s.columns, table_meta, table_ks, table_name, state);
+            let result_columns = if s.json {
+                vec![("[json]".into(), CqlType::Varchar)]
+            } else {
+                build_result_columns(&s.columns, table_meta, table_ks, table_name, state)
+            };
             return (bound_columns, result_columns);
         }
         Statement::Insert(i) => {
@@ -2854,6 +2882,17 @@ pub(crate) fn analyze_prepared_columns(
             // Bind markers in SET assignments
             for assignment in &u.assignments {
                 match assignment {
+                    Assignment::Field {
+                        column,
+                        field,
+                        value: Term::BindMarker(_),
+                    } => {
+                        if let Some(CqlType::Udt { fields, .. }) = resolve(column) {
+                            if let Some((_, ty)) = fields.into_iter().find(|(n, _)| n == field) {
+                                bound_columns.push((format!("{column}.{field}"), ty));
+                            }
+                        }
+                    }
                     Assignment::Simple {
                         column,
                         value: Term::BindMarker(_),
@@ -2862,7 +2901,11 @@ pub(crate) fn analyze_prepared_columns(
                             bound_columns.push((column.clone(), cql_type));
                         }
                     }
-                    Assignment::Add {
+                    Assignment::Prepend {
+                        column,
+                        value: Term::BindMarker(_),
+                    }
+                    | Assignment::Add {
                         column,
                         value: Term::BindMarker(_),
                         ..
@@ -3199,7 +3242,9 @@ fn count_bind_markers(stmt: &Statement) -> usize {
                 .assignments
                 .iter()
                 .filter(|a| match a {
-                    Assignment::Simple { value, .. }
+                    Assignment::Field { value, .. }
+                    | Assignment::Simple { value, .. }
+                    | Assignment::Prepend { value, .. }
                     | Assignment::Add { value, .. }
                     | Assignment::Sub { value, .. } => is_bind(value),
                     Assignment::Element { key, value, .. } => is_bind(key) || is_bind(value),
@@ -3298,7 +3343,7 @@ fn build_result_columns(
                         None => CqlType::Double,
                     },
                 };
-                result.push((call.result_name().to_string(), cql_type));
+                result.push((call.result_name(), cql_type));
             }
             SelectColumn::Column(name) => {
                 if let Some(cql_type) = resolve(name) {
@@ -3306,8 +3351,17 @@ fn build_result_columns(
                 }
             }
             SelectColumn::FunctionCall {
-                alias, name, args, ..
+                alias,
+                name,
+                args,
+                keyspace,
             } => {
+                if crate::scalar_projection::handles(keyspace.as_deref(), name) {
+                    if let Ok(plan) = crate::scalar_projection::resolve(name, args, &resolve) {
+                        result.push((alias.clone().unwrap_or(plan.label), plan.ty));
+                    }
+                    continue;
+                }
                 // Type built-in functions so prepared-statement result metadata
                 // matches what EXECUTE returns. Strict drivers (gocql, DataStax
                 // Java) unmarshal using the PREPARE metadata, so a wrong type
@@ -3319,6 +3373,7 @@ fn build_result_columns(
                     .unwrap_or_else(|| crate::router::builtin_call_column_name(&fn_lower, args));
                 let cql_type = match fn_lower.as_str() {
                     "count" | "writetime" | "token" => CqlType::Bigint,
+                    "similarity_cosine" | "similarity_euclidean" => CqlType::Float,
                     "ttl" => CqlType::Int,
                     "now" | "totimestamp" | "todate" | "currenttimestamp" => CqlType::Timestamp,
                     "uuid" | "timeuuid" => CqlType::Uuid,
@@ -3851,7 +3906,9 @@ fn unset_in_update(mut update: UpdateStatement) -> Result<UpdateStatement, CqlEr
     let mut kept = Vec::with_capacity(update.assignments.len());
     for assignment in std::mem::take(&mut update.assignments) {
         match &assignment {
-            Assignment::Simple { value, .. }
+            Assignment::Field { value, .. }
+            | Assignment::Simple { value, .. }
+            | Assignment::Prepend { value, .. }
             | Assignment::Add { value, .. }
             | Assignment::Sub { value, .. }
             | Assignment::Element { value, .. }
@@ -3948,8 +4005,12 @@ pub(crate) fn substitute_in_statement(
             }
             for assignment in &mut u.assignments {
                 match assignment {
-                    Assignment::Simple { value, .. } => substitute_in_term(value, terms, idx),
-                    Assignment::Add { value, .. } => substitute_in_term(value, terms, idx),
+                    Assignment::Field { value, .. } | Assignment::Simple { value, .. } => {
+                        substitute_in_term(value, terms, idx)
+                    }
+                    Assignment::Prepend { value, .. } | Assignment::Add { value, .. } => {
+                        substitute_in_term(value, terms, idx)
+                    }
                     Assignment::Sub { value, .. } => substitute_in_term(value, terms, idx),
                     Assignment::Element { key, value, .. } => {
                         substitute_in_term(key, terms, idx);
@@ -4433,6 +4494,14 @@ mod tests {
     }
 
     #[test]
+    fn json_dml_prepare_describes_one_text_column() {
+        let (state, _dir) = shared_state_for_prepare_tests();
+        let stmt = parser::parse("SELECT JSON a, b FROM ks.items WHERE id = ?").unwrap();
+        let (_, columns) = analyze_prepared_columns(&stmt, "ks", "items", &state);
+        assert_eq!(columns, vec![("[json]".to_string(), CqlType::Varchar)]);
+    }
+
+    #[test]
     fn prepare_metadata_resolves_system_schema_keyspace_bind_marker() {
         let (state, _dir) = shared_state_for_prepare_tests();
         let stmt = parser::parse(
@@ -4744,6 +4813,41 @@ mod tests {
                 assert_eq!(val3, "5/v5");
             }
             _ => panic!("expected Reply"),
+        }
+    }
+
+    #[test]
+    fn vector_metadata_is_negotiated_per_connection() {
+        for (name, version, native) in [
+            ("ScyllaDB Rust Driver", "0.15.1", false),
+            ("ScyllaDB Rust Driver", "1.10.0", true),
+            ("ScyllaDB Rust Driver", "invalid", false),
+            ("other", "1.10.0", false),
+        ] {
+            let mut body = BytesMut::new();
+            body.put_u16(3);
+            for item in [
+                "DRIVER_VERSION",
+                version,
+                "CQL_VERSION",
+                "3.0.0",
+                "DRIVER_NAME",
+                name,
+            ] {
+                body.put_u16(item.len() as u16);
+                body.put_slice(item.as_bytes());
+            }
+            let mut options = NegotiatedOptions::default();
+            let mut phase = ConnectionPhase::AwaitingStartup;
+            let reply = handle_startup(
+                &mut phase,
+                true,
+                VERSION_REQUEST,
+                &body.freeze(),
+                &mut options,
+            );
+            assert!(matches!(reply, HandleResult::Reply(Opcode::Ready, _)));
+            assert_eq!(options.native_vector_metadata, native);
         }
     }
 

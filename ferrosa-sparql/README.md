@@ -15,6 +15,14 @@ serves HTTPS only when `SparqlHttpConfig` carries a certificate (`[sparql]
 tls_cert/tls_key`); `require_tls` without one refuses to start (t_d5d122ba). The
 rustls config comes from `ferrosa_net::tls`, the process's single crypto provider.
 
+The streaming executor supports OPTIONAL, UNION, MINUS, VALUES and direct
+FILTER EXISTS / NOT EXISTS. One FROM IRI selects the default graph for a
+query. Combining FROM with GRAPH or FROM NAMED is rejected. WITH selects the same graph for updates and their WHERE reads.
+Property paths support predicate alternatives and negated property sets.
+Projection expressions include term tests, language and datatype inspection,
+IF, COALESCE, string functions (REPLACE uses the Rust `regex` syntax),
+integer and decimal rounding, YEAR and MONTH.
+
 Each keyspace has one active v2 table. Its `(graph, subject)` partition key
 separates the default graph (`default`) and named graphs. Named `GRAPH <g>` reads
 and same-graph inserts/deletes are supported; variable graph names and cross-graph
@@ -82,6 +90,14 @@ The Rust `Binding` API is a typed enum. Use its constructors and `kind()`,
 string value. This replaces direct access to the former scalar struct fields;
 it does not change the persisted scalar RDF v2 identity encoding.
 
+## HTTP authentication
+
+Queries and updates use the graph HTTP password verifier on the blocking pool.
+A successful check can be reused for 60 seconds on the same schema snapshot.
+Rate limiting, login eligibility, audit and keyspace permission checks still run
+on each request. Use TLS for HTTP Basic credentials. Disabling authentication
+gives every client superuser access.
+
 ## How it works
 
 Five-stage pipeline: **parse** (`spargebra`) → **plan**
@@ -125,8 +141,7 @@ BIND target unbound; the solution and its other bindings survive.
 This is a bounded expression subset: other BIND expression forms fail during
 planning, and decimal/float/double arithmetic operands fail explicitly during
 execution. Literal constants and aliases of those datatypes still work. Existing
-FILTER/ORDER BY expression limitations and OPTIONAL/UNION gaps remain; this does
-not claim full SPARQL expression conformance.
+FILTER/ORDER BY expression limitations remain.
 
 ### Scans stream, and the bound is real
 
@@ -226,7 +241,8 @@ true of a SPARQL engine, rather than describing what the code currently does:
 **Behavioural suites**: `sparql_m3_completeness` (14),
 `sparql_update_s02_mgmt` (11), `sparql_update_pattern_delete` (6).
 
-Coverage gaps — OPTIONAL, real UNION semantics, auth, join cost — are tracked in
+The named graph suite exercises OPTIONAL, UNION, MINUS, VALUES, correlated
+filters, paths, projection functions and WITH. Remaining risks are tracked in
 [specs/fmea.md](specs/fmea.md).
 
 ## Specs
@@ -276,3 +292,7 @@ and decodes RDF terms; this is not an end-to-end zero-copy result stream.
 The binary constructs `SparqlEngine::new_with_write_path_source` with the node’s shared `ArcSwap<WritePath>`. Each operation loads the current path so later pair and deployment transitions take effect. Pair replicas reject updates before table registration. `new` remains available for callers with a fixed path. The live source uses the `arc-swap` dependency.
 
 All SPARQL inserts and tombstones use the deployment coordinator. Pair updates request RF2 QUORUM, including the configured singleton S3 barrier; unavailable and degraded paths reject writes. Cluster updates use the coordinator’s configured default consistency and replication factor. These are per-row acknowledgments; an update request is not a distributed atomic transaction.
+
+## Grouped reductions
+
+Alongside COUNT, the query engine evaluates SUM, AVG, MIN, MAX, SAMPLE and GROUP_CONCAT. Grouped queries merge spilled partial results before HAVING. Integer and decimal reductions use checked arithmetic from `rust_decimal`. Floating-point inputs use floating-point arithmetic.

@@ -26,6 +26,7 @@ mod extract;
 mod interval;
 pub(crate) mod run;
 mod upsert;
+mod window;
 
 pub use constant::{compile_default, DefaultExpr};
 pub(crate) use dml::{compile_dml, infer_dml_params};
@@ -52,6 +53,7 @@ pub(crate) struct Query {
     sources: Vec<Source>,
     filter: Option<CExpr>,
     mode: Mode,
+    windows: Vec<window::Window>,
     /// The visible output columns.
     columns: Vec<Column>,
     /// Trailing projected values that exist only to sort on; stripped after the sort.
@@ -90,6 +92,7 @@ struct Source {
 enum SourceTable {
     Table(SharedTable),
     Cte(Arc<Query>),
+    Set(Arc<Query>, Arc<Query>, crate::ast::SetOperation),
     /// A select with no FROM: exactly one row with no columns.
     OneRow,
     /// `(VALUES …)`: each row's expressions, evaluated against the enclosing
@@ -113,6 +116,7 @@ impl std::fmt::Debug for SourceTable {
         match self {
             SourceTable::Table(t) => f.debug_tuple("Table").field(t.schema()).finish(),
             SourceTable::Cte(q) => f.debug_tuple("Cte").field(q).finish(),
+            SourceTable::Set(_, _, op) => f.debug_tuple("Set").field(op).finish(),
             SourceTable::OneRow => f.write_str("OneRow"),
             SourceTable::Values(rows) => f.debug_tuple("Values").field(&rows.len()).finish(),
             SourceTable::Unnest { args, ordinality } => f
@@ -127,6 +131,11 @@ impl std::fmt::Debug for SourceTable {
 
 #[derive(Debug)]
 enum Mode {
+    Fold {
+        project: Vec<CExpr>,
+        functions: Vec<crate::ast::FoldFunction>,
+        order: Vec<SortKey>,
+    },
     /// One output row per source row: `project` over the source row.
     Plain { project: Vec<CExpr> },
     /// `pre` (group keys, then aggregate arguments) over the source row feeds the
@@ -206,6 +215,7 @@ pub(crate) enum CExpr {
 /// The functions the engine evaluates. Anything else is refused by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Func {
+    Vector(crate::vector::Operation),
     Coalesce,
     NullIf,
     CharLength,
@@ -213,6 +223,19 @@ pub(crate) enum Func {
     Upper,
     Mod,
     Abs,
+    Ceil,
+    Floor,
+    Round,
+    Power,
+    Sqrt,
+    Version,
+    SplitPart,
+    Substring,
+    Replace,
+    Btrim,
+    Position,
+    Concat,
+    ToJsonb,
     Greatest,
     Least,
     Now,
@@ -220,10 +243,14 @@ pub(crate) enum Func {
     Timezone,
     /// `array_append(array, elem)`; the element type of the result.
     ArrayAppend(ArrayElem),
-    /// `json_build_object(k1, v1, …)` over scalar values.
+    ArrayElement,
+    ArrayLength,
+    Cardinality,
+    /// Both JSON object constructors accept scalar and array values.
     JsonBuildObject,
     /// `jsonb_typeof(jsonb)`: the top-level kind's name.
     JsonbTypeof,
+    JsonbContains,
     /// `EXTRACT(field FROM source)` (parsed as `extract('field', source)`): numeric.
     Extract,
     /// `date_part('field', source)`: double precision.
@@ -470,6 +497,7 @@ impl Compiler<'_> {
         let mut q = Query {
             sources,
             filter,
+            windows: Vec::new(),
             mode: Mode::Plain {
                 project: Vec::new(),
             },
@@ -486,7 +514,66 @@ impl Compiler<'_> {
             correlated: false,
             first_per_key: 0,
         };
-        if aggregate {
+        if items
+            .iter()
+            .any(|(expr, _)| matches!(expr, ScalarExpr::Fold { .. }))
+        {
+            if aggregate || !stmt.order_by.is_empty() {
+                return Err(ExecError::Unsupported(
+                    "grouped or mixed text/boolean aggregate".into(),
+                ));
+            }
+            let mut project = Vec::new();
+            let mut functions = Vec::new();
+            let mut order = Vec::new();
+            for (expr, name) in items {
+                let ScalarExpr::Fold { function, arg } = expr else {
+                    return Err(ExecError::Unsupported("mixed aggregate projection".into()));
+                };
+                let (c, ty) = self.expr(
+                    &arg,
+                    &scope,
+                    &ctes,
+                    &mut Ctx::Row {
+                        clause: "aggregate argument",
+                    },
+                )?;
+                let expected =
+                    if let crate::ast::FoldFunction::StringAgg { order: keys, .. } = &function {
+                        let keys = keys
+                            .iter()
+                            .map(|(col, dir)| {
+                                Ok(SortKey {
+                                    col: local_column(&scope, col)?.0,
+                                    dir: *dir,
+                                })
+                            })
+                            .collect::<Result<Vec<_>, ExecError>>()?;
+                        if !keys.is_empty() {
+                            if !order.is_empty() && order != keys {
+                                return Err(ExecError::Unsupported(
+                                    "different aggregate orders".into(),
+                                ));
+                            }
+                            order = keys;
+                        }
+                        ColumnType::Text
+                    } else {
+                        ColumnType::Bool
+                    };
+                if ty.is_some_and(|t| t != expected) {
+                    return Err(ExecError::eval("42883", "invalid aggregate argument type"));
+                }
+                project.push(c);
+                functions.push(function);
+                q.columns.push(Column::new(name, expected));
+            }
+            q.mode = Mode::Fold {
+                project,
+                functions,
+                order,
+            };
+        } else if aggregate {
             self.aggregate(stmt, &scope, &ctes, items, &mut q)?;
         } else {
             self.plain(stmt, &scope, &ctes, items, &mut q)?;
@@ -555,6 +642,7 @@ impl Compiler<'_> {
             parent,
         };
         let exprs: Vec<&ScalarExpr> = match rows {
+            RowSource::Set { .. } => Vec::new(),
             RowSource::Values { rows, .. } => {
                 let mut all = Vec::new();
                 for row in rows {
@@ -574,6 +662,41 @@ impl Compiler<'_> {
             self.expr(e, &scope, ctes, &mut Ctx::Row { clause })
         };
         match rows {
+            RowSource::Set { left, right, op } => {
+                let find = |name: &str| {
+                    ctes.iter()
+                        .rev()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, q)| Arc::clone(q))
+                        .ok_or_else(|| ExecError::Unsupported("missing set operand".into()))
+                };
+                let (lhs, rhs) = (find(left)?, find(right)?);
+                if lhs
+                    .columns
+                    .iter()
+                    .map(|c| c.ty)
+                    .ne(rhs.columns.iter().map(|c| c.ty))
+                {
+                    return Err(ExecError::eval(
+                        "42804",
+                        "set operands require matching column counts and types",
+                    ));
+                }
+                if *op == crate::ast::SetOperation::RecursiveUnionAll
+                    && (!matches!(rhs.mode, Mode::Plain { .. })
+                        || !rhs.windows.is_empty()
+                        || rhs.needs_frame
+                        || !rhs.order.is_empty()
+                        || rhs.limit.is_some()
+                        || rhs.offset.is_some()
+                        || rhs.limit_param.is_some()
+                        || rhs.offset_param.is_some())
+                {
+                    return Err(ExecError::Unsupported("non-scalar recursive step".into()));
+                }
+                let schema = RelSchema::new(lhs.columns.clone());
+                Ok((SourceTable::Set(lhs, rhs, *op), schema))
+            }
             RowSource::Values { rows, columns } => {
                 let width = if rows.is_empty() { 0 } else { rows[0].len() };
                 if rows.iter().any(|r| r.len() != width) {
@@ -727,14 +850,36 @@ impl Compiler<'_> {
         q: &mut Query,
     ) -> Result<(), ExecError> {
         let mut project = Vec::with_capacity(items.len());
+        let mut hidden = Vec::new();
         let mut ctx = Ctx::Row { clause: "SELECT" };
         for (expr, name) in &items {
+            if matches!(expr, ScalarExpr::Window { .. }) {
+                let (input, ty, w) =
+                    window::compile(expr, scope, project.len(), items.len(), &mut hidden)?;
+                q.windows.push(w);
+                project.push(input);
+                q.columns.push(Column::new(name.clone(), ty));
+                continue;
+            }
             let (c, ty) = self.expr(expr, scope, ctes, &mut ctx)?;
             project.push(c);
             q.columns
                 .push(Column::new(name.clone(), ty.unwrap_or(ColumnType::Text)));
         }
+        q.hidden += hidden.len();
+        project.extend(hidden);
         for item in &stmt.order_by {
+            if let Some(distance) = &item.distance {
+                self.refuse_hidden_under_distinct(q, &item.column)?;
+                let (expr, _) = self.expr(distance, scope, ctes, &mut ctx)?;
+                q.order.push(SortKey {
+                    col: project.len(),
+                    dir: item.dir,
+                });
+                project.push(expr);
+                q.hidden += 1;
+                continue;
+            }
             let col = match self.output_slot(&item.column, q)? {
                 Some(i) => i,
                 None => {
@@ -784,6 +929,11 @@ impl Compiler<'_> {
             None => None,
         };
         for item in &stmt.order_by {
+            if item.distance.is_some() {
+                return Err(ExecError::Unsupported(
+                    "aggregate ORDER BY vector distance".into(),
+                ));
+            }
             let col = match self.output_slot(&item.column, q)? {
                 Some(i) => i,
                 None => {
@@ -1069,7 +1219,22 @@ impl Compiler<'_> {
                     types.push(t);
                 }
                 let (func, ty) = function(name, &types)?;
+                if matches!(func, Func::Vector(_)) {
+                    for (expr, ty) in compiled.iter().zip(types) {
+                        vector_operand(expr, ty)?;
+                    }
+                }
                 (CExpr::Func(func, compiled), ty)
+            }
+            ScalarExpr::Fold { .. } => {
+                return Err(ExecError::Unsupported(
+                    "nested text or boolean aggregate".into(),
+                ))
+            }
+            ScalarExpr::Window { .. } => {
+                return Err(ExecError::Unsupported(
+                    "window outside a plain projection".into(),
+                ))
             }
             ScalarExpr::Aggregate { func, arg } => self.aggregate_ref(*func, arg, scope, ctx)?,
             ScalarExpr::Case {
@@ -1332,12 +1497,32 @@ fn unqualified(name: &str) -> &str {
 /// PostgreSQL's default output name for an unaliased expression.
 fn default_name(expr: &ScalarExpr) -> String {
     match expr {
+        ScalarExpr::Fold { function, .. } => match function {
+            crate::ast::FoldFunction::BoolAnd => "bool_and",
+            crate::ast::FoldFunction::BoolOr => "bool_or",
+            crate::ast::FoldFunction::StringAgg { .. } => "string_agg",
+        }
+        .into(),
+        ScalarExpr::Window { function, .. } => function.name().into(),
         ScalarExpr::Column(c) => c.name.clone(),
+        ScalarExpr::Func { name, .. } if name == "jsonb_contains" => "?column?".into(),
+        ScalarExpr::Func { name, args } if name == "array_element" && !args.is_empty() => {
+            default_name(&args[0])
+        }
         ScalarExpr::Func { name, .. } => unqualified(name).to_string(),
         ScalarExpr::Aggregate { func, .. } => aggregate_name(*func).to_string(),
         ScalarExpr::Cast { expr, ty } => match &**expr {
             ScalarExpr::Column(_) | ScalarExpr::Func { .. } => default_name(expr),
-            _ => ty.name.clone(),
+            _ => match ty.name.as_str() {
+                "int" | "integer" => "int4".into(),
+                "bigint" => "int8".into(),
+                "boolean" => "bool".into(),
+                _ => ty.name.clone(),
+            },
+        },
+        ScalarExpr::Subquery(q) => match &q.projection {
+            Projection::Items(items) if items.len() == 1 => item_expr(&items[0]).1,
+            _ => "?column?".into(),
         },
         ScalarExpr::Case { .. } => "case".into(),
         ScalarExpr::Exists { .. } => "exists".into(),
@@ -1675,10 +1860,35 @@ fn family(t: ColumnType) -> Family {
     }
 }
 
+// Only string literals may acquire a vector type from context. A typed
+// text column containing bracketed numbers remains ordinary text.
+fn vector_operand(expr: &CExpr, ty: Ty) -> Result<(), ExecError> {
+    match (expr, ty) {
+        (_, Some(ColumnType::Vector) | None)
+        | (CExpr::Lit(Value::Text(_)), Some(ColumnType::Text)) => Ok(()),
+        _ => Err(ExecError::eval("42883", "expected a vector argument")),
+    }
+}
+
 /// Combine two typed operands.
 fn binary(op: BinOp, l: CExpr, lt: Ty, r: CExpr, rt: Ty) -> Result<(CExpr, Ty), ExecError> {
     let (l, r) = (Box::new(l), Box::new(r));
     Ok(match op {
+        BinOp::Add | BinOp::Sub
+            if lt == Some(ColumnType::Vector) || rt == Some(ColumnType::Vector) =>
+        {
+            vector_operand(&l, lt)?;
+            vector_operand(&r, rt)?;
+            let operation = if op == BinOp::Add {
+                crate::vector::Operation::Add
+            } else {
+                crate::vector::Operation::Sub
+            };
+            (
+                CExpr::Func(Func::Vector(operation), vec![*l, *r]),
+                Some(operation.result()),
+            )
+        }
         BinOp::And => (CExpr::And(l, r), Some(ColumnType::Bool)),
         BinOp::Or => (CExpr::Or(l, r), Some(ColumnType::Bool)),
         BinOp::Cmp(c) => (CExpr::Cmp(c, l, r), Some(ColumnType::Bool)),
@@ -1698,6 +1908,36 @@ fn binary(op: BinOp, l: CExpr, lt: Ty, r: CExpr, rt: Ty) -> Result<(CExpr, Ty), 
                 },
                 Some(ty),
             )
+        }
+        BinOp::Like => {
+            if [lt, rt]
+                .into_iter()
+                .flatten()
+                .any(|t| family(t) != Family::Text)
+            {
+                return Err(ExecError::eval(
+                    "42883",
+                    "LIKE requires text operands".to_owned(),
+                ));
+            }
+            (
+                CExpr::Arith {
+                    op,
+                    left: l,
+                    right: r,
+                    ty: ColumnType::Bool,
+                },
+                Some(ColumnType::Bool),
+            )
+        }
+        BinOp::Concat if matches!(lt, Some(ColumnType::Array(_))) => {
+            let Some(ColumnType::Array(elem)) = lt else {
+                unreachable!()
+            };
+            if rt.is_some() && rt != Some(elem_type(elem)) {
+                return Err(ExecError::eval("42883", "incompatible array element"));
+            }
+            (CExpr::Func(Func::ArrayAppend(elem), vec![*l, *r]), lt)
         }
         BinOp::Concat => (
             CExpr::Arith {
@@ -1730,6 +1970,15 @@ fn binary(op: BinOp, l: CExpr, lt: Ty, r: CExpr, rt: Ty) -> Result<(CExpr, Ty), 
 /// involved). An untyped side (a parameter) takes the type the other side needs.
 fn interval_result(op: BinOp, l: Ty, r: Ty) -> Result<Option<ColumnType>, ExecError> {
     use ColumnType::{Interval, Timestamp, TimestampTz};
+    match (op, l, r) {
+        (BinOp::Sub, Some(ColumnType::Date), Some(ColumnType::Date)) => {
+            return Ok(Some(ColumnType::Int))
+        }
+        (BinOp::Add | BinOp::Sub, Some(ColumnType::Date), Some(ColumnType::Int)) => {
+            return Ok(Some(ColumnType::Date))
+        }
+        _ => {}
+    }
     // `timestamp - timestamp` is the interval between them (`now() - last_accessed_at`).
     if is_timestamp_difference(op, l, r) {
         return Ok(Some(Interval));
@@ -1809,6 +2058,25 @@ fn function(name: &str, args: &[Ty]) -> Result<(Func, Ty), ExecError> {
         }
     };
     let first_typed = || args.iter().flatten().next().copied();
+    use crate::vector::Operation;
+    let vector = match bare {
+        "vector_dims" => Some(Operation::Dims),
+        "vector_norm" => Some(Operation::Norm),
+        "l2_distance" => Some(Operation::L2),
+        "cosine_distance" => Some(Operation::Cosine),
+        "inner_product" => Some(Operation::Inner),
+        "vector_negative_inner_product" => Some(Operation::NegativeInner),
+        _ => None,
+    };
+    if let Some(op) = vector {
+        let n = if matches!(op, Operation::Dims | Operation::Norm) {
+            1
+        } else {
+            2
+        };
+        arity(n..=n)?;
+        return Ok((Func::Vector(op), Some(op.result())));
+    }
     Ok(match bare {
         "coalesce" => {
             arity(1..=usize::MAX)?;
@@ -1833,6 +2101,56 @@ fn function(name: &str, args: &[Ty]) -> Result<(Func, Ty), ExecError> {
         "mod" => {
             arity(2..=2)?;
             (Func::Mod, Some(numeric_result(args[0], args[1])?))
+        }
+        "version" => {
+            arity(0..=0)?;
+            (Func::Version, Some(ColumnType::Text))
+        }
+        "substring" | "substr" => {
+            arity(2..=3)?;
+            (Func::Substring, Some(ColumnType::Text))
+        }
+        "replace" => {
+            arity(3..=3)?;
+            (Func::Replace, Some(ColumnType::Text))
+        }
+        "btrim" => {
+            arity(1..=1)?;
+            (Func::Btrim, Some(ColumnType::Text))
+        }
+        "position" => {
+            arity(2..=2)?;
+            (Func::Position, Some(ColumnType::Int))
+        }
+        "concat" => {
+            arity(1..=usize::MAX)?;
+            (Func::Concat, Some(ColumnType::Text))
+        }
+        "split_part" => {
+            arity(3..=3)?;
+            (Func::SplitPart, Some(ColumnType::Text))
+        }
+        "ceil" | "ceiling" | "floor" | "round" => {
+            arity(1..=if bare == "round" { 2 } else { 1 })?;
+            let f = match bare {
+                "floor" => Func::Floor,
+                "round" => Func::Round,
+                _ => Func::Ceil,
+            };
+            let ty = match numeric_result(args[0], None)? {
+                ColumnType::Float if args.len() == 1 => ColumnType::Float,
+                _ => ColumnType::Numeric,
+            };
+            (f, Some(ty))
+        }
+        "sqrt" | "power" | "pow" => {
+            let n = if bare == "sqrt" { 1 } else { 2 };
+            arity(n..=n)?;
+            numeric_result(args[0], args.get(1).copied().flatten())?;
+            (
+                if n == 1 { Func::Sqrt } else { Func::Power },
+                Some(ColumnType::Float),
+            )
         }
         "abs" => {
             arity(1..=1)?;
@@ -1879,6 +2197,18 @@ fn function(name: &str, args: &[Ty]) -> Result<(Func, Ty), ExecError> {
             };
             (Func::Timezone, Some(ty))
         }
+        "array_element" | "cardinality" | "array_length" => {
+            let n = if bare == "cardinality" { 1 } else { 2 };
+            arity(n..=n)?;
+            let Some(ColumnType::Array(elem)) = args[0] else {
+                return Err(ExecError::eval("42883", "expected array"));
+            };
+            match bare {
+                "array_element" => (Func::ArrayElement, Some(elem_type(elem))),
+                "cardinality" => (Func::Cardinality, Some(ColumnType::Int)),
+                _ => (Func::ArrayLength, Some(ColumnType::Int)),
+            }
+        }
         "array_append" => {
             arity(2..=2)?;
             let elem = match (args[0], args[1]) {
@@ -1888,19 +2218,36 @@ fn function(name: &str, args: &[Ty]) -> Result<(Func, Ty), ExecError> {
             };
             (Func::ArrayAppend(elem), Some(ColumnType::Array(elem)))
         }
+        "jsonb_contains" => {
+            arity(2..=2)?;
+            json_operand("@>", args[0])?;
+            (Func::JsonbContains, Some(ColumnType::Bool))
+        }
         "jsonb_typeof" => {
             arity(1..=1)?;
             json_operand("jsonb_typeof", args[0])?;
             (Func::JsonbTypeof, Some(ColumnType::Text))
         }
-        "json_build_object" => {
+        "to_jsonb" => {
+            arity(1..=1)?;
+            (Func::ToJsonb, Some(ColumnType::Jsonb))
+        }
+        "json_build_object" | "jsonb_build_object" => {
+            let binary = bare == "jsonb_build_object";
             if !args.len().is_multiple_of(2) {
                 return Err(ExecError::eval(
-                    "42883",
-                    "json_build_object needs an even number of arguments (key, value pairs)",
+                    if binary { "22023" } else { "42883" },
+                    format!("{bare} needs an even number of arguments (key, value pairs)"),
                 ));
             }
-            (Func::JsonBuildObject, Some(ColumnType::Json))
+            (
+                Func::JsonBuildObject,
+                Some(if binary {
+                    ColumnType::Jsonb
+                } else {
+                    ColumnType::Json
+                }),
+            )
         }
         // D15: there are no sequences — a bigserial column gets a unique server-generated
         // id instead — so the sequence functions are a refused feature, not unknown names.

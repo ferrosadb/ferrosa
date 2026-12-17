@@ -1017,3 +1017,267 @@ fn comparing_two_typed_values_of_different_types_is_an_error_not_unknown() {
     let err = select_err("SELECT id FROM t WHERE s = a", &[]);
     assert_eq!(sqlstate(&err), "42883", "{err}");
 }
+
+#[test]
+fn like_patterns_bind_after_concat_and_preserve_nulls() {
+    assert_eq!(
+        select(
+            "SELECT tid FROM u WHERE tag LIKE $1 || '%' ORDER BY tid",
+            &[text("bl")]
+        ),
+        vec![vec![int(1)]]
+    );
+    assert_eq!(
+        select("SELECT id FROM t WHERE id IN (1,2,3) AND s BETWEEN 'x' AND 'z' AND s NOT LIKE '%y' ORDER BY id", &[]),
+        vec![vec![int(1)],vec![int(3)]]
+    );
+    assert_eq!(
+        select(
+            r"SELECT 'é界' LIKE '_界', 'a_b' LIKE 'a\_b', 'a%b' LIKE 'a\%b', 'ab' LIKE '_', NULL NOT LIKE '%', 'ab' LIKE NULL FROM t LIMIT 1",
+            &[]
+        ),
+        vec![vec![
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Null,
+            Value::Null
+        ]]
+    );
+}
+#[test]
+fn pg_scalar_math() {
+    assert_eq!(select(
+        "SELECT ceil('9007199254740993.2'::numeric)::text, floor('-1.1'::numeric)::text, power(NULL,3)",
+        &[],
+    ), vec![vec![text("9007199254740994"), text("-2"), Value::Null]]);
+    assert_eq!(
+        select(
+            "SELECT ceil(1.2)::text, floor(-1.2)::text, power(2,10)::text, sqrt(16.0)::text, ceiling(-1.2)::text, sqrt(NULL)",
+            &[],
+        ),
+        vec![vec![text("2"), text("-2"), text("1024"), text("4"), text("-1"), Value::Null]]);
+    assert_eq!(sqlstate(&select_err("SELECT sqrt(-1)", &[])), "2201F");
+    assert_eq!(sqlstate(&select_err("SELECT power(-2,0.5)", &[])), "2201F");
+}
+
+#[test]
+fn pg_scalar_round() {
+    assert_eq!(
+        select(
+            "SELECT round(1, -2147483647)::text, round('-2.5'::numeric)::text, round(1,NULL)",
+            &[],
+        ),
+        vec![vec![text("0"), text("-3"), Value::Null]]
+    );
+    assert_eq!(
+        select(
+            "SELECT round(2.675, 2)::text, round(-2.675, 2)::text, round(155, -1)::text, round(NULL, 4), round(2.5::float8)",
+            &[],
+        ),
+        vec![vec![text("2.68"), text("-2.68"), text("160"), Value::Null, Value::float(2.0)]]);
+}
+
+#[test]
+fn pg_scalar_division() {
+    assert_eq!(
+        select(
+            "SELECT (10::numeric / 4)::text, (2::numeric / 3)::text, (-1::numeric / 8)::text",
+            &[]
+        ),
+        vec![vec![
+            text("2.5"),
+            text("0.66666666666666666667"),
+            text("-0.125")
+        ]]
+    );
+    assert_eq!(sqlstate(&select_err("SELECT 2::numeric / 0", &[])), "22012");
+}
+
+#[test]
+fn pg_scalar_json() {
+    assert_eq!(
+        select(
+            "SELECT jsonb_build_object('a', 1, 'b', ARRAY[1, 2])::text, to_jsonb('x'::text)::text, to_jsonb(ARRAY[1,NULL])::text, to_jsonb(NULL::int)",
+            &[],
+        ),
+        vec![vec![text(r#"{"a": 1, "b": [1, 2]}"#), text(r#""x""#), text("[1, null]"), Value::Null]]);
+    assert_eq!(
+        sqlstate(&select_err("SELECT jsonb_build_object('a')", &[])),
+        "22023"
+    );
+}
+
+#[test]
+fn pg_scalar_split_part_version() {
+    assert_eq!(
+        select(
+            "SELECT split_part(version(), ' ', 1), split_part('a--b--c','--',-2), split_part('ab','',1), split_part('x','y',2), split_part(NULL, ' ', 1)",
+            &[],
+        ),
+        vec![vec![text("PostgreSQL"), text("b"), text("ab"), text(""), Value::Null]]);
+    assert_eq!(
+        sqlstate(&select_err("SELECT split_part('x',' ',0)", &[])),
+        "22023"
+    );
+}
+
+#[test]
+fn by_is_nonreserved_in_ddl_and_group_and_order_clauses() {
+    parse_statement("CREATE TABLE qualifiers (id integer PRIMARY KEY, by bytea)").unwrap();
+    parse_statement("SELECT by FROM qualifiers GROUP BY by ORDER BY by").unwrap();
+    assert!(parse_statement("SELECT by FROM qualifiers ORDER id").is_err());
+}
+
+#[test]
+fn null_placement_is_independent_of_direction() {
+    assert_eq!(
+        select("SELECT n FROM t ORDER BY n ASC NULLS FIRST", &[]),
+        vec![vec![Value::Null], vec![int(3)], vec![int(7)]]
+    );
+    assert_eq!(
+        select("SELECT n FROM t ORDER BY n DESC NULLS LAST", &[]),
+        vec![vec![int(7)], vec![int(3)], vec![Value::Null]]
+    );
+    assert!(parse_statement("SELECT n FROM t ORDER BY n NULLS MIDDLE").is_err());
+}
+
+#[test]
+fn scalar_subselect_keeps_inner_name() {
+    let Statement::Select(stmt) =
+        parse_statement("SELECT (SELECT max(a) FROM t), (SELECT 1 AS xyz) FROM t").unwrap()
+    else {
+        panic!()
+    };
+    let result = execute(&stmt, &catalog(), "public", &[]).unwrap();
+    assert_eq!(
+        result
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["max", "xyz"]
+    );
+}
+
+#[test]
+fn sql_string_forms() {
+    assert_eq!(select("SELECT substring('héllo' from 2 for 2), replace('aXa','a','z'), trim(' x '), concat('a', 1, NULL), position('l' in 'héllo')",&[]),vec![vec![text("él"),text("zXz"),text("x"),text("a1"),int(3)]]);
+}
+
+#[test]
+fn date_difference() {
+    assert_eq!(
+        select("SELECT date '2024-03-01' - date '2024-02-01'", &[]),
+        vec![vec![int(29)]]
+    );
+}
+
+#[test]
+fn derived_grouping() {
+    assert_eq!(
+        select(
+            "SELECT max(total) FROM (SELECT s, sum(a) AS total FROM t GROUP BY s) d",
+            &[]
+        ),
+        vec![vec![int(10)]]
+    );
+}
+
+#[test]
+fn filtered_count() {
+    assert_eq!(
+        select("SELECT count(*) FILTER (WHERE a>1) FROM t", &[]),
+        vec![vec![int(2)]]
+    );
+}
+
+#[test]
+fn scalar_array_ops() {
+    assert_eq!(select("SELECT x[2], array_length(x,1), cardinality(x), (x || 7)[3] FROM (SELECT ARRAY[2,5] AS x) a",&[]),vec![vec![int(5),int(2),int(2),int(7)]]);
+}
+
+#[test]
+fn projected_unnest() {
+    assert_eq!(
+        select("SELECT unnest(ARRAY[5,3]) AS x ORDER BY x", &[]),
+        vec![vec![int(3)], vec![int(5)]]
+    );
+}
+
+#[test]
+fn scalar_cast_forms() {
+    let sql="SELECT 1::text, '42'::integer, 3.7::integer, '2024-02-29'::date + 1, CAST(12.5 AS numeric(4, 1)), 'true'::boolean, 1e3::bigint";
+    let result = select(sql, &[]);
+    assert_eq!(result[0][2], int(4));
+    assert_eq!(result[0][6], int(1000));
+}
+
+#[test]
+fn spillable_windows_use_partition_and_peer_boundaries() {
+    assert_eq!(select("SELECT id, row_number() OVER (PARTITION BY s ORDER BY id DESC), rank() OVER (ORDER BY s), lag(id) OVER (ORDER BY id), sum(a) OVER (ORDER BY s) FROM t ORDER BY id",&[]),vec![
+    vec![int(1),int(2),int(1),Value::Null,int(10)],
+    vec![int(2),int(1),int(3),int(1),int(12)],
+    vec![int(3),int(1),int(1),int(2),int(10)]]);
+}
+
+#[test]
+fn full_and_right_outer_preserve_unmatched_and_duplicate_rows() {
+    for (kind, expected) in [
+        (
+            "FULL OUTER",
+            vec![
+                vec![int(2), Value::Null],
+                vec![int(3), Value::Null],
+                vec![int(1), int(1)],
+                vec![int(1), int(1)],
+                vec![Value::Null, int(3)],
+            ],
+        ),
+        (
+            "RIGHT",
+            vec![
+                vec![int(1), int(1)],
+                vec![int(1), int(1)],
+                vec![Value::Null, int(3)],
+            ],
+        ),
+    ] {
+        assert_eq!(select(&format!("SELECT t.id,u.tid FROM t {kind} JOIN u ON t.id=u.tid AND t.id=1 ORDER BY u.tid NULLS FIRST,t.id"),&[]),expected);
+    }
+}
+
+#[test]
+fn set_operations_honor_duplicates_and_left_column_names() {
+    assert_eq!(
+        select("SELECT 1 UNION ALL SELECT 1 UNION ALL SELECT 2", &[]),
+        vec![vec![int(1)], vec![int(1)], vec![int(2)]]
+    );
+    assert_eq!(
+        select(
+            "(SELECT s FROM t UNION SELECT 'z') EXCEPT SELECT 'x' ORDER BY 1",
+            &[]
+        ),
+        vec![vec![text("y")], vec![text("z")]]
+    );
+}
+
+#[test]
+fn text_and_boolean_aggregates_ignore_nulls() {
+    let sql = "SELECT string_agg(s, ',' ORDER BY s DESC), bool_and(a>0), bool_or(n<5) FROM t";
+    assert_eq!(
+        select(sql, &[]),
+        vec![vec![text("y,x,x"), Value::Bool(true), Value::Bool(true)]]
+    );
+    assert_eq!(
+        select(&format!("{sql} WHERE id<1"), &[]),
+        vec![vec![Value::Null; 3]]
+    );
+}
+
+#[test]
+fn recursive_linear_cte_evaluates_each_step_once() {
+    assert_eq!(select("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x * 2 FROM n WHERE x < 7) SELECT sum(x) FROM n",&[]),vec![vec![int(15)]]);
+    assert_eq!(select("WITH RECURSIVE n(x) AS (SELECT 10 UNION ALL SELECT x - 1 FROM n WHERE x > 7) SELECT x FROM n LIMIT 2",&[]),vec![vec![int(10)],vec![int(9)]]);
+}

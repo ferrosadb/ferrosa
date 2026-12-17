@@ -12,6 +12,7 @@
 //! PostgreSQL/pgvector uses 2000 dimensions; we allow up to 4096 for f32
 //! vectors and 8192 for f16 vectors, with a performance warning above 2048.
 
+pub mod flat_list;
 pub mod hnsw;
 mod hnsw_binary;
 pub mod ivfflat;

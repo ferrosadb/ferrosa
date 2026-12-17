@@ -93,3 +93,17 @@ Row visibility delegates to the SSTable `Row::is_visible_at` predicate, keeping 
 Scalar text/blob values retain immutable cell backing through borrowed and consuming row decoders. Consuming simple rows with unique ordered column ordinals and no nonempty static row also avoid the per-row grouping map; static rows, collection-element paths and duplicate/noncanonical ordinals retain existing assembly. UTF-8, TTL, tombstone and corruption behavior still fail or filter through the same typed row-error contract. PostgreSQL and CQL can move `SharedText`/`CellBytes` into their runtime values without converting them back to String/Vec. Collection reconstruction and actual value transformations can still allocate.
 
 The PostgreSQL consumer pulls owned rows lazily from `OwnedPartitionRows`, without collecting a second decoded partition buffer. A decoding failure terminates the iterator and records a statement failure; a streamed prefix never becomes a successful truncated result.
+
+## Cell metadata and list paths
+
+Projection metadata can be derived directly from the borrowed storage row.
+The caller owns decoded output. The bridge retains no source references after
+the visitor returns. List prepend paths use the existing list time UUID order
+and reject timestamps that cannot be represented.
+
+## Native UDT fields
+
+A non-frozen UDT assembles live cells by the two-byte position in the
+declared field list. Missing sibling fields are null. If all fields have been
+deleted or expired the column itself is null. A frozen UDT continues to
+decode as one whole value.

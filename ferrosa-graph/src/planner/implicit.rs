@@ -117,6 +117,30 @@ pub struct NewLabel {
 /// sanitize alike.
 pub fn table_name_for_label(label: &str, kind: LabelKind) -> Result<String> {
     let lowered = label.to_lowercase();
+    if matches!(kind, LabelKind::Edge) && lowered.matches('#').count() == 2 {
+        return Ok(format!(
+            "rel_{}_me",
+            &blake3::hash(lowered.as_bytes()).to_hex()[..32]
+        ));
+    }
+    // Length prefixes distinguish labels containing underscores. The _mv
+    // suffix keeps the namespace disjoint from ordinary _v and _e tables.
+    if matches!(kind, LabelKind::Vertex) && lowered.contains(':') {
+        let mut name = String::from("ml");
+        for part in lowered.split(':') {
+            if part.is_empty() || !part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                return Err(GraphError::Validation(format!("invalid label set {label}")));
+            }
+            name.push_str(&format!("_{}_{part}", part.len()));
+        }
+        name.push_str("_mv");
+        if name.len() > MAX_TABLE_NAME_LEN {
+            return Err(GraphError::Validation(format!(
+                "label set {label} exceeds table name limit"
+            )));
+        }
+        return Ok(name);
+    }
     let name = format!("{lowered}_{}", kind.suffix());
     let valid = !lowered.is_empty()
         && lowered
@@ -376,6 +400,9 @@ pub fn table_metadata(
     let mut extensions = HashMap::new();
     extensions.insert("graph.type".to_string(), new.kind.graph_type().to_string());
     extensions.insert("graph.label".to_string(), new.label.clone());
+    if matches!(new.kind, LabelKind::Edge) {
+        extensions.insert("graph.inferred_edge".into(), "true".into());
+    }
 
     let mut columns = IndexMap::new();
     let mut partition_key = Vec::new();
@@ -505,6 +532,13 @@ fn endpoint_key_type(
 /// text. Failing here keeps that a loud error at the statement that caused it.
 fn column_type(label: &str, property: &str, value: &Expr) -> Result<String> {
     match value {
+        Expr::List(items)
+            if items
+                .iter()
+                .all(|e| matches!(e, Expr::Literal(Literal::String(_)))) =>
+        {
+            Ok("list<text>".to_string())
+        }
         Expr::Literal(Literal::Integer(_)) => Ok("bigint".to_string()),
         Expr::Literal(Literal::Float(_)) => Ok("double".to_string()),
         Expr::Literal(Literal::String(_)) => Ok("text".to_string()),

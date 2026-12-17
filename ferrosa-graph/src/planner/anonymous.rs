@@ -138,30 +138,36 @@ impl Namer {
                 return_clause,
             },
             Statement::Remove {
+                return_clause,
                 pattern,
                 where_clause,
                 items,
             } => Statement::Remove {
+                return_clause,
                 pattern: self.patterns(pattern),
                 where_clause,
                 items,
             },
             Statement::Delete {
+                return_clause,
                 pattern,
                 where_clause,
                 detach,
                 variables,
             } => Statement::Delete {
+                return_clause,
                 pattern: self.patterns(pattern),
                 where_clause,
                 detach,
                 variables,
             },
             Statement::MatchCreate {
+                return_clause,
                 pattern,
                 where_clause,
                 create,
             } => Statement::MatchCreate {
+                return_clause,
                 pattern: self.patterns(pattern),
                 where_clause,
                 create: self.patterns(create),
@@ -203,6 +209,15 @@ impl Namer {
                 var,
                 list,
                 body: body.into_iter().map(|s| self.statement(s)).collect(),
+            },
+            Statement::WithChain {
+                source,
+                stages,
+                return_clause,
+            } => Statement::WithChain {
+                source: self.boxed(source),
+                stages,
+                return_clause,
             },
             Statement::CallSubquery {
                 outer,

@@ -1,0 +1,564 @@
+# deploy/lab-nb/workloads/sparql/coverage/sparql_coverage.yaml
+#
+# SPARQL 1.1 coverage over the SPARQL 1.1 Protocol (http adapter). Every
+# op runs once, in order, against ferrosa's endpoint and against the
+# reference implementation (Oxigraph 0.4, container
+# ghcr.io/oxigraph/oxigraph:0.4.11, endpoints /query and /update), each run
+# writing every op's answer to its own `record_file`; tools/coverage.py
+# diffs them. SELECT answers are compared as multisets of bindings (lists
+# under ORDER BY), literals by value and datatype; CONSTRUCT answers as
+# sets of N-Triples lines with blank nodes renamed; ASK by its boolean.
+# DESCRIBE's output is implementation-defined (SPARQL 1.1 §16.4), so it is
+# judged only on succeeding with at least one triple about the resource.
+#
+# All data lives in the named graph <urn:cov>, which the reset clears.
+# Braces in op fields are written \{ and \} (nmbrs placeholder syntax).
+#
+#   nmbrs run workload=sparql_coverage.yaml query_url=http://127.0.0.1:8080/sparql \
+#     update_url=http://127.0.0.1:8080/sparql/update username=... password_file=... \
+#     record_file=/tmp/sparql.jsonl
+#
+# Functional check only: concurrency 1, about 70 ops, no timings.
+
+description: |
+  SPARQL 1.1 coverage: SELECT, ASK, CONSTRUCT, DESCRIBE; OPTIONAL,
+  FILTER, UNION, MINUS, BIND, VALUES; property paths; aggregates and
+  GROUP BY / HAVING; subqueries; functions; literal datatypes and
+  language tags; SPARQL Update.
+
+params:
+  adapter: http
+  query_url: "http://localhost:8080/sparql"
+  update_url: "http://localhost:8080/sparql/update"
+  record_file: ""
+  concurrency: "1"
+  errors: ".*:warn,count"
+
+scenarios:
+  default:
+    - reset
+    - load
+    - select
+    - ask
+    - graph
+    - update
+    - after_update
+
+phases:
+
+  reset:
+    ops:
+      update__drop_silent_graph:
+        method: POST
+        uri: "{update_url}"
+        content_type: application/sparql-update
+        body: |
+          DROP SILENT GRAPH <urn:cov>
+
+  load:
+    ops:
+      update__insert_data:
+        method: POST
+        uri: "{update_url}"
+        content_type: application/sparql-update
+        body: |
+          PREFIX ex: <http://example.org/>
+          PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+          PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+          PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+          INSERT DATA \{ GRAPH <urn:cov> \{
+            ex:alice a ex:Person ; foaf:name "Alice" ; ex:age 34 ; ex:knows ex:bob ;
+              foaf:mbox <mailto:alice@example.org> ; ex:height 1.68 ; ex:score "2.5e1"^^xsd:double ;
+              ex:born "1990-05-01"^^xsd:date ; ex:active true ; rdfs:label "Alice"@en , "Alicia"@es .
+            ex:bob a ex:Person ; foaf:name "Bob" ; ex:age 27 ; ex:knows ex:carol ; ex:height 1.80 ;
+              ex:born "1997-11-20"^^xsd:date ; ex:active false ; rdfs:label "Bob"@en .
+            ex:carol a ex:Employee ; foaf:name "Carol" ; ex:age 45 ; ex:knows ex:dave ;
+              foaf:mbox <mailto:carol@example.org> ; ex:updated "2024-01-02T03:04:05Z"^^xsd:dateTime .
+            ex:dave a ex:Manager ; foaf:name "Dave" ; ex:age 52 ; ex:knows ex:alice .
+            ex:erin a ex:Person ; foaf:name "Erin" .
+            ex:Employee rdfs:subClassOf ex:Person .
+            ex:Manager rdfs:subClassOf ex:Employee .
+            ex:alice ex:wrote ex:post1 , ex:post2 .
+            ex:bob ex:wrote ex:post3 .
+            ex:post1 ex:likes 10 . ex:post2 ex:likes 3 . ex:post3 ex:likes 7 .
+            ex:alice ex:address [ ex:city "Paris" ; ex:zip "75001" ] .
+          \} \}
+
+  select:
+    ops:
+      select__basic_pattern:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+          SELECT ?name WHERE \{ GRAPH <urn:cov> \{ ?p a ex:Person ; foaf:name ?name \} \} ORDER BY ?name
+      select__from_dataset_clause:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+          SELECT ?name FROM <urn:cov> WHERE \{ ?p foaf:name ?name \} ORDER BY ?name
+      select__get_query_string:
+        method: GET
+        uri: "{query_url}?query=SELECT%20%3Fs%20WHERE%20%7B%20GRAPH%20%3Curn%3Acov%3E%20%7B%20%3Fs%20%3Chttp%3A%2F%2Fexample.org%2Fage%3E%2052%20%7D%20%7D"
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+      select__distinct_limit_offset:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT DISTINCT ?type WHERE \{ GRAPH <urn:cov> \{ ?s a ?type \} \} ORDER BY DESC(?type) LIMIT 2 OFFSET 1
+      select__order_by_numeric_desc:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?s ?age WHERE \{ GRAPH <urn:cov> \{ ?s ex:age ?age \} \} ORDER BY DESC(?age)
+      optional__missing_values:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+          SELECT ?name ?mbox WHERE \{ GRAPH <urn:cov> \{ ?p foaf:name ?name OPTIONAL \{ ?p foaf:mbox ?mbox \} \} \}
+      filter__numeric_comparison:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?s WHERE \{ GRAPH <urn:cov> \{ ?s ex:age ?a FILTER (?a > 30 && ?a < 50) \} \}
+      filter__regex_case_insensitive:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+          SELECT ?n WHERE \{ GRAPH <urn:cov> \{ ?p foaf:name ?n FILTER regex(?n, "^[a-c]", "i") \} \}
+      filter__lang_tag:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+          SELECT ?s ?l WHERE \{ GRAPH <urn:cov> \{ ?s rdfs:label ?l FILTER (lang(?l) = "es") \} \}
+      filter__langmatches:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+          SELECT ?l WHERE \{ GRAPH <urn:cov> \{ ?s rdfs:label ?l FILTER langMatches(lang(?l), "EN") \} \}
+      filter__not_exists:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+          SELECT ?n WHERE \{ GRAPH <urn:cov> \{ ?p foaf:name ?n FILTER NOT EXISTS \{ ?p ex:knows ?x \} \} \}
+      filter__in_and_bound:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+          SELECT ?n WHERE \{ GRAPH <urn:cov> \{ ?p foaf:name ?n OPTIONAL \{ ?p ex:age ?a \}
+            FILTER (!bound(?a) || ?n IN ("Alice", "Dave")) \} \}
+      union__alternatives:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?s WHERE \{ GRAPH <urn:cov> \{ \{ ?s a ex:Manager \} UNION \{ ?s a ex:Employee \} \} \}
+      minus__difference:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?s WHERE \{ GRAPH <urn:cov> \{ ?s ex:age ?a MINUS \{ ?s ex:height ?h \} \} \}
+      bind__computed:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?s ?next WHERE \{ GRAPH <urn:cov> \{ ?s ex:age ?a BIND (?a + 1 AS ?next) \} \} ORDER BY ?next
+      values__inline_data:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?s ?a WHERE \{ VALUES ?s \{ ex:alice ex:dave ex:nobody \} GRAPH <urn:cov> \{ ?s ex:age ?a \} \}
+      paths__one_or_more:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?x WHERE \{ GRAPH <urn:cov> \{ ex:alice ex:knows+ ?x \} \}
+      paths__zero_or_more_subclass:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+          SELECT ?s WHERE \{ GRAPH <urn:cov> \{ ?s a/rdfs:subClassOf* ex:Person \} \}
+      paths__sequence:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+          SELECT ?n WHERE \{ GRAPH <urn:cov> \{ ex:alice ex:knows/ex:knows/foaf:name ?n \} \}
+      paths__alternative:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+          SELECT ?o WHERE \{ GRAPH <urn:cov> \{ ex:carol (foaf:name|foaf:mbox) ?o \} \}
+      paths__inverse:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?who WHERE \{ GRAPH <urn:cov> \{ ex:bob ^ex:knows ?who \} \}
+      paths__zero_or_one:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?x WHERE \{ GRAPH <urn:cov> \{ ex:bob ex:knows? ?x \} \}
+      paths__negated_property_set:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+          PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+          SELECT ?o WHERE \{ GRAPH <urn:cov> \{ ex:dave !(rdf:type|foaf:name) ?o \} \}
+      aggregates__count_sum_avg_min_max:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT (COUNT(?a) AS ?n) (SUM(?a) AS ?sum) (AVG(?a) AS ?avg) (MIN(?a) AS ?min) (MAX(?a) AS ?max)
+          WHERE \{ GRAPH <urn:cov> \{ ?s ex:age ?a \} \}
+      aggregates__group_by_having:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?author (SUM(?l) AS ?likes) WHERE \{ GRAPH <urn:cov> \{ ?author ex:wrote ?p . ?p ex:likes ?l \} \}
+          GROUP BY ?author HAVING (SUM(?l) > 5) ORDER BY ?author
+      aggregates__group_concat_sample:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+          SELECT (GROUP_CONCAT(?n; SEPARATOR="|") AS ?all) (COUNT(DISTINCT ?t) AS ?types)
+          WHERE \{ SELECT ?n ?t WHERE \{ GRAPH <urn:cov> \{ ?p foaf:name ?n ; a ?t \} \} ORDER BY ?n \}
+      aggregates__count_star_empty:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT (COUNT(*) AS ?n) WHERE \{ GRAPH <urn:cov> \{ ?s ex:nothing ?o \} \}
+      subquery__nested_select:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?s ?a WHERE \{ GRAPH <urn:cov> \{ ?s ex:age ?a \}
+            \{ SELECT (MAX(?x) AS ?a) WHERE \{ GRAPH <urn:cov> \{ ?y ex:age ?x \} \} \} \}
+      functions__string:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+          SELECT (UCASE(?n) AS ?u) (STRLEN(?n) AS ?len) (SUBSTR(?n, 2, 3) AS ?sub) (CONCAT(?n, "!") AS ?c)
+            (CONTAINS(?n, "li") AS ?has) (STRSTARTS(?n, "A") AS ?st) (REPLACE(?n, "l", "L") AS ?r)
+          WHERE \{ GRAPH <urn:cov> \{ ex:alice foaf:name ?n \} \}
+      functions__term_and_conditional:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT (STR(?s) AS ?iri) (isIRI(?s) AS ?i) (isLiteral(?a) AS ?l) (IF(?a > 40, "old", "young") AS ?band)
+            (COALESCE(?missing, "none") AS ?c)
+          WHERE \{ GRAPH <urn:cov> \{ ?s ex:age ?a \} \} ORDER BY ?iri
+      functions__numeric_and_date:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT (ABS(-2) AS ?abs) (ROUND(2.5) AS ?r) (CEIL(1.2) AS ?c) (YEAR(?b) AS ?y) (MONTH(?b) AS ?m)
+          WHERE \{ GRAPH <urn:cov> \{ ex:alice ex:born ?b \} \}
+      literals__datatypes:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?p ?o (DATATYPE(?o) AS ?dt) WHERE \{ GRAPH <urn:cov> \{ ex:alice ?p ?o FILTER isLiteral(?o) \} \}
+      literals__language_tags:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+          SELECT ?l (LANG(?l) AS ?lang) (DATATYPE(?l) AS ?dt) WHERE \{ GRAPH <urn:cov> \{ ?s rdfs:label ?l \} \}
+      literals__typed_equality:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+          SELECT ?s WHERE \{ GRAPH <urn:cov> \{ ?s ex:born "1990-05-01"^^xsd:date \} \}
+      literals__boolean_and_double:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?s ?sc WHERE \{ GRAPH <urn:cov> \{ ?s ex:active true OPTIONAL \{ ?s ex:score ?sc \} \} \}
+      literals__blank_node_object:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?city (isBlank(?a) AS ?blank) WHERE \{ GRAPH <urn:cov> \{ ex:alice ex:address ?a . ?a ex:city ?city \} \}
+      errors__syntax_refused:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        body: |
+          SELEC ?s WHERE \{ ?s ?p ?o \}
+      errors__undefined_prefix_refused:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        body: |
+          SELECT ?s WHERE \{ ?s nope:p ?o \}
+
+  ask:
+    ops:
+      ask__true:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        body: |
+          PREFIX ex: <http://example.org/>
+          ASK \{ GRAPH <urn:cov> \{ ex:alice ex:knows ex:bob \} \}
+      ask__false:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        body: |
+          PREFIX ex: <http://example.org/>
+          ASK \{ GRAPH <urn:cov> \{ ex:bob ex:knows ex:alice \} \}
+      ask__with_filter:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        body: |
+          PREFIX ex: <http://example.org/>
+          ASK \{ GRAPH <urn:cov> \{ ?s ex:age ?a FILTER (?a > 50) \} \}
+
+  graph:
+    ops:
+      construct__template:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/n-triples"
+        body: |
+          PREFIX ex: <http://example.org/>
+          PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+          CONSTRUCT \{ ?a ex:friendName ?n \} WHERE \{ GRAPH <urn:cov> \{ ?a ex:knows ?b . ?b foaf:name ?n \} \}
+      construct__where_shortcut:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/n-triples"
+        body: |
+          PREFIX ex: <http://example.org/>
+          CONSTRUCT \{ ?s ex:likes ?l \} WHERE \{ GRAPH <urn:cov> \{ ?s ex:likes ?l FILTER (?l > 5) \} \}
+      construct__blank_node_template:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/n-triples"
+        body: |
+          PREFIX ex: <http://example.org/>
+          CONSTRUCT \{ ?s ex:tag [ ex:value ?a ] \} WHERE \{ GRAPH <urn:cov> \{ ?s ex:age ?a FILTER (?a > 50) \} \}
+      describe__resource:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/n-triples"
+        body: |
+          PREFIX ex: <http://example.org/>
+          DESCRIBE ?s FROM <urn:cov> WHERE \{ ?s ex:age 52 \}
+
+  update:
+    ops:
+      update__delete_data:
+        method: POST
+        uri: "{update_url}"
+        content_type: application/sparql-update
+        body: |
+          PREFIX ex: <http://example.org/>
+          DELETE DATA \{ GRAPH <urn:cov> \{ ex:post2 ex:likes 3 \} \}
+      update__insert_where:
+        method: POST
+        uri: "{update_url}"
+        content_type: application/sparql-update
+        body: |
+          PREFIX ex: <http://example.org/>
+          INSERT \{ GRAPH <urn:cov> \{ ?s ex:adult true \} \} WHERE \{ GRAPH <urn:cov> \{ ?s ex:age ?a FILTER (?a >= 30) \} \}
+      update__delete_insert_where:
+        method: POST
+        uri: "{update_url}"
+        content_type: application/sparql-update
+        body: |
+          PREFIX ex: <http://example.org/>
+          WITH <urn:cov>
+          DELETE \{ ?s ex:age ?a \} INSERT \{ ?s ex:age ?b \} WHERE \{ ?s ex:age ?a FILTER (?a = 27) BIND (?a + 1 AS ?b) \}
+      update__delete_where:
+        method: POST
+        uri: "{update_url}"
+        content_type: application/sparql-update
+        body: |
+          PREFIX ex: <http://example.org/>
+          DELETE WHERE \{ GRAPH <urn:cov> \{ ex:erin ?p ?o \} \}
+      update__syntax_refused:
+        method: POST
+        uri: "{update_url}"
+        content_type: application/sparql-update
+        body: |
+          INSRT DATA \{ <urn:a> <urn:b> <urn:c> \}
+
+  after_update:
+    ops:
+      update__read_after_updates:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        rows_at: /results/bindings
+        body: |
+          PREFIX ex: <http://example.org/>
+          SELECT ?s ?p ?o WHERE \{ GRAPH <urn:cov> \{ ?s ?p ?o FILTER (?p IN (ex:adult, ex:age, ex:likes)) \} \}
+      update__erin_gone:
+        method: POST
+        uri: "{query_url}"
+        content_type: application/sparql-query
+        headers: "Accept: application/sparql-results+json"
+        body: |
+          PREFIX ex: <http://example.org/>
+          ASK \{ GRAPH <urn:cov> \{ ex:erin ?p ?o \} \}

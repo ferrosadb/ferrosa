@@ -332,7 +332,9 @@ where
     // Seed the frame buffer with any bytes the client pipelined in the same
     // segment as the SASL final response (so a pipelined first query is not lost).
     let mut frames = conn.take_inbuf();
-    query_loop(&mut stream, &mut frames, ctx, auth, buf).await
+    let mut session = Session::new(auth);
+    session.settings = crate::settings::Settings::new(conn.application_name);
+    query_loop(&mut stream, &mut frames, ctx, session, buf).await
 }
 
 /// Frame and serve queries — both the **simple** (`Q`) and **extended**
@@ -345,13 +347,12 @@ async fn query_loop<St>(
     stream: &mut St,
     frames: &mut BytesMut,
     ctx: &QueryContext,
-    auth: ferrosa_schema::AuthContext,
+    mut session: Session,
     read_buf: &mut [u8],
 ) -> std::io::Result<()>
 where
     St: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut session = Session::new(auth);
     let mut output = BytesMut::with_capacity(RESPONSE_BUFFER_BYTES);
     let idle_timeout = ctx.portals.limits().idle_timeout;
     loop {
@@ -785,7 +786,10 @@ async fn finish_extended_pipeline(ctx: &QueryContext, session: &mut Session, out
             for message in commit_txn(ctx, session).await {
                 // Sync has no COMMIT command tag; commit errors precede
                 // ReadyForQuery, exactly as the wire protocol requires.
-                if matches!(message, BackendMessage::ErrorResponse { .. }) {
+                if matches!(
+                    message,
+                    BackendMessage::ErrorResponse { .. } | BackendMessage::ParameterStatus { .. }
+                ) {
                     message.encode(out);
                 }
             }
@@ -962,9 +966,12 @@ async fn execute_query_message<O: ReplySink>(
     }
     if implicit {
         let commit = commit_txn(ctx, session).await;
-        if let Some(error @ BackendMessage::ErrorResponse { .. }) = commit.into_iter().next() {
-            messages.push(error);
-        }
+        messages.extend(commit.into_iter().filter(|message| {
+            matches!(
+                message,
+                BackendMessage::ErrorResponse { .. } | BackendMessage::ParameterStatus { .. }
+            )
+        }));
     }
     Ok(messages)
 }
@@ -1194,7 +1201,20 @@ async fn execute_simple_inner<O: ReplySink>(
         return Ok(vec![denied]);
     }
 
+    if let Some(messages) = crate::settings::execute(session, &stmt, true) {
+        return Ok(messages);
+    }
     match stmt {
+        ferrosa_sql::Statement::CreateExtension { if_not_exists } => {
+            let messages = crate::pg_extension::execute(ctx, session, if_not_exists).await;
+            if messages
+                .iter()
+                .any(|m| matches!(m, BackendMessage::ErrorResponse { .. }))
+            {
+                session.mark_txn_failed();
+            }
+            Ok(messages)
+        }
         ferrosa_sql::Statement::Begin { isolation } => {
             Ok(begin_block(ctx, session, isolation).await)
         }
@@ -1229,7 +1249,7 @@ async fn execute_simple_inner<O: ReplySink>(
             }
             Ok(msgs)
         }
-        // Data + session statements: delegate to the stateless executor. (It
+        // Data statements: delegate to the stateless executor. (It
         // re-parses; cheap, and keeps the executor self-contained.) In an open
         // transaction, DML is BUFFERED into the session write-set instead of
         // applied; autocommit (no open txn) applies immediately.
@@ -1602,8 +1622,11 @@ pub(crate) async fn commit_txn(ctx: &QueryContext, session: &mut Session) -> Vec
     // Notifications and LISTENs queued by this transaction are taken before the commit ends
     // it: published (under the hub's lock, so in commit order) only if it commits.
     let notes = session.take_txn_notes();
+    let pending = session.settings.pending.take();
     if notes.is_empty() {
-        return commit_txn_core(ctx, session).await;
+        let mut messages = commit_txn_core(ctx, session).await;
+        session.settings.finish(pending, &mut messages);
+        return messages;
     }
     let publication = match crate::procedural::prepare_publication(ctx, session, notes).await {
         Ok(publication) => publication,
@@ -1612,8 +1635,9 @@ pub(crate) async fn commit_txn(ctx: &QueryContext, session: &mut Session) -> Vec
             return vec![error];
         }
     };
-    let messages = commit_txn_core(ctx, session).await;
+    let mut messages = commit_txn_core(ctx, session).await;
     publication.finish(session, &messages);
+    session.settings.finish(pending, &mut messages);
     messages
 }
 
@@ -2230,9 +2254,11 @@ pub(crate) async fn describe(
                         crate::procedural::describe(&statement),
                     ]
                 }
-                // DDL takes no parameters and returns no rows.
-                PreparedKind::Utility(_) => {
-                    vec![extended::parameter_description(&[]), BackendMessage::NoData]
+                PreparedKind::Utility(stmt) => {
+                    vec![
+                        extended::parameter_description(&[]),
+                        crate::settings::describe(&stmt, &[]),
+                    ]
                 }
             }
         }
@@ -2306,7 +2332,10 @@ pub(crate) async fn describe(
                         Err(err) => vec![session.fail(err)],
                     }
                 }
-                PreparedKind::Update(_) | PreparedKind::Delete(_) | PreparedKind::Utility(_) => {
+                PreparedKind::Utility(stmt) => {
+                    vec![crate::settings::describe(&stmt, &result_formats)]
+                }
+                PreparedKind::Update(_) | PreparedKind::Delete(_) => {
                     vec![BackendMessage::NoData]
                 }
                 PreparedKind::Procedural(statement) => {
@@ -3067,6 +3096,13 @@ async fn execute_portal_inner(
         // DDL over the extended protocol: the simple-query executor, inside the open
         // transaction when there is one. A failure poisons the transaction like DML's.
         PreparedKind::Utility(stmt) => {
+            if let Some(messages) = crate::settings::execute(session, &stmt, false) {
+                return execute_dml(session, messages);
+            }
+            if let ferrosa_sql::Statement::CreateExtension { if_not_exists } = stmt.as_ref() {
+                let msgs = crate::pg_extension::execute(ctx, session, *if_not_exists).await;
+                return execute_dml(session, msgs);
+            }
             if let ferrosa_sql::Statement::Lock(lock) = stmt.as_ref() {
                 let msgs = crate::lock::lock_tables(ctx, session, lock).await;
                 return execute_dml(session, msgs);
@@ -3126,6 +3162,7 @@ where
         "PostgreSQL listener TLS posture"
     );
     let tls = Arc::new(tls);
+    crate::pg_extension::recover(&ctx).await?;
     ctx.mvcc.attach_schema(ctx.schema.clone());
     let _snapshot_reaper = crate::mvcc::MvccManager::spawn_snapshot_reaper(ctx.mvcc.clone());
     // Install the MVCC observer before any connection can run, and via the
@@ -5462,9 +5499,15 @@ pub(crate) mod txn_atomicity_tests {
             "UPDATE kv SET v = 'uncommitted' WHERE k = 'idle'",
         ));
         let serving = async {
-            query_loop(&mut socket, &mut frames, &ctx, superuser(), &mut [0; 1024])
-                .await
-                .unwrap();
+            query_loop(
+                &mut socket,
+                &mut frames,
+                &ctx,
+                Session::new(superuser()),
+                &mut [0; 1024],
+            )
+            .await
+            .unwrap();
         };
         let driving = async {
             read_ready_for_writer_test(&mut client).await;
@@ -6089,9 +6132,15 @@ pub(crate) mod txn_atomicity_tests {
         let mut frames = bytes::BytesMut::new();
         let mut read_buf = vec![0u8; 1 << 16];
         let auth = superuser();
-        query_loop(&mut server, &mut frames, ctx, auth, &mut read_buf)
-            .await
-            .expect("query_loop returns on Terminate or EOF");
+        query_loop(
+            &mut server,
+            &mut frames,
+            ctx,
+            Session::new(auth),
+            &mut read_buf,
+        )
+        .await
+        .expect("query_loop returns on Terminate or EOF");
         // Close our end so the read below reaches EOF instead of blocking forever.
         drop(server);
 
@@ -6368,9 +6417,15 @@ pub(crate) mod txn_atomicity_tests {
         frames.extend_from_slice(&pg_frame(b'S', &[]));
         frames.extend_from_slice(&pg_frame(b'X', &[]));
         let mut wire = RecordedWire::default();
-        query_loop(&mut wire, &mut frames, &ctx, superuser(), &mut [0; 4096])
-            .await
-            .unwrap();
+        query_loop(
+            &mut wire,
+            &mut frames,
+            &ctx,
+            Session::new(superuser()),
+            &mut [0; 4096],
+        )
+        .await
+        .unwrap();
         let mut tags = Vec::new();
         let mut rest = wire.bytes.as_slice();
         while !rest.is_empty() {
@@ -6400,9 +6455,15 @@ pub(crate) mod txn_atomicity_tests {
             frames.extend_from_slice(&pg_frame(b'P', &parse));
             frames.extend_from_slice(&pg_frame(b'H', &[]));
             let serving = async {
-                query_loop(&mut server, &mut frames, &ctx, superuser(), &mut [0; 1024])
-                    .await
-                    .unwrap();
+                query_loop(
+                    &mut server,
+                    &mut frames,
+                    &ctx,
+                    Session::new(superuser()),
+                    &mut [0; 1024],
+                )
+                .await
+                .unwrap();
             };
             let receiving = async {
                 let mut response = [0; 5];

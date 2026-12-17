@@ -902,9 +902,18 @@ class TestBoltCypherReferenceGapParity:
             {"src": "Eve", "dst": "Alice"},
         ]
 
+    def test_multi_label_match_requires_both_labels(self, bolt_driver):
+        run_cypher(bolt_driver, "CREATE (n:Message:Comment {id: 701, content: 'reply'})")
+        run_cypher(bolt_driver, "CREATE (n:Message:Post {id: 702, content: 'original'})")
+        for labels in ("Comment:Message", "Message:Comment"):
+            rows, _ = run_cypher(
+                bolt_driver, f"MATCH (n:{labels}) RETURN n.id AS id, n.content AS content"
+            )
+            assert rows == [{"id": 701, "content": "reply"}]
+        rows, _ = run_cypher(bolt_driver, "MATCH (n:Person:Employee) RETURN n")
+        assert rows == []
+
     def test_bolt_explicit_unsupported_boundaries(self, bolt_driver):
-        with pytest.raises(ClientError):
-            run_cypher(bolt_driver, "MATCH (n:Person:Employee) RETURN n")
         with pytest.raises(ClientError):
             run_cypher(bolt_driver, "CALL db.labels()")
         with pytest.raises(ClientError):

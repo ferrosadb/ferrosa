@@ -1,0 +1,143 @@
+# deploy/lab-nb/workloads/cql/bench/keyvalue.yaml
+#
+# KeyValue, CQL: text keys and text values, uniform random reads and
+# writes 1:1. Same table and mix as the earlier KeyValue stress runs
+# (table `keyvalue (key text PRIMARY KEY, value text)`, 50/50 read and
+# write, RF 3, LOCAL_QUORUM), so results line up with that history.
+#
+# Phases:
+#   schema   keyspace and table
+#   rampup   every key in [0, keycount) written once (sliceable: cursor=)
+#   verify   reads back a sample of rampup keys; each read selects on
+#            key AND the value rampup wrote, so a missing or wrong row
+#            returns nothing and `min_rows: 1` fails the op
+#   main     time-boxed 1:1 random read/write over the same keys
+#
+# Smoke (functional check, concurrency 1, ~5k ops; not a throughput
+# run) against a local node:
+#   nmbrs run workload=keyvalue.yaml scenario=smoke host=127.0.0.1 port=19142
+# Fly runs (3 nodes, RF 3):
+#   nmbrs run workload=keyvalue.yaml host=<node> rf=3 concurrency=256 main_ms=600000
+
+description: |
+  KeyValue over CQL: text key, text value; sequential rampup, a
+  read-back verify, then a time-boxed 1:1 random read/write mix.
+
+params:
+  host: localhost
+  adapter: cql
+  keyspace: baselines
+  table: keyvalue
+  rf: "1"
+  read_cl: LOCAL_QUORUM
+  write_cl: LOCAL_QUORUM
+  concurrency: "100"
+  keycount: "1000000"
+  valuecount: "1000000000"
+  # Rampup keys re-read by the verify phase.
+  verify_count: "1000"
+  main_ms: "60000"
+  main_chunk: "100000"
+  cursor: "0..100%"
+
+scenarios:
+  default:
+    - schema
+    - rampup
+    - verify
+    - main
+  schema_only:
+    - schema
+  rampup_only:
+    - rampup
+  verify_only:
+    - verify
+  main_only:
+    - main
+  # Functional check only: 2,000 keys, 100 verify reads, 2 s of main at
+  # concurrency 1. Not a throughput run.
+  smoke:
+    - schema
+    - set: { concurrency: 1, keycount: 2000, verify_count: 100, main_ms: 2000, main_chunk: 500 }
+      phases:
+        - rampup
+        - verify
+        - main
+
+phases:
+
+  schema:
+    concurrency: 1
+    ops:
+      create_keyspace:
+        raw: |
+          CREATE KEYSPACE IF NOT EXISTS {keyspace}
+          WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '{rf}'}
+          AND durable_writes = true
+      create_table:
+        raw: |
+          CREATE TABLE IF NOT EXISTS {keyspace}.{table} (
+            key text,
+            value text,
+            PRIMARY KEY (key)
+          )
+
+  rampup:
+    concurrency: "{concurrency}"
+    errors: ".*Timeout.*:retry,warn;.*:stop"
+    bindings: |
+      const keys := assert_positive(keycount)
+      cursor stream_row = range(0, keys) over cursor
+      row := stream_row.ordinal
+      seq_key   := format_u64(row, 10)
+      seq_value := format_u64(u64_mod(hash(row), assert_positive(valuecount)), 10)
+    ops:
+      rampup_insert:
+        consistency: "{write_cl}"
+        prepared: |
+          INSERT INTO {keyspace}.{table} (key, value)
+          VALUES ('{seq_key}', '{seq_value}')
+
+  # Keys spread over [0, keycount) with a prime stride. The value is
+  # recomputed the way rampup computed it and checked by the server,
+  # so a lost or corrupted write reads back zero rows. Assumes rampup
+  # loaded the whole key range (no `cursor=` slice).
+  verify:
+    concurrency: "{concurrency}"
+    bindings: |
+      const keys := assert_positive(keycount)
+      const samples := assert_in_range(verify_count, 1, 100000000)
+      cursor stream_i = range(0, samples)
+      i := stream_i.ordinal
+      row       := u64_mod(u64_mul(i, 7919), keys)
+      seq_key   := format_u64(row, 10)
+      seq_value := format_u64(u64_mod(hash(row), assert_positive(valuecount)), 10)
+    ops:
+      verify_select:
+        consistency: "{read_cl}"
+        prepared: |
+          SELECT key, value FROM {keyspace}.{table}
+          WHERE key = '{seq_key}' AND value = '{seq_value}' ALLOW FILTERING
+        verify:
+          min_rows: 1
+        strict: true
+
+  main:
+    concurrency: "{concurrency}"
+    bindings: |
+      cursor stream_op = until_elapsed(main_chunk, main_ms)
+      op := stream_op.ordinal
+      rw_key   := format_u64(u64_mod(hash(op), assert_positive(keycount)), 10)
+      rw_value := format_u64(u64_mod(hash(hash(op)), assert_positive(valuecount)), 10)
+    ops:
+      main_select:
+        ratio: 5
+        consistency: "{read_cl}"
+        prepared: |
+          SELECT * FROM {keyspace}.{table} WHERE key = '{rw_key}'
+      main_insert:
+        ratio: 5
+        consistency: "{write_cl}"
+        prepared: |
+          INSERT INTO {keyspace}.{table} (key, value)
+          VALUES ('{rw_key}', '{rw_value}')

@@ -429,6 +429,39 @@ async fn jsonb_schema_and_data_replicate_across_a_real_cluster() {
             }
         }
     }
+    // Raft's cross-node DDL barrier tracks appended entries. A follower can
+    // still be applying the schema when the leader returns success. Establish
+    // the reader's schema precondition before writing, without polling for data.
+    let non_coordinator = (0..N_NODES)
+        .find(|i| *i != leader)
+        .expect("a non-leader node");
+    let reader = pg_connect(nodes[non_coordinator].ports.pg).await;
+    let schema_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match reader
+            .prepare(&format!("SELECT id, doc FROM {TABLE}"))
+            .await
+        {
+            Ok(statement) => {
+                assert_eq!(
+                    statement.columns()[1].type_(),
+                    &tokio_postgres::types::Type::JSONB
+                );
+                break;
+            }
+            Err(e)
+                if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE)
+                    && Instant::now() < schema_deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!(
+                "follower {non_coordinator} failed to apply schema: {}{}",
+                describe(&e),
+                dump_logs(&nodes, 40)
+            ),
+        }
+    }
     {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
@@ -456,10 +489,6 @@ async fn jsonb_schema_and_data_replicate_across_a_real_cluster() {
     // (2) A NON-coordinator node serves the table and the row. It cannot answer
     //     for a table it does not hold, so a successful read is evidence that
     //     both the jsonb SCHEMA and the DATA replicated to it.
-    let non_coordinator = (0..N_NODES)
-        .find(|i| *i != leader)
-        .expect("a non-leader node");
-    let reader = pg_connect(nodes[non_coordinator].ports.pg).await;
     let ids = read_ids(&reader).await.unwrap_or_else(|e| {
         panic!("node {non_coordinator} must serve the replicated jsonb table: {e}")
     });

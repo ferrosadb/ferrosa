@@ -132,6 +132,9 @@ pub(crate) fn statement_permissions(
         // statement gets.
         Statement::Vacuum(_) | Statement::Analyze(_) => Vec::new(),
         // A type is a keyspace object: CREATE / ALTER on the keyspace, as for tables.
+        Statement::CreateExtension { .. } => {
+            vec![(Permission::Create, Resource::Keyspace("public".into()))]
+        }
         Statement::CreateType(create) => vec![(
             Permission::Create,
             Resource::Keyspace(
@@ -183,6 +186,7 @@ pub(crate) fn statement_permissions(
         | Statement::Begin { .. }
         | Statement::Commit
         | Statement::Rollback
+        | Statement::Show { .. }
         | Statement::Set { .. }
         | Statement::Reset { .. } => Vec::new(),
     }

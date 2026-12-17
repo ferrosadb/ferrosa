@@ -1,0 +1,192 @@
+# deploy/lab-nb/workloads/cql/bench/iot.yaml
+#
+# IoT time series, CQL. Same table, data derivation and mix as
+# deploy/fly-bench/nosqlbench/cql_iot_append.yaml (the earlier IoT
+# runs), so results line up with that history:
+#
+#   - table baselines.iot ((machine_id, sensor_name), time DESC),
+#     TWCS 60-minute windows, LZ4
+#   - reading r: machine = hashed uuid of r % sources, station = hashed
+#     uuid of (r / sources) % stations, time = r * timespeed / sources
+#     ms, write timestamp = time * 1000 us, value ~ Normal(100, 5),
+#     data = an 800-1200 character text extract
+#   - main is 1 read (latest `read_window` rows of one series) to 9
+#     writes over cycles [0, main_cycles), as the earlier runs did
+#   - those runs used threads=256, RF 3, LOCAL_QUORUM, rampup 5M, main 50M
+#
+# Differences from that history, all in generated values, not shape:
+# sensor names come from an inline weighted list (the earlier runs
+# read a word file), and `data` is an extract of the bundled lorem
+# text, not the same file. Row counts, sizes and access pattern match.
+#
+# Phases: schema, rampup, verify (full-primary-key reads of rampup
+# rows; `min_rows: 1`), main.
+#
+# Smoke (functional check, concurrency 1, ~5k ops; not a throughput
+# run) against a local node:
+#   nmbrs run workload=iot.yaml scenario=smoke host=127.0.0.1 port=19142
+# Fly runs:
+#   nmbrs run workload=iot.yaml host=<node> rf=3 concurrency=256 \
+#     rampup_readings=5000000 main_cycles=50000000
+
+description: |
+  IoT time series over CQL: TWCS table keyed by (machine, sensor)
+  with DESC time clustering; deterministic timeline rampup, a
+  read-back verify, then 1:9 read/write main over a cycle range.
+
+params:
+  host: localhost
+  adapter: cql
+  keyspace: baselines
+  table: iot
+  rf: "1"
+  read_cl: LOCAL_QUORUM
+  write_cl: LOCAL_QUORUM
+  concurrency: "100"
+  compression: LZ4Compressor
+  expiry_minutes: "60"
+  sources: "10000"
+  stations: "100"
+  timespeed: "100"
+  rampup_readings: "10000000"
+  main_cycles: "10000000"
+  read_window: "10"
+  verify_count: "1000"
+  cursor: "0..100%"
+
+scenarios:
+  default:
+    - schema
+    - rampup
+    - verify
+    - main
+  schema_only:
+    - schema
+  rampup_only:
+    - rampup
+  verify_only:
+    - verify
+  main_only:
+    - main
+  smoke:
+    - schema
+    - set: { concurrency: 1, rampup_readings: 2000, verify_count: 100, main_cycles: 2000 }
+      phases:
+        - rampup
+        - verify
+        - main
+
+phases:
+
+  schema:
+    concurrency: 1
+    ops:
+      create_keyspace:
+        raw: |
+          CREATE KEYSPACE IF NOT EXISTS {keyspace}
+          WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '{rf}'}
+          AND durable_writes = true
+      create_table:
+        raw: |
+          CREATE TABLE IF NOT EXISTS {keyspace}.{table} (
+            machine_id UUID,
+            sensor_name text,
+            time timestamp,
+            sensor_value double,
+            station_id UUID,
+            data text,
+            PRIMARY KEY ((machine_id, sensor_name), time)
+          ) WITH CLUSTERING ORDER BY (time DESC)
+            AND compression = {'sstable_compression': '{compression}'}
+            AND compaction = {
+              'class': 'TimeWindowCompactionStrategy',
+              'compaction_window_size': {expiry_minutes},
+              'compaction_window_unit': 'MINUTES'
+            }
+
+  rampup:
+    concurrency: "{concurrency}"
+    errors: ".*Timeout.*:retry,warn;.*:stop"
+    bindings: |
+      const srcs       := assert_positive(sources)
+      const station_ct := assert_positive(stations)
+      const tick_ms    := assert_positive(timespeed)
+      cursor stream_reading = range(0, assert_positive(rampup_readings)) over cursor
+      reading := stream_reading.ordinal
+      machine_id   := hashed_uuid(u64_mod(reading, srcs))
+      station_id   := hashed_uuid(u64_mod(u64_div(reading, srcs), station_ct))
+      sensor_name  := weighted_strings(hash(reading), "temperature:4,humidity:3,pressure:3,voltage:2,vibration:2,flow_rate:1,rpm:1,luminosity:1")
+      sim_ms       := u64_div(u64_mul(reading, tick_ms), srcs)
+      sensor_value := icd_normal(unit_interval(hash(reading)), 100.0, 5.0)
+      cell_ts      := to_i64(u64_mul(sim_ms, 1000))
+      data         := hashed_lorem_extract(hash(reading), 800, 1200)
+    ops:
+      insert_rampup:
+        consistency: "{write_cl}"
+        idempotent: "true"
+        prepared: |
+          INSERT INTO {keyspace}.{table}
+          (machine_id, sensor_name, time, sensor_value, station_id, data)
+          VALUES ({machine_id}, '{sensor_name}', {sim_ms}, {sensor_value}, {station_id}, '{data}')
+          USING TIMESTAMP {cell_ts}
+
+  # Readings spread over the rampup range, read back by full primary
+  # key and by the sensor value rampup wrote. A missing row, or one
+  # with a different value, returns nothing and fails `min_rows: 1`.
+  verify:
+    concurrency: "{concurrency}"
+    bindings: |
+      const srcs     := assert_positive(sources)
+      const tick_ms  := assert_positive(timespeed)
+      const readings := assert_positive(rampup_readings)
+      cursor stream_i = range(0, assert_in_range(verify_count, 1, 100000000))
+      i := stream_i.ordinal
+      reading      := u64_mod(u64_mul(i, 7919), readings)
+      machine_id   := hashed_uuid(u64_mod(reading, srcs))
+      sensor_name  := weighted_strings(hash(reading), "temperature:4,humidity:3,pressure:3,voltage:2,vibration:2,flow_rate:1,rpm:1,luminosity:1")
+      sim_ms       := u64_div(u64_mul(reading, tick_ms), srcs)
+      sensor_value := icd_normal(unit_interval(hash(reading)), 100.0, 5.0)
+    ops:
+      verify_select:
+        consistency: "{read_cl}"
+        prepared: |
+          SELECT machine_id, time, sensor_value FROM {keyspace}.{table}
+          WHERE machine_id = {machine_id} AND sensor_name = '{sensor_name}'
+          AND time = {sim_ms} AND sensor_value = {sensor_value} ALLOW FILTERING
+        verify:
+          min_rows: 1
+        strict: true
+
+  main:
+    concurrency: "{concurrency}"
+    bindings: |
+      const srcs       := assert_positive(sources)
+      const station_ct := assert_positive(stations)
+      const tick_ms    := assert_positive(timespeed)
+      const window     := assert_in_range(read_window, 1, 10000)
+      cursor stream_op = range(0, assert_positive(main_cycles))
+      op := stream_op.ordinal
+      machine_id   := hashed_uuid(u64_mod(op, srcs))
+      station_id   := hashed_uuid(u64_mod(u64_div(op, srcs), station_ct))
+      sensor_name  := weighted_strings(hash(op), "temperature:4,humidity:3,pressure:3,voltage:2,vibration:2,flow_rate:1,rpm:1,luminosity:1")
+      sim_ms       := u64_div(u64_mul(op, tick_ms), srcs)
+      sensor_value := icd_normal(unit_interval(hash(op)), 100.0, 5.0)
+      cell_ts      := to_i64(u64_mul(sim_ms, 1000))
+      data         := hashed_lorem_extract(hash(op), 800, 1200)
+    ops:
+      select_read:
+        ratio: 1
+        consistency: "{read_cl}"
+        prepared: |
+          SELECT * FROM {keyspace}.{table}
+          WHERE machine_id = {machine_id} AND sensor_name = '{sensor_name}'
+          LIMIT {window}
+      insert_main:
+        ratio: 9
+        consistency: "{write_cl}"
+        idempotent: "true"
+        prepared: |
+          INSERT INTO {keyspace}.{table}
+          (machine_id, sensor_name, time, sensor_value, station_id, data)
+          VALUES ({machine_id}, '{sensor_name}', {sim_ms}, {sensor_value}, {station_id}, '{data}')
+          USING TIMESTAMP {cell_ts}

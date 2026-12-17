@@ -194,10 +194,16 @@ impl<'input> Lexer<'input> {
             b',' => self.single(TokenKind::Comma, start),
             b'+' => self.single(TokenKind::Plus, start),
             b'*' => self.single(TokenKind::Star, start),
+            b'%' => self.single(TokenKind::Percent, start),
+            b'^' => self.single(TokenKind::Caret, start),
             b'/' => self.single(TokenKind::Slash, start),
             b'|' => self.single(TokenKind::Pipe, start),
 
             // = or potential compound.
+            b'=' if self.bytes.get(start + 1) == Some(&b'~') => {
+                self.pos += 1;
+                self.single(TokenKind::Regex, start)
+            }
             b'=' => self.single(TokenKind::Eq, start),
 
             // < or <= or <> or <-
@@ -365,6 +371,35 @@ impl<'input> Lexer<'input> {
             // Parameter: $name.
             b'$' => self.lex_parameter(start),
 
+            // Quoted ordinary identifiers bypass keyword recognition. Keep
+            // separators out of labels until the AST models escaped names.
+            b'`' => {
+                self.pos += 1;
+                while self.pos < self.bytes.len()
+                    && (self.bytes[self.pos].is_ascii_alphanumeric()
+                        || self.bytes[self.pos] == b'_')
+                {
+                    self.pos += 1;
+                }
+                if self.bytes.get(self.pos) != Some(&b'`') || self.pos == start + 1 {
+                    return Err(ParseError::new(
+                        "invalid quoted identifier",
+                        Span {
+                            start,
+                            end: self.pos,
+                        },
+                    ));
+                }
+                let text = &self.input[start + 1..self.pos];
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Ident(text),
+                    span: Span {
+                        start,
+                        end: self.pos,
+                    },
+                })
+            }
             // Identifier or keyword.
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident_or_keyword(start),
 
