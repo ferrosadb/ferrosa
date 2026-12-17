@@ -45,6 +45,7 @@ use ferrosa_common::key::DecoratedKey;
 use ferrosa_net::codec::Lane;
 use ferrosa_net::message::Message;
 use ferrosa_sstable::types::{Partition, Row};
+use ferrosa_storage::column_layout::ColumnLayout;
 use ferrosa_storage::TableId;
 
 use ferrosa_storage::Mutation;
@@ -380,17 +381,16 @@ impl PartitionReadSlice {
 // Wire helpers
 // ---------------------------------------------------------------------------
 
-/// Encode a [`ReadRequestPayload`] as a bincode-prefixed [`Bytes`].
-fn encode_read_request(payload: &ReadRequestPayload) -> Bytes {
-    Bytes::from(bincode::serialize(payload).unwrap_or_default())
-}
-
 /// Encode a legacy-compatible partition read, selecting the additive suffix
-/// message only when an exclusive clustering lower bound is present.
+/// message only when an exclusive clustering lower bound is present. The
+/// request names this node's columns, and the replica answers in them.
 fn encode_partition_read_request(
+    storage: &ferrosa_storage::StorageEngine,
+    table_id: &TableId,
     payload: ReadRequestPayload,
     start_clustering: Option<Vec<u8>>,
-) -> Message {
+) -> Result<Message, String> {
+    use crate::row_layout::encode_request;
     match start_clustering {
         Some(start_clustering) => {
             let payload = PartitionSuffixReadRequestPayload {
@@ -398,11 +398,9 @@ fn encode_partition_read_request(
                 request: payload,
                 start_clustering,
             };
-            Message::PartitionSuffixReadRequest(Bytes::from(
-                bincode::serialize(&payload).unwrap_or_default(),
-            ))
+            encode_request(storage, table_id, &payload).map(Message::PartitionSuffixReadRequest)
         }
-        None => Message::ReadRequest(encode_read_request(&payload)),
+        None => encode_request(storage, table_id, &payload).map(Message::ReadRequest),
     }
 }
 
@@ -645,15 +643,19 @@ async fn digest_read_attempt(
         }
     } else {
         let payload = ReadRequestPayload {
-            keyspace: table_id.keyspace,
-            table: table_id.table,
+            keyspace: table_id.keyspace.clone(),
+            table: table_id.table.clone(),
             key: key.key.as_bytes().to_vec(),
             digest_only: true,
             page_size: row_limit.min(u32::MAX as usize) as u32,
             page_state: vec![],
             clustering: clustering.unwrap_or_default(),
         };
-        let message = encode_partition_read_request(payload, start_clustering);
+        let message =
+            match encode_partition_read_request(&storage, &table_id, payload, start_clustering) {
+                Ok(message) => message,
+                Err(reason) => return ReplicaRead::failed(replica_id, false, reason),
+            };
         match remote_partition_read(coordinator, replica_id, remote, message).await {
             Ok((resp, hid)) => ReplicaRead::Digest {
                 digest: resp.digest,
@@ -715,9 +717,17 @@ async fn full_read_attempt(
         clustering: clustering.unwrap_or_default(),
     };
     if whole_partition && purged_read_serves(coordinator, &table_id, host_id).await {
-        return purged_full_read(coordinator, replica_id, remote, payload).await;
+        return purged_full_read(coordinator, &table_id, replica_id, remote, payload).await;
     }
-    let message = encode_partition_read_request(payload, start_clustering);
+    let message = match encode_partition_read_request(
+        &coordinator.storage,
+        &table_id,
+        payload,
+        start_clustering,
+    ) {
+        Ok(message) => message,
+        Err(reason) => return ReplicaRead::failed(replica_id, true, reason),
+    };
     match remote_partition_read(coordinator, replica_id, remote, message).await {
         Ok((resp, hid)) => ReplicaRead::Full {
             partition: if resp.found {
@@ -757,20 +767,20 @@ async fn purged_read_serves(
 /// Send a whole-partition full read as a `PurgedReadRequest` (CL-82).
 async fn purged_full_read(
     coordinator: &ClusterCoordinator,
+    table_id: &TableId,
     replica_id: u64,
     remote: Option<(uuid::Uuid, String)>,
     request: ReadRequestPayload,
 ) -> ReplicaRead {
-    let body = match bincode::serialize(&PurgedReadRequestPayload {
+    let payload = PurgedReadRequestPayload {
         version: 1,
         request,
-    }) {
-        Ok(body) => body,
-        Err(e) => {
-            return ReplicaRead::failed(replica_id, true, format!("encode purged read: {e}"));
-        }
     };
-    let message = Message::PurgedReadRequest(Bytes::from(body));
+    let message = match crate::row_layout::encode_request(&coordinator.storage, table_id, &payload)
+    {
+        Ok(body) => Message::PurgedReadRequest(body),
+        Err(e) => return ReplicaRead::failed(replica_id, true, format!("purged read: {e}")),
+    };
     match remote_read_reply::<PurgedReadResponsePayload>(coordinator, replica_id, remote, message)
         .await
     {
@@ -1413,7 +1423,13 @@ impl ClusterCoordinator {
             page_state: vec![],
             clustering: clustering.unwrap_or_default().to_vec(),
         };
-        let message = encode_partition_read_request(payload, start_clustering.map(<[u8]>::to_vec));
+        let message = encode_partition_read_request(
+            &self.storage,
+            table_id,
+            payload,
+            start_clustering.map(<[u8]>::to_vec),
+        )
+        .map_err(|e| RefetchError::Unreachable(ClusterError::Internal(e)))?;
         match self
             .send_remote_with_reconnect(host_id, &addr, message, Lane::Data)
             .await
@@ -1653,6 +1669,8 @@ impl ClusterCoordinator {
                 .collect();
         drop(ring);
 
+        // Every reply is numbered by this node's columns at its own request.
+        let layout = self.storage.column_layout(table_id)?;
         let QuorumReads {
             full_partition,
             full_digest: full_d,
@@ -1822,6 +1840,15 @@ impl ClusterCoordinator {
                 }
             }
         }
+        // An ALTER here between two of the requests above numbered their replies
+        // differently: merging them, or repairing from the merge, would put
+        // values under other columns.
+        if *self.storage.column_layout(table_id)? != *layout {
+            return Err(ClusterError::Internal(format!(
+                "the columns of {table_id} changed while its replicas were being reconciled; \
+                 retry the read"
+            )));
+        }
         let mut result_partition = if partitions.is_empty() {
             None
         } else {
@@ -1866,6 +1893,7 @@ impl ClusterCoordinator {
                         table_id,
                         partition,
                         gc_before,
+                        layout: &layout,
                     },
                     &targets,
                 ))
@@ -1887,6 +1915,10 @@ impl ClusterCoordinator {
         partition: &Partition,
         stale_host_ids: &[uuid::Uuid],
     ) {
+        let layout = self
+            .storage
+            .column_layout(table_id)
+            .expect("a repaired table is registered on its coordinator");
         let targets: Vec<RepairTarget> = stale_host_ids
             .iter()
             .map(|&host_id| RepairTarget {
@@ -1903,6 +1935,7 @@ impl ClusterCoordinator {
                 table_id,
                 partition,
                 gc_before: None,
+                layout: &layout,
             },
             &targets,
         )
@@ -2094,8 +2127,13 @@ impl ClusterCoordinator {
                     page_state: page_state.clone(),
                     clustering: clustering.unwrap_or_default().to_vec(),
                 };
-                let message =
-                    encode_partition_read_request(payload, start_clustering.map(<[u8]>::to_vec));
+                let message = encode_partition_read_request(
+                    &self.storage,
+                    table_id,
+                    payload,
+                    start_clustering.map(<[u8]>::to_vec),
+                )
+                .map_err(ClusterError::Internal)?;
                 let lane = partition_read_lane(row_limit, clustering);
                 match self
                     .send_remote_with_reconnect(host_id, &addr, message, lane)
@@ -2433,7 +2471,8 @@ impl ClusterCoordinator {
             limit,
             row_limit,
         };
-        let req_body = Bytes::from(bincode::serialize(&req_payload).unwrap_or_default());
+        let req_body = crate::row_layout::encode_request(&self.storage, table_id, &req_payload)
+            .map_err(|e| ClusterError::Internal(format!("range read: {e}")))?;
 
         // Fan out to all nodes concurrently.
         // Each future returns Result — errors are NOT silently swallowed.
@@ -2862,14 +2901,13 @@ impl ClusterCoordinator {
             index_key: index_key.0.clone(),
             partition_key: key.key.as_bytes().to_vec(),
         };
-        let body = bincode::serialize(&request).map_err(|e| {
-            ClusterError::Internal(format!("keyed index read: encode request: {e}"))
-        })?;
+        let body = crate::row_layout::encode_request(&self.storage, table_id, &request)
+            .map_err(|e| ClusterError::Internal(format!("keyed index read: {e}")))?;
         let response = self
             .send_remote_with_reconnect_timeout(
                 host_id,
                 addr,
-                Message::IndexReadInPartitionRequest(Bytes::from(body)),
+                Message::IndexReadInPartitionRequest(body),
                 Lane::Bulk,
                 Self::BULK_READ_TIMEOUT,
             )
@@ -2943,7 +2981,9 @@ impl ClusterCoordinator {
             query: query.to_string(),
             limit: limit.map(|k| k as u64),
         };
-        let req_body = Bytes::from(bincode::serialize(&req_payload).unwrap_or_default());
+        let req_body = bincode::serialize(&req_payload)
+            .map(Bytes::from)
+            .map_err(|e| ClusterError::Internal(format!("fulltext search: encode request: {e}")))?;
 
         let local_id = self.local_node_id;
         let storage = self.storage.clone();
@@ -3114,7 +3154,9 @@ impl ClusterCoordinator {
             query: query.to_string(),
             limit: limit.map(|k| k as u64),
         };
-        let req_body = Bytes::from(bincode::serialize(&req_payload).unwrap_or_default());
+        let req_body = bincode::serialize(&req_payload)
+            .map(Bytes::from)
+            .map_err(|e| ClusterError::Internal(format!("fulltext search: encode request: {e}")))?;
 
         let local_id = self.local_node_id;
         let storage = self.storage.clone();
@@ -3298,6 +3340,7 @@ use super::metrics::ReadRepairMetrics;
 pub(crate) fn read_repair_body(
     table_id: &TableId,
     partition: &Partition,
+    layout: &ColumnLayout,
 ) -> ferrosa_common::Result<Bytes> {
     use ferrosa_storage::partition_apply::{
         deletion_marker, partition_write_timestamp, static_row_marker,
@@ -3319,7 +3362,7 @@ pub(crate) fn read_repair_body(
         &rows,
     )
     .map_err(|e| ferrosa_common::Error::InvalidData(format!("read repair mutation: {e}")))?;
-    Ok(Bytes::from(body))
+    Ok(Bytes::from(Mutation::append_layout(body, layout)))
 }
 
 /// The `RepairWrite` body for one target: [`read_repair_body`] without the
@@ -3337,6 +3380,7 @@ pub(crate) fn read_repair_body_for_target(
     table_id: &TableId,
     partition: &Partition,
     policy: &ferrosa_storage::compaction::purge::PurgePolicy,
+    layout: &ColumnLayout,
 ) -> ferrosa_common::Result<Option<Bytes>> {
     use ferrosa_storage::partition_apply::{
         deletion_marker, partition_write_timestamp, static_row_marker,
@@ -3359,7 +3403,7 @@ pub(crate) fn read_repair_body_for_target(
         policy,
     )
     .map_err(|e| ferrosa_common::Error::InvalidData(format!("read repair mutation: {e}")))?;
-    Ok(body.map(Bytes::from))
+    Ok(body.map(|body| Bytes::from(Mutation::append_layout(body, layout))))
 }
 
 /// One replica a read repair writes to, with the guard its own response
@@ -3377,6 +3421,8 @@ pub(crate) struct RepairSource<'a> {
     pub(crate) table_id: &'a TableId,
     pub(crate) partition: &'a Partition,
     pub(crate) gc_before: Option<i64>,
+    /// The columns `partition`'s cells are numbered by.
+    pub(crate) layout: &'a ColumnLayout,
 }
 
 /// The repair body for one target: the whole merged partition when the table
@@ -3386,9 +3432,10 @@ fn repair_body_for(source: &RepairSource<'_>, guard: i64) -> ferrosa_common::Res
         table_id,
         partition,
         gc_before,
+        layout,
     } = *source;
     match gc_before {
-        None => read_repair_body(table_id, partition).map(Some),
+        None => read_repair_body(table_id, partition, layout).map(Some),
         Some(gc_before) => read_repair_body_for_target(
             table_id,
             partition,
@@ -3397,8 +3444,27 @@ fn repair_body_for(source: &RepairSource<'_>, guard: i64) -> ferrosa_common::Res
                 max_purgeable_timestamp: guard,
                 table_delete: ferrosa_sstable::types::DeletionTime::LIVE,
             },
+            layout,
         ),
     }
+}
+
+/// Store a `RepairWrite` body on this node as a remote replica does: decoded,
+/// renumbered to the columns this node has now, then applied.
+fn apply_repair_locally(
+    storage: &ferrosa_storage::engine::StorageEngine,
+    table_id: &TableId,
+    body: &[u8],
+) -> Result<(), ClusterError> {
+    let failed = |e: String| ClusterError::Internal(format!("local read repair write: {e}"));
+    let (mut mutation, layout) =
+        Mutation::deserialize_with_layout(body, None).map_err(|e| failed(e.to_string()))?;
+    crate::row_layout::map_to_local(storage, &mut mutation, layout.as_ref())
+        .map_err(|e| failed(e.to_string()))?;
+    storage
+        .apply_partition_rows(table_id, &mutation.key, mutation.rows)
+        .map(drop)
+        .map_err(|e| failed(e.to_string()))
 }
 
 /// Send repair writes to stale replicas.
@@ -3447,11 +3513,7 @@ async fn send_repair_writes(
         metrics.inc_attempted();
         if Some(host_id) == local_host_id {
             // Apply exactly what a remote replica applies: the decoded body.
-            let applied = crate::pair::coordinator::decode_mutation(&body).and_then(|m| {
-                storage
-                    .apply_partition_rows(table_id, &m.key, m.rows)
-                    .map_err(|e| ClusterError::Internal(format!("local read repair write: {e}")))
-            });
+            let applied = apply_repair_locally(storage, table_id, &body);
             if let Err(e) = applied {
                 tracing::warn!(
                     %host_id,

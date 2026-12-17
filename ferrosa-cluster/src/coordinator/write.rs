@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 
 use crate::consistency::ConsistencyLevel;
 use crate::error::ClusterError;
-use crate::pair::coordinator::encode_single_row_mutation;
+use crate::row_layout::encode_single_row;
 
 use super::metrics;
 use super::post_quorum_drainer::PostQuorumDrainer;
@@ -695,13 +695,13 @@ impl ClusterCoordinator {
         let body = if has_remote {
             // The row is only borrowed: it is moved into the local replica write
             // below, so encoding must not take ownership of it either.
-            Some(encode_single_row_mutation(
-                &table_id.keyspace,
-                &table_id.table,
+            Some(encode_single_row(
+                &self.storage,
+                table_id,
                 key,
                 &row,
                 timestamp,
-            ))
+            )?)
         } else {
             None
         };
@@ -981,8 +981,7 @@ impl ClusterCoordinator {
         // Build the mutation payload. Encoded from borrowed parts: the row is
         // needed owned by the local replica write below, so it is not cloned
         // into a throwaway Mutation just to be serialized.
-        let body =
-            encode_single_row_mutation(&table_id.keyspace, &table_id.table, key, &row, timestamp);
+        let body = encode_single_row(&self.storage, table_id, key, &row, timestamp)?;
 
         let mut local_row = Some(row);
         let mut acks = 0usize;
@@ -1181,8 +1180,7 @@ impl ClusterCoordinator {
         // Build the mutation payload. Encoded from borrowed parts: the row is
         // needed owned by the local replica write below, so it is not cloned
         // into a throwaway Mutation just to be serialized.
-        let body =
-            encode_single_row_mutation(&table_id.keyspace, &table_id.table, key, &row, timestamp);
+        let body = encode_single_row(&self.storage, table_id, key, &row, timestamp)?;
 
         let replica_targets: Vec<ReplicaWriteTarget> = replicas
             .iter()

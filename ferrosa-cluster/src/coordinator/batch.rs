@@ -58,10 +58,25 @@ impl ClusterCoordinator {
             .unwrap_or_default()
             .as_millis() as i64;
 
+        let layouts = mutations
+            .iter()
+            .map(|m| {
+                let table_id = ferrosa_storage::TableId::new(&m.keyspace, &m.table);
+                // Only an unregistered table has no layout. Its write below
+                // fails; the batch's other writes must not.
+                self.storage
+                    .column_layout(&table_id)
+                    .inspect_err(|e| {
+                        tracing::warn!(table = %table_id, "logged batch: no column layout: {e}");
+                    })
+                    .ok()
+            })
+            .collect();
         let entry = BatchlogEntry {
             id: batch_id,
             created_at: now_ms,
             mutations: mutations.clone(),
+            layouts,
         };
 
         // Phase 1: Write to batchlog.
@@ -312,24 +327,38 @@ impl RpcHandler for BatchlogReplayHandler {
             }
         };
 
-        // Apply each mutation to local storage.
-        for m in &entry.mutations {
-            let table_id = ferrosa_storage::TableId::new(&m.keyspace, &m.table);
-            for row in &m.rows {
-                if let Err(e) = self
-                    .storage
-                    .write(&table_id, &m.key, row.clone(), m.timestamp)
-                {
-                    tracing::warn!(
-                        table = %table_id,
-                        "batchlog replay handler: write failed: {e}"
-                    );
-                }
-            }
+        // No ACK unless every mutation is stored: the sender keeps its entry.
+        let batch_id = entry.id;
+        if let Err(e) = apply_entry(&self.storage, entry) {
+            tracing::error!(%batch_id, "batchlog replay handler: entry not applied, no ACK: {e}");
+            return None;
         }
-
         Some(Message::BatchlogReplay(Bytes::new()))
     }
+}
+
+/// Store every mutation of `entry` under this node's columns. An entry that
+/// names a column this node does not have is refused before any of it is
+/// stored: the column may be one whose `ALTER` has not reached this node.
+/// Storing a row twice is harmless, so a failed entry can be tried again.
+fn apply_entry(storage: &StorageEngine, mut entry: BatchlogEntry) -> Result<(), String> {
+    let layouts = std::mem::take(&mut entry.layouts);
+    for (index, m) in entry.mutations.iter_mut().enumerate() {
+        let layout = layouts.get(index).and_then(Option::as_deref);
+        crate::row_layout::map_to_local(storage, m, layout).map_err(|e| {
+            crate::row_layout::note_refused();
+            format!("{}.{}: {e}", m.keyspace, m.table)
+        })?;
+    }
+    for m in entry.mutations {
+        let table_id = ferrosa_storage::TableId::new(&m.keyspace, &m.table);
+        for row in m.rows {
+            storage
+                .write(&table_id, &m.key, row, m.timestamp)
+                .map_err(|e| format!("{table_id}: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -360,35 +389,20 @@ impl BatchlogReplayTask {
 
         let stale = batchlog.scan_stale(now_ms);
 
-        for entry in &stale {
-            // Apply mutations locally.
-            for m in &entry.mutations {
-                let table_id = ferrosa_storage::TableId::new(&m.keyspace, &m.table);
-                for row in &m.rows {
-                    if let Err(e) = storage.write(&table_id, &m.key, row.clone(), m.timestamp) {
-                        tracing::warn!(
-                            batch_id = %entry.id,
-                            table = %table_id,
-                            "batchlog replay: failed to apply mutation: {e}"
-                        );
-                    }
-                }
+        let found = stale.len();
+        let mut replayed = 0usize;
+        for entry in stale {
+            let batch_id = entry.id;
+            if let Err(e) = apply_entry(storage, entry) {
+                tracing::error!(%batch_id, "batchlog replay: entry kept for the next pass: {e}");
+                continue;
             }
-
-            // Delete the replayed entry.
-            if let Err(e) = batchlog.delete_entry(entry.id) {
-                tracing::warn!(
-                    batch_id = %entry.id,
-                    "batchlog replay: failed to delete entry: {e}"
-                );
-            }
+            batchlog.delete_entry(batch_id)?;
+            replayed += 1;
         }
 
-        if !stale.is_empty() {
-            tracing::info!(
-                count = stale.len(),
-                "batchlog replay: replayed stale entries"
-            );
+        if found > 0 {
+            tracing::info!(found, replayed, "batchlog replay: stale entries");
         }
 
         Ok(())
@@ -582,6 +596,7 @@ mod tests {
             id: Uuid::new_v4(),
             created_at: 1000,
             mutations: vec![],
+            layouts: vec![],
         };
         let entry_id = entry.id;
         let payload = Bytes::from(entry.serialize());
@@ -611,6 +626,7 @@ mod tests {
                 id: batch_id,
                 created_at: 1000,
                 mutations: vec![],
+                layouts: vec![],
             })
             .unwrap();
         assert_eq!(batchlog.entry_count(), 1);
@@ -645,6 +661,7 @@ mod tests {
                 rows: vec![Arc::new(test_row())],
                 timestamp: 1000,
             }],
+            layouts: vec![],
         };
         let payload = Bytes::from(entry.serialize());
         let msg = Message::BatchlogReplay(payload);
@@ -681,6 +698,7 @@ mod tests {
                     rows: vec![Arc::new(test_row())],
                     timestamp: 1000,
                 }],
+                layouts: vec![],
             })
             .unwrap();
         assert_eq!(batchlog.entry_count(), 1);
@@ -714,6 +732,7 @@ mod tests {
                 id: Uuid::new_v4(),
                 created_at: now_ms,
                 mutations: vec![],
+                layouts: vec![],
             })
             .unwrap();
 

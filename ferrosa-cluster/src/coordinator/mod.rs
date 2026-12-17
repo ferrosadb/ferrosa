@@ -35,9 +35,9 @@ use ferrosa_storage::TableId;
 use crate::consistency::ConsistencyLevel;
 use crate::coordinator::metrics::ReadRepairMetrics;
 use crate::hints::HintStore;
-use crate::pair::coordinator::decode_mutation;
 use crate::raft::state_machine::RaftState;
 use crate::ring::TokenRing;
+use crate::row_layout;
 
 /// Default maximum concurrent in-flight writes. Historically this fixed cap was
 /// the primary guard against write load starving Raft heartbeat processing on a
@@ -335,43 +335,9 @@ pub struct MutationForwardHandler {
     storage: Arc<StorageEngine>,
 }
 
-/// How long a replica waits for a table's schema to arrive via Raft before it
-/// refuses a forwarded write for that table.
-///
-/// A coordinator can forward a write the instant CREATE TABLE commits, while a
-/// replica's schema apply is a moment behind. Refusing then is safe (no ACK,
-/// the coordinator hints it) but, once the other replicas made QUORUM, it left
-/// the lagging replica permanently short of those rows until repair.
-const SCHEMA_ARRIVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-const SCHEMA_ARRIVAL_POLL: std::time::Duration = std::time::Duration::from_millis(25);
-
 impl MutationForwardHandler {
     pub fn new(storage: Arc<StorageEngine>) -> Self {
         Self { storage }
-    }
-
-    /// True once `table_id` is registered locally, waiting at most
-    /// [`SCHEMA_ARRIVAL_WAIT`]. Logs the start and the outcome of a wait, not
-    /// each poll.
-    async fn await_table_schema(&self, table_id: &TableId) -> bool {
-        if self.storage.table_schema(table_id).is_some() {
-            return true;
-        }
-        tracing::info!(table = %table_id, "MutationForward: table not registered yet, waiting for schema");
-        let started = std::time::Instant::now();
-        let max_polls = SCHEMA_ARRIVAL_WAIT.as_millis() / SCHEMA_ARRIVAL_POLL.as_millis();
-        for _ in 0..max_polls {
-            tokio::time::sleep(SCHEMA_ARRIVAL_POLL).await;
-            if self.storage.table_schema(table_id).is_some() {
-                tracing::info!(
-                    table = %table_id,
-                    waited_ms = started.elapsed().as_millis() as u64,
-                    "MutationForward: schema arrived, applying write"
-                );
-                return true;
-            }
-        }
-        false
     }
 }
 
@@ -382,35 +348,43 @@ impl RpcHandler for MutationForwardHandler {
             Message::MutationForward(b) => b,
             _ => return None,
         };
-        let mutation = match decode_mutation(&body) {
-            Ok(mutation) => mutation,
-            Err(e) => {
-                // No ACK: the coordinator counts this replica as failed and
-                // hints it. The decode error used to be discarded.
-                metrics::inc_inbound_mutation_failure();
-                tracing::warn!(
-                    %e,
-                    bytes = body.len(),
-                    "MutationForward body did not decode — not sending ACK"
-                );
-                return None;
-            }
-        };
+        let (mut mutation, sender) =
+            match ferrosa_storage::Mutation::deserialize_with_layout(&body, None) {
+                Ok(decoded) => decoded,
+                Err(e) => {
+                    // No ACK: the coordinator counts this replica as failed and
+                    // hints it. The decode error used to be discarded.
+                    metrics::inc_inbound_mutation_failure();
+                    tracing::warn!(
+                        %e,
+                        bytes = body.len(),
+                        "MutationForward body did not decode — not sending ACK"
+                    );
+                    return None;
+                }
+            };
         let row_count = mutation.rows.len();
         metrics::inc_inbound_mutation_forward(row_count);
         let table_id = TableId::new(&mutation.keyspace, &mutation.table);
-        let key = mutation.key;
-        let timestamp = mutation.timestamp;
-        if !self.await_table_schema(&table_id).await {
+        // A coordinator can forward a write the instant CREATE or ALTER TABLE
+        // commits, while this replica's apply is a moment behind, so wait for
+        // the schema. Refusing is safe (no ACK, the coordinator hints it) but
+        // leaves this replica short of the row until the hint arrives.
+        let mapped =
+            row_layout::map_to_local_when_ready(&self.storage, &mut mutation, sender.as_ref());
+        if let Err(reason) = mapped.await {
             metrics::inc_inbound_mutation_failure();
             tracing::warn!(
                 table = %table_id,
-                waited_ms = SCHEMA_ARRIVAL_WAIT.as_millis() as u64,
-                "MutationForward for a table this replica never registered — not sending ACK; \
+                %reason,
+                waited_ms = row_layout::SCHEMA_ARRIVAL_WAIT.as_millis() as u64,
+                "MutationForward does not fit this replica's schema — not sending ACK; \
                  the coordinator hints it"
             );
             return None;
         }
+        let key = mutation.key;
+        let timestamp = mutation.timestamp;
         for row in mutation.rows {
             if let Err(e) = self.storage.write(&table_id, &key, row, timestamp) {
                 metrics::inc_inbound_mutation_failure();
@@ -534,15 +508,28 @@ impl RpcHandler for RepairWriteHandler {
             Message::RepairWrite(b) => b,
             _ => return None,
         };
-        let mutation = match decode_mutation(&body) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!("RepairWriteHandler: failed to decode mutation: {e}");
-                self.metrics.inc_failed();
-                return None;
-            }
-        };
+        let (mut mutation, sender) =
+            match ferrosa_storage::Mutation::deserialize_with_layout(&body, None) {
+                Ok(decoded) => decoded,
+                Err(e) => {
+                    tracing::warn!("RepairWriteHandler: failed to decode mutation: {e}");
+                    self.metrics.inc_failed();
+                    return None;
+                }
+            };
         let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        // No wait: the next read of the key repairs it again.
+        if let Err(reason) = row_layout::map_to_local(&self.storage, &mut mutation, sender.as_ref())
+        {
+            row_layout::note_refused();
+            self.metrics.inc_failed();
+            tracing::warn!(
+                table = %table_id,
+                %reason,
+                "RepairWriteHandler: the repair does not fit this replica's schema; not applied"
+            );
+            return None;
+        }
         let key = mutation.key;
         let timestamp = mutation.timestamp;
         for row in mutation.rows {
@@ -1199,7 +1186,12 @@ mod tests {
         let metrics = Arc::new(super::metrics::ReadRepairMetrics::new());
         let handler = super::RepairWriteHandler::new(storage.clone(), metrics.clone());
 
-        let body = super::read::read_repair_body(&fx::table_id(), &fx::source_partition()).unwrap();
+        let body = super::read::read_repair_body(
+            &fx::table_id(),
+            &fx::source_partition(),
+            &storage.column_layout(&fx::table_id()).unwrap(),
+        )
+        .unwrap();
         let peer_id = (Uuid::new_v4(), "127.0.0.1:7000".parse().unwrap());
         handler.handle(peer_id, Message::RepairWrite(body)).await;
 

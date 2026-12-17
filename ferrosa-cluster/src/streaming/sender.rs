@@ -20,6 +20,8 @@ use ferrosa_net::codec::Lane;
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::PeerManager;
 
+use ferrosa_storage::column_layout::ColumnLayout;
+
 use crate::error::{ClusterError, Result};
 
 use super::{
@@ -90,13 +92,14 @@ pub(crate) fn verify_stream_end_reply(reply: &Message, session_id: u64, sent: u6
 }
 
 impl StreamSender {
-    /// Send `mutations` to `peer_id` as a streaming session.
+    /// Send `mutations`, all of one table and numbered by `layout`, to
+    /// `peer_id` as a streaming session.
     ///
     /// Steps:
     /// 1. Send `StreamStart` announcing the session.
     /// 2. Partition mutations into chunks and send `StreamChunk` for each.
     /// 3. Compute a CRC32 across all mutations in order.
-    /// 4. Send `StreamEnd` with the total count and checksum.
+    /// 4. Send `StreamEnd` with the total count and checksum, then `layout`.
     ///
     /// Returns the number of mutations the receiver applied, once its
     /// `StreamEnd` reply says the count and checksum matched and the session
@@ -106,6 +109,7 @@ impl StreamSender {
     /// unverified stream as moved data (P0-2).
     pub async fn send_stream(
         mutations: Vec<StreamedMutation>,
+        layout: &ColumnLayout,
         peer_manager: &PeerManager,
         peer_id: Uuid,
         session_id: u64,
@@ -171,16 +175,12 @@ impl StreamSender {
             total_mutations,
             checksum,
         };
-        let end_bytes = bincode::serialize(&end).map_err(|e| {
+        let end_bytes = crate::row_layout::encode_with_layout(&end, layout).map_err(|e| {
             ClusterError::Internal(format!("stream: failed to serialise StreamEnd: {e}"))
         })?;
 
         let reply = peer_manager
-            .send(
-                peer_id,
-                Message::StreamEnd(Bytes::from(end_bytes)),
-                Lane::Bulk,
-            )
+            .send(peer_id, Message::StreamEnd(end_bytes), Lane::Bulk)
             .await
             .map_err(ClusterError::Net)?;
         let applied = verify_stream_end_reply(&reply, session_id, total_mutations)?;

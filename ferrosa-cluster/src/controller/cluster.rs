@@ -3901,7 +3901,7 @@ impl ModeController {
                                 // time, into the per-owner batches. There is no row
                                 // cap: the capped read this replaces silently dropped
                                 // the tail of a table larger than the limit.
-                                let by_node = match super::bootstrap::bootstrap_stream::stream_row_fallback_into(
+                                let super::bootstrap::bootstrap_stream::RowFallback { by_node, layout } = match super::bootstrap::bootstrap_stream::stream_row_fallback_into(
                                     &storage_for_bootstrap,
                                     &table_id,
                                     ks,
@@ -3909,7 +3909,7 @@ impl ModeController {
                                     local_node_id,
                                     |token| ring.primary_owner(token).unwrap_or(local_node_id),
                                 ) {
-                                    Ok(by_node) => by_node,
+                                    Ok(read) => read,
                                     Err(e) => {
                                         tracing::warn!(%e, ks, tbl, "bootstrap: failed to stream in-memory table");
                                         continue;
@@ -3924,6 +3924,7 @@ impl ModeController {
                                         let count = mutations.len();
                                         if let Err(e) = StreamSender::send_stream(
                                             mutations,
+                                            &layout,
                                             &peer_manager_for_bootstrap,
                                             uuid,
                                             session_counter,

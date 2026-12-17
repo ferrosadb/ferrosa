@@ -29,6 +29,8 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 
 use ferrosa_sstable::types::Partition;
+use ferrosa_storage::column_layout::ColumnLayout;
+use ferrosa_storage::engine::StorageEngine;
 use ferrosa_storage::TableId;
 
 use crate::error::{ClusterError, Result};
@@ -36,6 +38,7 @@ use crate::raft::{DataMovementEvidence, NodeState, RaftOp};
 use crate::ring::strategy::ReplicationStrategy;
 use crate::ring::TokenRing;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Partitions sent to one target per verified stream session.
@@ -102,6 +105,24 @@ impl From<DataMovementError> for ClusterError {
     }
 }
 
+/// One table's local partitions and the columns their cells are numbered by.
+pub struct TableScan {
+    pub layout: Arc<ColumnLayout>,
+    pub partitions: BoxStream<'static, ferrosa_common::Result<Partition>>,
+}
+
+impl TableScan {
+    /// Open a scan of `table`. Opening it fixes its columns.
+    pub fn open(storage: &StorageEngine, table: &TableId) -> ferrosa_common::Result<Self> {
+        let (partitions, layout) =
+            storage.read_with_layout(table, || Ok(storage.range_iter(table, None, None)))?;
+        Ok(Self {
+            layout,
+            partitions: partitions.map(|p| p.map(Arc::unwrap_or_clone)).boxed(),
+        })
+    }
+}
+
 /// Sends a batch of one table's partitions to one target and returns how many
 /// the target verified and applied.
 ///
@@ -112,6 +133,7 @@ pub trait PartitionStreamer: Send + Sync {
         &self,
         target: u64,
         table: &TableId,
+        layout: &ColumnLayout,
         partitions: Vec<Partition>,
     ) -> std::result::Result<u64, String>;
 }
@@ -256,19 +278,19 @@ pub async fn stream_decommission_data<F>(
     streamer: &dyn PartitionStreamer,
 ) -> std::result::Result<DataMovementEvidence, DataMovementError>
 where
-    F: Fn(&TableId) -> BoxStream<'static, ferrosa_common::Result<Partition>>,
+    F: Fn(&TableId) -> ferrosa_common::Result<TableScan>,
 {
     let mut evidence = DataMovementEvidence::default();
     for (table, strategy) in tables {
         evidence.ranges += plan.replicated_ranges(strategy);
         for target in plan.range_targets(table, strategy)? {
-            let batches = scan(table)
-                .map(|item| {
-                    item.map_err(|e| DataMovementError::Read {
-                        table: table.to_string(),
-                        error: e.to_string(),
-                    })
-                })
+            let read_failed = |e: ferrosa_common::Error| DataMovementError::Read {
+                table: table.to_string(),
+                error: e.to_string(),
+            };
+            let TableScan { layout, partitions } = scan(table).map_err(read_failed)?;
+            let batches = partitions
+                .map_err(read_failed)
                 .try_filter_map(|partition| {
                     let keep = plan
                         .targets(table, partition.key.token.0, strategy)
@@ -279,7 +301,7 @@ where
             futures::pin_mut!(batches);
             while let Some(batch) = batches.next().await {
                 let batch = batch.map_err(|e| e.1)?;
-                send_verified(streamer, target, table, batch, &mut evidence).await?;
+                send_verified(streamer, target, table, &layout, batch, &mut evidence).await?;
             }
         }
     }
@@ -290,12 +312,13 @@ async fn send_verified(
     streamer: &dyn PartitionStreamer,
     target: u64,
     table: &TableId,
+    layout: &ColumnLayout,
     batch: Vec<Partition>,
     evidence: &mut DataMovementEvidence,
 ) -> std::result::Result<(), DataMovementError> {
     let sent = batch.len() as u64;
     let applied = streamer
-        .stream(target, table, batch)
+        .stream(target, table, layout, batch)
         .await
         .map_err(|error| DataMovementError::Stream {
             table: table.to_string(),
@@ -332,7 +355,7 @@ pub async fn decommission_verified<F>(
     streamer: &dyn PartitionStreamer,
 ) -> Result<DataMovementEvidence>
 where
-    F: Fn(&TableId) -> BoxStream<'static, ferrosa_common::Result<Partition>>,
+    F: Fn(&TableId) -> ferrosa_common::Result<TableScan>,
 {
     proposer
         .propose(super::membership::decommission_drain_op(node_id))
@@ -425,6 +448,7 @@ impl PartitionStreamer for StreamSenderStreamer {
         &self,
         target: u64,
         table: &TableId,
+        layout: &ColumnLayout,
         partitions: Vec<Partition>,
     ) -> std::result::Result<u64, String> {
         let host_id = self
@@ -439,6 +463,7 @@ impl PartitionStreamer for StreamSenderStreamer {
         let session_id = crate::streaming::new_session_id();
         crate::streaming::StreamSender::send_stream(
             mutations,
+            layout,
             &self.peer_manager,
             host_id,
             session_id,
@@ -937,10 +962,15 @@ mod tests {
         }
     }
 
-    fn scan_of(
-        parts: Vec<Partition>,
-    ) -> impl Fn(&TableId) -> BoxStream<'static, ferrosa_common::Result<Partition>> {
-        move |_| futures::stream::iter(parts.clone().into_iter().map(Ok)).boxed()
+    fn scan_yielding(items: Vec<ferrosa_common::Result<Partition>>) -> TableScan {
+        TableScan {
+            layout: Arc::new(crate::partition_state_fixture::layout()),
+            partitions: futures::stream::iter(items).boxed(),
+        }
+    }
+
+    fn scan_of(parts: Vec<Partition>) -> impl Fn(&TableId) -> ferrosa_common::Result<TableScan> {
+        move |_| Ok(scan_yielding(parts.clone().into_iter().map(Ok).collect()))
     }
 
     /// Records every batch; fails (or under-applies) for one target if asked.
@@ -957,6 +987,7 @@ mod tests {
             &self,
             target: u64,
             _table: &TableId,
+            _layout: &ColumnLayout,
             partitions: Vec<Partition>,
         ) -> std::result::Result<u64, String> {
             if self.fail_target == Some(target) {
@@ -1127,11 +1158,10 @@ mod tests {
         let proposer = RecordingProposer::default();
         let streamer = RecordingStreamer::default();
         let scan = |_: &TableId| {
-            futures::stream::iter(vec![
+            Ok(scan_yielding(vec![
                 Ok(partition(50, b"a")),
                 Err(ferrosa_common::Error::InvalidData("sstable corrupt".into())),
-            ])
-            .boxed()
+            ]))
         };
 
         let err = decommission_verified(&proposer, &ring, 1, &[(table(), rf2())], scan, &streamer)

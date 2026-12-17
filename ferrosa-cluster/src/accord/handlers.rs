@@ -752,7 +752,9 @@ impl RpcHandler for AccordHandler {
                 // - Otherwise → row does not exist → condition holds.
                 //
                 // A full production implementation would read actual storage.
-                if let Ok(vote_req) = bincode::deserialize::<ReadVotePayload>(&b) {
+                if let Ok((vote_req, layout)) =
+                    crate::row_layout::decode_with_layout::<ReadVotePayload>(&b)
+                {
                     use crate::accord::wire::ReadPredicate;
 
                     // DEP-WAIT (linearizability): before evaluating the IF
@@ -799,45 +801,52 @@ impl RpcHandler for AccordHandler {
                     }
 
                     let txn_id = vote_req.txn_id;
-                    let (condition_holds, current_row) =
-                        on_state_machine(&self.state, move |sm| match &vote_req.predicate {
-                            // Refused above; unreachable here. Answer "does not
-                            // hold" rather than panic on the serving path.
-                            ReadPredicate::NotExists => (false, vec![]),
-                            // Unconditional transaction: no IF to evaluate, always
-                            // holds. Defensive — the coordinator skips the read-vote
-                            // for `Always`, so this arm is not normally reached.
-                            ReadPredicate::Always => (true, vec![]),
-                            ReadPredicate::SnapshotBarrier => (true, vec![]),
-                            // Generic IF col=val: the replica does the read-at-`t`
-                            // and returns the row bytes; the coordinator (which owns
-                            // the table schema) evaluates the predicate via the
-                            // injected gate wrapping `eval_if_conditions` and GATES the
-                            // Apply on it. The replica reports `condition_holds=true`
-                            // as a neutral value — the coordinator's evaluation is
-                            // authoritative.
-                            //
-                            // Linearizability of THIS read rests on three guarantees:
-                            // (1) the dep-wait above blocked until every conflicting
-                            //     dep `t0 < t` Applied locally, so the engine's state
-                            //     is the row as-of-`t`;
-                            // (2) the coordinator requires F+1 *identical* row bytes
-                            //     (`agreed_row`) before evaluating the predicate and
-                            //     fails loud on divergence — so the gate verdict is
-                            //     never taken on a non-quorum / skewed read; and
-                            // (3) `EngineStorageReader::read_row_at` bounds cells to
-                            //     `ts <= t.time` (as-of-`t`).
-                            ReadPredicate::ReadRow { .. }
-                            | ReadPredicate::ReadClusteringRow { .. } => {
-                                let read = vote_req
-                                    .predicate
-                                    .row_read()
-                                    .expect("a row-reading predicate names its row");
-                                let row = sm.read_row_bytes_at(read, &vote_req.key, vote_req.t);
-                                (true, row.unwrap_or_default())
-                            }
-                        })
-                        .await?;
+                    if vote_req.predicate.row_read().is_some() && layout.is_none() {
+                        crate::row_layout::note_without_layout();
+                    }
+                    let vote = on_state_machine(&self.state, move |sm| match &vote_req.predicate {
+                        // Refused above; unreachable here. Answer "does not
+                        // hold" rather than panic on the serving path.
+                        ReadPredicate::NotExists => Some((false, vec![])),
+                        // Unconditional transaction: no IF to evaluate, always
+                        // holds. Defensive — the coordinator skips the read-vote
+                        // for `Always`, so this arm is not normally reached.
+                        ReadPredicate::Always => Some((true, vec![])),
+                        ReadPredicate::SnapshotBarrier => Some((true, vec![])),
+                        // Generic IF col=val: the replica does the read-at-`t`
+                        // and returns the row bytes; the coordinator (which owns
+                        // the table schema) evaluates the predicate via the
+                        // injected gate wrapping `eval_if_conditions` and GATES the
+                        // Apply on it. The replica reports `condition_holds=true`
+                        // as a neutral value — the coordinator's evaluation is
+                        // authoritative.
+                        //
+                        // Linearizability of THIS read rests on three guarantees:
+                        // (1) the dep-wait above blocked until every conflicting
+                        //     dep `t0 < t` Applied locally, so the engine's state
+                        //     is the row as-of-`t`;
+                        // (2) the coordinator requires F+1 *identical* row bytes
+                        //     (`agreed_row`) before evaluating the predicate and
+                        //     fails loud on divergence — so the gate verdict is
+                        //     never taken on a non-quorum / skewed read; and
+                        // (3) `EngineStorageReader::read_row_at` bounds cells to
+                        //     `ts <= t.time` (as-of-`t`).
+                        ReadPredicate::ReadRow { .. } | ReadPredicate::ReadClusteringRow { .. } => {
+                            let read = vote_req
+                                .predicate
+                                .row_read()
+                                .expect("a row-reading predicate names its row")
+                                .in_layout(layout.as_ref());
+                            // A failed read is not an absent row: no vote.
+                            sm.read_row_bytes_at(read, &vote_req.key, vote_req.t)
+                                .ok()
+                                .map(|row| (true, row.unwrap_or_default()))
+                        }
+                    })
+                    .await?;
+                    let Some((condition_holds, current_row)) = vote else {
+                        return Some(Message::AccordReadOK(Bytes::new()));
+                    };
                     let ok = ReadVoteOkPayload {
                         txn_id,
                         from: self.local_node_id,

@@ -8,6 +8,9 @@
 //! | `RepairFetchRequest`    | `RepairFetchResponse`    | Fetch partitions in a sub-range      |
 //! | `RepairApplyRequest`    | `RepairApplyResponse`    | Apply received partitions (LWW)      |
 //!
+//! The merkle response, the fetch response and the apply request are followed
+//! by the sender's column layout (`specs/row-column-layout.md`).
+//!
 //! Payloads are bincode-serialized to match the existing `ReadRequest` /
 //! `ReadResponse` convention. The `MerkleTree` and `PartitionWire` types
 //! already implement `Serialize`/`Deserialize` and travel without
@@ -31,16 +34,17 @@ use ferrosa_net::peer::PeerManager;
 use ferrosa_net::rpc::error_reply::RemoteFailureKind;
 use ferrosa_net::rpc::handler::{HandlerOutcome, PeerId, RpcHandler};
 use ferrosa_sstable::types::Partition;
+use ferrosa_storage::column_layout::ColumnLayout;
 use ferrosa_storage::engine::StorageEngine;
 use ferrosa_storage::TableId;
 
 use crate::raft::handlers::{
-    decode_request, partition_from_wire, partition_to_wire, reply_outcome, storage_failure,
-    unexpected_message, PartitionWire,
+    decode_request, decode_row_request, partition_from_wire, partition_to_wire, reply_outcome,
+    storage_failure, unexpected_message, PartitionWire,
 };
 
 use super::merkle::MerkleTree;
-use super::RepairStore;
+use super::{LabelledTree, RepairChunk, RepairStore};
 
 // ── Payloads ─────────────────────────────────────────────────────────────
 
@@ -166,15 +170,15 @@ impl RpcHandler for RepairMerkleHandler {
                 )
             }
         };
-        let tree = match super::build_tree_for_range(
+        let (tree, layout) = match super::build_labelled_tree(
             &self.storage,
             &table_id,
             req.range_start,
             req.range_end,
         ) {
-            Ok(t) => t,
+            Ok(built) => built,
             Err(e) => {
-                tracing::warn!(%e, ?table_id, "RepairMerkleHandler: build_tree_for_range failed");
+                tracing::warn!(%e, ?table_id, "RepairMerkleHandler: tree build failed");
                 // Answer the refusal instead of staying silent (outage
                 // 2026-10-10, t_9113289f). A silent source holds the
                 // requester's whole Bulk-lane budget (60 s) and the joining
@@ -184,11 +188,14 @@ impl RpcHandler for RepairMerkleHandler {
                 return storage_failure(HANDLER, "merkle build", e);
             }
         };
-        reply_outcome(
-            HANDLER,
-            &RepairMerkleResponsePayload { tree },
-            Message::RepairMerkleResponse,
-        )
+        match crate::row_layout::encode_with_layout(&RepairMerkleResponsePayload { tree }, &layout)
+        {
+            Ok(body) => HandlerOutcome::Reply(Message::RepairMerkleResponse(body)),
+            Err(e) => HandlerOutcome::fail(
+                RemoteFailureKind::ResponseEncodeFailed,
+                format!("{HANDLER}: response failed to serialize: {e}"),
+            ),
+        }
     }
 }
 
@@ -234,14 +241,20 @@ impl RpcHandler for RepairFetchHandler {
         // returns the token-ordered resume cursor directly, so each chunk's
         // working set is bounded by bytes regardless of partition width. The
         // client loops on `next_cursor` until it is `None`.
-        let (in_range_partitions, next_cursor) = match StorageEngine::read_token_range_bounded(
-            &self.storage,
-            &table_id,
-            chunk_start,
-            req.range_end,
-            limit,
-            max_bytes,
-        ) {
+        let read = || {
+            StorageEngine::read_token_range_bounded(
+                &self.storage,
+                &table_id,
+                chunk_start,
+                req.range_end,
+                limit,
+                max_bytes,
+            )
+        };
+        let ((in_range_partitions, next_cursor), layout) = match self
+            .storage
+            .read_with_layout(&table_id, read)
+        {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(%e, ?table_id, "RepairFetchHandler: read_token_range_bounded failed");
@@ -274,6 +287,7 @@ impl RpcHandler for RepairFetchHandler {
         }
         bincode::serialize_into(&mut body, &next_cursor)
             .expect("RepairFetchResponsePayload cursor serialization is infallible");
+        body.extend_from_slice(layout.encoded());
         HandlerOutcome::Reply(Message::RepairFetchResponse(Bytes::from(body)))
     }
 }
@@ -302,16 +316,36 @@ impl RpcHandler for RepairApplyHandler {
             Message::RepairApplyRequest(b) => b,
             other => return unexpected_message(HANDLER, &other),
         };
-        let req: RepairApplyRequestPayload = match decode_request(HANDLER, &bytes) {
-            Ok(r) => r,
+        let (req, sender) = match decode_row_request::<RepairApplyRequestPayload>(HANDLER, &bytes) {
+            Ok(decoded) => decoded,
             Err(failed) => return *failed,
         };
         let table_id = TableId::new(&req.keyspace, &req.table);
+        let mut partitions: Vec<Partition> = req
+            .partitions
+            .into_iter()
+            .map(partition_from_wire)
+            .collect();
+        if let Err(e) = crate::row_layout::map_partitions_when_ready(
+            &self.storage,
+            &table_id,
+            &mut partitions,
+            sender.as_ref(),
+        )
+        .await
+        {
+            tracing::warn!(reason = %e, table = %table_id, "repair apply refused");
+            let refused = RepairApplyResponsePayload {
+                applied: 0,
+                error: Some(format!("apply refused: {e}")),
+            };
+            return reply_outcome(HANDLER, &refused, Message::RepairApplyResponse);
+        }
         let mut applied: u64 = 0;
         let mut last_err: Option<String> = None;
         // The whole partition — deletion, static row and rows. `PartitionWire`
         // carries all three; writing rows alone dropped the other two (P0-3).
-        for partition in req.partitions.into_iter().map(partition_from_wire) {
+        for partition in partitions {
             match self.storage.apply_partition(&table_id, partition) {
                 Ok(written) => applied += written as u64,
                 Err(e) => {
@@ -354,10 +388,10 @@ impl RepairStore for RemoteRepairStore {
         // result. Callers that care about memory should use
         // `read_range_chunked` directly. Kept for compatibility +
         // tests that want the one-shot semantics.
-        let mut out: Vec<Partition> = Vec::new();
+        let mut out = RepairChunk::default();
         let mut cursor: Option<i64> = None;
         loop {
-            let (chunk, next) = self
+            let chunk = self
                 .read_range_chunked(
                     table,
                     range_start,
@@ -366,13 +400,12 @@ impl RepairStore for RemoteRepairStore {
                     super::executor::REPAIR_FETCH_CHUNK_PARTITIONS,
                 )
                 .await?;
-            out.extend(chunk);
-            match next {
-                Some(c) => cursor = Some(c),
-                None => break,
+            cursor = chunk.next_cursor;
+            out.append(chunk)?;
+            if cursor.is_none() {
+                return Ok(out.partitions);
             }
         }
-        Ok(out)
     }
 
     async fn read_range_chunked(
@@ -382,7 +415,7 @@ impl RepairStore for RemoteRepairStore {
         range_end: i64,
         cursor: Option<i64>,
         limit: usize,
-    ) -> Result<(Vec<Partition>, Option<i64>), String> {
+    ) -> Result<RepairChunk, String> {
         let req = RepairFetchRequestPayload {
             keyspace: table.keyspace.clone(),
             table: table.table.clone(),
@@ -417,19 +450,24 @@ impl RepairStore for RemoteRepairStore {
                 ))
             }
         };
-        let resp: RepairFetchResponsePayload =
-            bincode::deserialize(&body).map_err(|e| format!("deserialize: {e}"))?;
-        let parts: Vec<Partition> = resp
-            .partitions
-            .into_iter()
-            .map(partition_from_wire)
-            .collect();
-        Ok((parts, resp.next_cursor))
+        let (resp, layout) =
+            crate::row_layout::decode_with_layout::<RepairFetchResponsePayload>(&body)
+                .map_err(|e| format!("deserialize: {e}"))?;
+        Ok(RepairChunk {
+            partitions: resp
+                .partitions
+                .into_iter()
+                .map(partition_from_wire)
+                .collect(),
+            next_cursor: resp.next_cursor,
+            layout: layout.map(Arc::new),
+        })
     }
 
     async fn apply_partitions(
         &self,
         table: &TableId,
+        layout: Option<&ColumnLayout>,
         partitions: Vec<Partition>,
     ) -> Result<(), String> {
         // Chunk the apply payload so the wire body, the peer's
@@ -446,7 +484,10 @@ impl RepairStore for RemoteRepairStore {
                 table: table.table.clone(),
                 partitions: chunk,
             };
-            let body = bincode::serialize(&req).map_err(|e| format!("serialize: {e}"))?;
+            let mut body = bincode::serialize(&req).map_err(|e| format!("serialize: {e}"))?;
+            if let Some(layout) = layout {
+                body.extend_from_slice(layout.encoded());
+            }
             let resp = self
                 .peer_manager
                 .send(
@@ -479,7 +520,7 @@ impl RepairStore for RemoteRepairStore {
         table: &TableId,
         range_start: i64,
         range_end: i64,
-    ) -> Result<super::merkle::MerkleTree, String> {
+    ) -> Result<LabelledTree, String> {
         let req = RepairMerkleRequestPayload {
             keyspace: table.keyspace.clone(),
             table: table.table.clone(),
@@ -510,9 +551,10 @@ impl RepairStore for RemoteRepairStore {
                 ))
             }
         };
-        let resp: RepairMerkleResponsePayload =
-            bincode::deserialize(&body).map_err(|e| format!("deserialize: {e}"))?;
-        Ok(resp.tree)
+        let (resp, layout) =
+            crate::row_layout::decode_with_layout::<RepairMerkleResponsePayload>(&body)
+                .map_err(|e| format!("deserialize: {e}"))?;
+        Ok((resp.tree, layout.map(Arc::new)))
     }
 }
 

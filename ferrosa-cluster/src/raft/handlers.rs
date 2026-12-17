@@ -43,6 +43,7 @@ use ferrosa_net::message::Message;
 use ferrosa_net::rpc::error_reply::RemoteFailureKind;
 use ferrosa_net::rpc::handler::{HandlerOutcome, PeerId, RpcHandler};
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Partition, Row};
+use ferrosa_storage::column_layout::{ColumnLayout, UnknownColumn};
 use ferrosa_storage::engine::StorageEngine;
 use ferrosa_storage::TableId;
 
@@ -131,6 +132,42 @@ pub(crate) fn decode_request<T: serde::de::DeserializeOwned>(
             format!("{handler}: request failed to deserialize: {e}"),
         ))
     })
+}
+
+/// [`decode_request`] of a read, and the column layout its answer must use.
+pub(crate) fn decode_row_request<T: Serialize + serde::de::DeserializeOwned>(
+    handler: &'static str,
+    bytes: &[u8],
+) -> Result<(T, Option<ColumnLayout>), Box<HandlerOutcome>> {
+    crate::row_layout::decode_with_layout(bytes).map_err(|e| {
+        Box::new(HandlerOutcome::fail(
+            RemoteFailureKind::RequestDecodeFailed,
+            format!("{handler}: request failed to deserialize: {e}"),
+        ))
+    })
+}
+
+/// Renumber what this node read under `own` to the requester's columns.
+/// Columns the requester does not know are left out: it did not ask for them.
+/// A column it knows with another type fails the read.
+fn answer_in_layout(
+    handler: &'static str,
+    own: &ColumnLayout,
+    requester: Option<&ColumnLayout>,
+    partition: &mut Partition,
+) -> Result<(), Box<HandlerOutcome>> {
+    match crate::row_layout::mapping(Some(own), requester)
+        .map_partition(partition, UnknownColumn::Omit)
+    {
+        Ok(omitted) => {
+            crate::row_layout::note_omitted(omitted);
+            Ok(())
+        }
+        Err(e) => {
+            crate::row_layout::note_refused();
+            Err(Box::new(storage_failure(handler, "column mapping", e)))
+        }
+    }
 }
 
 /// Encode a data-path reply, or the typed failure that answers instead.
@@ -1390,7 +1427,11 @@ impl ReadRequestHandler {
     /// out. Whether the coordinator may merge the stripped answer depends on
     /// the other replicas, so that decision is the coordinator's (Lean:
     /// `Tombstone.a_stripped_version_below_every_other_guard_leaves_the_read_unchanged`).
-    fn purged_full_read(&self, purged: PurgedReadRequestPayload) -> HandlerOutcome {
+    fn purged_full_read(
+        &self,
+        purged: PurgedReadRequestPayload,
+        requester: Option<&ColumnLayout>,
+    ) -> HandlerOutcome {
         const HANDLER: &str = "ReadRequestHandler";
         let req = purged.request;
         if purged.version != 1
@@ -1409,8 +1450,14 @@ impl ReadRequestHandler {
         }
         let table_id = TableId::new(&req.keyspace, &req.table);
         let key = DecoratedKey::new(PartitionKey::new(req.key));
-        let payload = match self.storage.read(&table_id, &key) {
-            Ok(Some(mut partition)) => {
+        let read = self
+            .storage
+            .read_with_layout(&table_id, || self.storage.read(&table_id, &key));
+        let payload = match read {
+            Ok((Some(mut partition), own)) => {
+                if let Err(failed) = answer_in_layout(HANDLER, &own, requester, &mut partition) {
+                    return *failed;
+                }
                 let timestamp = newest_timestamp(&partition);
                 let digest = match read_digest(&self.storage, &table_id, &partition) {
                     Ok(d) => Some(d),
@@ -1445,7 +1492,7 @@ impl ReadRequestHandler {
                     newest_left_out,
                 }
             }
-            Ok(None) => PurgedReadResponsePayload {
+            Ok((None, _)) => PurgedReadResponsePayload {
                 response: ReadResponsePayload {
                     found: false,
                     partition: None,
@@ -1470,25 +1517,27 @@ impl RpcHandler for ReadRequestHandler {
 
     async fn handle_outcome(&self, _from: PeerId, msg: Message) -> HandlerOutcome {
         const HANDLER: &str = "ReadRequestHandler";
-        let (req, start_clustering) = match msg {
+        let (req, start_clustering, requester) = match msg {
             Message::PurgedReadRequest(bytes) => {
-                return match decode_request::<PurgedReadRequestPayload>(HANDLER, &bytes) {
-                    Ok(purged) => self.purged_full_read(purged),
+                return match decode_row_request::<PurgedReadRequestPayload>(HANDLER, &bytes) {
+                    Ok((purged, requester)) => self.purged_full_read(purged, requester.as_ref()),
                     Err(failed) => *failed,
                 };
             }
             Message::ReadRequest(bytes) => {
-                match decode_request::<ReadRequestPayload>(HANDLER, &bytes) {
-                    Ok(req) => (req, None),
+                match decode_row_request::<ReadRequestPayload>(HANDLER, &bytes) {
+                    Ok((req, requester)) => (req, None, requester),
                     Err(failed) => return *failed,
                 }
             }
             Message::PartitionSuffixReadRequest(bytes) => {
-                let suffix: PartitionSuffixReadRequestPayload =
-                    match decode_request(HANDLER, &bytes) {
-                        Ok(suffix) => suffix,
-                        Err(failed) => return *failed,
-                    };
+                let (suffix, requester) = match decode_row_request::<
+                    PartitionSuffixReadRequestPayload,
+                >(HANDLER, &bytes)
+                {
+                    Ok(decoded) => decoded,
+                    Err(failed) => return *failed,
+                };
                 if suffix.version != 1
                     || suffix.start_clustering.is_empty()
                     || !suffix.request.clustering.is_empty()
@@ -1502,7 +1551,7 @@ impl RpcHandler for ReadRequestHandler {
                         ),
                     );
                 }
-                (suffix.request, Some(suffix.start_clustering))
+                (suffix.request, Some(suffix.start_clustering), requester)
             }
             other => return unexpected_message(HANDLER, &other),
         };
@@ -1519,34 +1568,41 @@ impl RpcHandler for ReadRequestHandler {
         } else {
             0
         };
-        let storage_read = if !req.clustering.is_empty() {
-            self.storage
-                .read_clustering_row(&table_id, &key, &req.clustering)
-        } else if let Some(start_clustering) = start_clustering.as_deref() {
-            self.storage
-                .read_limited_rows_from(&table_id, &key, start_clustering, page_size)
-        } else if page_size > 0 && page_offset == 0 {
-            // First page: over-read by one row so the paging logic below can
-            // tell whether a tail exists past this page.
-            //
-            // `read_limited_rows(key, page_size)` truncates to EXACTLY
-            // `page_size` rows, which destroys the `rows.len() > page_size`
-            // signal used to set `has_more`. A partition with more than
-            // `page_size` rows then looks "complete" after the first page and
-            // the coordinator stops paging — silently dropping every row past
-            // the first page (count(*) under-count / data loss, FRSA-BUG:
-            // first-page cap hides partition tail). Reading `page_size + 1`
-            // lets the slice logic detect the tail and emit `next_page_state`.
-            // `page_size` is a `u32` widened to `usize`, so `+ 1` cannot
-            // overflow on any supported target.
-            self.storage
-                .read_limited_rows(&table_id, &key, page_size + 1)
-        } else {
-            self.storage.read(&table_id, &key)
+        let read = || {
+            if !req.clustering.is_empty() {
+                self.storage
+                    .read_clustering_row(&table_id, &key, &req.clustering)
+            } else if let Some(start_clustering) = start_clustering.as_deref() {
+                self.storage
+                    .read_limited_rows_from(&table_id, &key, start_clustering, page_size)
+            } else if page_size > 0 && page_offset == 0 {
+                // First page: over-read by one row so the paging logic below can
+                // tell whether a tail exists past this page.
+                //
+                // `read_limited_rows(key, page_size)` truncates to EXACTLY
+                // `page_size` rows, which destroys the `rows.len() > page_size`
+                // signal used to set `has_more`. A partition with more than
+                // `page_size` rows then looks "complete" after the first page and
+                // the coordinator stops paging — silently dropping every row past
+                // the first page (count(*) under-count / data loss, FRSA-BUG:
+                // first-page cap hides partition tail). Reading `page_size + 1`
+                // lets the slice logic detect the tail and emit `next_page_state`.
+                // `page_size` is a `u32` widened to `usize`, so `+ 1` cannot
+                // overflow on any supported target.
+                self.storage
+                    .read_limited_rows(&table_id, &key, page_size + 1)
+            } else {
+                self.storage.read(&table_id, &key)
+            }
         };
 
-        let payload = match storage_read {
-            Ok(Some(mut partition)) => {
+        let payload = match self.storage.read_with_layout(&table_id, read) {
+            Ok((Some(mut partition), own)) => {
+                if let Err(failed) =
+                    answer_in_layout(HANDLER, &own, requester.as_ref(), &mut partition)
+                {
+                    return *failed;
+                }
                 // Paging: if page_size > 0, return only a page of rows.
                 let (has_more, next_page_state) = if page_size > 0
                     && !req.digest_only
@@ -1588,7 +1644,7 @@ impl RpcHandler for ReadRequestHandler {
                     next_page_state,
                 }
             }
-            Ok(None) => ReadResponsePayload {
+            Ok((None, _)) => ReadResponsePayload {
                 found: false,
                 partition: None,
                 timestamp: i64::MIN,
@@ -1667,8 +1723,9 @@ impl RpcHandler for RangeReadHandler {
             Message::RangeReadRequest(b) => b,
             other => return unexpected_message(HANDLER, &other),
         };
-        let req: RangeReadRequestPayload = match decode_request(HANDLER, &bytes) {
-            Ok(req) => req,
+        let (req, requester) = match decode_row_request::<RangeReadRequestPayload>(HANDLER, &bytes)
+        {
+            Ok(decoded) => decoded,
             Err(failed) => return *failed,
         };
 
@@ -1678,20 +1735,24 @@ impl RpcHandler for RangeReadHandler {
             .limit
             .clamp(1, crate::write_path::LEGACY_RANGE_READ_REPLICA_WINDOW);
         let row_limit = req.row_limit;
-        let partitions = match self.storage.read_range_limited_rows(
-            &table_id,
-            None,
-            None,
-            range_read_limit,
-            row_limit,
-        ) {
-            Ok(ps) => ps,
+        let read = || {
+            self.storage
+                .read_range_limited_rows(&table_id, None, None, range_read_limit, row_limit)
+        };
+        let (mut partitions, own) = match self.storage.read_with_layout(&table_id, read) {
+            Ok(read) => read,
             // Not an empty reply: that reads as "this replica holds nothing"
             // and the coordinator serves a short scan as complete. Not silence
             // either: that costs the coordinator its lane deadline. A typed
             // error reply fails the read at once (t_9113289f).
             Err(e) => return storage_failure(HANDLER, "range read", e),
         };
+
+        for partition in &mut partitions {
+            if let Err(failed) = answer_in_layout(HANDLER, &own, requester.as_ref(), partition) {
+                return *failed;
+            }
+        }
 
         let truncated = partitions.len() >= range_read_limit;
         let wire_partitions = partitions.into_iter().map(partition_to_wire).collect();
@@ -1994,10 +2055,11 @@ impl RpcHandler for IndexReadInPartitionHandler {
             Message::IndexReadInPartitionRequest(b) => b,
             other => return unexpected_message(HANDLER, &other),
         };
-        let req: IndexReadInPartitionRequestPayload = match decode_request(HANDLER, &bytes) {
-            Ok(req) => req,
-            Err(failed) => return *failed,
-        };
+        let (req, requester) =
+            match decode_row_request::<IndexReadInPartitionRequestPayload>(HANDLER, &bytes) {
+                Ok(decoded) => decoded,
+                Err(failed) => return *failed,
+            };
 
         let table_id = ferrosa_storage::TableId::new(&req.keyspace, &req.table);
         let index_key = IndexKey(req.index_key);
@@ -2006,23 +2068,33 @@ impl RpcHandler for IndexReadInPartitionHandler {
         // that fills it streams with no cap, and each row moves straight into
         // its wire form. A coordinator that wants back-pressure sends
         // `IndexReadInPartitionStreamRequest` instead.
-        let mut wire_partitions = Vec::new();
-        if let Err(e) = self.storage.read_by_index_in_partition_each_after(
-            &table_id,
-            &req.index_name,
-            &index_key,
-            &req.partition_key,
-            None,
-            &mut |partition| {
-                wire_partitions.push(partition_to_wire(partition));
-                std::ops::ControlFlow::Continue(())
-            },
-        ) {
+        let read = || {
+            let mut partitions = Vec::new();
+            self.storage.read_by_index_in_partition_each_after(
+                &table_id,
+                &req.index_name,
+                &index_key,
+                &req.partition_key,
+                None,
+                &mut |partition| {
+                    partitions.push(partition);
+                    std::ops::ControlFlow::Continue(())
+                },
+            )?;
+            Ok(partitions)
+        };
+        let (mut partitions, own) = match self.storage.read_with_layout(&table_id, read) {
+            Ok(read) => read,
             // An empty reply would read as "no row matches" (t_9113289f).
-            return storage_failure(HANDLER, "index read", e);
+            Err(e) => return storage_failure(HANDLER, "index read", e),
+        };
+        for partition in &mut partitions {
+            if let Err(failed) = answer_in_layout(HANDLER, &own, requester.as_ref(), partition) {
+                return *failed;
+            }
         }
         let payload = IndexReadResponsePayload {
-            partitions: wire_partitions,
+            partitions: partitions.into_iter().map(partition_to_wire).collect(),
         };
         reply_outcome(HANDLER, &payload, Message::IndexReadInPartitionResponse)
     }

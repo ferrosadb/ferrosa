@@ -14,10 +14,12 @@ use std::sync::Arc;
 use ferrosa_common::DecoratedKey;
 use ferrosa_net::task_pool::TaskPool;
 use ferrosa_sstable::types::Partition;
+use ferrosa_storage::column_layout::{ColumnLayout, UnknownColumn};
 use ferrosa_storage::engine::StorageEngine;
 use ferrosa_storage::TableId;
 
 use super::coordinator::{SessionExecutor, SessionStats};
+use super::LabelledTree;
 
 /// Abstraction over a node's data store, scoped to the operations repair
 /// needs: read partitions in a token range, and apply partitions received
@@ -46,6 +48,48 @@ pub const REPAIR_FETCH_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 /// of this size before calling `apply_partitions`, so the wire
 /// payload + the peer's in-flight applied state are bounded.
 pub const REPAIR_APPLY_CHUNK_PARTITIONS: usize = 64;
+
+/// What one chunked read returned.
+#[derive(Default)]
+pub struct RepairChunk {
+    pub partitions: Vec<Partition>,
+    /// Where the next read starts; `None` when the range is exhausted.
+    pub next_cursor: Option<i64>,
+    /// The columns the cells of `partitions` are numbered by; `None` when the
+    /// store cannot say (an older build, an in-memory store).
+    pub layout: Option<Arc<ColumnLayout>>,
+}
+
+impl RepairChunk {
+    /// Add the chunk read after this one.
+    pub(super) fn append(&mut self, next: RepairChunk) -> Result<(), String> {
+        if !self.partitions.is_empty() && self.layout != next.layout {
+            return Err("the table's columns changed during the read".into());
+        }
+        self.partitions.extend(next.partitions);
+        self.next_cursor = next.next_cursor;
+        self.layout = next.layout;
+        Ok(())
+    }
+
+    /// Renumber the partitions to `target`. A column `target` lacks is an
+    /// error: repair must not lose the cell.
+    fn renumber(&mut self, target: Option<&ColumnLayout>) -> Result<(), String> {
+        if self.partitions.is_empty() {
+            return Ok(());
+        }
+        let mapping = crate::row_layout::mapping(self.layout.as_deref(), target);
+        for partition in &mut self.partitions {
+            mapping
+                .map_partition(partition, UnknownColumn::Refuse)
+                .map_err(|e| {
+                    crate::row_layout::note_refused();
+                    format!("the replicas' columns differ: {e}")
+                })?;
+        }
+        Ok(())
+    }
+}
 
 #[async_trait]
 pub trait RepairStore: Send + Sync {
@@ -81,7 +125,7 @@ pub trait RepairStore: Send + Sync {
         range_end: i64,
         cursor: Option<i64>,
         limit: usize,
-    ) -> Result<(Vec<Partition>, Option<i64>), String> {
+    ) -> Result<RepairChunk, String> {
         // Default: one-shot read, slice by cursor + limit.
         let all = self.read_range(table, range_start, range_end).await?;
         let mut filtered: Vec<Partition> = all
@@ -99,14 +143,21 @@ pub trait RepairStore: Send + Sync {
         } else {
             None
         };
-        Ok((filtered, next_cursor))
+        Ok(RepairChunk {
+            partitions: filtered,
+            next_cursor,
+            layout: None,
+        })
     }
 
     /// Apply the given partitions, last-write-wins on a per-cell basis.
-    /// Used to land partitions streamed from a peer during repair.
+    /// Used to land partitions streamed from a peer during repair. `layout`
+    /// is the columns their cells are numbered by; the store renumbers them to
+    /// its own, or refuses them all.
     async fn apply_partitions(
         &self,
         table: &TableId,
+        layout: Option<&ColumnLayout>,
         partitions: Vec<Partition>,
     ) -> Result<(), String>;
 
@@ -128,7 +179,7 @@ pub trait RepairStore: Send + Sync {
         table: &TableId,
         range_start: i64,
         range_end: i64,
-    ) -> Result<super::merkle::MerkleTree, String>;
+    ) -> Result<LabelledTree, String>;
 }
 
 /// `RepairStore` over a local [`StorageEngine`]. Used by the production
@@ -155,10 +206,10 @@ impl RepairStore for StorageEngineRepairStore {
         range_start: i64,
         range_end: i64,
     ) -> Result<Vec<Partition>, String> {
-        let mut out = Vec::new();
+        let mut out = RepairChunk::default();
         let mut cursor = None;
         loop {
-            let (mut chunk, next) = self
+            let chunk = self
                 .read_range_chunked(
                     table,
                     range_start,
@@ -167,13 +218,12 @@ impl RepairStore for StorageEngineRepairStore {
                     REPAIR_FETCH_CHUNK_PARTITIONS,
                 )
                 .await?;
-            out.append(&mut chunk);
-            let Some(next_cursor) = next else {
-                break;
-            };
-            cursor = Some(next_cursor);
+            cursor = chunk.next_cursor;
+            out.append(chunk)?;
+            if cursor.is_none() {
+                return Ok(out.partitions);
+            }
         }
-        Ok(out)
     }
 
     async fn read_range_chunked(
@@ -183,7 +233,7 @@ impl RepairStore for StorageEngineRepairStore {
         range_end: i64,
         cursor: Option<i64>,
         limit: usize,
-    ) -> Result<(Vec<Partition>, Option<i64>), String> {
+    ) -> Result<RepairChunk, String> {
         // Token-ordered, byte-bounded chunked read: stop at `limit`
         // partitions *or* `REPAIR_FETCH_CHUNK_BYTES`, whichever comes first,
         // so a span of wide partitions can't materialise more than the byte
@@ -195,38 +245,41 @@ impl RepairStore for StorageEngineRepairStore {
         let chunk_start = cursor.unwrap_or(range_start);
         TaskPool::current("repair-read")
             .spawn_blocking(move || {
-                StorageEngine::read_token_range_bounded(
-                    &engine,
-                    &table,
-                    chunk_start,
-                    range_end,
-                    limit,
-                    REPAIR_FETCH_CHUNK_BYTES,
-                )
-                .map_err(|e| format!("read_token_range_bounded: {e}"))
+                let read = || {
+                    StorageEngine::read_token_range_bounded(
+                        &engine,
+                        &table,
+                        chunk_start,
+                        range_end,
+                        limit,
+                        REPAIR_FETCH_CHUNK_BYTES,
+                    )
+                };
+                engine
+                    .read_with_layout(&table, read)
+                    .map_err(|e| format!("read_token_range_bounded: {e}"))
             })
             .await
             .await
             .map_err(|e| format!("read_range_chunked join: {e}"))?
-            .map(|(chunk, next)| {
-                (
-                    chunk
-                        .into_iter()
-                        .map(Arc::unwrap_or_clone)
-                        .collect::<Vec<Partition>>(),
-                    next,
-                )
+            .map(|((chunk, next_cursor), layout)| RepairChunk {
+                partitions: chunk.into_iter().map(Arc::unwrap_or_clone).collect(),
+                next_cursor,
+                layout: Some(layout),
             })
     }
 
     async fn apply_partitions(
         &self,
         table: &TableId,
-        partitions: Vec<Partition>,
+        layout: Option<&ColumnLayout>,
+        mut parts: Vec<Partition>,
     ) -> Result<(), String> {
+        crate::row_layout::map_partitions_when_ready(&self.engine, table, &mut parts, layout)
+            .await
+            .map_err(|e| format!("apply refused: {e}"))?;
         let engine = self.engine.clone();
         let table = table.clone();
-        let parts = partitions;
         TaskPool::current("repair-apply")
             .spawn_blocking(move || {
                 // The whole partition — deletion, static row and rows. The plan
@@ -249,7 +302,7 @@ impl RepairStore for StorageEngineRepairStore {
         table: &TableId,
         range_start: i64,
         range_end: i64,
-    ) -> Result<super::merkle::MerkleTree, String> {
+    ) -> Result<LabelledTree, String> {
         // build_tree_for_range is sync and walks the local SSTables
         // page-by-page via read_token_range — offload so we don't
         // block the async worker on a multi-GB scan. Acquire the
@@ -265,8 +318,9 @@ impl RepairStore for StorageEngineRepairStore {
         let table = table.clone();
         TaskPool::current("repair-merkle")
             .spawn_blocking(move || {
-                super::build_tree_for_range(&engine, &table, range_start, range_end)
-                    .map_err(|e| format!("build_tree_for_range: {e}"))
+                super::build_labelled_tree(&engine, &table, range_start, range_end)
+                    .map(|(tree, layout)| (tree, Some(layout)))
+                    .map_err(|e| e.to_string())
             })
             .await
             .await
@@ -321,12 +375,29 @@ impl SessionExecutor for LocalRepairExecutor {
             .ok_or_else(|| format!("unknown peer {peer}"))?;
 
         // Phase 1 — Merkle exchange.
-        let (local_tree, remote_tree) = tokio::try_join!(
+        let ((local_tree, local_layout), (remote_tree, remote_layout)) = tokio::try_join!(
             self.local.build_merkle(table, range_start, range_end),
             remote.build_merkle(table, range_start, range_end),
         )?;
 
-        let divergent_leaves = local_tree.divergent_leaf_ranges(&remote_tree);
+        // Leaves hash cells by ordinal, so trees built under different columns
+        // say nothing about each other. Let an ALTER on its way arrive, then
+        // compare the rows themselves.
+        let comparable = match (&local_layout, &remote_layout) {
+            (Some(local), Some(remote)) => local == remote,
+            _ => true,
+        };
+        let divergent_leaves = if comparable {
+            local_tree.divergent_leaf_ranges(&remote_tree)
+        } else {
+            tracing::info!(
+                %table,
+                peer,
+                "repair: the replicas number their columns differently; comparing every row"
+            );
+            tokio::time::sleep(crate::row_layout::SCHEMA_ARRIVAL_WAIT).await;
+            vec![(range_start, range_end)]
+        };
         if divergent_leaves.is_empty() {
             // Replicas already agree — no partition data crosses
             // the wire.
@@ -359,8 +430,8 @@ impl SessionExecutor for LocalRepairExecutor {
         //
         //   local_chunk (≤REPAIR_FETCH_CHUNK_PARTITIONS partitions)
         // + remote_chunk (≤REPAIR_FETCH_CHUNK_PARTITIONS partitions)
-        // + a_to_b queue (≤REPAIR_APPLY_CHUNK_PARTITIONS partitions)
-        // + b_to_a queue (≤REPAIR_APPLY_CHUNK_PARTITIONS partitions)
+        // + to_remote queue (≤REPAIR_APPLY_CHUNK_PARTITIONS partitions)
+        // + to_local queue (≤REPAIR_APPLY_CHUNK_PARTITIONS partitions)
         //
         // Critically, the diff itself never materialises a full
         // `RepairPlan` — chosen partitions move directly from
@@ -368,22 +439,17 @@ impl SessionExecutor for LocalRepairExecutor {
         // intermediate Vec<Partition> clone (which the legacy
         // `compute_repair_plan` did, costing ~chunk_size ×
         // partition_size of extra allocation per chunk).
-        let mut streamed_in: u64 = 0;
-        let mut streamed_out: u64 = 0;
+        //
+        // Everything in both queues is numbered by the local side's columns.
+        let mut to_remote = ApplyQueue::new(remote.as_ref(), table);
+        let mut to_local = ApplyQueue::new(self.local.as_ref(), table);
         let mut ties: u64 = 0;
         for (span_start, span_end) in merged_spans {
             let mut local_cursor: Option<i64> = None;
             let mut remote_cursor: Option<i64> = None;
-            // Per-span apply queues. Sized at
-            // `REPAIR_APPLY_CHUNK_PARTITIONS` so each flush
-            // sends one Apply RPC body of bounded size.
-            let mut a_to_b_queue: Vec<Partition> =
-                Vec::with_capacity(REPAIR_APPLY_CHUNK_PARTITIONS);
-            let mut b_to_a_queue: Vec<Partition> =
-                Vec::with_capacity(REPAIR_APPLY_CHUNK_PARTITIONS);
 
             loop {
-                let (local_res, remote_res) = tokio::try_join!(
+                let (local_res, mut remote_res) = tokio::try_join!(
                     self.local.read_range_chunked(
                         table,
                         span_start,
@@ -399,8 +465,11 @@ impl SessionExecutor for LocalRepairExecutor {
                         REPAIR_FETCH_CHUNK_PARTITIONS,
                     ),
                 )?;
-                let (local_parts, local_next) = local_res;
-                let (remote_parts, remote_next) = remote_res;
+                to_remote.number_by(&local_res.layout).await?;
+                to_local.number_by(&local_res.layout).await?;
+                remote_res.renumber(local_res.layout.as_deref())?;
+                let (local_parts, local_next) = (local_res.partitions, local_res.next_cursor);
+                let (remote_parts, remote_next) = (remote_res.partitions, remote_res.next_cursor);
                 if local_parts.is_empty() && remote_parts.is_empty() {
                     break;
                 }
@@ -429,10 +498,10 @@ impl SessionExecutor for LocalRepairExecutor {
                 super::diff_partition_sets_streaming(local_in, remote_in, |decision| {
                     match decision {
                         super::RepairDecision::AToB(p) => {
-                            a_to_b_queue.push(p);
+                            to_remote.partitions.push(p);
                         }
                         super::RepairDecision::BToA(p) => {
-                            b_to_a_queue.push(p);
+                            to_local.partitions.push(p);
                         }
                         super::RepairDecision::Tie(_) => {
                             ties += 1;
@@ -440,17 +509,10 @@ impl SessionExecutor for LocalRepairExecutor {
                     }
                     Ok(())
                 })?;
-                if a_to_b_queue.len() >= REPAIR_APPLY_CHUNK_PARTITIONS {
-                    streamed_out += a_to_b_queue.len() as u64;
-                    remote
-                        .apply_partitions(table, std::mem::take(&mut a_to_b_queue))
-                        .await?;
-                }
-                if b_to_a_queue.len() >= REPAIR_APPLY_CHUNK_PARTITIONS {
-                    streamed_in += b_to_a_queue.len() as u64;
-                    self.local
-                        .apply_partitions(table, std::mem::take(&mut b_to_a_queue))
-                        .await?;
+                for queue in [&mut to_remote, &mut to_local] {
+                    if queue.partitions.len() >= REPAIR_APPLY_CHUNK_PARTITIONS {
+                        queue.flush().await?;
+                    }
                 }
                 // Carry the "future" half forward in the input
                 // vecs so we don't pay a re-read for it.
@@ -471,25 +533,57 @@ impl SessionExecutor for LocalRepairExecutor {
                 }
             }
             // End-of-span flush.
-            if !a_to_b_queue.is_empty() {
-                streamed_out += a_to_b_queue.len() as u64;
-                remote
-                    .apply_partitions(table, std::mem::take(&mut a_to_b_queue))
-                    .await?;
-            }
-            if !b_to_a_queue.is_empty() {
-                streamed_in += b_to_a_queue.len() as u64;
-                self.local
-                    .apply_partitions(table, std::mem::take(&mut b_to_a_queue))
-                    .await?;
-            }
+            to_remote.flush().await?;
+            to_local.flush().await?;
         }
 
         Ok(SessionStats {
-            partitions_streamed_in: streamed_in,
-            partitions_streamed_out: streamed_out,
+            partitions_streamed_in: to_local.sent,
+            partitions_streamed_out: to_remote.sent,
             timestamp_ties: ties,
         })
+    }
+}
+
+/// Partitions one side of a session is missing, sent in bounded batches.
+struct ApplyQueue<'a> {
+    store: &'a dyn RepairStore,
+    table: &'a TableId,
+    /// The columns `partitions` are numbered by.
+    layout: Option<Arc<ColumnLayout>>,
+    partitions: Vec<Partition>,
+    sent: u64,
+}
+
+impl<'a> ApplyQueue<'a> {
+    fn new(store: &'a dyn RepairStore, table: &'a TableId) -> Self {
+        Self {
+            store,
+            table,
+            layout: None,
+            partitions: Vec::with_capacity(REPAIR_APPLY_CHUNK_PARTITIONS),
+            sent: 0,
+        }
+    }
+
+    /// Partitions pushed from here on are numbered by `layout`.
+    async fn number_by(&mut self, layout: &Option<Arc<ColumnLayout>>) -> Result<(), String> {
+        if self.layout != *layout {
+            self.flush().await?;
+            self.layout.clone_from(layout);
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<(), String> {
+        if self.partitions.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(&mut self.partitions);
+        self.sent += batch.len() as u64;
+        self.store
+            .apply_partitions(self.table, self.layout.as_deref(), batch)
+            .await
     }
 }
 
@@ -626,6 +720,7 @@ impl RepairStore for InMemoryRepairStore {
     async fn apply_partitions(
         &self,
         _table: &TableId,
+        _layout: Option<&ColumnLayout>,
         partitions: Vec<Partition>,
     ) -> Result<(), String> {
         for p in partitions {
@@ -639,7 +734,7 @@ impl RepairStore for InMemoryRepairStore {
         _table: &TableId,
         range_start: i64,
         range_end: i64,
-    ) -> Result<super::merkle::MerkleTree, String> {
+    ) -> Result<LabelledTree, String> {
         let store = self.inner.lock().await;
         let mut tree = super::merkle::MerkleTree::new(super::TREE_DEPTH, range_start, range_end);
         for (_, partition) in store.iter() {
@@ -650,7 +745,7 @@ impl RepairStore for InMemoryRepairStore {
             tree.insert(token, super::partition_merkle_hash(partition));
         }
         tree.compute_root();
-        Ok(tree)
+        Ok((tree, None))
     }
 }
 
@@ -708,7 +803,7 @@ mod tests {
         fx::seed_stale_row(&storage);
 
         StorageEngineRepairStore::new(storage.clone())
-            .apply_partitions(&fx::table_id(), vec![fx::source_partition()])
+            .apply_partitions(&fx::table_id(), None, vec![fx::source_partition()])
             .await
             .unwrap();
 

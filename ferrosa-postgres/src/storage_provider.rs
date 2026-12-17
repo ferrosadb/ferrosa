@@ -2847,8 +2847,14 @@ mod tests {
             saw_present_before |= got.iter().any(|change| change.before.is_some());
             saw_missing_before |= got.iter().any(|change| change.before.is_none());
 
-            let mut bytes = vec![0; mutation.serialized_size()];
-            mutation.serialize_into(&mut bytes);
+            let mut bytes = Vec::new();
+            let columns = engine
+                .column_layout(&ferrosa_storage::TableId::new(
+                    &mutation.keyspace,
+                    &mutation.table,
+                ))
+                .unwrap();
+            mutation.serialize_with_layout_into(&columns, &mut bytes);
             assert_eq!(
                 storage,
                 bytes.as_slice(),
@@ -2909,8 +2915,14 @@ mod tests {
         let fresh: Vec<Vec<u8>> = mutations
             .iter()
             .map(|mutation| {
-                let mut bytes = vec![0; mutation.serialized_size()];
-                mutation.serialize_into(&mut bytes);
+                let mut bytes = Vec::new();
+                let columns = engine
+                    .column_layout(&ferrosa_storage::TableId::new(
+                        &mutation.keyspace,
+                        &mutation.table,
+                    ))
+                    .unwrap();
+                mutation.serialize_with_layout_into(&columns, &mut bytes);
                 bytes
             })
             .collect();

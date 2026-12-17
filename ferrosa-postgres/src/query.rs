@@ -3037,13 +3037,18 @@ impl<'a> AccordWriteSetBuilder<'a> {
 
         while let Some(mutation) = chunk.pop_front() {
             let table = self.table_keys.key_for(&mutation.keyspace, &mutation.table);
-            // Reuse the ONE buffer: `clear` + `resize` to this mutation's exact
-            // `serialized_size` writes exactly what a fresh zeroed buffer would, so a
+            // Reuse the ONE buffer: it is cleared and resized to this mutation's exact
+            // size, which writes exactly what a fresh zeroed buffer would, so a
             // previous (larger) mutation's tail can never leak into this frame.
-            self.bytes.clear();
-            self.bytes.resize(mutation.serialized_size(), 0);
+            //
+            // The columns travel with the rows: the frame goes to replicas that may
+            // not have applied the same ALTERs.
+            let columns = engine.column_layout(&ferrosa_storage::TableId::new(
+                &mutation.keyspace,
+                &mutation.table,
+            ))?;
             let serialize_started = self.profile.then(std::time::Instant::now);
-            mutation.serialize_into(&mut self.bytes);
+            mutation.serialize_with_layout_into(&columns, &mut self.bytes);
             if let Some(started) = serialize_started {
                 self.serialize_ns +=
                     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);

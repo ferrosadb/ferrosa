@@ -42,6 +42,14 @@
 //!
 //! All multi-byte integers are big-endian.
 //!
+//! # Column layout
+//!
+//! A mutation sent to another node, or stored for one, is followed by the
+//! sender's [`ColumnLayout`], which says what its ordinals stand for
+//! ([`Mutation::append_layout`], [`Mutation::deserialize_with_layout`]). The
+//! commit log does not store one: an ALTER flushes the table first. Decoders
+//! that predate it stop after the last row and never see it.
+//!
 //! # Backward Compatibility
 //!
 //! The `mutation_id` field (16 bytes) was added in format v2.  Old segments
@@ -49,6 +57,7 @@
 //! `mutation_id` with all-zeros.  A zero `mutation_id` is **never** used for
 //! deduplication — mutations with a zero id are always re-applied on replay.
 
+use crate::column_layout::{ColumnLayout, LayoutError};
 use ferrosa_common::accord::Timestamp as AccordTimestamp;
 use ferrosa_common::{
     accord_list_cell_path, list_path_element_seq, CellValue, DecoratedKey, PartitionKey, Token,
@@ -169,6 +178,8 @@ pub enum MutationError {
     },
     /// [`Mutation::concat_serialized_partition`] was given no mutations.
     NothingToJoin,
+    /// What follows the rows is not a column layout.
+    Layout(Box<LayoutError>),
 }
 
 /// Payload of [`MutationError::Truncated`].
@@ -208,6 +219,7 @@ impl std::fmt::Display for MutationError {
                 "cannot join two mutations of different partitions: their {field} differs"
             ),
             MutationError::NothingToJoin => write!(f, "no mutations to join"),
+            MutationError::Layout(e) => write!(f, "after the mutation's rows: {e}"),
         }
     }
 }
@@ -476,8 +488,8 @@ impl Mutation {
 
     /// Join serialized mutations of ONE partition into one: the first part's
     /// header, then every part's rows in order, with the latest of their
-    /// timestamps. The rows are copied as bytes and never decoded, so nothing a
-    /// decode strips (the transient list-path rebind flag) is lost.
+    /// timestamps, then their column layout. The rows are copied as bytes, so
+    /// nothing a decode strips (the transient list-path rebind flag) is lost.
     ///
     /// A CQL transaction stages one mutation per statement. Statements on one
     /// partition must reach the applier as ONE mutation, so the applier sees
@@ -486,9 +498,10 @@ impl Mutation {
     ///
     /// # Errors
     ///
-    /// No parts, a truncated header, parts of different partitions (refused
-    /// by the differing field, `table` first), or more rows than
-    /// `row_count:u16` holds.
+    /// No parts, a part that does not decode, parts of different partitions
+    /// (refused by the differing field, `table` first), parts whose rows were
+    /// built before and after an `ALTER` (one mutation has one layout), or more
+    /// rows than `row_count:u16` holds.
     pub fn concat_serialized_partition(parts: &[&[u8]]) -> Result<Vec<u8>> {
         let Some((head, rest)) = parts.split_first() else {
             return Err(MutationError::NothingToJoin);
@@ -496,6 +509,8 @@ impl Mutation {
         let first = SerializedHeader::read(head)?;
         let mut rows = usize::from(first.row_count);
         let mut timestamp = first.timestamp;
+        let (_, layout) = Self::deserialize_with_trailer(head, None)?;
+        let head_rows = &head[first.rows_at..head.len() - layout.len()];
         let mut size = head.len();
         let mut tails = Vec::with_capacity(rest.len());
         for part in rest {
@@ -512,20 +527,28 @@ impl Mutation {
             if let Some(field) = field {
                 return Err(MutationError::PartitionMismatch { field });
             }
+            let (_, next_layout) = Self::deserialize_with_trailer(part, None)?;
+            if next_layout != layout {
+                return Err(MutationError::PartitionMismatch {
+                    field: "column layout",
+                });
+            }
             rows += usize::from(next.row_count);
             timestamp = timestamp.max(next.timestamp);
-            size += part.len() - next.rows_at;
-            tails.push(&part[next.rows_at..]);
+            let tail = &part[next.rows_at..part.len() - layout.len()];
+            size += tail.len();
+            tails.push(tail);
         }
         let row_count = u16::try_from(rows).map_err(|_| MutationError::TooManyRows { rows })?;
         let mut out = Vec::with_capacity(size);
         out.extend_from_slice(&head[..first.timestamp_at]);
         out.extend_from_slice(&timestamp.to_be_bytes());
         out.extend_from_slice(&row_count.to_be_bytes());
-        out.extend_from_slice(&head[first.rows_at..]);
+        out.extend_from_slice(head_rows);
         for tail in tails {
             out.extend_from_slice(tail);
         }
+        out.extend_from_slice(layout);
         Ok(out)
     }
 
@@ -823,21 +846,64 @@ impl Mutation {
         Self::deserialize_inner(buf, Some(t)).map(|(m, _)| m)
     }
 
+    /// The serialized mutation with the layout its ordinals use after it.
+    pub fn append_layout(mut serialized: Vec<u8>, layout: &ColumnLayout) -> Vec<u8> {
+        serialized.extend_from_slice(layout.encoded());
+        serialized
+    }
+
+    /// Serialize into `buf`, replacing what it held, with `layout` after the
+    /// rows.
+    pub fn serialize_with_layout_into(&self, layout: &ColumnLayout, buf: &mut Vec<u8>) {
+        let rows = self.serialized_size();
+        buf.clear();
+        buf.resize(rows, 0);
+        self.serialize_into(buf);
+        buf.extend_from_slice(layout.encoded());
+    }
+
+    /// Decode a mutation and return it with the undecoded bytes after its last
+    /// row: a column layout, or nothing from a sender that predates them.
+    /// `rebind_t` is as for [`Self::deserialize_from_rebinding_list_paths`].
+    pub fn deserialize_with_trailer(
+        buf: &[u8],
+        rebind_t: Option<AccordTimestamp>,
+    ) -> Result<(Self, &[u8])> {
+        let mut legacy = LegacyNsTally::default();
+        let (mutation, end) = Self::decode_fields(buf, rebind_t, &mut legacy)?;
+        legacy.report();
+        Ok((mutation, &buf[end..]))
+    }
+
+    /// Decode a mutation and the column layout after it: `None` when the
+    /// sender predates layouts. Anything else after the rows is an error.
+    /// `rebind_t` is as for [`Self::deserialize_from_rebinding_list_paths`].
+    pub fn deserialize_with_layout(
+        buf: &[u8],
+        rebind_t: Option<AccordTimestamp>,
+    ) -> Result<(Self, Option<ColumnLayout>)> {
+        let (mutation, trailer) = Self::deserialize_with_trailer(buf, rebind_t)?;
+        let layout =
+            ColumnLayout::from_trailer(trailer).map_err(|e| MutationError::Layout(Box::new(e)))?;
+        Ok((mutation, layout))
+    }
+
     /// Decode, normalising every timestamp; returns the mutation and the
     /// number of legacy nanosecond timestamps normalised, which is also added
     /// to `legacy_ns_timestamps_normalised_total{source="mutation"}`.
     fn deserialize_inner(buf: &[u8], rebind_t: Option<AccordTimestamp>) -> Result<(Self, u64)> {
         let mut legacy = LegacyNsTally::default();
-        let mutation = Self::decode_fields(buf, rebind_t, &mut legacy)?;
+        let (mutation, _end) = Self::decode_fields(buf, rebind_t, &mut legacy)?;
         legacy.report();
         Ok((mutation, legacy.count))
     }
 
+    /// The mutation, and the offset just past its last row.
     fn decode_fields(
         buf: &[u8],
         rebind_t: Option<AccordTimestamp>,
         legacy: &mut LegacyNsTally,
-    ) -> Result<Self> {
+    ) -> Result<(Self, usize)> {
         let mut r = ReadCursor::new(buf);
 
         // mutation_id: 16 raw bytes (UUID v4, or all-zeros for legacy entries)
@@ -862,14 +928,15 @@ impl Mutation {
             rows.push(Arc::new(Self::deserialize_row(&mut r, rebind_t, legacy)?));
         }
 
-        Ok(Mutation {
+        let mutation = Mutation {
             mutation_id,
             keyspace,
             table,
             key,
             rows,
             timestamp,
-        })
+        };
+        Ok((mutation, r.pos))
     }
 
     fn deserialize_row(
@@ -1983,6 +2050,71 @@ mod tests {
             Mutation::concat_serialized_partition(&[]),
             Err(MutationError::NothingToJoin)
         );
+    }
+
+    fn layout_of(columns: &[&str]) -> ColumnLayout {
+        let text = "org.apache.cassandra.db.marshal.UTF8Type";
+        ColumnLayout::from_schema(&ferrosa_common::schema::TableSchema {
+            keyspace: "ks".into(),
+            table: "t".into(),
+            key_type: text.into(),
+            clustering_columns: vec![],
+            static_columns: vec![],
+            regular_columns: columns
+                .iter()
+                .map(|name| ferrosa_common::schema::ColumnDefinition {
+                    name: (*name).into(),
+                    type_name: text.into(),
+                })
+                .collect(),
+            extensions: Default::default(),
+        })
+        .unwrap()
+    }
+
+    /// Joined parts keep every row and the one layout they share.
+    #[test]
+    fn concat_serialized_partition_keeps_one_column_layout() {
+        let layout = layout_of(&["a", "b"]);
+        let part = |clustering, ts| {
+            let cell = CellValue::live(b"v".to_vec(), ts);
+            let part = one_row_mutation("t", b"k", clustering, vec![(1, cell)], ts);
+            Mutation::append_layout(part, &layout)
+        };
+        let joined = Mutation::concat_serialized_partition(&[&part(1, 10), &part(2, 20)])
+            .expect("one partition");
+        let (mutation, joined_layout) =
+            Mutation::deserialize_with_layout(&joined, None).expect("decodes");
+        assert_eq!(mutation.rows.len(), 2);
+        assert_eq!(mutation.rows[1].cells[0].0, 1);
+        assert_eq!(joined_layout, Some(layout));
+    }
+
+    /// One mutation has one layout, so rows numbered differently never share
+    /// one; a part that does not say is not assumed to agree.
+    #[test]
+    fn concat_serialized_partition_refuses_two_column_layouts() {
+        let part = one_row_mutation("t", b"k", 1, vec![], 10);
+        let before = Mutation::append_layout(part.clone(), &layout_of(&["a", "b"]));
+        let after = Mutation::append_layout(part.clone(), &layout_of(&["a", "aa", "b"]));
+        for other in [&after, &part] {
+            assert_eq!(
+                Mutation::concat_serialized_partition(&[&before, other]),
+                Err(MutationError::PartitionMismatch {
+                    field: "column layout"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_after_the_rows_that_are_no_layout_are_an_error() {
+        let mut part = one_row_mutation("t", b"k", 1, vec![], 10);
+        part.extend_from_slice(b"not a layout");
+        assert!(matches!(
+            Mutation::deserialize_with_layout(&part, None),
+            Err(MutationError::Layout(_))
+        ));
     }
 }
 

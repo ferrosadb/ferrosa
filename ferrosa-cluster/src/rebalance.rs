@@ -201,7 +201,16 @@ pub async fn execute_rebalance(
             // a reassignment if the token ring currently maps it to the local
             // node AND its token is in the set being moved to a target.
             let mut streamed_for_table = 0usize;
-            let mut partitions = storage.range_iter(&table_id, None, None);
+            // Opening the scan fixes the columns of every partition it yields.
+            let opened = storage
+                .read_with_layout(&table_id, || Ok(storage.range_iter(&table_id, None, None)));
+            let (mut partitions, layout) = match opened {
+                Ok(opened) => opened,
+                Err(e) => {
+                    tracing::warn!(%e, ks, tbl, "rebalance: failed to open the table");
+                    continue;
+                }
+            };
 
             while let Some(partition) = partitions.next().await {
                 let partition = match partition {
@@ -239,6 +248,7 @@ pub async fn execute_rebalance(
 
                     if let Err(e) = StreamSender::send_stream(
                         vec![mutation],
+                        &layout,
                         peer_manager,
                         target_uuid,
                         session_counter,

@@ -102,23 +102,28 @@ impl RpcHandler for StreamHandler {
                 Some(Message::StreamChunk(ack()))
             }
             Message::StreamEnd(b) => {
-                let payload: StreamEndPayload = match bincode::deserialize(&b) {
-                    Ok(payload) => payload,
-                    Err(e) => {
-                        tracing::error!("StreamEnd: deserialize failed: {e}");
-                        return Some(stream_end_reply(
-                            0,
-                            StreamEndOutcome::Rejected {
-                                reason: format!("StreamEnd payload did not decode: {e}"),
-                            },
-                        ));
-                    }
-                };
+                let (payload, layout) =
+                    match crate::row_layout::decode_with_layout::<StreamEndPayload>(&b) {
+                        Ok(decoded) => decoded,
+                        Err(e) => {
+                            tracing::error!("StreamEnd: deserialize failed: {e}");
+                            return Some(stream_end_reply(
+                                0,
+                                StreamEndOutcome::Rejected {
+                                    reason: format!("StreamEnd payload did not decode: {e}"),
+                                },
+                            ));
+                        }
+                    };
                 let session_id = payload.session_id;
                 // The reply carries the verdict (P0-2): a sender that changes
                 // membership must learn whether the data landed, not merely
                 // that the message arrived.
-                let outcome = if let Some((_, session)) = self.sessions.remove(&session_id) {
+                let outcome = if let Some((_, mut session)) = self.sessions.remove(&session_id) {
+                    if let (Some(table), Some(layout)) = (session.table.as_ref(), &layout) {
+                        crate::row_layout::await_columns(&self.storage, table, layout).await;
+                    }
+                    session.sender_layout = layout;
                     match session.finish(payload, &self.storage) {
                         Ok(result) => {
                             tracing::info!(

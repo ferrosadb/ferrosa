@@ -1145,6 +1145,12 @@ pub struct VectorIndexConfig {
     pub ef_construction: usize,
 }
 
+/// A column layout and the schema version it describes.
+struct CachedLayout {
+    schema: Arc<TableSchema>,
+    layout: Arc<crate::column_layout::ColumnLayout>,
+}
+
 /// Single-table storage engine: lock-free reads, serialized flushes.
 ///
 /// `F` is the flush destination (in-memory for tests, file-based for
@@ -1157,6 +1163,9 @@ pub struct TableStore<F: FlushTarget> {
     /// COLUMN` left the schema stale and the flush path produced silently
     /// corrupt SSTables (bug-sstable-writer-produces-zero-byte-rows-db.md).
     schema: ArcSwap<TableSchema>,
+    /// [`Self::column_layout`] of one schema version, kept with the schema it
+    /// was built from so a reader can tell whether it is still current.
+    column_layout: arc_swap::ArcSwapOption<CachedLayout>,
     /// Shared so a streamed scan can re-read it after compaction retires one
     /// of its inputs (see `RangeScan::resume_after_retired_input`).
     view: Arc<ArcSwap<StoreView>>,
@@ -4332,6 +4341,7 @@ impl<F: FlushTarget> TableStore<F> {
         initial_view.check_invariants("new:empty");
         Self {
             schema: ArcSwap::new(schema),
+            column_layout: arc_swap::ArcSwapOption::empty(),
             view: Arc::new(ArcSwap::from_pointee(initial_view)),
             rotation_tx,
             rotation_rx,
@@ -4634,6 +4644,7 @@ impl<F: FlushTarget> TableStore<F> {
         initial_view.check_invariants("new_with_sstables");
         Self {
             schema: ArcSwap::new(schema),
+            column_layout: arc_swap::ArcSwapOption::empty(),
             view: Arc::new(ArcSwap::from_pointee(initial_view)),
             rotation_tx,
             rotation_rx,
@@ -4733,6 +4744,7 @@ impl<F: FlushTarget> TableStore<F> {
         initial_view.check_invariants("new_with_descriptors");
         Self {
             schema: ArcSwap::new(schema),
+            column_layout: arc_swap::ArcSwapOption::empty(),
             view: Arc::new(ArcSwap::from_pointee(initial_view)),
             rotation_tx,
             rotation_rx,
@@ -4801,6 +4813,32 @@ impl<F: FlushTarget> TableStore<F> {
     /// guard or cross threads.
     pub fn schema_arc(&self) -> Arc<TableSchema> {
         self.schema.load_full()
+    }
+
+    /// The columns the current schema's cell ordinals stand for. Built once
+    /// per schema version: later calls check one pointer and bump a refcount.
+    pub fn column_layout(&self) -> Result<Arc<crate::column_layout::ColumnLayout>> {
+        let schema = self.schema.load_full();
+        if let Some(cached) = &*self.column_layout.load() {
+            if Arc::ptr_eq(&cached.schema, &schema) {
+                return Ok(Arc::clone(&cached.layout));
+            }
+        }
+        let layout = crate::column_layout::ColumnLayout::from_schema(&schema)
+            .map(Arc::new)
+            .map_err(|e| {
+                ferrosa_common::Error::InvalidData(format!(
+                    "{}.{}: {e}",
+                    schema.keyspace, schema.table
+                ))
+            })?;
+        // Two callers may both build it; either result is right for `schema`,
+        // and one for a replaced schema is never returned (checked above).
+        self.column_layout.store(Some(Arc::new(CachedLayout {
+            schema,
+            layout: Arc::clone(&layout),
+        })));
+        Ok(layout)
     }
 
     /// Directory under which this store's SSTable components and

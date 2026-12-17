@@ -10601,6 +10601,37 @@ impl StorageEngine {
             .map(|s| TableSchema::clone(&s.schema()))
     }
 
+    /// The columns `table_id`'s cell ordinals stand for right now. An error when
+    /// the engine does not serve the table.
+    pub fn column_layout(
+        &self,
+        table_id: &TableId,
+    ) -> ferrosa_common::Result<Arc<crate::column_layout::ColumnLayout>> {
+        self.require_table(table_id)?.store.column_layout()
+    }
+
+    /// Run `read` and say which layout its ordinals use. `read` must fix the
+    /// schema it reads under before it returns (a point read does, and so does
+    /// opening a scan). An ALTER during `read` makes that unknown, so it runs
+    /// again; after a few tries this is an error, never a guess.
+    pub fn read_with_layout<T>(
+        &self,
+        table_id: &TableId,
+        mut read: impl FnMut() -> ferrosa_common::Result<T>,
+    ) -> ferrosa_common::Result<(T, Arc<crate::column_layout::ColumnLayout>)> {
+        const ATTEMPTS: usize = 5;
+        for _ in 0..ATTEMPTS {
+            let before = self.column_layout(table_id)?;
+            let value = read()?;
+            if self.column_layout(table_id)? == before {
+                return Ok((value, before));
+            }
+        }
+        Err(ferrosa_common::Error::InvalidData(format!(
+            "{table_id}: the columns changed during each of {ATTEMPTS} attempts to read it"
+        )))
+    }
+
     /// The clustering order of `table_id`'s rows (t_8f93be9a): how storage
     /// and every replica merge order a partition's rows. `None` when the
     /// engine does not serve the table.

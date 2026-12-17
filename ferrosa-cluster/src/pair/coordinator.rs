@@ -15,12 +15,14 @@ use ferrosa_net::codec::Lane;
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::PeerManager;
 use ferrosa_sstable::types::Row;
+use ferrosa_storage::column_layout::ColumnLayout;
 use ferrosa_storage::engine::StorageEngine;
 use ferrosa_storage::{Mutation, TableId};
 
 use crate::consistency::ConsistencyLevel;
 use crate::error::{ClusterError, Result};
 use crate::pair::PairRole;
+use crate::row_layout;
 
 /// Coordinates writes in pair mode.
 ///
@@ -194,7 +196,7 @@ impl PairCoordinator {
 
     /// Send a mutation to the peer and wait for ACK.
     pub(crate) async fn replicate_to_peer(&self, mutation: &Mutation) -> Result<()> {
-        let body = encode_mutation(mutation);
+        let body = row_layout::encode_mutation(&self.storage, mutation)?;
         let resp = self
             .peer_manager
             .send_with_timeout(
@@ -220,7 +222,7 @@ impl PairCoordinator {
     /// The primary applies it under its own authority and replicates it back, so the ACK still means
     /// two copies — the secondary never confirms a write on its own.
     async fn forward_to_primary(&self, mutation: &Mutation) -> Result<()> {
-        let body = encode_mutation(mutation);
+        let body = row_layout::encode_mutation(&self.storage, mutation)?;
         let resp = self
             .peer_manager
             .send_with_timeout(
@@ -243,8 +245,38 @@ impl PairCoordinator {
 
     /// Forward a batch to the primary (secondary -> primary) as one RPC.
     async fn forward_batch_to_primary(&self, mutations: &[Mutation], batch_id: Uuid) -> Result<()> {
-        self.replicate_batch_to_peer(encode_batch(batch_id, mutations)?)
+        self.replicate_batch_to_peer(self.encode_batch(batch_id, mutations)?)
             .await
+    }
+
+    /// [`encode_batch`] with this node's column layout after each mutation.
+    fn encode_batch(&self, batch_id: Uuid, mutations: &[Mutation]) -> Result<Bytes> {
+        let frames = mutations
+            .iter()
+            .map(|m| row_layout::encode_mutation(&self.storage, m));
+        encode_frames(batch_id, frames)
+    }
+
+    /// Renumber mutations received from the peer to this node's columns,
+    /// waiting for a schema that is still on its way. All or none: the caller
+    /// gets an error instead of part of a batch.
+    pub(crate) async fn map_received(
+        &self,
+        received: Vec<(Mutation, Option<ColumnLayout>)>,
+    ) -> Result<Vec<Mutation>> {
+        let mut mapped = Vec::with_capacity(received.len());
+        for (mut mutation, sender) in received {
+            row_layout::map_to_local_when_ready(&self.storage, &mut mutation, sender.as_ref())
+                .await
+                .map_err(|e| {
+                    ClusterError::ReplicationFailed(format!(
+                        "a write to {}.{} does not fit this node's schema: {e}",
+                        mutation.keyspace, mutation.table
+                    ))
+                })?;
+            mapped.push(mutation);
+        }
+        Ok(mapped)
     }
 
     /// Coordinate an atomic local batch with RF2 ALL by default.
@@ -319,7 +351,7 @@ impl PairCoordinator {
         }
         // Encode while the batch is still borrowed: the local apply takes it.
         let body = if available > 1 {
-            Some(encode_batch(batch_id, &mutations)?)
+            Some(self.encode_batch(batch_id, &mutations)?)
         } else {
             None
         };
@@ -453,44 +485,45 @@ pub fn decode_mutation(body: &[u8]) -> Result<Mutation> {
 
 /// Encode a batch of mutations with a `batch_id` prefix for atomic pair replication.
 ///
-/// Wire layout: `batch_id:[u8;16] | mutation_count:u32 | (len:u32 | mutation)*`
+/// Wire layout: `batch_id:[u8;16] | mutation_count:u32 | (len:u32 | mutation)*`,
+/// where a mutation may be followed, inside its `len`, by the column layout of
+/// its sender ([`Mutation::append_layout`]).
 pub fn encode_batch(batch_id: Uuid, mutations: &[Mutation]) -> Result<Bytes> {
-    let count = u32::try_from(mutations.len())
+    encode_frames(batch_id, mutations.iter().map(|m| Ok(encode_mutation(m))))
+}
+
+fn encode_frames(
+    batch_id: Uuid,
+    frames: impl ExactSizeIterator<Item = Result<Bytes>>,
+) -> Result<Bytes> {
+    let count = u32::try_from(frames.len())
         .map_err(|_| ClusterError::Internal("batch too large".into()))?;
-
-    // Compute total size: 16 (batch_id) + 4 (count) + sum(4 + serialized_size)
-    let mutations_bytes: usize = mutations.iter().map(|m| 4 + m.serialized_size()).sum();
-    let total = 16 + 4 + mutations_bytes;
-
-    let mut buf = vec![0u8; total];
-    let mut pos = 0;
-
-    // batch_id
-    buf[pos..pos + 16].copy_from_slice(batch_id.as_bytes());
-    pos += 16;
-
-    // mutation_count
-    buf[pos..pos + 4].copy_from_slice(&count.to_be_bytes());
-    pos += 4;
-
-    // mutations: each prefixed with 4-byte length
-    for m in mutations {
-        let size = m.serialized_size();
-        let len = u32::try_from(size)
+    let mut buf = Vec::new();
+    buf.extend_from_slice(batch_id.as_bytes());
+    buf.extend_from_slice(&count.to_be_bytes());
+    for frame in frames {
+        let frame = frame?;
+        let len = u32::try_from(frame.len())
             .map_err(|_| ClusterError::Internal("mutation too large to encode".into()))?;
-        buf[pos..pos + 4].copy_from_slice(&len.to_be_bytes());
-        pos += 4;
-        m.serialize_into(&mut buf[pos..pos + size]);
-        pos += size;
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(&frame);
     }
-
     Ok(Bytes::from(buf))
 }
 
-/// Decode a batch payload encoded by [`encode_batch`].
+/// Decode a batch payload encoded by [`encode_batch`], without its layouts.
 ///
 /// Returns `(batch_id, mutations)`.
 pub fn decode_batch(body: &[u8]) -> Result<(Uuid, Vec<Mutation>)> {
+    let (batch_id, mutations) = decode_batch_with_layouts(body)?;
+    Ok((batch_id, mutations.into_iter().map(|(m, _)| m).collect()))
+}
+
+/// Decode a batch payload, each mutation with the layout its sender used
+/// (`None` from a build that sends none).
+pub(crate) fn decode_batch_with_layouts(
+    body: &[u8],
+) -> Result<(Uuid, Vec<(Mutation, Option<ColumnLayout>)>)> {
     if body.len() < 20 {
         return Err(ClusterError::Internal("batch payload too short".into()));
     }
@@ -504,7 +537,8 @@ pub fn decode_batch(body: &[u8]) -> Result<(Uuid, Vec<Mutation>)> {
     let count = u32::from_be_bytes([body[16], body[17], body[18], body[19]]) as usize;
     let mut pos = 20;
 
-    let mut mutations = Vec::with_capacity(count);
+    // `count` comes from the wire: each mutation needs at least its length.
+    let mut mutations = Vec::with_capacity(count.min(body.len() / 4));
     for _ in 0..count {
         if pos + 4 > body.len() {
             return Err(ClusterError::Internal(
@@ -519,9 +553,9 @@ pub fn decode_batch(body: &[u8]) -> Result<(Uuid, Vec<Mutation>)> {
                 "batch truncated at mutation body".into(),
             ));
         }
-        let m = Mutation::deserialize_from(&body[pos..pos + len])
+        let decoded = Mutation::deserialize_with_layout(&body[pos..pos + len], None)
             .map_err(|e| ClusterError::Internal(format!("batch mutation decode: {e}")))?;
-        mutations.push(m);
+        mutations.push(decoded);
         pos += len;
     }
 

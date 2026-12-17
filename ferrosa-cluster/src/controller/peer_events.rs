@@ -368,9 +368,10 @@ impl ModeController {
         let hint_store = self.hint_store.clone();
         let hint_config = self.hint_config.clone();
         let in_flight = self.hint_deliveries_in_flight.clone();
+        let storage = self.storage.clone();
 
         self.spawn_tracked(async move {
-            HintDeliveryTask::run(peer_id, hint_store, peer_manager, &hint_config).await;
+            HintDeliveryTask::run(peer_id, hint_store, peer_manager, storage, &hint_config).await;
             in_flight.lock().remove(&peer_id);
         });
     }
@@ -388,6 +389,7 @@ impl ModeController {
         let hint_config = self.hint_config.clone();
         let in_flight = self.hint_deliveries_in_flight.clone();
         let data_runtime = self.data_runtime.get().cloned();
+        let storage = self.storage.clone();
         let period = std::time::Duration::from_millis(hint_config.delivery_interval_ms.max(100));
         self.spawn_tracked(async move {
             let mut interval = tokio::time::interval(period);
@@ -417,14 +419,15 @@ impl ModeController {
                         pending = hint_store.pending_count(peer_id),
                         "hint delivery sweep: delivering to a live peer"
                     );
-                    let (store, pm, cfg, flight) = (
+                    let (store, pm, engine, cfg, flight) = (
                         hint_store.clone(),
                         peer_manager.clone(),
+                        storage.clone(),
                         hint_config.clone(),
                         in_flight.clone(),
                     );
                     let job = async move {
-                        HintDeliveryTask::run(peer_id, store, pm, &cfg).await;
+                        HintDeliveryTask::run(peer_id, store, pm, engine, &cfg).await;
                         flight.lock().remove(&peer_id);
                     };
                     // Detached: on shutdown the runtime aborts it mid-replay.

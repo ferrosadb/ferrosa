@@ -3235,14 +3235,26 @@ fn build_lwt_mutation(
         vec![Arc::new(row)],
         ts,
     );
-    let mut mutation_bytes = vec![0u8; mutation.serialized_size()];
-    mutation.serialize_into(&mut mutation_bytes);
+    let mutation_bytes = encode_accord_write(&state.engine, &mutation)?;
 
     Ok(LwtWrite {
         key: key_bytes,
         clustering,
         mutation: mutation_bytes,
     })
+}
+
+/// `mutation` as an Accord write frame: its rows, then this node's columns of
+/// its table, because a replica may not have applied the same `ALTER`s.
+fn encode_accord_write(
+    engine: &ferrosa_storage::StorageEngine,
+    mutation: &ferrosa_storage::Mutation,
+) -> Result<Vec<u8>, CqlError> {
+    let table_id = ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table);
+    let layout = engine.column_layout(&table_id)?;
+    let mut frame = Vec::with_capacity(mutation.serialized_size() + layout.encoded().len());
+    mutation.serialize_with_layout_into(&layout, &mut frame);
+    Ok(frame)
 }
 
 /// One LWT statement encoded for the Accord coordinator.
@@ -3418,8 +3430,7 @@ fn build_transaction_write(
         vec![Arc::new(row)],
         ts,
     );
-    let mut mutation_bytes = vec![0u8; mutation.serialized_size()];
-    mutation.serialize_into(&mut mutation_bytes);
+    let mutation_bytes = encode_accord_write(&state.engine, &mutation)?;
 
     Ok(ferrosa_storage::accord::TransactionWrite {
         keyspace,

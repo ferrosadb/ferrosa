@@ -4873,8 +4873,15 @@ pub(crate) mod txn_atomicity_tests {
                 "per-partition row-version metadata must match the whole-table path"
             );
 
-            let mut bytes = vec![0; mutation.serialized_size()];
-            mutation.serialize_into(&mut bytes);
+            let mut bytes = Vec::new();
+            let columns = ctx
+                .engine
+                .column_layout(&ferrosa_storage::TableId::new(
+                    &mutation.keyspace,
+                    &mutation.table,
+                ))
+                .unwrap();
+            mutation.serialize_with_layout_into(&columns, &mut bytes);
             assert_eq!(
                 storage,
                 bytes.as_slice(),

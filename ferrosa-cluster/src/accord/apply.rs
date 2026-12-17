@@ -27,11 +27,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ferrosa_common::accord::{Timestamp, TxnId};
+use ferrosa_storage::column_layout::{ColumnLayout, UnknownColumn};
 use ferrosa_storage::write_set_spill::WriteSetSpill;
 use ferrosa_storage::{Mutation, StorageEngine};
 use parking_lot::Mutex;
 
 use crate::accord::dep_wait::{DepWaitGraph, SlowSearchEdge, SlowSearchReporter};
+use crate::row_layout::{LocalLayouts, Refusal};
 
 // ---------------------------------------------------------------------------
 // Parked-apply reclamation tunables
@@ -488,6 +490,22 @@ pub trait StorageApplier: Send + Sync + 'static {
         self.apply_writeset(txn_id, owned)
     }
 
+    /// Why these writes cannot be stored until this node applies a schema change
+    /// it has not applied yet (a table, or a column, the coordinator already
+    /// has); `None` when the schema is not what stands in their way.
+    ///
+    /// Asked only after an apply failed, so the normal path never pays for it.
+    fn awaiting_schema(&self, _mutations: &[MutationView<'_>]) -> Option<String> {
+        None
+    }
+
+    /// Decode one write under this node's columns, as it is stored. An applier
+    /// without a schema (tests) returns it as sent.
+    fn decode_write(&self, data: &[u8], t: Timestamp) -> Result<Mutation, String> {
+        let (storage_data, _) = ferrosa_storage::accord::decode_postgres_mvcc_mutation(data)?;
+        Mutation::deserialize_from_rebinding_list_paths(storage_data, t).map_err(|e| e.to_string())
+    }
+
     /// Forget the idempotency record of every transaction at or below `watermark`,
     /// returning how many records were dropped.
     ///
@@ -580,7 +598,19 @@ pub trait StorageReader: Send + Sync + 'static {
         }
     }
 
-    /// Dispatch a read-vote's [`RowRead`](crate::accord::RowRead).
+    /// This node's columns of `keyspace.table`, sent with a read-vote so every
+    /// replica answers in them. `Ok(None)`: this reader has no schema (tests),
+    /// and the vote carries none.
+    fn column_layout(
+        &self,
+        _keyspace: &str,
+        _table: &str,
+    ) -> Result<Option<Arc<ColumnLayout>>, RowReadError> {
+        Ok(None)
+    }
+
+    /// Dispatch a read-vote's [`RowRead`](crate::accord::RowRead). An
+    /// implementation that has a schema must honour `read.layout`.
     fn read_for(
         &self,
         read: crate::accord::wire::RowRead<'_>,
@@ -646,7 +676,7 @@ impl StorageReader for EngineStorageReader {
         key: &[u8],
         t: Timestamp,
     ) -> Result<Option<Vec<u8>>, RowReadError> {
-        self.read_rows_at(keyspace, table, key, None, t)
+        self.read_rows_at(keyspace, table, key, None, None, t)
     }
 
     fn read_clustering_row_at(
@@ -657,19 +687,52 @@ impl StorageReader for EngineStorageReader {
         clustering: &[u8],
         t: Timestamp,
     ) -> Result<Option<Vec<u8>>, RowReadError> {
-        self.read_rows_at(keyspace, table, key, Some(clustering), t)
+        self.read_rows_at(keyspace, table, key, Some(clustering), None, t)
+    }
+
+    fn column_layout(
+        &self,
+        keyspace: &str,
+        table: &str,
+    ) -> Result<Option<Arc<ColumnLayout>>, RowReadError> {
+        self.engine
+            .column_layout(&ferrosa_storage::TableId::new(keyspace, table))
+            .map(Some)
+            .map_err(|e| RowReadError {
+                reason: format!("the columns of {keyspace}.{table}: {e}"),
+            })
+    }
+
+    fn read_for(
+        &self,
+        read: crate::accord::wire::RowRead<'_>,
+        key: &[u8],
+        t: Timestamp,
+    ) -> Result<Option<Vec<u8>>, RowReadError> {
+        self.read_rows_at(
+            read.keyspace,
+            read.table,
+            key,
+            read.clustering,
+            read.layout,
+            t,
+        )
     }
 }
 
 impl EngineStorageReader {
     /// The live rows of the partition as of `t`, optionally only the row at
-    /// `clustering`, encoded as a single-partition [`Mutation`].
+    /// `clustering`, encoded as a single-partition [`Mutation`] with its cells
+    /// numbered by `layout`, or by this node's columns. A column `layout` lacks
+    /// is left out before the rows are judged live, as on a replica that has
+    /// not applied its `ALTER` yet, so the two still answer alike.
     fn read_rows_at(
         &self,
         keyspace: &str,
         table: &str,
         key: &[u8],
         clustering: Option<&[u8]>,
+        layout: Option<&ColumnLayout>,
         t: Timestamp,
     ) -> Result<Option<Vec<u8>>, RowReadError> {
         use ferrosa_common::{DecoratedKey, PartitionKey};
@@ -678,12 +741,26 @@ impl EngineStorageReader {
         let table_id = TableId::new(keyspace, table);
         let decorated = DecoratedKey::new(PartitionKey::new(key.to_vec()));
 
-        let partition = self
-            .engine
-            .read(&table_id, &decorated)
-            .map_err(|e| RowReadError {
-                reason: format!("engine read for {keyspace}.{table} failed: {e}"),
-            })?;
+        let failed = |e: String| RowReadError {
+            reason: format!("engine read for {keyspace}.{table} failed: {e}"),
+        };
+        let read = || self.engine.read(&table_id, &decorated);
+        let partition = match layout {
+            None => read().map_err(|e| failed(e.to_string()))?,
+            Some(wanted) => {
+                let (mut partition, own) = self
+                    .engine
+                    .read_with_layout(&table_id, read)
+                    .map_err(|e| failed(e.to_string()))?;
+                if let Some(partition) = &mut partition {
+                    let omitted = crate::row_layout::mapping(Some(&own), Some(wanted))
+                        .map_partition(partition, UnknownColumn::Omit)
+                        .map_err(|e| failed(e.to_string()))?;
+                    crate::row_layout::note_omitted(omitted);
+                }
+                partition
+            }
+        };
 
         Ok(partition.and_then(|partition| {
             encode_partition_at(keyspace, table, decorated, partition, clustering, t)
@@ -1213,6 +1290,25 @@ impl StorageApplier for EngineStorageApplier {
         // memory map, decoded in place with no owned copy per entry.
         self.apply_writeset_views(txn_id, mutations)
     }
+
+    fn awaiting_schema(&self, mutations: &[MutationView<'_>]) -> Option<String> {
+        let mut layouts = LocalLayouts::default();
+        mutations.iter().find_map(|view| {
+            let (storage_data, _) =
+                ferrosa_storage::accord::decode_postgres_mvcc_mutation(view.data).ok()?;
+            match layouts.decode(&self.engine, storage_data, view.t) {
+                Ok(_) | Err(Refusal::Decode(_)) => None,
+                Err(e) => Some(e.to_string()),
+            }
+        })
+    }
+
+    fn decode_write(&self, data: &[u8], t: Timestamp) -> Result<Mutation, String> {
+        let (storage_data, _) = ferrosa_storage::accord::decode_postgres_mvcc_mutation(data)?;
+        LocalLayouts::default()
+            .decode(&self.engine, storage_data, t)
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// A [`ferrosa_storage::write_set_stage::WriteSetSource`] over a committed Accord
@@ -1233,6 +1329,8 @@ struct AccordWriteSet<'s, 'v> {
     mutations: &'s [MutationView<'v>],
     /// Indices into `mutations` the idempotency gate let through, ascending.
     survivors: &'s [usize],
+    /// The columns the resolve pass renumbered each table's rows to.
+    layouts: &'s LocalLayouts,
     /// Total rows across the surviving partitions. Read by `write_atomic_batch`
     /// only to decide the empty ⇒ no-op case, never as a capacity bound.
     op_count: usize,
@@ -1258,7 +1356,9 @@ impl ferrosa_storage::write_set_stage::WriteSetSource for AccordWriteSet<'_, '_>
             let (storage_data, _) =
                 ferrosa_storage::accord::decode_postgres_mvcc_mutation(view.data)
                     .map_err(ferrosa_common::Error::InvalidData)?;
-            let mut decoded = Mutation::deserialize_from_rebinding_list_paths(storage_data, view.t)
+            let mut decoded = self
+                .layouts
+                .decode_again(storage_data, view.t)
                 .map_err(|e| {
                     ferrosa_common::Error::InvalidData(format!(
                         "failed to decode apply mutation: {e}"
@@ -1354,6 +1454,9 @@ impl EngineStorageApplier {
         // single term of the measured COMMIT peak (+495 MiB over 329 873 ops on
         // node1 at N=1 000 114; see ferrosa-cluster/specs/fmea.md CL-54).
         let mut survivors: Vec<usize> = Vec::new();
+        // A row whose column this node lacks is refused in this pass, before
+        // anything is stored.
+        let mut layouts = LocalLayouts::default();
         // The (txn,key,t) triples this call will newly persist — recorded only
         // AFTER the batch is durable, so a failed apply leaves them re-appliable.
         let mut newly_applied: Vec<(TxnId, Vec<u8>, u64)> = Vec::new();
@@ -1395,14 +1498,14 @@ impl EngineStorageApplier {
                 if let Some(metadata) = metadata.filter(|metadata| !metadata.is_empty()) {
                     postgres_mvcc_metadata.push(metadata.to_vec());
                 }
-                let decoded =
-                    Mutation::deserialize_from_rebinding_list_paths(storage_data, mutation.t)
-                        .map_err(|e| {
-                            ApplyError::from(crate::accord::apply::ApplyErrorInfo {
-                                txn_id,
-                                reason: format!("failed to decode apply mutation: {e}"),
-                            })
-                        })?;
+                let decoded = layouts
+                    .decode(&self.engine, storage_data, mutation.t)
+                    .map_err(|e| {
+                        ApplyError::from(crate::accord::apply::ApplyErrorInfo {
+                            txn_id,
+                            reason: format!("failed to decode apply mutation: {e}"),
+                        })
+                    })?;
 
                 // Idempotency gate: an already-applied (txn,key,t) is a no-op.
                 // Checked AFTER decode so the partition key is available — this is
@@ -1490,6 +1593,7 @@ impl EngineStorageApplier {
             .write_committed_transaction(AccordWriteSet {
                 mutations,
                 survivors: &survivors,
+                layouts: &layouts,
                 op_count,
             })
             .map_err(|e| {
@@ -1959,6 +2063,13 @@ impl DepWaitApplier {
             // Park the WHOLE write-set: the parked representation must outlive this
             // call, so the borrowed payloads are materialized here (a large set spills
             // to disk in `build_parked_set`).
+            //
+            // A write-set this node's schema cannot hold yet is refused instead:
+            // once parked it is applied by the cascade, which does not wait.
+            if let Some(reason) = self.applier.awaiting_schema(mutations) {
+                self.graph.lock().unregister_waits(txn_id, &added);
+                return Err(ApplyError::from(ApplyErrorInfo { txn_id, reason }));
+            }
             let owned: Vec<ApplyMutation> = mutations
                 .iter()
                 .map(|mutation| ApplyMutation {
@@ -2146,9 +2257,10 @@ impl CdcPublishingApplier {
         // Rebind list paths to the agreed `t` so the CDC event mirrors the
         // durably-applied rows (not the coordinator-clock paths), matching
         // `EngineStorageApplier::apply_writeset`.
-        let (storage_data, _) =
-            ferrosa_storage::accord::decode_postgres_mvcc_mutation(&mutation.data)?;
-        let m = Mutation::deserialize_from_rebinding_list_paths(storage_data, mutation.t)
+        // Under this node's columns: a subscriber reads the event with them.
+        let m = self
+            .inner
+            .decode_write(&mutation.data, mutation.t)
             .map_err(|error| format!("decode applied mutation for CDC: {error}"))?;
         // `m` is a freshly-decoded local used only to build the event, so its
         // fields are MOVED in rather than cloned — the row set in particular is
@@ -2167,6 +2279,14 @@ impl CdcPublishingApplier {
 }
 
 impl StorageApplier for CdcPublishingApplier {
+    fn awaiting_schema(&self, mutations: &[MutationView<'_>]) -> Option<String> {
+        self.inner.awaiting_schema(mutations)
+    }
+
+    fn decode_write(&self, data: &[u8], t: Timestamp) -> Result<Mutation, String> {
+        self.inner.decode_write(data, t)
+    }
+
     fn register_postgres_mvcc_observer(
         &self,
         observer: Arc<dyn ferrosa_storage::accord::PostgresMvccApplyObserver>,

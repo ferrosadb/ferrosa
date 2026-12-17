@@ -228,7 +228,7 @@ impl RepairProbe for RpcRepairProbe {
                 .block_on(async move { remote.build_merkle(&table, start, end).await })
         });
         match result {
-            Ok(tree) if tree.root_hash() != 0 => ProbeOutcome::HealthyNonEmpty,
+            Ok((tree, _)) if tree.root_hash() != 0 => ProbeOutcome::HealthyNonEmpty,
             Ok(_) => ProbeOutcome::Empty,
             Err(e) => {
                 tracing::debug!(%peer, %e, "self-heal probe: build_merkle RPC failed");
