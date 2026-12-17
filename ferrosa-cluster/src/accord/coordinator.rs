@@ -30,9 +30,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use crate::accord::deadline::DeadlineClock;
 use crate::accord::transport::AccordTransport;
+use crate::accord::wire::{DeadlinePayload, DeadlineStep};
 use bytes::Bytes;
-use ferrosa_common::accord::{BallotNumber, HybridLogicalClock, Timestamp, TxnId, TxnPhase};
+use ferrosa_common::accord::{
+    BallotNumber, HybridLogicalClock, Timestamp, TxnId, TxnPhase, WriteDeadline,
+};
 use ferrosa_net::codec::Lane;
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::PeerManager;
@@ -532,6 +536,16 @@ pub enum AccordDriverError {
         /// Serialized current row from the first dissenting replica.
         current_row: Vec<u8>,
     },
+    /// The write's deadline passed before a quorum had durably committed it, or
+    /// its execution time would not be before the deadline. Definite: no Apply
+    /// was sent and none ever will be, so nothing was or will be written.
+    DeadlineExceeded,
+    /// A replica runs a build that cannot honour a write deadline. Refused
+    /// before any replica was asked to vote.
+    DeadlineUnsupported {
+        /// The replica that lacks the capability.
+        replica: uuid::Uuid,
+    },
     /// A PostgreSQL transaction's Accord replicas have observed a newer
     /// conflicting marker timestamp than its captured MVCC snapshot.
     SnapshotStale,
@@ -573,6 +587,11 @@ impl std::fmt::Display for AccordDriverError {
             Self::Codec(e) => write!(f, "Accord codec error: {e}"),
             Self::ConditionNotMet { .. } => write!(f, "Accord LWT condition not met"),
             Self::SnapshotStale => write!(f, "PostgreSQL MVCC snapshot is stale"),
+            Self::DeadlineExceeded => write!(f, "write deadline exceeded; nothing was written"),
+            Self::DeadlineUnsupported { replica } => write!(
+                f,
+                "replica {replica} runs a build that cannot honour a write deadline"
+            ),
             // The `abandoned:` prefix is load-bearing. The committer erases this
             // typed error to a `reason: String` before it reaches the PostgreSQL
             // front end, which classifies it by prefix — the same convention
@@ -765,6 +784,9 @@ pub struct AccordCoordinatorDriver {
     /// carries its (empty) payload in `write_set[i].mutation`. `None` means "every entry is
     /// staged" — the shape [`Self::with_spilled_write_set`] alone produces.
     staged_prefix: Option<usize>,
+    /// The instant this write must execute before, and the clock this
+    /// coordinator judges it by. Set via [`Self::with_deadline`].
+    deadline: Option<(WriteDeadline, DeadlineClock)>,
     /// `true` for the placeholder [`Self::run_transaction`] leaves behind while the
     /// protocol runs detached from its caller. A placeholder has no protocol state
     /// worth running (its transaction is owned by the detached task), so running it
@@ -1049,6 +1071,7 @@ impl AccordCoordinatorDriver {
             write_set_participants: None,
             write_blobs: None,
             staged_prefix: None,
+            deadline: None,
             detached_placeholder: false,
         }
     }
@@ -1152,6 +1175,76 @@ impl AccordCoordinatorDriver {
     pub fn with_condition_gate(mut self, gate: ConditionGate) -> Self {
         self.condition_gate = Some(gate);
         self
+    }
+
+    /// Apply this write only if it executes, and is durably committed on a
+    /// quorum, before `deadline` (see [`crate::accord::deadline`]). `clock` is
+    /// the coordinator's own; every replica judges by its own.
+    ///
+    /// Only a single-key write can carry a deadline: a multi-key one is refused
+    /// by [`Self::run_transaction`].
+    pub fn with_deadline(mut self, deadline: WriteDeadline, clock: DeadlineClock) -> Self {
+        self.deadline = Some((deadline, clock));
+        self
+    }
+
+    /// Refuse the transaction when `t` is not before its deadline or this
+    /// coordinator's clock has reached it.
+    fn check_deadline(&self, t: &Timestamp) -> Result<(), AccordDriverError> {
+        match &self.deadline {
+            Some((deadline, clock)) if !clock.allows(*deadline, t) => {
+                Err(AccordDriverError::DeadlineExceeded)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuse a deadline this transaction or one of its replicas cannot honour.
+    ///
+    /// A replica whose capabilities are unknown has never connected here. It
+    /// cannot vote until it does, and the first frame it could not read would
+    /// drop the connection instead of being voted on, so it is not a reason to
+    /// refuse while a quorum of capable replicas is up.
+    async fn check_deadline_support(&self) -> Result<(), AccordDriverError> {
+        if self.deadline.is_none() {
+            return Ok(());
+        }
+        if self.write_set.len() != 1 || self.snapshot_ts.is_some() {
+            return Err(AccordDriverError::Codec(
+                "a write deadline covers exactly one partition".into(),
+            ));
+        }
+        for &replica in self.replica_ids.iter().filter(|&&id| id != self.self_id) {
+            if self.peers.supports_accord_deadline(replica).await == Some(false) {
+                return Err(AccordDriverError::DeadlineUnsupported { replica });
+            }
+        }
+        Ok(())
+    }
+
+    /// Encode one voting step, inside a deadline frame when this write has one.
+    fn step_message<P: serde::Serialize>(
+        &self,
+        payload: P,
+        plain: impl FnOnce(Bytes) -> Message,
+        with_deadline: impl FnOnce(P) -> DeadlineStep,
+    ) -> Result<Message, AccordDriverError> {
+        let codec = |e: bincode::Error| AccordDriverError::Codec(e.to_string());
+        match &self.deadline {
+            None => Ok(plain(Bytes::from(
+                bincode::serialize(&payload).map_err(codec)?,
+            ))),
+            Some((deadline, _)) => {
+                let framed = DeadlinePayload {
+                    deadline: *deadline,
+                    key: self.coordinator.key.clone(),
+                    step: with_deadline(payload),
+                };
+                Ok(Message::AccordDeadline(Bytes::from(
+                    bincode::serialize(&framed).map_err(codec)?,
+                )))
+            }
+        }
     }
 
     /// Supply the per-key replica resolver for multi-shard fan-out (ADR-021).
@@ -1658,6 +1751,7 @@ impl AccordCoordinatorDriver {
             write_set_participants: None,
             write_blobs: None,
             staged_prefix: None,
+            deadline: None,
             detached_placeholder: true,
         }
     }
@@ -1668,18 +1762,25 @@ impl AccordCoordinatorDriver {
     ) -> Result<(Timestamp, HashSet<TxnId>), AccordDriverError> {
         let profile = std::env::var_os("FERROSA_PG_COMMIT_PROFILE").is_some();
         let write_set_len = self.write_set.len();
+        // Nothing is registered anywhere yet, so there is nothing to finalize.
+        self.check_deadline_support().await?;
+        self.check_deadline(&self.coordinator.t0)?;
         let t_order = profile.then(std::time::Instant::now);
         let (commit_t, commit_deps) = match self.order_and_gate().await {
             Ok(ordered) => ordered,
             Err(e) => {
                 // ConditionNotMet has already been finalized where it was decided.
                 if !matches!(e, AccordDriverError::ConditionNotMet { .. }) {
-                    tracing::warn!(
-                        txn_id = ?self.coordinator.txn_id,
-                        error = %e,
-                        "accord: transaction failed before Apply; finalizing it as a \
-                         no-write so it cannot block later reads on its keys"
-                    );
+                    // A missed deadline is an answer the client asked for, not
+                    // a fault, so it must not fill the log.
+                    if !matches!(e, AccordDriverError::DeadlineExceeded) {
+                        tracing::warn!(
+                            txn_id = ?self.coordinator.txn_id,
+                            error = %e,
+                            "accord: transaction failed before Apply; finalizing it as a \
+                             no-write so it cannot block later reads on its keys"
+                        );
+                    }
                     // The local replica is finalized before we return. The remote
                     // fan-out is not awaited: a replica holds its reply until the
                     // txn is Applied or its own bounded wait expires, and on this
@@ -1764,9 +1865,11 @@ impl AccordCoordinatorDriver {
                 ballot: BallotNumber(0),
                 epoch: 0,
             };
-            let pa_bytes = bincode::serialize(&pa_payload)
-                .map_err(|e| AccordDriverError::Codec(e.to_string()))?;
-            Message::AccordPreAccept(Bytes::from(pa_bytes))
+            self.step_message(
+                pa_payload,
+                Message::AccordPreAccept,
+                DeadlineStep::PreAccept,
+            )?
         } else {
             // The PreAcceptV2 key list BORROWS the driver's write-set keys: a key is
             // immutable, write-once bytes that are only read here and written to the wire,
@@ -1880,7 +1983,18 @@ impl AccordCoordinatorDriver {
                 // against the older "structurally required owned copy" claim.
                 let write_set = Arc::clone(&self.write_set);
                 let snapshot_ts = self.snapshot_ts;
+                let deadline = self.deadline.as_ref().map(|(deadline, _)| *deadline);
                 let resp = crate::accord::handlers::on_state_machine(local_sm, move |sm| {
+                    // `check_deadline_support` proved there is exactly one key.
+                    if let Some(deadline) = deadline {
+                        return sm.handle_preaccept_with_deadline(
+                            txn_id,
+                            t0,
+                            &write_set[0].key,
+                            BallotNumber(0),
+                            deadline,
+                        );
+                    }
                     let site = ferrosa_common::mem_probe::enter_site(
                         ferrosa_common::mem_probe::SITE_ORDER_SELF_VOTE_KEYS,
                     );
@@ -1901,6 +2015,12 @@ impl AccordCoordinatorDriver {
                     Some(crate::accord::state_machine::SmResponse::SnapshotStale)
                 ) {
                     return Err(AccordDriverError::SnapshotStale);
+                }
+                if matches!(
+                    resp.as_ref(),
+                    Some(crate::accord::state_machine::SmResponse::DeadlineExceeded)
+                ) {
+                    return Err(AccordDriverError::DeadlineExceeded);
                 }
                 if let Some(crate::accord::state_machine::SmResponse::PreAcceptOK {
                     t, deps, ..
@@ -2056,6 +2176,12 @@ impl AccordCoordinatorDriver {
                             decision = response_decision;
                         }
                     }
+                    (_peer_id, Ok(Message::AccordDeadline(_))) => {
+                        // One replica's clock has reached the deadline. That
+                        // decides the transaction, as a stale snapshot does.
+                        phase_error = Some(AccordDriverError::DeadlineExceeded);
+                        break;
+                    }
                     (peer_id, Ok(_)) => {
                         // The peer answered without a usable vote. The wire
                         // shape cannot say whether that was a Nack, a persist
@@ -2182,6 +2308,7 @@ impl AccordCoordinatorDriver {
         let (commit_t, commit_deps) = match decision {
             CoordinatorDecision::FastPathCommit { t, ref deps } => (t, deps.clone()),
             CoordinatorDecision::NeedAccept { t, ref deps } => {
+                self.check_deadline(&t)?;
                 // Run the Accept phase with the merged (t, deps).
                 let accept_payload = AcceptPayload {
                     txn_id,
@@ -2190,9 +2317,9 @@ impl AccordCoordinatorDriver {
                     deps: deps.iter().copied().collect(),
                     ballot: BallotNumber(1),
                 };
-                let ac_bytes = bincode::serialize(&accept_payload)
-                    .map_err(|e| AccordDriverError::Codec(e.to_string()))?;
-                let ac_msg = Message::AccordAccept(Bytes::from(ac_bytes));
+                let ac_msg =
+                    self.step_message(accept_payload, Message::AccordAccept, DeadlineStep::Accept)?;
+                let mut deadline_refusals = 0usize;
                 let accept_deps: Vec<TxnId> = deps.iter().copied().collect();
 
                 let mut ac_decision = CoordinatorDecision::Pending;
@@ -2209,10 +2336,23 @@ impl AccordCoordinatorDriver {
                 if self_is_replica {
                     if let Some(local_sm) = &self.local_accord_state {
                         let deps = accept_deps.clone();
+                        let deadline = self.deadline.as_ref().map(|(deadline, _)| *deadline);
+                        let ballot = BallotNumber(1);
                         let resp = crate::accord::handlers::on_state_machine(local_sm, move |sm| {
-                            sm.handle_accept(txn_id, t0, t, deps, BallotNumber(1))
+                            match deadline {
+                                None => sm.handle_accept(txn_id, t0, t, deps, ballot),
+                                Some(deadline) => sm.handle_accept_with_deadline(
+                                    txn_id, t0, t, deps, ballot, deadline,
+                                ),
+                            }
                         })
                         .await;
+                        if matches!(
+                            resp,
+                            Some(crate::accord::state_machine::SmResponse::DeadlineExceeded)
+                        ) {
+                            deadline_refusals += 1;
+                        }
                         if let Some(crate::accord::state_machine::SmResponse::AcceptOK {
                             deps: effective_deps,
                             ..
@@ -2302,6 +2442,7 @@ impl AccordCoordinatorDriver {
                                 };
                                 ac_decision = self.coordinator.handle_accept_ok(resp);
                             }
+                            Ok(Message::AccordDeadline(_)) => deadline_refusals += 1,
                             Ok(_) => {}
                             Err(_) => {}
                         }
@@ -2320,6 +2461,11 @@ impl AccordCoordinatorDriver {
 
                 match ac_decision {
                     CoordinatorDecision::SlowPathCommit { t: ct, deps: cd } => (ct, cd),
+                    // A refusal cost the quorum a vote. Definite either way:
+                    // without a quorum there is no Commit and no Apply.
+                    _ if deadline_refusals > 0 => {
+                        return Err(AccordDriverError::DeadlineExceeded);
+                    }
                     _ => {
                         // Could not reach Accept quorum.
                         return Err(AccordDriverError::QuorumUnavailable);
@@ -2333,6 +2479,9 @@ impl AccordCoordinatorDriver {
         };
 
         residency!("order.accept_done");
+
+        // The agreed execution time decides; a conflict may have moved it.
+        self.check_deadline(&commit_t)?;
 
         // ------------------------------------------------------------------
         // Phase 3: Commit broadcast (wait for F+1 CommitOK)
@@ -2351,9 +2500,8 @@ impl AccordCoordinatorDriver {
             t: commit_t,
             deps: commit_deps.iter().copied().collect(),
         };
-        let commit_bytes = bincode::serialize(&commit_payload)
-            .map_err(|e| AccordDriverError::Codec(e.to_string()))?;
-        let commit_msg = Message::AccordCommit(Bytes::from(commit_bytes));
+        let commit_msg =
+            self.step_message(commit_payload, Message::AccordCommit, DeadlineStep::Commit)?;
 
         // The coordinator drove the protocol, so it is an implicit ack for both
         // Commit and Apply; `self_is_replica` is also consumed by the local-apply
@@ -2385,17 +2533,35 @@ impl AccordCoordinatorDriver {
             // absent, so the F+1 read votes disagree and the LWT is refused as
             // non-linearizable instead of returning ConditionNotMet.
             let write_set = Arc::clone(&self.write_set);
+            let deadline = self.deadline.as_ref().map(|(deadline, _)| *deadline);
             let locally_committed =
                 crate::accord::handlers::on_state_machine(local_sm, move |sm| {
+                    if let Some(deadline) = deadline {
+                        let key = &write_set[0].key;
+                        return match sm
+                            .handle_commit_with_deadline(txn_id, t0, commit_t, deps, key, deadline)
+                        {
+                            crate::accord::state_machine::SmResponse::DeadlineExceeded => None,
+                            response => Some(matches!(
+                                response,
+                                crate::accord::state_machine::SmResponse::CommitOK { .. }
+                            )),
+                        };
+                    }
                     sm.handle_commit(txn_id, t0, commit_t, deps);
                     let keys: Vec<&[u8]> = write_set.iter().map(|w| w.key.as_slice()).collect();
                     sm.register_committed_conflicts(txn_id, t0, &keys, commit_t);
-                    sm.get_state(&txn_id)
-                        .map(|state| matches!(state.phase, TxnPhase::Committed | TxnPhase::Applied))
-                        .unwrap_or(false)
+                    Some(
+                        sm.get_state(&txn_id)
+                            .map(|state| {
+                                matches!(state.phase, TxnPhase::Committed | TxnPhase::Applied)
+                            })
+                            .unwrap_or(false),
+                    )
                 })
                 .await
-                .unwrap_or(false);
+                .unwrap_or(Some(false))
+                .ok_or(AccordDriverError::DeadlineExceeded)?;
             if !locally_committed {
                 return Err(AccordDriverError::Network(
                     "coordinator local Accord commit was not durably recorded".into(),
@@ -2411,7 +2577,11 @@ impl AccordCoordinatorDriver {
         // (the behavior-preserving single-key / single-replica-set default).
         let participant = self.participant_set();
         let commit_txn = txn_id;
-        let is_commit_ok = move |r: &ferrosa_net::error::Result<Message>| {
+        let refused_late = std::sync::atomic::AtomicBool::new(false);
+        let is_commit_ok = |r: &ferrosa_net::error::Result<Message>| {
+            if matches!(r, Ok(Message::AccordDeadline(_))) {
+                refused_late.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             matches!(r, Ok(Message::AccordCommit(b))
                 if bincode::deserialize::<CommitOkPayload>(b)
                     .map(|ok| ok.txn_id == commit_txn)
@@ -2421,8 +2591,15 @@ impl AccordCoordinatorDriver {
             .quorum_broadcast(commit_msg, &participant, is_commit_ok)
             .await
         {
+            // No Apply follows a commit without a quorum, so this is definite.
+            if refused_late.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(AccordDriverError::DeadlineExceeded);
+            }
             return Err(AccordDriverError::QuorumUnavailable);
         }
+        // A late acknowledgement from one replica with a slow clock must not
+        // complete a quorum whose other votes were cast in time.
+        self.check_deadline(&commit_t)?;
 
         // debug!, not info!: this fires once per transaction. At INFO it was 70%
         // of a 1.6 GB unrotated log, and those writes saturated the disk the CQL

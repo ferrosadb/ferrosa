@@ -248,6 +248,10 @@ pub enum MsgType {
     /// the bit would read the unknown type byte as a protocol error and drop the
     /// connection.
     AccordApplyV2Region = 0x7E,
+    /// One voting step of a conditional write with a deadline. Sent ONLY to a
+    /// peer that advertised [`crate::handshake::CAP_ACCORD_DEADLINE`]. As a
+    /// reply it means the replica refused because the deadline has passed.
+    AccordDeadline = 0x7F,
     // Bootstrap coordination
     BootstrapComplete = 0x80,
     BootstrapCompleteAck = 0x81,
@@ -402,6 +406,7 @@ impl TryFrom<u8> for MsgType {
             0x7C => Ok(Self::AccordApplyV2),
             0x7D => Ok(Self::AccordApplyV2Capnp),
             0x7E => Ok(Self::AccordApplyV2Region),
+            0x7F => Ok(Self::AccordDeadline),
             0x80 => Ok(Self::BootstrapComplete),
             0x81 => Ok(Self::BootstrapCompleteAck),
             0x82 => Ok(Self::ClusterMembershipForward),

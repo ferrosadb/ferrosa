@@ -58,6 +58,16 @@ pub trait AccordTransport: Send + Sync {
         false
     }
 
+    /// Whether `host_id` advertised
+    /// [`ferrosa_net::handshake::CAP_ACCORD_DEADLINE`], i.e. honours a write
+    /// deadline. `None` when its capabilities are not known yet.
+    ///
+    /// Defaults to `Some(false)`: a transport that cannot answer makes every
+    /// deadline refused, never ignored.
+    async fn supports_accord_deadline(&self, _host_id: uuid::Uuid) -> Option<bool> {
+        Some(false)
+    }
+
     /// Send `msg` to `host_id` on `lane` with an EXPLICIT response timeout, awaiting the
     /// peer's reply.
     ///
@@ -103,6 +113,12 @@ impl AccordTransport for PeerManager {
         self.peer_capabilities(host_id)
             .await
             .is_some_and(|caps| caps & ferrosa_net::handshake::CAP_ACCORD_APPLY_REGION != 0)
+    }
+
+    async fn supports_accord_deadline(&self, host_id: uuid::Uuid) -> Option<bool> {
+        self.peer_capabilities(host_id)
+            .await
+            .map(|caps| caps & ferrosa_net::handshake::CAP_ACCORD_DEADLINE != 0)
     }
 
     async fn supports_accord_apply_region_compressed(&self, host_id: uuid::Uuid) -> bool {

@@ -342,6 +342,39 @@ impl Default for BallotGenerator {
 }
 
 // ---------------------------------------------------------------------------
+// WriteDeadline
+// ---------------------------------------------------------------------------
+
+/// The instant before which a conditional write must execute
+/// (`USING DEADLINE <epoch ms>`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct WriteDeadline {
+    epoch_ns: u64,
+}
+
+impl WriteDeadline {
+    /// A deadline from milliseconds since the Unix epoch. `None` when `ms` is
+    /// not positive or is past the year 2554, where nanoseconds overflow.
+    pub fn from_epoch_ms(ms: i64) -> Option<Self> {
+        let ms = u64::try_from(ms).ok().filter(|ms| *ms > 0)?;
+        let epoch_ns = ms.checked_mul(1_000_000)?;
+        Some(Self { epoch_ns })
+    }
+
+    /// Nanoseconds since the Unix epoch, the unit of [`Timestamp::time`].
+    pub fn epoch_ns(self) -> u64 {
+        self.epoch_ns
+    }
+
+    /// Whether a write executing at `t` is before the deadline.
+    pub fn admits(self, t: &Timestamp) -> bool {
+        t.time < self.epoch_ns
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TxnPhase
 // ---------------------------------------------------------------------------
 
@@ -402,6 +435,11 @@ pub struct TxnState {
 
     /// Serialized result, needed for recovery.
     pub result: Option<Vec<u8>>,
+
+    /// The instant this write must execute before, so a recovery coordinator
+    /// obeys the same rule as the original one. `None` without a deadline.
+    #[serde(default)]
+    pub deadline: Option<WriteDeadline>,
 }
 
 impl TxnState {
@@ -417,6 +455,7 @@ impl TxnState {
             max_ballot_seen: PromisedBallot::default(),
             accepted_ballot: AcceptedBallot::default(),
             result: None,
+            deadline: None,
         };
         state.assert_invariant();
         state

@@ -1351,6 +1351,19 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   `accord/quorum_availability.rs` drives real replicas through the real committer
   to pin the criterion: a live quorum commits while one replica is paused, and a
   lost quorum fails promptly naming the quorum.
+- `deadline.rs` — write deadlines (`USING DEADLINE`). The deadline travels in every
+  PreAccept, Accept and Commit of a transaction that has one
+  (`AccordDeadline`, `0x7F`), and a replica refuses the step once its wall clock
+  plus `FERROSA_LWT_DEADLINE_CLOCK_UNCERTAINTY_MS` (default 500) reaches it. The
+  commit's clock check runs after the commit is durable. The coordinator checks
+  its own clock before each step and again after the commit quorum, and only then
+  sends Apply, so a write that missed its deadline is finalized as a no-write. One
+  replica of three may have any clock; two beyond the uncertainty can let a write
+  commit late (pinned by a test). A coordinator refuses a deadline when a replica
+  does not advertise `CAP_ACCORD_DEADLINE`. `RecoveryCoordinator` aborts a
+  transaction with a deadline unless a replica already holds its commit. Tests:
+  `deadline_tests.rs`, including 400 seeded schedules with skewed clocks, delay,
+  duplication, loss and a coordinator that dies.
 - `recovery.rs` — Paxos-style recovery selecting by highest `accepted_ballot`.
   Exercised by the deterministic scenarios only; no production path drives it yet
   (see CL-93's residual in `specs/fmea.md`).

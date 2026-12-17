@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use ferrosa_common::accord::{
     AcceptedBallot, BallotNumber, HybridLogicalClock, PromisedBallot, Timestamp, TxnId, TxnPhase,
-    TxnState,
+    TxnState, WriteDeadline,
 };
 use ferrosa_storage::accord::conflict_index::{
     ConflictIndex, InFlightWrite, TxnStatus, DEFAULT_CONFLICT_INDEX_RESERVE,
@@ -41,6 +41,7 @@ use crate::accord::applied_journal::{record_applied_marker, AppliedAck};
 use crate::accord::apply::{
     DepWaitApplier, MutationView, NoopStorageApplier, StorageApplier, StorageReader,
 };
+use crate::accord::deadline::DeadlineClock;
 use crate::accord::finalized::{DecidedBy, FinalizedTxns};
 
 // ---------------------------------------------------------------------------
@@ -73,6 +74,11 @@ pub enum SmResponse {
     SnapshotStale,
     /// No response (fire-and-forget: Commit, Apply).
     None,
+    /// The write's deadline has passed on this replica's clock, or the proposed
+    /// execution time is not before it (see [`crate::accord::deadline`]).
+    DeadlineExceeded,
+    /// A commit with a deadline became durable here before that deadline.
+    CommitOK { txn_id: TxnId },
     /// An empty Apply finalized a txn that was never registered on this replica.
     /// Its absence is terminal for dependency ordering, so parked dependents were
     /// released and the handler may acknowledge this no-write finalize.
@@ -190,6 +196,8 @@ pub struct AccordStateMachine {
     /// refused by the floor, cleared (with one INFO) when a PreAccept is next
     /// accepted. Two lines per episode, never one per transaction.
     refusing_by_floor: bool,
+    /// The clock write deadlines are judged by (see [`crate::accord::deadline`]).
+    deadline_clock: DeadlineClock,
 }
 
 /// The durable half of an inbound apply: computed under the state lock, then run
@@ -349,6 +357,7 @@ impl AccordStateMachine {
             clock: None,
             finalized: FinalizedTxns::default(),
             refusing_by_floor: false,
+            deadline_clock: DeadlineClock::configured(),
         }
     }
 
@@ -379,6 +388,7 @@ impl AccordStateMachine {
             clock: None,
             finalized: FinalizedTxns::default(),
             refusing_by_floor: false,
+            deadline_clock: DeadlineClock::configured(),
         }
     }
 
@@ -412,6 +422,7 @@ impl AccordStateMachine {
             clock: None,
             finalized: FinalizedTxns::default(),
             refusing_by_floor: false,
+            deadline_clock: DeadlineClock::configured(),
         }
     }
 
@@ -431,6 +442,29 @@ impl AccordStateMachine {
         self.finalized = std::mem::take(&mut self.finalized).with_restart_floor(boot_now);
         self.clock = Some(clock);
         self
+    }
+
+    /// Judge write deadlines by `clock` instead of the configured system clock.
+    #[must_use]
+    pub fn with_deadline_clock(mut self, clock: DeadlineClock) -> Self {
+        self.deadline_clock = clock;
+        self
+    }
+
+    pub(crate) fn deadline_clock(&self) -> &DeadlineClock {
+        &self.deadline_clock
+    }
+
+    /// Record the deadline on a transaction this replica holds state for.
+    pub(crate) fn remember_deadline(&mut self, txn_id: &TxnId, deadline: WriteDeadline) {
+        if let Some(state) = self.txn_states.get_mut(txn_id) {
+            state.deadline = Some(deadline);
+        }
+    }
+
+    /// How this replica knows `txn_id` is decided, if it does.
+    pub(crate) fn decided_by(&self, txn_id: &TxnId) -> Option<DecidedBy> {
+        self.finalized.decided(txn_id)
     }
 
     /// Feed a witnessed execution timestamp to the node's shared clock, if wired,
