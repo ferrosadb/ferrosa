@@ -774,7 +774,11 @@ mod tests {
             ("the local side ends early", |i| i < 40, |_| true),
             ("the remote side ends early", |_| true, |i| i < 40),
             ("the local side is sparse", |i| i % 7 == 0, |_| true),
-            ("each side holds its own keys", |i| i % 2 == 0, |i| i % 5 == 0),
+            (
+                "each side holds its own keys",
+                |i| i % 2 == 0,
+                |i| i % 5 == 0,
+            ),
         ];
         for (case, on_local, on_remote) in cases {
             let local = Arc::new(InMemoryRepairStore::new());
