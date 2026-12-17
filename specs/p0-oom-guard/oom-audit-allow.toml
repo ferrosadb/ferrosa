@@ -159,13 +159,6 @@ owner = "storage"
 expires = "2026-12-31"
 
 [[allow]]
-path = "ferrosa-cluster/src/accord/apply.rs"
-rule = "collect-vec-partition-or-row"
-reason = "t_110dd8a5 (collect-vec-partition-or-row): accord apply collects a bounded partition batch, not a broad scan."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
 path = "ferrosa-cluster/src/coordinator/read.rs"
 rule = "collect-vec-partition-or-row"
 reason = "t_110dd8a5 (collect-vec-partition-or-row): coordinator read collects a bounded window; migrate with streaming rework."
@@ -204,20 +197,6 @@ expires = "2026-12-31"
 path = "ferrosa-cql/src/router.rs"
 rule = "cqlvalue-row-accumulation"
 reason = "t_110dd8a5 (cqlvalue-row-accumulation): CQL result-row encoding materializes the row matrix per query; convert to row streaming with the broader SELECT streaming work."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
-path = "ferrosa-cluster/src/accord/apply.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): pre-existing row clone predating the move-based guard."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
-path = "ferrosa-cluster/src/accord/coordinator.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): pre-existing row clone predating the move-based guard."
 owner = "storage"
 expires = "2026-12-31"
 

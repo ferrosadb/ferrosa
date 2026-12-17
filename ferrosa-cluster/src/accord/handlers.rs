@@ -850,7 +850,7 @@ impl RpcHandler for AccordHandler {
                         //     dep `t0 < t` Applied locally, so the engine's state
                         //     is the row as-of-`t`;
                         // (2) the coordinator requires F+1 *identical* row bytes
-                        //     (`agreed_row`) before evaluating the predicate and
+                        //     (`RowVotes`) before evaluating the predicate and
                         //     fails loud on divergence — so the gate verdict is
                         //     never taken on a non-quorum / skewed read; and
                         // (3) `EngineStorageReader::read_row_at` bounds cells to
