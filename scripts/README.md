@@ -113,6 +113,15 @@ scripts/test-cluster-up.sh --keep
 source <(scripts/test-cluster-up.sh --keep)
 ```
 
+### `lwt-deadline-cluster.sh` — `USING DEADLINE` on a real cluster
+
+Starts three nodes from a binary you built, in their own podman network with no
+host ports, and runs `ferrosa-jepsen/examples/lwt_deadline_probe.rs` against
+them through the Rust driver: prepared statements, batches, racing writers whose
+deadlines land around the write, and a write stalled past its deadline by paused
+replicas. With `OLD_IMAGE` it also checks that a cluster with an older node
+refuses a deadline. It removes everything it started.
+
 ### `test-cluster-up-ci.sh` — CI (Docker)
 
 Brings up a 3-node cluster via `docker compose` on the default ports (**9042–9044**).
