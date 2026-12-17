@@ -86,11 +86,10 @@
 //! guard covers only the skip list): writes into a 40k-row partition must not
 //! allocate more than writes into a 5k-row one.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ferrosa_alloc_count::thread_allocations;
 use ferrosa_common::cell::CellValue;
 use ferrosa_common::key::{DecoratedKey, PartitionKey};
 use ferrosa_common::schema::{ColumnDefinition, TableSchema};
@@ -99,31 +98,9 @@ use ferrosa_storage::memtable::sharded::ShardedBTreeMemtable;
 use ferrosa_storage::memtable::skiplist::SkipListMemtable;
 use ferrosa_storage::memtable::Memtable;
 
-// One #[test] in this binary, so nothing else allocates inside a window.
-struct CountingAlloc;
-static ARMED: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if ARMED.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
-        System.alloc(layout)
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        System.dealloc(ptr, layout);
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if ARMED.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
-        System.realloc(ptr, layout, new_size)
-    }
-}
-
+// Counts the writing thread alone; `put` does all its work there.
 #[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc;
+static GLOBAL: ferrosa_alloc_count::CountingAllocator = ferrosa_alloc_count::CountingAllocator;
 
 /// Partition sizes the curve was measured at.
 const SIZES: [i32; 4] = [5_000, 10_000, 20_000, 40_000];
@@ -192,15 +169,13 @@ fn time_batch(mem: &dyn Memtable, rows: i32, rep: usize) -> (Duration, usize) {
     let batch: Vec<Row> = (0..BATCH)
         .map(|i| row((i * 7_919 + rep as i32) % rows, 2 + rep as i64))
         .collect();
-    ALLOCS.store(0, Ordering::Relaxed);
-    ARMED.store(true, Ordering::Relaxed);
+    let before = thread_allocations();
     let started = Instant::now();
     for r in batch {
         mem.put(&key, Arc::new(r), &schema).unwrap();
     }
     let took = started.elapsed();
-    ARMED.store(false, Ordering::Relaxed);
-    (took, ALLOCS.load(Ordering::Relaxed))
+    (took, thread_allocations() - before)
 }
 
 /// Fill one memtable per size, then time the sizes in ROUNDS: every round

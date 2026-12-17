@@ -45,6 +45,8 @@ test-generators = ["proptest"]
 alloc-probe = []
 
 [dev-dependencies]
+# Per-thread allocation counter for the tests that bound allocations.
+ferrosa-alloc-count = { path = "../tools/alloc-count" }
 criterion = { version = "0.5", features = ["html_reports"] }
 allocation-counter = "0.8.1"
 # The internode encoding of Accord state (`DepSet` must match `HashSet`).

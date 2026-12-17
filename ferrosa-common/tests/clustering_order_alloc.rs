@@ -1,35 +1,18 @@
 //! The clustering comparator sits on every merge, flush and compaction hot
 //! path (t_8f93be9a), so it must not allocate per compare. This binary counts
-//! every heap allocation made while comparing, and reports the cost per
+//! every heap allocation the comparing thread makes, and reports the cost per
 //! compare next to the raw byte compare it replaced (a perf sanity check, not
 //! a benchmark: there is no storage bench).
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::cmp::Ordering;
 use std::hint::black_box;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Instant;
 
+use ferrosa_alloc_count::thread_allocations;
 use ferrosa_common::ClusteringComparator;
 
-struct Counting;
-
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, AtomicOrdering::Relaxed);
-        // SAFETY: forwards the caller's layout unchanged to the system allocator.
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from `alloc` above with this `layout`.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
 #[global_allocator]
-static GLOBAL: Counting = Counting;
+static GLOBAL: ferrosa_alloc_count::CountingAllocator = ferrosa_alloc_count::CountingAllocator;
 
 fn composite(parts: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -106,11 +89,11 @@ fn comparing_clustering_keys_never_allocates() {
     let families = families();
     let mut report = Vec::new();
     for (name, order, keys) in &families {
-        let before = ALLOCATIONS.load(AtomicOrdering::Relaxed);
+        let before = thread_allocations();
         let start = Instant::now();
         let less = compare_all(keys, |a, b| order.compare(a, b));
         let typed = start.elapsed();
-        let allocations = ALLOCATIONS.load(AtomicOrdering::Relaxed) - before;
+        let allocations = thread_allocations() - before;
         assert_eq!(
             allocations,
             0,

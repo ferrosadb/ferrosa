@@ -29,7 +29,7 @@
 //! reusable buffers this row is about.
 //!
 //! Harness: tests/sstable_read_alloc.rs (same counting allocator, same
-//! warm-up-then-steady discipline, ONE measured #[test] per binary).
+//! warm-up-then-steady discipline).
 //! Fixture builder: tests/scan_cursor.rs (SSTableWriter::new →
 //! add_partition → finish → in-memory SSTableComponents).
 //!
@@ -39,10 +39,9 @@
 //! per-scan budget, take it from two consecutive measured runs of this test —
 //! do not guess one.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use ferrosa_alloc_count::thread_allocations;
 use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
 use ferrosa_sstable::compression::Compression;
 use ferrosa_sstable::reader::{SSTableComponents, SSTableReader};
@@ -52,38 +51,10 @@ use ferrosa_sstable::writer::{SSTableWriter, WriteOptions};
 
 // --- counting allocator ---
 //
-// Process-wide, like tests/sstable_read_alloc.rs: this integration test is its
-// own binary and holds ONE measured #[test], so no other test's allocations
-// can be attributed to it.
-
-static ALLOC_EVENTS: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAllocator;
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.realloc(ptr, old, new_size) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.alloc_zeroed(layout) }
-    }
-}
+// Per thread, like tests/sstable_read_alloc.rs: the cursor decodes on the caller.
 
 #[global_allocator]
-static GLOBAL: CountingAllocator = CountingAllocator;
-
-fn alloc_events() -> usize {
-    ALLOC_EVENTS.load(Ordering::Relaxed)
-}
+static GLOBAL: ferrosa_alloc_count::CountingAllocator = ferrosa_alloc_count::CountingAllocator;
 
 // --- fixture: two regular columns, ~1 MiB of row data ---
 
@@ -213,13 +184,13 @@ fn build(chunk_size: usize, partitions: usize, rows_per_partition: usize) -> Fix
 /// One full sequential scan through the reused-buffer path, returning
 /// (allocations observed, partitions decoded).
 fn scan_once(fixture: &Fixture) -> (usize, usize) {
-    let before = alloc_events();
+    let before = thread_allocations();
     let mut iter = fixture.reader.scan_iter().expect("scan_iter");
     let mut partitions = 0usize;
     while iter.next_partition().expect("next_partition").is_some() {
         partitions += 1;
     }
-    (alloc_events() - before, partitions)
+    (thread_allocations() - before, partitions)
 }
 
 /// The Storage.Streaming S3 row, in the name the closing test must take

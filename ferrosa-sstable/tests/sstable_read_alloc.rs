@@ -1,9 +1,7 @@
 //! Allocation-count guard for the SSTable READ path.
 //!
-//! Uses a counting `#[global_allocator]` (the only one in this test binary; ALL
-//! measured shapes run inside ONE `#[test]` so a thread-unaware, process-wide
-//! counter isn't corrupted by other tests running concurrently — see the
-//! `row_encode_alloc.rs` docstring, which is the model for this file).
+//! Counts the allocations of the reading thread (`ferrosa_alloc_count`); the
+//! streaming reader does all its work there.
 //!
 //! Measured shape: decode `P` partitions × `R` rows through the real streaming
 //! reader (`partitions_iter` + `next_partition`). The warm-up primes every
@@ -15,10 +13,9 @@
 //! `Vec<(usize, bool, String)>` (`col_meta`) per row — one `String` per column,
 //! per row — which is O(columns) allocations per row on the hot scan path.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use ferrosa_alloc_count::thread_allocations;
 use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
 use ferrosa_sstable::io::FileReadAt;
 use ferrosa_sstable::reader::{SSTableComponents, SSTableReader};
@@ -26,34 +23,8 @@ use ferrosa_sstable::statistics::SerializationHeader;
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Partition, Row};
 use ferrosa_sstable::writer::{SSTableWriter, WriteOptions};
 
-struct CountingAllocator;
-
-static ALLOC_EVENTS: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.realloc(ptr, old, new_size) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.alloc_zeroed(layout) }
-    }
-}
-
 #[global_allocator]
-static GLOBAL: CountingAllocator = CountingAllocator;
-
-fn alloc_events() -> usize {
-    ALLOC_EVENTS.load(Ordering::Relaxed)
-}
+static GLOBAL: ferrosa_alloc_count::CountingAllocator = ferrosa_alloc_count::CountingAllocator;
 
 const KS: &str = "org.apache.cassandra.db.marshal.BytesType";
 const UTF8: &str = "org.apache.cassandra.db.marshal.UTF8Type";
@@ -130,13 +101,13 @@ fn build_and_open(n: usize, rows: usize) -> (tempfile::TempDir, SSTableReader<Fi
 
 /// Scan every partition through the streaming reader and count allocations.
 fn scan_allocs(reader: &SSTableReader<FileReadAt>) -> usize {
-    let before = alloc_events();
+    let before = thread_allocations();
     let mut iter = reader.partitions_iter().expect("iter");
     while iter.next_partition().expect("next").is_some() {}
-    alloc_events() - before
+    thread_allocations() - before
 }
 
-/// ONE test fn — see module doc. The steady-state read loop must not allocate
+/// The steady-state read loop must not allocate
 /// per row: only the caller-visible `Vec<Row>`/`Vec<CellValue>` payloads (the
 /// rows themselves) may allocate, and those are the return value, not waste.
 #[test]
