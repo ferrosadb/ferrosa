@@ -7,8 +7,8 @@
 //! gone, or executes after it. They drive `AccordStateMachine`, both through the
 //! call that holds the state lock and through the three steps that do not.
 //!
-//! Most tests are a chain, `C` behind `A` and `B` with `B` behind `A`, and each
-//! ends `B` a different way.
+//! The named tests are a chain, `C` behind `A` and `B` with `B` behind `A`, and
+//! each ends `B` a different way. The property test mixes them all.
 //!
 //! Last revised: 2026-12-17
 //! Last changed: first version.
@@ -79,6 +79,8 @@ enum Step {
     /// The write-set arrives through the lock-free path, and maintenance prunes
     /// between the decision and the durable step.
     ApplyAcrossPrune(usize),
+    /// The same, with another transaction committing in between.
+    ApplyAcrossCommit(usize, usize, u64),
     /// Ended without a write: a failed condition or an invalidated transaction.
     EndWithoutWrite(usize),
     /// Maintenance forgets everything that has applied.
@@ -195,6 +197,9 @@ impl Replica {
             Step::ApplyAcrossPrune(i) => self.apply_unlocked(i, |r| {
                 r.sm.prune_applied();
             }),
+            Step::ApplyAcrossCommit(i, k, later) => {
+                self.apply_unlocked(i, |r| r.commit(k, later));
+            }
             Step::EndWithoutWrite(i) => {
                 if self.model.ended.insert(i) {
                     self.model.refused.remove(&i);
@@ -220,8 +225,15 @@ impl Replica {
     fn check(&self, step: Step, before: usize, ended_before: BTreeSet<usize>) {
         let written = self.storage.written.lock();
         let got: BTreeSet<usize> = written.iter().copied().collect();
-        let repeats = self.storage.repeats.lock();
-        assert!(repeats.is_empty(), "{step:?}: {repeats:?} written twice");
+        // Two deliveries of one Apply can both be past the decision when the
+        // first is released. Nothing else may offer a write-set twice.
+        let redelivered = match step {
+            Step::ApplyAcrossCommit(i, ..) => vec![i],
+            _ => Vec::new(),
+        };
+        for i in self.storage.repeats.lock().drain(..) {
+            assert!(redelivered.contains(&i), "{step:?}: {i} was written twice");
+        }
         assert_eq!(
             got, self.model.written,
             "{step:?}: written (left) differs from what the full dependency lists allow (right)"
@@ -371,4 +383,62 @@ fn a_transaction_that_ended_while_waiting_closes_no_cycle() {
     replica.step(Step::ApplyAcrossPrune(B));
     assert_eq!(replica.written(), [B]);
     replica.finish();
+}
+
+/// The Apply of `B` arrives twice. The first copy parks on `D`, and is released
+/// when `D` commits to run later, while the second is past its decision. The
+/// second must not stay parked and be written again when `D` applies.
+#[test]
+fn a_repeated_apply_does_not_park_a_transaction_that_has_applied() {
+    let mut replica = Replica::new(&[vec![], vec![D], vec![], vec![]]);
+    replica.step(Step::Commit { i: B, later: 0 });
+    replica.step(Step::Apply(B));
+    replica.step(Step::ApplyAcrossCommit(B, D, 5));
+    assert_eq!(replica.written(), [B]);
+    assert_eq!(
+        replica.sm.stalled_applies(std::time::Duration::ZERO),
+        None,
+        "B has applied, so nothing is left to hold"
+    );
+    replica.step(Step::Apply(D));
+    assert_eq!(replica.written(), [B, D]);
+    replica.finish();
+}
+
+fn step(n: usize) -> impl proptest::strategy::Strategy<Value = Step> {
+    use proptest::prelude::*;
+    let later = || prop_oneof![2 => Just(0u64), 1 => 1u64..8];
+    prop_oneof![
+        5 => (0..n, later()).prop_map(|(i, later)| Step::Commit { i, later }),
+        5 => (0..n).prop_map(Step::Apply),
+        3 => (0..n).prop_map(Step::ApplyAcrossPrune),
+        3 => (0..n, 0..n, later()).prop_map(|(i, k, l)| Step::ApplyAcrossCommit(i, k, l)),
+        1 => (0..n).prop_map(Step::EndWithoutWrite),
+        1 => Just(Step::Prune),
+        1 => any::<bool>().prop_map(Step::Refuse),
+        1 => Just(Step::Retry),
+    ]
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(3_000))]
+
+    /// Any dependency lists (a transaction may name one proposed after it, as a
+    /// quorum's merged list can), any interleaving.
+    #[test]
+    fn a_replica_writes_exactly_what_the_full_dependency_lists_allow(
+        edges in proptest::collection::vec(proptest::collection::vec(0usize..8, 0..8), 8),
+        steps in proptest::collection::vec(step(8), 1..60),
+    ) {
+        let deps: Vec<Vec<usize>> = edges
+            .into_iter()
+            .enumerate()
+            .map(|(i, deps)| deps.into_iter().filter(|dep| *dep != i).collect())
+            .collect();
+        let mut replica = Replica::new(&deps);
+        for step in steps {
+            replica.step(step);
+        }
+        replica.finish();
+    }
 }

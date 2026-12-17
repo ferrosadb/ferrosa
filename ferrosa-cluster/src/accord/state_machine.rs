@@ -1515,6 +1515,10 @@ impl AccordStateMachine {
             .filter(|state| state.phase == TxnPhase::Committed)
             .map(|state| state.t)
         else {
+            // It applied while this duplicate Apply was outside the state lock.
+            // Left parked, its write-set would stay held and be written again.
+            let _gate = self.apply_gate.lock();
+            self.apply_engine.discard_park(waiter);
             return;
         };
         let mut released: Vec<(TxnId, Vec<u8>)> = Vec::new();

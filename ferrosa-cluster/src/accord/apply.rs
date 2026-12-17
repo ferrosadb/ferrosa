@@ -2132,6 +2132,14 @@ impl DepWaitApplier {
         self.pending.lock().remove(txn_id);
     }
 
+    /// Take back a park made for a transaction that had already applied: its Apply
+    /// was delivered twice, and the first copy was released while the second was
+    /// outside the state lock. Whatever waited on it was woken by the first.
+    pub fn discard_park(&self, txn_id: TxnId) {
+        self.graph.lock().clear_waits(txn_id);
+        self.forget_held(&txn_id);
+    }
+
     /// Mark `just_applied` as applied and apply — in dependency order — every
     /// transaction whose *last* remaining dependency this resolves, using each
     /// waiter's parked mutation (its real data). Cascades transitively, since a
