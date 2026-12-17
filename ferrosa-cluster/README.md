@@ -347,8 +347,8 @@ only an `Arc<WriteSetSpill>` plus indices; `DepWaitApplier::parked_residency` re
 the resident-vs-staged split, and a large park must show `resident_payload_bytes == 0`
 (see `parked_write_sets_spill_so_residency_is_bounded_not_proportional_to_payload`, with
 its negative control `control_resident_parks_grow_with_the_payload_when_staging_is_disabled`).
-An unresolvable park is additionally reclaimed by time (see the apply-phase section
-below); the `ApplyMutation::data` doc carries a compiling doctest showing the Arc-owns
+A park is never dropped for its age (CL-109, see the apply-phase section below);
+the `ApplyMutation::data` doc carries a compiling doctest showing the Arc-owns
 -and-borrows-inside shape.
 
 **Version skew.** A peer that did not advertise `CAP_ACCORD_APPLY_REGION` receives
@@ -882,7 +882,7 @@ spilling_to_the_staging_file_applies_every_mutation, resident_buffer_knob_is_tun
 
 **Kept, and why** — each cannot affect data completeness: `accord` `APPLY_FANOUT_WINDOW`
 (bounds resident Apply *frames*, not their size — CL-53); `accord/apply.rs`
-`DEFAULT_PARKED_APPLY_RECLAIM_SECS` (a TIME bound; parked write-sets already spill, CL-55);
+`DEFAULT_PARKED_APPLY_RECLAIM_SECS` (decides when a stalled park is REPORTED; it drops nothing, CL-109);
 `repair` fetch/apply chunk sizes (mid-stream chunks carrying a resume cursor, every batch
 sent; the apply queue is moved into its wire chunks, never cloned — CL-84); `hints/` per-peer byte budget (`ClusterError::Overloaded` — loud backpressure,
 never a silent drop); `MAX_CONNECTED_PEERS` / `MAX_PENDING_JOINS` / `MAX_SEEN_INVITE_INITIATORS`

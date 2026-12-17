@@ -197,8 +197,8 @@ reference/decision specs, and the dependency/usage review. Ordered by value.
     (`pending: HashMap<TxnId, ParkedApply>`) and applies every key on
     resolve — no write 2..N is dropped while parked. A park whose payloads reach
     the staging floor is held as `ParkedWriteSet::Staged` (`Arc<WriteSetSpill>` +
-    indices) so its residency is bounded, and an unresolvable park is reclaimed by
-    time with an ERROR (see the parked-residency entry below).
+    indices) so its residency is bounded, and a park that outlives the bound is
+    reported, never dropped (CL-109).
   - `StorageApplier::apply_writeset` commits all of a txn's partitions through ONE
     atomic `apply_batch` (all-or-nothing: a failure on any key persists none —
     chosen over the spec's per-key loop to guarantee no torn multi-key apply).
@@ -259,7 +259,13 @@ reference/decision specs, and the dependency/usage review. Ordered by value.
   committing a lost write. `NoopStorageApplier` now records payloads so this is
   regression-tested. (The previously-open follow-up — route `handle_apply` itself
   through `DepWaitApplier` — is now done; see the dep-ordered apply entry above.)
-- **Parked write-sets are spillable and unresolvable parks are reclaimed (Now).**
+- **A stalled key costs memory in proportion to its backlog, not its square
+  (CL-112, t_243e5110).** `ferrosa_common::accord_deps::DepSet` shares blocks between
+  similar dependency lists, and the wait graph reads those lists instead of storing
+  edges. Pinned by `a_stalled_backlog_costs_the_same_per_transaction_at_every_size`.
+  Still open: a transaction whose Apply never arrives is not fetched from a peer, so
+  the backlog grows until it is (t_1cd00fbb).
+- **Parked write-sets are spillable.**
   `DepWaitApplier::pending` used to hold the FULL owned write-set per parked
   transaction with no cap, prune, spill or TTL, so a park whose dependency never
   arrives (an abandoned dep, a lost apply, a dead coordinator) retained its whole
