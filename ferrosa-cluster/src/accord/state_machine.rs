@@ -864,10 +864,13 @@ impl AccordStateMachine {
 
         // Query ConflictIndex for deps using t0 (not t), UNIONED across every
         // key the transaction writes — a conflict on any key is a dependency.
-        let mut deps = HashSet::new();
+        // Sorted once here, not hashed: `DepSet` is ordered.
+        let mut deps: Vec<TxnId> = Vec::new();
         for key in keys {
             deps.extend(self.conflict_index.deps_before_t0(key, &t0));
         }
+        deps.sort_unstable();
+        deps.dedup();
 
         // Bump our timestamp past the max conflicting t0 on ANY key, not just
         // the representative first key.
@@ -914,8 +917,7 @@ impl AccordStateMachine {
         // Track whether THIS call created the TxnState, so a persist failure can
         // roll back cleanly (a retried/duplicate PreAccept must not be erased).
         // Create or update TxnState.
-        let deps_vec: Vec<TxnId> = deps.into_iter().collect();
-        let stored_deps = self.shared_deps(&txn_id, deps_vec.clone());
+        let stored_deps = self.shared_deps(&txn_id, deps.clone());
         let state = self
             .txn_states
             .entry(txn_id)
@@ -941,11 +943,7 @@ impl AccordStateMachine {
             return SmResponse::None;
         }
 
-        SmResponse::PreAcceptOK {
-            txn_id,
-            t,
-            deps: deps_vec,
-        }
+        SmResponse::PreAcceptOK { txn_id, t, deps }
     }
 
     // -----------------------------------------------------------------------
