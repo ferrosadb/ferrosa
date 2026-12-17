@@ -5,4 +5,5 @@
 //! only a subset of it.
 #![allow(dead_code)]
 
+pub mod ddl;
 pub mod ports;

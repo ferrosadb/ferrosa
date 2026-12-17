@@ -36,6 +36,7 @@ use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, Config, NoTls};
 
 mod common;
+use common::ddl::create_confirmed;
 use common::ports::PortAllocator;
 
 /// The jsonb-carrying table. The PG front end's default schema is `public`.
@@ -407,28 +408,20 @@ async fn jsonb_schema_and_data_replicate_across_a_real_cluster() {
     //     through the SAME replicated DDL path CQL uses, via PG. No flag, no
     //     capability input, no operator action.
     let client = pg_connect(nodes[leader].ports.pg).await;
-    {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            match client
-                .batch_execute(&format!(
-                    "CREATE TABLE {TABLE} (id int PRIMARY KEY, doc jsonb)"
-                ))
-                .await
-            {
-                Ok(()) => break,
-                Err(e) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "CREATE TABLE {TABLE} with a jsonb column never succeeded: {}{}",
-                        describe(&e),
-                        dump_logs(&nodes, 40)
-                    );
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            }
-        }
-    }
+    let create = format!("CREATE TABLE {TABLE} (id int PRIMARY KEY, doc jsonb)");
+    create_confirmed(Duration::from_secs(120), || async {
+        client
+            .batch_execute(&create)
+            .await
+            .map_err(|e| describe(&e))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "CREATE TABLE {TABLE} with a jsonb column failed: {e}{}",
+            dump_logs(&nodes, 40)
+        )
+    });
     // Raft's cross-node DDL barrier tracks appended entries. A follower can
     // still be applying the schema when the leader returns success. Establish
     // the reader's schema precondition before writing, without polling for data.

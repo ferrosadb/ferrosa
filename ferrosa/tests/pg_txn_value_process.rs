@@ -41,6 +41,7 @@ use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, Config, NoTls};
 
 mod common;
+use common::ddl::create_confirmed;
 use common::ports::PortAllocator;
 
 const TABLE: &str = "txn_rt3";
@@ -471,23 +472,19 @@ async fn simultaneous_transactions_each_carry_the_value_they_committed() {
     let pg = nodes[0].ports.pg;
     let setup = pg_connect(pg).await;
     let create_sql = format!("CREATE TABLE {TABLE} (aid int PRIMARY KEY, v int)");
-    {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            match setup.batch_execute(&create_sql).await {
-                Ok(()) => break,
-                Err(e) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "CREATE TABLE {TABLE} never succeeded: {}{}",
-                        describe(&e),
-                        dump_all_logs(&nodes, 40)
-                    );
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            }
-        }
-    }
+    create_confirmed(Duration::from_secs(120), || async {
+        setup
+            .batch_execute(&create_sql)
+            .await
+            .map_err(|e| describe(&e))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "CREATE TABLE {TABLE} failed: {e}{}",
+            dump_all_logs(&nodes, 40)
+        )
+    });
     let seed_sql = format!("INSERT INTO {TABLE} (aid, v) VALUES (1, 100), (2, 200)");
     {
         let deadline = Instant::now() + Duration::from_secs(120);

@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use common::ddl::create_confirmed;
 use common::ports::PortAllocator;
 use ferrosa_cql::client::{CqlClient, ResultRow};
 
@@ -613,19 +614,25 @@ async fn a_ddl_created_in_one_dc_reaches_the_other() {
     wait_for_announced_peer(&west_nodes[0], DC_EAST, Duration::from_secs(60));
 
     let keyspace = format!("relay_probe_{}", std::process::id());
-    let mut west_client = connect_or_dump(&west_nodes[0]).await;
-    west_client
-        .query(&format!(
-            "CREATE KEYSPACE {keyspace} WITH replication = \
-             {{'class': 'SimpleStrategy', 'replication_factor': 1}}"
-        ))
-        .await
-        .unwrap_or_else(|e| {
-            panic!(
-                "the local DDL must commit in its own DC: {e}\n=== west log ===\n{}",
-                west_nodes[0].log_tail(40)
-            )
-        });
+    let create = format!(
+        "CREATE KEYSPACE {keyspace} WITH replication = \
+         {{'class': 'SimpleStrategy', 'replication_factor': 1}}"
+    );
+    create_confirmed(Duration::from_secs(120), || async {
+        let mut client = connect_or_dump(&west_nodes[0]).await;
+        client
+            .query(&create)
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "the local DDL must commit in its own DC: {e}\n=== west log ===\n{}",
+            west_nodes[0].log_tail(40)
+        )
+    });
 
     // It must be in every node of the DC that committed it. The client's CREATE
     // returning means the local group committed it; a FOLLOWER applies the schema

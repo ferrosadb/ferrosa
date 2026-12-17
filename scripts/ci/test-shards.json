@@ -106,6 +106,7 @@
     "dc_swap_drains_accord": 1,
     "ddl_forward_failure_reply": 2,
     "ddl_leader_wait": 3,
+    "ddl_outcome": 3,
     "ddl_proposal_bounded": 1,
     "ddl_read_your_writes": 1,
     "decommission_leader_transfer": 2,

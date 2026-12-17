@@ -53,6 +53,7 @@ use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, Config, NoTls};
 
 mod common;
+use common::ddl::create_confirmed;
 use common::ports::PortAllocator;
 
 /// The table the red drives. The PG front end's default schema is `public`, so an
@@ -534,28 +535,20 @@ async fn public_keyspace_covers_a_cluster_formed_without_a_configured_seed() {
 
     // Create the table through the replicated DDL path, retrying while the default
     // `public` keyspace is still being created at boot.
-    {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            match client
-                .batch_execute(&format!(
-                    "CREATE TABLE {TABLE} (a int PRIMARY KEY, b text, c numeric(10,2))"
-                ))
-                .await
-            {
-                Ok(()) => break,
-                Err(e) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "CREATE TABLE {TABLE} never succeeded: {}{}",
-                        describe(&e),
-                        dump_all_logs(&nodes, 40)
-                    );
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            }
-        }
-    }
+    let create = format!("CREATE TABLE {TABLE} (a int PRIMARY KEY, b text, c numeric(10,2))");
+    create_confirmed(Duration::from_secs(120), || async {
+        client
+            .batch_execute(&create)
+            .await
+            .map_err(|e| describe(&e))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "CREATE TABLE {TABLE} failed: {e}{}",
+            dump_all_logs(&nodes, 40)
+        )
+    });
 
     // One multi-row INSERT — the statement whose reported count is honest but whose
     // rows a local-only scan can lose. Retry the first one while Accord membership
