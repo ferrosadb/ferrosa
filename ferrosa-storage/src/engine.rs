@@ -12938,18 +12938,23 @@ impl StorageEngine {
         })
     }
 
-    /// Creates a snapshot using an injected object store (for testing).
+    /// Creates a snapshot in `store` under `prefix`.
     ///
     /// 1. Flushes all memtables to SSTables.
     /// 2. Records the commit log position.
-    /// 3. Loads the live manifest and schema from S3.
-    /// 4. Delegates to SnapshotManager to write snapshot objects.
+    /// 3. Waits until the live manifest lists every SSTable the node serves.
+    /// 4. Takes the schema from `current_schema`, the registry as it is then
+    ///    (t_86dfd17f). The object store's `schema.json` is written by a loop
+    ///    and can be 30 s older than the files. A served table with files that
+    ///    the schema lacks refuses the snapshot.
+    /// 5. Delegates to SnapshotManager to write snapshot objects. An engine
+    ///    snapshot is never ephemeral: it stays until deleted or expired.
     pub async fn create_snapshot_with_store(
         &self,
         name: &str,
         node_id: &str,
         expires_at: Option<String>,
-        ephemeral: bool,
+        current_schema: impl FnOnce() -> Arc<SchemaSnapshot>,
         store: std::sync::Arc<dyn object_store::ObjectStore>,
         prefix: &str,
     ) -> ferrosa_common::Result<crate::snapshot::metadata::SnapshotMetadata> {
@@ -12972,21 +12977,27 @@ impl StorageEngine {
                 "snapshot refused: local clustering range tombstones cannot be exported".into(),
             ));
         }
-        // Step 3: Load the live manifest once it lists what step 1 flushed, and
-        // the schema, from S3.
+        // Step 3: Load the live manifest once it lists what step 1 flushed.
         let manifest = self
             .manifest_listing_every_served_generation(name, store.as_ref(), prefix)
             .await?;
-        let schema_json = crate::manifest::load_schema_snapshot(store.as_ref(), prefix)
-            .await?
-            .ok_or_else(|| {
-                ferrosa_common::Error::InvalidFormat(format!(
-                    "snapshot {name:?} refused: no schema has been uploaded yet, and a snapshot \
-                     without a schema cannot be restored"
-                ))
-            })?;
+        // Step 4: The schema now, after the flush, so it names every table
+        // the files belong to.
+        let schema = current_schema();
+        let unnamed = self.served_tables_missing_from(&manifest, &schema);
+        if !unnamed.is_empty() {
+            return Err(ferrosa_common::Error::InvalidData(format!(
+                "snapshot {name:?} refused: it lists files of {unnamed:?}, which the schema \
+                 does not hold, so a restore could not read them"
+            )));
+        }
+        let schema_json = serde_json::to_vec_pretty(&*schema).map_err(|e| {
+            ferrosa_common::Error::InvalidFormat(format!(
+                "snapshot {name:?} refused: its schema does not serialize: {e}"
+            ))
+        })?;
 
-        // Step 4: Create snapshot via manager.
+        // Step 5: Create snapshot via manager.
         let manager = crate::snapshot::SnapshotManager::new(
             std::sync::Arc::clone(&store),
             prefix.to_string(),
@@ -13000,9 +13011,38 @@ impl StorageEngine {
                 position,
                 node_id,
                 expires_at,
-                ephemeral,
+                false,
             )
             .await
+    }
+
+    /// The user tables this engine serves that `manifest` lists files of and
+    /// `schema` does not hold, as `keyspace.table`.
+    fn served_tables_missing_from(
+        &self,
+        manifest: &crate::manifest::Manifest,
+        schema: &SchemaSnapshot,
+    ) -> Vec<String> {
+        let mut missing: Vec<String> = self
+            .tables
+            .load()
+            .keys()
+            .filter(|table| !ferrosa_schema::is_system_keyspace(&table.keyspace))
+            .filter(|table| {
+                manifest
+                    .sstables
+                    .get(&table.to_string())
+                    .is_some_and(|entries| !entries.is_empty())
+            })
+            .filter(|table| {
+                !schema
+                    .tables
+                    .contains_key(&(table.keyspace.clone(), table.table.clone()))
+            })
+            .map(|table| table.to_string())
+            .collect();
+        missing.sort();
+        missing
     }
 
     /// Lists all snapshots from S3 using an injected store (for testing).
@@ -28215,7 +28255,7 @@ mod tests {
                     "test-snap",
                     "node-1",
                     None,
-                    false,
+                    registry_of(&engine),
                     std::sync::Arc::clone(&store),
                     prefix,
                 )
@@ -28357,7 +28397,7 @@ mod tests {
                     "snap-1",
                     "node-1",
                     None,
-                    false,
+                    registry_of(&engine),
                     Arc::clone(&store),
                     prefix,
                 )
@@ -28505,7 +28545,7 @@ mod tests {
                     "multi-snap",
                     "node-1",
                     None,
-                    false,
+                    registry_of(&engine),
                     Arc::clone(&store),
                     prefix,
                 )
@@ -28596,7 +28636,7 @@ mod tests {
                     "protect-me",
                     "node-1",
                     None,
-                    false,
+                    registry_of(&engine),
                     Arc::clone(&store),
                     prefix,
                 )
@@ -28741,7 +28781,7 @@ mod tests {
                 "pitr-snap",
                 "node-1",
                 None,
-                false,
+                registry_of(&engine),
                 Arc::clone(&store),
                 prefix,
             )
@@ -28927,7 +28967,7 @@ mod tests {
                 "intent-snap",
                 "node-1",
                 None,
-                false,
+                registry_of(&engine),
                 Arc::clone(&store),
                 prefix,
             )
@@ -29103,7 +29143,14 @@ mod tests {
             .upload_manifest_for_test(Arc::clone(&store), prefix)
             .await;
         engine
-            .create_snapshot_with_store("snap", "node-1", None, false, Arc::clone(&store), prefix)
+            .create_snapshot_with_store(
+                "snap",
+                "node-1",
+                None,
+                registry_of(&engine),
+                Arc::clone(&store),
+                prefix,
+            )
             .await
             .unwrap();
         for i in 0..5i64 {
@@ -29342,7 +29389,7 @@ mod tests {
                     "sha-test",
                     "node-1",
                     None,
-                    false,
+                    registry_of(&engine),
                     Arc::clone(&store),
                     prefix,
                 )
@@ -29399,7 +29446,7 @@ mod tests {
                     "expired-snap",
                     "node-1",
                     Some("2020-01-01T00:00:00Z".to_string()), // already expired
-                    false,
+                    registry_of(&engine),
                     Arc::clone(&store),
                     prefix,
                 )
@@ -29410,7 +29457,7 @@ mod tests {
                     "permanent-snap",
                     "node-1",
                     None, // no expiry
-                    false,
+                    registry_of(&engine),
                     Arc::clone(&store),
                     prefix,
                 )

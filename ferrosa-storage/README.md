@@ -1215,8 +1215,10 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
 
   A snapshot lists every SSTable the node serves from its unpinned tables
   (FMEA ST-156). It waits for upload passes to end, with no time limit, and is
-  refused, naming the cause, when a file cannot be uploaded or when the node
-  has no schema in the object store yet. Files a snapshot lists outlive their
+  refused, naming the cause, when a file cannot be uploaded. Its schema is the
+  registry's as it is after the flush, passed in by the caller (FMEA ST-159),
+  not the object store's copy, which a loop writes every 30 s; it is refused
+  when that schema lacks a table whose files it lists. Files a snapshot lists outlive their
   compaction (FMEA ST-157): the delayed delete asks the live manifest and every
   snapshot first, and keeps the file if it cannot get an answer. Deleting a
   snapshot releases the files nothing else lists.

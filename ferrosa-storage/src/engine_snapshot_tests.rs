@@ -227,10 +227,19 @@ fn start_snapshot(
     engine: &Arc<StorageEngine>,
     uploads: &Arc<GatedUploads>,
 ) -> tokio::task::JoinHandle<SnapshotResult> {
+    start_snapshot_under(engine, uploads, registry_of(engine))
+}
+
+/// Snapshot "snap" in a task of its own, with `schema` as the registry.
+fn start_snapshot_under(
+    engine: &Arc<StorageEngine>,
+    uploads: &Arc<GatedUploads>,
+    schema: impl FnOnce() -> Arc<SchemaSnapshot> + Send + 'static,
+) -> tokio::task::JoinHandle<SnapshotResult> {
     let (engine, store) = (Arc::clone(engine), Arc::clone(uploads));
     tokio::spawn(async move {
         engine
-            .create_snapshot_with_store("snap", "node-1", None, false, store, SNAPSHOT_PREFIX)
+            .create_snapshot_with_store("snap", "node-1", None, schema, store, SNAPSHOT_PREFIX)
             .await
     })
 }
@@ -343,26 +352,21 @@ async fn a_snapshot_names_a_quarantined_generation() {
     assert!(error.contains("quarantined"), "the cause is missing from: {error}");
 }
 
-/// A snapshot without a schema cannot be restored, so it must not be taken.
+/// A snapshot whose schema lacks a table it lists files of could not be read
+/// after a restore, so it must not be taken (t_86dfd17f).
 #[tokio::test(start_paused = true)]
-async fn a_snapshot_without_a_schema_object_is_refused() {
+async fn a_snapshot_is_refused_when_its_schema_lacks_a_table_it_lists() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, uploads) = engine_with_gated_uploads(dir.path(), None).await;
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(EMPTY_SCHEMA)).await;
     flush_and_name(&engine, "k1");
 
-    let result = start_snapshot(&engine, &uploads).await.unwrap();
-    assert!(
-        crate::manifest::load_schema_snapshot(uploads.as_ref(), SNAPSHOT_PREFIX)
-            .await
-            .unwrap()
-            .is_none(),
-        "precondition: no schema object exists"
-    );
-    let error = result
+    let error = start_snapshot_under(&engine, &uploads, || Arc::new(SchemaSnapshot::new()))
+        .await
+        .unwrap()
         .map(|meta| meta.name)
-        .expect_err("a snapshot was taken with an empty schema")
+        .expect_err("a snapshot was taken without the schema of its table")
         .to_string();
-    assert!(error.contains("schema"), "{error}");
+    assert!(error.contains(&table_id().to_string()), "{error}");
 }
 
 /// A snapshot lists files, it does not copy them. Compaction replaces those
@@ -434,10 +438,12 @@ async fn restore_into(
 #[tokio::test(start_paused = true)]
 async fn a_restore_onto_an_empty_node_brings_the_schema_back() {
     let dir = tempfile::tempdir().unwrap();
-    let schema = serde_json::to_vec(&registry_schema()).unwrap();
-    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(&schema)).await;
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(EMPTY_SCHEMA)).await;
     flush_and_name(&engine, "k1");
-    start_snapshot(&engine, &uploads).await.unwrap().unwrap();
+    start_snapshot_under(&engine, &uploads, || Arc::new(registry_schema()))
+        .await
+        .unwrap()
+        .unwrap();
 
     let empty = tempfile::tempdir().unwrap();
     let restored = restore_into(empty.path(), &uploads).await.unwrap();
@@ -450,6 +456,91 @@ async fn a_restore_onto_an_empty_node_brings_the_schema_back() {
     // Nobody registers the table: the restored schema has to.
     let row = restored.read(&table_id(), &make_key("k1")).unwrap();
     assert!(row.is_some(), "k1 cannot be read on the restored node");
+}
+
+/// What production passes as the current schema: the registry, here built
+/// from the user tables `engine` has registered.
+fn registry_of(engine: &StorageEngine) -> impl FnOnce() -> Arc<SchemaSnapshot> + Send + 'static {
+    let mut schema = SchemaSnapshot::new();
+    for state in engine.tables.load().values() {
+        let table = state.schema();
+        if ferrosa_schema::is_system_keyspace(&table.keyspace) {
+            continue;
+        }
+        schema.tables.insert(
+            (table.keyspace.clone(), table.table.clone()),
+            registry_table(&table),
+        );
+    }
+    let schema = Arc::new(schema);
+    move || schema
+}
+
+/// The CQL name of a storage type, for the few types the tests use.
+fn cql_type(marshal: &str) -> &'static str {
+    match marshal.trim_start_matches("org.apache.cassandra.db.marshal.") {
+        "UTF8Type" => "text",
+        "Int32Type" => "int",
+        "LongType" => "bigint",
+        "BytesType" => "blob",
+        "DoubleType" => "double",
+        "BooleanType" => "boolean",
+        "TimestampType" => "timestamp",
+        "UUIDType" => "uuid",
+        other => panic!("registry_table does not know the storage type {other}"),
+    }
+}
+
+/// A registry table for a storage table: partition key `pk`, then the
+/// storage schema's own columns.
+fn registry_table(table: &TableSchema) -> ferrosa_schema::metadata::table::TableMetadata {
+    use ferrosa_schema::metadata::column::{ClusteringOrder, ColumnKind, ColumnMetadata};
+    use ferrosa_schema::metadata::table::{TableMetadata, TableParams};
+
+    let column = |name: &str, kind, position, marshal: &str, order| ColumnMetadata {
+        name: name.to_string(),
+        kind,
+        position,
+        column_type: cql_type(marshal).to_string(),
+        clustering_order: order,
+        mask: None,
+        char_width: None,
+    };
+    let mut columns = vec![column(
+        "pk",
+        ColumnKind::PartitionKey,
+        0,
+        &table.key_type,
+        ClusteringOrder::None,
+    )];
+    for (at, c) in table.clustering_columns.iter().enumerate() {
+        let kind = ColumnKind::Clustering;
+        columns.push(column(&c.name, kind, at as i32, &c.type_name, ClusteringOrder::Asc));
+    }
+    for c in &table.static_columns {
+        let kind = ColumnKind::Static;
+        columns.push(column(&c.name, kind, -1, &c.type_name, ClusteringOrder::None));
+    }
+    for c in &table.regular_columns {
+        let kind = ColumnKind::Regular;
+        columns.push(column(&c.name, kind, -1, &c.type_name, ClusteringOrder::None));
+    }
+    TableMetadata {
+        keyspace: table.keyspace.clone(),
+        name: table.table.clone(),
+        id: uuid::Uuid::new_v4(),
+        columns: columns.into_iter().map(|c| (c.name.clone(), c)).collect(),
+        partition_key: vec!["pk".to_string()],
+        clustering_key: table
+            .clustering_columns
+            .iter()
+            .map(|c| (c.name.clone(), ClusteringOrder::Asc))
+            .collect(),
+        params: TableParams::default(),
+        flags: Default::default(),
+        extensions: table.extensions.clone(),
+        is_system: false,
+    }
 }
 
 /// The registry's schema for [`test_schema`]'s table.
@@ -550,7 +641,10 @@ async fn a_restore_replaces_the_local_schema_and_sets_it_aside() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(EMPTY_SCHEMA)).await;
     flush_and_name(&engine, "k1");
-    start_snapshot(&engine, &uploads).await.unwrap().unwrap();
+    start_snapshot_under(&engine, &uploads, || Arc::new(registry_schema()))
+        .await
+        .unwrap()
+        .unwrap();
 
     let used = tempfile::tempdir().unwrap();
     let newer = String::from_utf8_lossy(EMPTY_SCHEMA).replace("0001", "0002");
@@ -589,7 +683,7 @@ async fn the_last_snapshot_to_go_releases_its_files() {
                 name,
                 "node-1",
                 None,
-                false,
+                registry_of(&engine),
                 uploads.clone(),
                 SNAPSHOT_PREFIX,
             )

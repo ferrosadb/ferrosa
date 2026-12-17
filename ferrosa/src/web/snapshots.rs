@@ -126,9 +126,17 @@ async fn create_snapshot(
     let expires_at = ttl_hours_to_expires_at(body.ttl_hours);
     let node_id = state.host_id.to_string();
     let prefix = os_config.prefix.clone();
+    let schema = Arc::clone(&state.schema);
 
     match engine
-        .create_snapshot_with_store(&body.name, &node_id, expires_at, false, store, &prefix)
+        .create_snapshot_with_store(
+            &body.name,
+            &node_id,
+            expires_at,
+            move || schema.snapshot(),
+            store,
+            &prefix,
+        )
         .await
     {
         Ok(meta) => (StatusCode::CREATED, Json(snapshot_metadata_to_json(meta))),
@@ -676,7 +684,9 @@ mod tests {
             .save_with_retry(store.as_ref(), &prefix)
             .await
             .expect("save manifest");
-        ferrosa_storage::manifest::save_schema_snapshot(store.as_ref(), &prefix, b"{}")
+        // What the schema loop uploads: the registry as it is now.
+        let schema = serde_json::to_vec(&*state.schema.snapshot()).expect("schema json");
+        ferrosa_storage::manifest::save_schema_snapshot(store.as_ref(), &prefix, &schema)
             .await
             .expect("save schema snapshot");
         state
@@ -685,12 +695,104 @@ mod tests {
                 name,
                 &state.host_id.to_string(),
                 None,
-                false,
+                || state.schema.snapshot(),
                 Arc::clone(&store),
                 &prefix,
             )
             .await
             .expect("create snapshot");
+    }
+
+    /// Create `ks.fresh` in the registry and the storage engine, the way a
+    /// `CREATE TABLE` does, and nowhere else.
+    fn create_fresh_table(state: &WebAppState) {
+        use ferrosa_schema::metadata::column::{ClusteringOrder, ColumnKind, ColumnMetadata};
+        use ferrosa_schema::metadata::keyspace::{KeyspaceMetadata, ReplicationParams};
+        use ferrosa_schema::metadata::table::{TableMetadata, TableParams};
+
+        let column = |name: &str, kind, position| {
+            let column = ColumnMetadata {
+                name: name.to_string(),
+                kind,
+                position,
+                column_type: "text".to_string(),
+                clustering_order: ClusteringOrder::None,
+                mask: None,
+                char_width: None,
+            };
+            (name.to_string(), column)
+        };
+        let keyspace = KeyspaceMetadata {
+            name: "ks".into(),
+            durable_writes: true,
+            replication: ReplicationParams {
+                strategy: "SimpleStrategy".into(),
+                options: [("replication_factor".to_string(), "1".to_string())].into(),
+            },
+        };
+        let table = TableMetadata {
+            keyspace: "ks".into(),
+            name: "fresh".into(),
+            id: uuid::Uuid::new_v4(),
+            columns: [
+                column("pk", ColumnKind::PartitionKey, 0),
+                column("val", ColumnKind::Regular, -1),
+            ]
+            .into_iter()
+            .collect(),
+            partition_key: vec!["pk".into()],
+            clustering_key: vec![],
+            params: TableParams::default(),
+            flags: Default::default(),
+            extensions: Default::default(),
+            is_system: false,
+        };
+        state.schema.create_keyspace_internal(keyspace).unwrap();
+        state.schema.create_table_internal(table.clone()).unwrap();
+        state
+            .storage
+            .register_table(table.to_storage_schema())
+            .unwrap();
+    }
+
+    // ---- POST /api/snapshots holds the current schema ----------------------
+
+    /// A snapshot holds the schema the node has when it is taken (t_86dfd17f).
+    /// The object store's copy is written by a loop every 30 s, so a table
+    /// created just before the snapshot was missing from it, and a restore
+    /// could not name it.
+    #[tokio::test]
+    async fn a_snapshot_holds_a_table_created_just_before_it() {
+        let (state, _dir) = make_state_with_local_store();
+        // What the schema loop last uploaded: from before the table existed.
+        seed_snapshot(&state, "before").await;
+        create_fresh_table(&state);
+        let (os_config, store) = state.storage.object_store_and_config().unwrap();
+        let prefix = os_config.prefix.clone();
+
+        let router = build_router(state);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/snapshots")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"after"}"#))
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        // Read it the way a restore does.
+        let schema = ferrosa_storage::restore::RestoreManager::new(store, prefix)
+            .load_snapshot_schema("after")
+            .await
+            .unwrap_or_else(|e| panic!("the snapshot's schema does not parse: {e}"))
+            .expect("the snapshot has no schema");
+        assert!(
+            schema
+                .tables
+                .contains_key(&("ks".to_string(), "fresh".to_string())),
+            "the snapshot's schema lacks ks.fresh: {:?}",
+            schema.tables.keys().collect::<Vec<_>>()
+        );
     }
 
     // ---- POST /api/restore persists the intent -----------------------------
