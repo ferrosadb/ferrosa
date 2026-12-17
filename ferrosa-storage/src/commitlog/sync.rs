@@ -6,7 +6,7 @@
 //! Correctness: a write is acknowledged only while the sync machinery keeps up.
 //!   A dead sync thread, a failing fsync, or an fsync that has fallen behind
 //!   `sync_stall_deadline` makes the write path return
-//!   [`ferrosa_common::ErrorKind::CommitLogNotDurable`](ferrosa_common::ErrorKind::CommitLogNotDurable)
+//!   [`ferrosa_common::ErrorKind::CommitLogNotDurable`]
 //!   instead of an acknowledgement. No locks were added: durability state is
 //!   atomics ([`SyncHealth`]); the condvar mutexes predate this change.
 //! Last revised: 2026-10-08

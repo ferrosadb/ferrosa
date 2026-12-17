@@ -299,7 +299,7 @@ impl FdCache {
         }
     }
 
-    /// Eviction removes cache ownership; active readers retain their Arc<File>.
+    /// Eviction removes cache ownership; active readers retain their `Arc<File>`.
     fn invalidate(&self, path: &std::path::Path) {
         let mut entries = self.inner.lock().expect("fd cache poisoned");
         if entries.remove(path).is_none() {
