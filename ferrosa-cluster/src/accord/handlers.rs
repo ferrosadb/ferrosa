@@ -420,6 +420,32 @@ pub async fn await_txn_applied(state: &AccordState, txn_id: TxnId) -> bool {
     .await
 }
 
+/// Phase, dependency count, result size and wake-up signal of an unfinished Apply.
+type ApplyInProgress = (TxnPhase, usize, usize, Arc<tokio::sync::Notify>);
+
+/// How far `txn_id` has got on this replica: whether it was applied and pruned, and
+/// otherwise its phase, dependency count, result size and the signal that wakes a
+/// waiter. Both `false` and `None` means this replica knows nothing of it.
+///
+/// Everything is read in one critical section: a prune landing between two separate
+/// reads would drop a durably applied transaction and refuse its ack. An Apply kept
+/// for its Commit counts as in progress, so its caller waits and is not refused.
+fn apply_progress(sm: &AccordStateMachine, txn_id: &TxnId) -> (bool, Option<ApplyInProgress>) {
+    let applied_pruned = sm.was_applied_and_pruned(txn_id);
+    let live = sm.get_state(txn_id).map(|txn| {
+        (
+            txn.phase,
+            txn.deps.len(),
+            txn.result.as_ref().map_or(0, Vec::len),
+            sm.applied_notify(),
+        )
+    });
+    let early = sm
+        .holds_early_apply(txn_id)
+        .then(|| (TxnPhase::PreAccepted, 0, 0, sm.applied_notify()));
+    (applied_pruned, live.or(early))
+}
+
 /// [`await_txn_applied`] with an explicit bound (see
 /// [`await_conflicting_deps_applied_within`] for why the bound is a parameter).
 pub(crate) async fn await_txn_applied_within(
@@ -429,25 +455,7 @@ pub(crate) async fn await_txn_applied_within(
 ) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let observed = on_state_machine(state, move |sm| {
-            // Read the applied-and-pruned tombstone in the SAME critical section as the
-            // live state: a prune landing between two separate reads would otherwise drop
-            // a durably-applied txn on the floor and refuse its ack.
-            let applied_pruned = sm.was_applied_and_pruned(&txn_id);
-            let live = sm.get_state(&txn_id).map(|txn| {
-                (
-                    txn.phase,
-                    txn.deps.len(),
-                    txn.result.as_ref().map_or(0, Vec::len),
-                    sm.applied_notify(),
-                )
-            });
-            let early = sm
-                .holds_early_apply(&txn_id)
-                .then(|| (TxnPhase::PreAccepted, 0, 0, sm.applied_notify()));
-            (applied_pruned, live.or(early))
-        })
-        .await;
+        let observed = on_state_machine(state, move |sm| apply_progress(sm, &txn_id)).await;
         let (applied_pruned, live) = match observed {
             Some(observed) => observed,
             // Cancelled at shutdown (already logged): refuse the ack.
@@ -1428,20 +1436,17 @@ mod tests {
             Self { state, storage }
         }
 
-        /// Hand one message to the handler on its own task, as the server does. An
-        /// Apply may stay pending there, waiting to acknowledge; the task keeps
-        /// running when this returns.
-        async fn deliver(&self, msg: Message) {
-            let handler = AccordHandler::new(self.state.clone(), 1);
-            let peer: PeerId = (
+        fn peer() -> PeerId {
+            (
                 uuid::Uuid::from_u128(2),
                 "127.0.0.1:0".parse().expect("valid socket addr"),
-            );
-            let mut task = tokio::spawn(async move { handler.handle(peer, msg).await });
-            let pause = std::time::Duration::from_millis(200);
-            if let Ok(joined) = tokio::time::timeout(pause, &mut task).await {
-                joined.expect("the handler must not panic");
-            }
+            )
+        }
+
+        /// Hand one message to the handler and return its reply.
+        async fn deliver(&self, msg: Message) -> Option<Message> {
+            let handler = AccordHandler::new(self.state.clone(), 1);
+            handler.handle(Self::peer(), msg).await
         }
 
         async fn preaccept(&self, txn_id: TxnId, t0: u64) {
@@ -1477,12 +1482,18 @@ mod tests {
             self.deliver(Message::AccordCommit(encode(&payload))).await;
         }
 
+        /// Everything the handler does with an Apply before it waits to acknowledge
+        /// it, so a test goes on when the Apply has been processed, not after a pause.
         async fn apply(&self, txn_id: TxnId, row: &[u8]) {
-            let payload = ApplyPayload {
-                txn_id,
-                result_data: row.to_vec(),
+            let writes = if row.is_empty() {
+                Vec::new()
+            } else {
+                vec![row.to_vec()]
             };
-            self.deliver(Message::AccordApply(encode(&payload))).await;
+            AccordHandler::new(self.state.clone(), 1)
+                .apply_writeset_durably(txn_id, writes)
+                .await
+                .expect("the Apply must be processed");
         }
 
         /// The normal order, for a transaction that depends on `deps`.
@@ -1578,31 +1589,35 @@ mod tests {
     async fn an_early_apply_is_acknowledged_once_its_commit_arrives() {
         let replica = InboundReplica::new();
         let txn_id = TxnId::new(2, ts(1000));
-        let handler = AccordHandler::new(replica.state.clone(), 1);
-        let peer: PeerId = (
-            uuid::Uuid::from_u128(2),
-            "127.0.0.1:0".parse().expect("valid socket addr"),
+        replica.apply(txn_id, b"row").await;
+        assert!(
+            apply_progress(&replica.state.lock(), &txn_id).1.is_some(),
+            "the Apply must wait for its Commit, not be refused"
         );
+
+        replica.commit(txn_id, 1000, vec![]).await;
+
+        assert!(await_txn_applied(&replica.state, txn_id).await);
+        assert_eq!(replica.stored(), vec![(txn_id, b"row".to_vec())]);
+        assert!(!replica.state.lock().holds_early_apply(&txn_id));
+    }
+
+    /// The real handler, with the Apply and its Commit in flight together. Whichever
+    /// is processed first, the row is stored and the Apply acknowledged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_apply_racing_its_commit_is_stored_and_acknowledged() {
+        let replica = InboundReplica::new();
+        let txn_id = TxnId::new(2, ts(1000));
         let apply = Message::AccordApply(encode(&ApplyPayload {
             txn_id,
             result_data: b"row".to_vec(),
         }));
-        let mut waiting = tokio::spawn(async move { handler.handle(peer, apply).await });
-        // Long enough for the handler to look for the transaction and, if it does
-        // not wait, to refuse the Apply.
-        let pause = std::time::Duration::from_millis(200);
-        assert!(
-            tokio::time::timeout(pause, &mut waiting).await.is_err(),
-            "the Apply must wait for its Commit, not be refused"
-        );
-        assert!(replica.state.lock().holds_early_apply(&txn_id));
 
-        replica.commit(txn_id, 1000, vec![]).await;
+        let (reply, ()) =
+            tokio::join!(replica.deliver(apply), replica.commit(txn_id, 1000, vec![]));
 
-        let reply = waiting.await.expect("the handler must not panic");
         assert!(matches!(reply, Some(Message::AccordApplyOK(_))));
         assert_eq!(replica.stored(), vec![(txn_id, b"row".to_vec())]);
-        assert!(!replica.state.lock().holds_early_apply(&txn_id));
     }
 
     /// An Apply repeated after the transaction applied and was pruned has no Commit

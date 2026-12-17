@@ -1293,7 +1293,7 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   whether its write-set is missing, refused (with the reason) or waiting. A
   no-write finalize releases the write-set held for its transaction.
   An Apply processed **before its own Commit** is kept until the Commit arrives
-  (FMEA CL-115): inbound messages run as separate tasks, so they can be processed
+  (FMEA CL-116): inbound messages run as separate tasks, so they can be processed
   out of order, and only the Commit fixes the execution timestamp and the
   dependencies. One that waits past the same bound is reported at ERROR once a
   minute with the transaction that has waited longest.
