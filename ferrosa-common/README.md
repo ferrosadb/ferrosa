@@ -469,3 +469,9 @@ memtable locks (`waits_for_locks()`). `TaskPool` blocking stats now include
 and path and replaces its value with an empty one. Projected SSTable reads use it
 for cells outside the projection so row visibility is judged on the whole row.
 The empty value is not data and is never decoded for a client.
+
+## COPY batch ownership
+
+`SharedText::from_frame` validates UTF-8 and retains an immutable byte slice. The
+caller supplies the backing allocation capacity for memory accounting. Invalid input
+returns a UTF-8 error.

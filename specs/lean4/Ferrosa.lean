@@ -80,6 +80,7 @@ import Ferrosa.Sql.Enum
 import Ferrosa.Sql.Serial
 import Ferrosa.Sql.Constraint
 import Ferrosa.Storage.Mvcc
+import Ferrosa.Storage.CopyBatch
 import Ferrosa.Storage.Streaming
 import Ferrosa.Storage.SyncHealth
 import Ferrosa.Storage.CommitLogFrame

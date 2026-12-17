@@ -1464,3 +1464,11 @@ use a single stable flushed generation and score its full-precision postings.
 The executor orders the selected rows again using the original SQL expression.
 Filters, joins, overlays, historical images and incomplete coverage use ordinary
 SQL scans. Multi-list training, probes and replicated index DDL are unsupported.
+
+## COPY batch ownership
+
+Autocommit COPY shares complete, unescaped text fields with the incoming frame. CSV,
+escapes and fragmented rows use the owned decoder. Resident COPY batches borrow
+immutable mutations across commit passes. Once the staging budget is exceeded the
+prefix spills in order. Explicit transactions retain serialized staging. MVCC shares
+key values and publishes the commit epoch once per table incarnation.

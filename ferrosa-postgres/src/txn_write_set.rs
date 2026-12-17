@@ -6,7 +6,9 @@
 //! `Vec<PgWrite>` makes front-end memory grow with the row count — a bulk load
 //! under `BEGIN; COPY ...; COMMIT` OOMs the node (FMEA PG-12).
 //!
-//! [`TxnWriteSet`] closes that: each row is serialized to one
+//! [`TxnWriteSet`] keeps autocommit COPY mutations in memory up to the staging budget.
+//! On overflow it streams the prefix and subsequent rows in order to disk.
+//! Explicit transactions continue to serialize each row to one
 //! [`Mutation`](ferrosa_storage::Mutation) frame and handed to a
 //! [`WriteSetStage`], which keeps a bounded, tunable resident prefix and SPILLS
 //! the rest to a private staging file. Front-end residency is therefore the
@@ -50,6 +52,8 @@ pub struct TxnWriteSet {
     pub(crate) writers: WriterLease,
     unowned_tables: std::collections::BTreeSet<(String, uuid::Uuid)>,
     stage: WriteSetStage,
+    resident: Vec<Mutation>,
+    heap: usize,
     // Only the bounded autocommit COPY batch opts in. Membership is a hint:
     // token collisions must still take the full overlay path.
     copy_tokens: Option<std::collections::HashSet<i64>>,
@@ -72,7 +76,7 @@ impl std::fmt::Debug for TxnWriteSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TxnWriteSet")
             .field("writes", &self.count)
-            .field("resident_bytes", &self.stage.resident_bytes())
+            .field("resident_bytes", &self.resident_bytes())
             .field("spilled", &self.stage.spilled_to_disk())
             .finish()
     }
@@ -93,6 +97,8 @@ impl TxnWriteSet {
             writers: WriterLease::default(),
             unowned_tables: Default::default(),
             copy_tokens: None,
+            resident: Vec::new(),
+            heap: 0,
             stage: WriteSetStage::new(root),
             count: 0,
             tables: std::collections::BTreeSet::new(),
@@ -108,6 +114,8 @@ impl TxnWriteSet {
             writers: WriterLease::default(),
             unowned_tables: Default::default(),
             copy_tokens: None,
+            resident: Vec::new(),
+            heap: 0,
             stage: WriteSetStage::with_threshold(root, bytes),
             count: 0,
             tables: Default::default(),
@@ -161,14 +169,48 @@ impl TxnWriteSet {
         self.incarnations.insert(name, write.1);
         self.tables
             .insert(format!("{}.{}", mutation.keyspace, mutation.table));
-        let mut frame = vec![0u8; mutation.serialized_size()];
-        mutation.serialize_into(&mut frame);
-        self.stage.append(&frame)?;
+        let token = mutation.key.token.0;
+        if self.copy_tokens.is_some() && !self.stage.spilled_to_disk() {
+            self.stage_copy(mutation)?;
+        } else {
+            Self::encode(&mut self.stage, &mutation)?;
+        }
         if let Some(tokens) = &mut self.copy_tokens {
-            tokens.insert(mutation.key.token.0);
+            tokens.insert(token);
         }
         self.count += 1;
         Ok(())
+    }
+
+    fn encode(stage: &mut WriteSetStage, mutation: &Mutation) -> Result<()> {
+        let mut frame = vec![0u8; mutation.serialized_size()];
+        mutation.serialize_into(&mut frame);
+        stage.append(&frame)
+    }
+
+    fn stage_copy(&mut self, mutation: Mutation) -> Result<()> {
+        let heap = self.heap.saturating_add(mutation.retained_heap_bytes());
+        let slots = self.resident.capacity();
+        let next = if slots == self.resident.len() {
+            slots.saturating_mul(2).max(4)
+        } else {
+            slots
+        };
+        let charge = heap.saturating_add(next.saturating_mul(std::mem::size_of::<Mutation>()));
+        if charge as u64 <= self.stage.threshold_bytes() {
+            if next > slots {
+                self.resident.reserve_exact(next - slots);
+            }
+            self.resident.push(mutation);
+            self.heap = heap;
+            return Ok(());
+        }
+        self.stage.spill_now()?;
+        for prior in std::mem::take(&mut self.resident) {
+            Self::encode(&mut self.stage, &prior)?;
+        }
+        self.heap = 0;
+        Self::encode(&mut self.stage, &mutation)
     }
 
     /// The qualified `schema.table` of every table written, in sorted order. One
@@ -202,10 +244,10 @@ impl TxnWriteSet {
 
     /// Payload bytes still resident. Bounded by the staging buffer, independent
     /// of [`Self::len`].
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn resident_bytes(&self) -> u64 {
         self.stage.resident_bytes()
+            + (self.heap + self.resident.capacity() * std::mem::size_of::<Mutation>()) as u64
     }
 
     /// The resident staging buffer this write-set was configured with.
@@ -234,6 +276,10 @@ impl TxnWriteSet {
     /// A staging read or frame decode failure is surfaced, never swallowed.
     pub(crate) fn pending_writes(&mut self) -> Result<Vec<PgWrite>> {
         let mut out: Vec<PgWrite> = Vec::with_capacity(self.count);
+        for m in &self.resident {
+            let id = self.incarnations[&(m.keyspace.clone(), m.table.clone())];
+            out.push(PgWrite(m.clone(), id));
+        }
         self.stage.for_each_staged(&mut |frame| {
             #[cfg(test)]
             PENDING_DECODED.set(PENDING_DECODED.get() + 1);
@@ -258,6 +304,7 @@ impl TxnWriteSet {
         Ok(PgStagedWriteSet {
             writers: self.writers,
             unowned_tables: self.unowned_tables,
+            resident: self.resident,
             inner: self.stage.finish()?,
             incarnations: self.incarnations,
         })
@@ -269,6 +316,7 @@ pub(crate) struct PgStagedWriteSet {
     pub(crate) writers: WriterLease,
     unowned_tables: std::collections::BTreeSet<(String, uuid::Uuid)>,
     inner: StagedWriteSet,
+    resident: Vec<Mutation>,
     incarnations: std::collections::HashMap<(String, String), uuid::Uuid>,
 }
 impl PgStagedWriteSet {
@@ -279,19 +327,18 @@ impl PgStagedWriteSet {
         original: &crate::mvcc::MvccSnapshot,
     ) -> std::result::Result<(), crate::messages::BackendMessage> {
         let mut wanted = std::collections::BTreeMap::<uuid::Uuid, [bool; STRIPES]>::new();
-        self.inner
-            .for_each_mutation(&mut |mutation| {
-                let id = self.incarnations[&(mutation.keyspace.clone(), mutation.table.clone())];
-                let slots = wanted.entry(id).or_insert([false; STRIPES]);
-                if ferrosa_storage::table_tombstone::is_table_tombstone_key(&mutation.key) {
-                    slots.fill(true);
-                } else {
-                    let slot = stripe(mutation.key.key.as_bytes());
-                    slots[slot] = true;
-                }
-                Ok(())
-            })
-            .map_err(|e| crate::query::write_error_response(&e))?;
+        self.for_each_mutation(&mut |mutation| {
+            let id = self.incarnations[&(mutation.keyspace.clone(), mutation.table.clone())];
+            let slots = wanted.entry(id).or_insert([false; STRIPES]);
+            if ferrosa_storage::table_tombstone::is_table_tombstone_key(&mutation.key) {
+                slots.fill(true);
+            } else {
+                let slot = stripe(mutation.key.key.as_bytes());
+                slots[slot] = true;
+            }
+            Ok(())
+        })
+        .map_err(|e| crate::query::write_error_response(&e))?;
         for (id, slots) in wanted {
             for (slot, needed) in slots.into_iter().enumerate() {
                 if needed {
@@ -316,20 +363,22 @@ impl PgStagedWriteSet {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.inner.len()
+        self.resident.len() + self.inner.len()
     }
     pub(crate) fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.resident.is_empty() && self.inner.is_empty()
     }
 }
 impl WriteSetSource for PgStagedWriteSet {
     fn mutation_count(&self) -> usize {
-        self.inner.mutation_count()
+        self.len()
     }
     fn for_each_mutation(&self, visit: &mut dyn FnMut(&Mutation) -> Result<()>) -> Result<()> {
+        self.resident.for_each_mutation(visit)?;
         self.inner.for_each_mutation(visit)
     }
     fn for_each_owned_mutation(&self, visit: &mut dyn FnMut(Mutation) -> Result<()>) -> Result<()> {
+        self.resident.for_each_owned_mutation(visit)?;
         self.inner.for_each_owned_mutation(visit)
     }
 }
@@ -368,6 +417,71 @@ impl PgWriteSource for PgStagedWriteSet {
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
+    #[test]
+    fn copy_cost_resident_replay_shares_the_original_row_and_spill_keeps_order() {
+        use std::sync::Arc;
+        let id = uuid::Uuid::new_v4();
+        let row = Arc::new(ferrosa_row_bridge::build_row(&[], &[], 123, None));
+        let write = |ts| {
+            PgWrite(
+                Mutation::new(
+                    "ks".into(),
+                    "t".into(),
+                    ferrosa_common::DecoratedKey::new(ferrosa_common::PartitionKey::new(vec![ts])),
+                    vec![row.clone()],
+                    i64::from(ts),
+                ),
+                id,
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut batch = TxnWriteSet::copy_batch();
+        batch.stage = WriteSetStage::with_threshold(dir.path(), 8192);
+        batch.push(write(1)).unwrap();
+        let staged = batch.into_staged().unwrap();
+        let mut visits = 0;
+        for _ in 0..6 {
+            staged
+                .for_each_mutation(&mut |m| {
+                    assert!(
+                        Arc::ptr_eq(&row, &m.rows[0]),
+                        "resident replay rebuilt a row"
+                    );
+                    assert!(Arc::strong_count(&row) >= 2);
+                    visits += 1;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(visits, 6);
+        let mut batch = TxnWriteSet::copy_batch();
+        batch.stage = WriteSetStage::with_threshold(dir.path(), 8192);
+        for ts in 1..=200 {
+            batch.push(write(ts)).unwrap();
+        }
+        assert!(batch.stage.spilled_to_disk());
+        let expected: Vec<_> = (1..=200).map(|ts| write(ts).0.timestamp).collect();
+        assert_eq!(
+            batch
+                .pending_writes()
+                .unwrap()
+                .iter()
+                .map(|w| w.0.timestamp)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let mut seen = Vec::new();
+        batch
+            .into_staged()
+            .unwrap()
+            .for_each_mutation(&mut |m| {
+                seen.push(m.timestamp);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, expected);
+    }
+
     use crate::mvcc::{MvccManager, RowChange};
 
     #[tokio::test]

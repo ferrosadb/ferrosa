@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-storage
 status: implemented
-last_updated: 2026-12-12
+last_updated: 2026-12-17
 executive_summary: >
   The single-node storage engine and durable substrate of the platform:
   memtable, write-ahead commit log, flush to BTI SSTables, S3 write-behind
@@ -981,3 +981,10 @@ stable generation. Each live key must have one scored posting. A bounded heap
 selects the keys for base reads. Missing coverage, concurrent publication,
 multiple generations or pending writes require the regular scan. This first
 implementation still opens each scoped posting and has linear scan cost.
+
+## COPY batch ownership
+
+Atomic batches check row watermarks and entry sizes during one traversal. Table
+admission completes before WAL append. The existing durability barrier still
+precedes memtable application and observer notification. Typed producers can start
+an ordered spill using `WriteSetStage::spill_now`.

@@ -11177,17 +11177,6 @@ impl StorageEngine {
         // appended, and hold the admissions until the memtable apply is done:
         // one guard per mutation of the inbound batch.
         let mut admitted = Vec::new();
-        if watermarks == Watermarks::Enforce {
-            source.for_each_mutation(&mut |m| {
-                admitted.push(self.admit_plain_write(
-                    &TableId::new(&m.keyspace, &m.table),
-                    &m.key,
-                    m.timestamp,
-                )?);
-                Ok(())
-            })?;
-        }
-
         if let Some(record) = &record {
             if CommitLog::entry_size(record) > self.commit_log.max_entry_size() {
                 return Err(ferrosa_common::Error::InvalidData(
@@ -11203,10 +11192,14 @@ impl StorageEngine {
         // front, so Phase 1 cannot fail *partway* and leave an already-appended
         // (and therefore replay-durable) prefix of the batch on disk.
         {
-            let tables = self.tables.load();
+            let mut targets = Vec::new();
             let max_entry = self.commit_log.max_entry_size();
             let mut checked = HashSet::new();
             source.for_each_mutation(&mut |m| {
+                let table_id = TableId::new(&m.keyspace, &m.table);
+                if watermarks == Watermarks::Enforce {
+                    admitted.push(self.admit_plain_write(&table_id, &m.key, m.timestamp)?);
+                }
                 self.check_write_admission()?;
 
                 // Oversized-entry preflight: an entry larger than a fresh
@@ -11221,18 +11214,23 @@ impl StorageEngine {
                     )));
                 }
 
-                let table_id = TableId::new(&m.keyspace, &m.table);
-                if !checked.insert(table_id.clone()) {
-                    return Ok(());
+                if checked.insert(table_id.clone()) {
+                    targets.push(table_id);
                 }
+                Ok(())
+            })?;
+            // Check the current registry after acquiring all row guards. Only
+            // distinct tables need revisiting, even for a spilled write set.
+            self.check_write_admission()?;
+            let tables = self.tables.load();
+            for table_id in targets {
                 let state = tables.get(&table_id).ok_or_else(|| {
                     ferrosa_common::Error::InvalidFormat(format!(
                         "table not registered: {table_id}"
                     ))
                 })?;
                 self.check_memtable_write_admission(&table_id, state)?;
-                Ok(())
-            })?;
+            }
         }
 
         // Phase 1: Append all mutations to the commit log, tracking positions.
@@ -32418,7 +32416,21 @@ mod tests {
             },
         ];
 
-        engine.write_atomic_batch(mutations).unwrap();
+        struct CountingSource(Vec<Mutation>, std::cell::Cell<usize>);
+        impl WriteSetSource for &CountingSource {
+            fn mutation_count(&self) -> usize {
+                self.0.len()
+            }
+            fn for_each_mutation(
+                &self,
+                visit: &mut dyn FnMut(&Mutation) -> ferrosa_common::Result<()>,
+            ) -> ferrosa_common::Result<()> {
+                self.1.set(self.1.get() + 1);
+                self.0.for_each_mutation(visit)
+            }
+        }
+        let source = CountingSource(mutations, std::cell::Cell::new(0));
+        engine.write_atomic_batch(&source).unwrap();
 
         // Both writes should be visible
         let table_a = TableId::new("ks", "tbl_a");
@@ -32436,6 +32448,7 @@ mod tests {
         };
         let result_b = engine.read(&table_b, &key_b).unwrap();
         assert!(result_b.is_some(), "mutation to tbl_b should be visible");
+        assert_eq!(source.1.get(), 4, "preflight, append, apply, notify");
     }
 
     // -- Streaming commit-path tests (non-resident write-set) --

@@ -230,6 +230,15 @@ impl WriteSetStage {
         self.write_spilled(payload, len)
     }
 
+    /// Start spilling when a typed producer reaches its retained-memory budget.
+    /// Subsequent appends use the same ordered stream.
+    pub fn spill_now(&mut self) -> Result<()> {
+        if self.spill_file.is_none() {
+            self.begin_spill()?;
+        }
+        Ok(())
+    }
+
     /// Create the staging file and drain the resident prefix into it, in order.
     fn begin_spill(&mut self) -> Result<()> {
         let reservation = reserve_stage_dir(&self.dir)?;

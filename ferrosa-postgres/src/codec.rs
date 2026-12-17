@@ -123,6 +123,15 @@ pub fn read_startup(buf: &mut BytesMut) -> Result<Option<StartupFrame>, CodecErr
 /// Try to read one tagged frontend message (post-startup). Returns `Ok(None)`
 /// if incomplete.
 pub fn read_frontend(buf: &mut BytesMut) -> Result<Option<FrontendMessage>, CodecError> {
+    let Some((tag, frame)) = take_frame(buf)? else {
+        return Ok(None);
+    };
+    parse_frame(tag, frame)
+}
+
+/// Separate framing from the public owned message adapter. COPY can retain
+/// the payload until statement construction without copying the entire frame.
+pub(crate) fn take_frame(buf: &mut BytesMut) -> Result<Option<(u8, BytesMut)>, CodecError> {
     if buf.len() < 5 {
         return Ok(None); // need tag (1) + length (4)
     }
@@ -143,6 +152,13 @@ pub fn read_frontend(buf: &mut BytesMut) -> Result<Option<FrontendMessage>, Code
     let mut frame = buf.split_to(total);
     frame.advance(5); // skip tag + length; `frame` is now the body
 
+    Ok(Some((tag, frame)))
+}
+
+pub(crate) fn parse_frame(
+    tag: u8,
+    mut frame: BytesMut,
+) -> Result<Option<FrontendMessage>, CodecError> {
     match tag {
         b'Q' => {
             let query = read_cstring(&mut frame)?

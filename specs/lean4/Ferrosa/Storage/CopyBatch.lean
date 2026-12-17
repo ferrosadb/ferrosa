@@ -1,0 +1,71 @@
+import Std
+
+/-! Functional specification of the local COPY optimizations.
+The codec round trip is a premise checked separately by Rust tests. No claim
+about allocation identity, syscall success, or concurrent CAS fairness. -/
+namespace Ferrosa.CopyBatch
+
+variable {α β : Type}
+
+/-- Switching at any prefix, including the empty prefix, preserves replay order. -/
+theorem spill_replay (enc : α → β) (dec : β → α)
+    (roundtrip : ∀ x, dec (enc x) = x) (front suffix : List α) :
+    ((front.map enc) ++ (suffix.map enc)).map dec = front ++ suffix := by
+  simp [List.map_append, List.map_map, Function.comp_def, roundtrip]
+
+/-- Slicing a complete field without a transformation gives exactly the
+copied field, regardless of surrounding columns or frame suffix. -/
+theorem field_view (pre field post : List UInt8) :
+    ((pre ++ field ++ post).drop pre.length).take field.length = field := by
+  simp [List.append_assoc]
+
+/-- One update per relation has the same visible epoch as per-row updates.
+Keys represent (name, incarnation), so recreating a table yields a new key. -/
+def publish (commit : Nat) (old : Nat → Nat) (keys : List Nat) (q : Nat) : Nat :=
+  keys.foldl (fun e k => if k = q then commit else e) (old q)
+
+theorem epoch_at (commit : Nat) (old : Nat → Nat) (keys : List Nat) (q : Nat) :
+    publish commit old keys q = if q ∈ keys then commit else old q := by
+  unfold publish
+  generalize old q = x
+  induction keys generalizing x with
+  | nil => simp
+  | cons k ks ih =>
+    rw [List.foldl_cons, ih]
+    by_cases h : q ∈ ks <;> simp [h, eq_comm]
+
+theorem same_epochs (commit : Nat) (old : Nat → Nat) (xs ys : List Nat)
+    (same : ∀ k, k ∈ xs ↔ k ∈ ys) :
+    publish commit old xs = publish commit old ys := by
+  funext q
+  simp only [epoch_at, same]
+
+/-- A combined admission and size scan makes the same accept/reject
+decision as two complete passes for the same observed predicates. -/
+theorem preflight (admit valid : α → Bool) (xs : List α) :
+    xs.all (fun x => admit x && valid x) = (xs.all admit && xs.all valid) := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.all_cons, ih]
+    cases admit x <;> cases valid x <;> simp
+
+inductive Event where
+  | wal | barrier | apply | notify
+  deriving DecidableEq
+
+def effects (accepted durable : Bool) (xs : List α) : List Event :=
+  if accepted then xs.map (fun _ => .wal) ++ [.barrier] ++
+    (if durable then xs.map (fun _ => .apply) ++ xs.map (fun _ => .notify) else [])
+  else []
+
+theorem failed_sync_no_visibility (xs : List α) :
+    Event.apply ∉ effects true false xs ∧ Event.notify ∉ effects true false xs := by
+  simp [effects]
+
+theorem same_effects (admit valid : α → Bool) (xs : List α) (durable : Bool) :
+    effects (xs.all (fun x => admit x && valid x)) durable xs =
+    effects (xs.all admit && xs.all valid) durable xs := by
+  rw [preflight]
+
+end Ferrosa.CopyBatch

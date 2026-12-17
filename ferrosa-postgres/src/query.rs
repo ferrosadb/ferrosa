@@ -2651,7 +2651,6 @@ pub(crate) fn commit_mutations<S: crate::txn_write_set::PgWriteSource>(
             mvcc.bind_relation(snapshot, &change.table, change.table_id)?;
         }
     }
-    mvcc.record_written_keys(snapshot, &changes);
     mvcc.commit(snapshot, read_tables, changes, || {
         // The durable apply reads the write-set as a STREAM: a staged, spilled
         // write-set is decoded one mutation at a time, so the apply never

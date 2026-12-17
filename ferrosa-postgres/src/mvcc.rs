@@ -240,7 +240,7 @@ pub struct PgWrite(pub(crate) Mutation, pub(crate) uuid::Uuid);
 pub(crate) struct RowKey {
     pub(crate) table: String,
     pub(crate) table_id: uuid::Uuid,
-    pub(crate) key: Vec<Value>,
+    pub(crate) key: Arc<[Value]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -352,6 +352,11 @@ pub struct MvccManager {
     schema: std::sync::OnceLock<Arc<ferrosa_schema::Schema>>,
 }
 
+#[cfg(test)]
+thread_local! {
+ pub(crate) static EPOCH_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+ pub(crate) static DUPLICATE_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 #[cfg(test)]
 thread_local! {
     pub(crate) static AFTER_APPLY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -818,25 +823,6 @@ impl MvccManager {
         });
     }
 
-    /// Publish the write set's point reads together. A failed CAS must replay
-    /// every key against the current snapshot, preserving concurrent reads.
-    pub(crate) fn record_written_keys(&self, snapshot: &MvccSnapshot, changes: &[RowChange]) {
-        if changes.is_empty() {
-            return;
-        }
-        update(&self.state, |state| {
-            if let Some(active) = state.active_snapshots.get_mut(&snapshot.id) {
-                for change in changes {
-                    active.reads.insert(RowKey {
-                        table: change.table.clone(),
-                        table_id: change.table_id,
-                        key: change.key.clone(),
-                    });
-                }
-            }
-        });
-    }
-
     pub(crate) fn table_view(
         &self,
         snapshot: &MvccSnapshot,
@@ -889,18 +875,33 @@ impl MvccManager {
         let prepared: Vec<_> = changes
             .into_iter()
             .map(|change| {
+                let owned_key: Arc<[Value]> = change.key.into();
                 (
                     RowKey {
                         table: change.table.clone(),
                         table_id: change.table_id,
-                        key: change.key.clone(),
+                        key: owned_key.clone(),
                     },
-                    Arc::from(change.key),
+                    owned_key,
                     Arc::new(change.before),
                     Arc::new(change.after),
                 )
             })
             .collect();
+        // The reservation and every CAS retry reuse the same immutable key bytes.
+        let mut relations = HashSet::new();
+        for (key, ..) in &prepared {
+            relations.insert((&key.table, key.table_id));
+        }
+        if !prepared.is_empty() {
+            update(&self.state, |state| {
+                if let Some(active) = state.active_snapshots.get_mut(&snapshot.id) {
+                    for (key, ..) in &prepared {
+                        active.reads.insert(key.clone());
+                    }
+                }
+            });
+        }
         update(&self.state, |state| {
             validate_snapshot(state, snapshot, read_tables)?;
             let request = Reservation {
@@ -931,6 +932,13 @@ impl MvccManager {
                 .any(|other| reservations_conflict(&request, other))
             {
                 return Err(MvccCommitError::SerializationFailure);
+            }
+            #[cfg(test)]
+            for (key, owned, _, _) in &prepared {
+                let owned: &Arc<[Value]> = owned;
+                if key.key.as_ptr() != owned.as_ptr() {
+                    DUPLICATE_KEYS.set(DUPLICATE_KEYS.get() + 1);
+                }
             }
             for (key, owned_key, before, _) in &prepared {
                 // Existing keys already have either their snapshot version or
@@ -1010,9 +1018,13 @@ impl MvccManager {
                         .expect("reservation published the local baseline");
                     version.seq = state.commit_seq;
                     version.row = after.clone();
+                }
+                for &(name, table_id) in &relations {
+                    #[cfg(test)]
+                    EPOCH_WRITES.set(EPOCH_WRITES.get() + 1);
                     state
                         .table_epochs
-                        .insert((key.table.clone(), key.table_id), state.commit_seq);
+                        .insert((name.clone(), table_id), state.commit_seq);
                 }
             }
             state.reservations.remove(&id);
@@ -1379,13 +1391,13 @@ fn row_changed(state: &State, snapshot: &MvccSnapshot, row: &RowKey) -> bool {
     state
         .local
         .get(&(row.table.clone(), row.table_id))
-        .and_then(|table| table.get(row.key.as_slice()))
+        .and_then(|table| table.get(row.key.as_ref()))
         .is_some_and(|v| v.seq > snapshot.read_ts)
         || snapshot.cluster_ts.is_some_and(|ts| {
             state
                 .cluster
                 .get(&(row.table.clone(), row.table_id))
-                .and_then(|table| table.get(row.key.as_slice()))
+                .and_then(|table| table.get(row.key.as_ref()))
                 .and_then(|v| v.get_max())
                 .is_some_and(|(latest, _)| *latest > ts)
         })
@@ -1870,7 +1882,7 @@ mod tests {
                     RowKey {
                         table: "public.items".into(),
                         table_id: uuid::Uuid::nil(),
-                        key: vec![Value::Int(1)],
+                        key: vec![Value::Int(1)].into(),
                     },
                 ),
                 "scan" => {
@@ -1944,7 +1956,7 @@ mod tests {
                             RowKey {
                                 table: "other".into(),
                                 table_id: uuid::Uuid::nil(),
-                                key: vec![Value::Int(5)],
+                                key: vec![Value::Int(5)].into(),
                             },
                         );
                     }
@@ -2021,7 +2033,7 @@ mod tests {
             RowKey {
                 table: "public.items".into(),
                 table_id: uuid::Uuid::nil(),
-                key: vec![Value::Int(1)],
+                key: vec![Value::Int(1)].into(),
             },
         );
         let mut unrelated = change(None, Some(row("other")));

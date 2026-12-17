@@ -101,6 +101,20 @@ pub struct Mutation {
 }
 
 impl Mutation {
+    /// Heap retained by a staged mutation, charging shared owners in full.
+    /// The caller accounts for slots in the enclosing collection.
+    pub fn retained_heap_bytes(&self) -> usize {
+        self.keyspace.capacity()
+            + self.table.capacity()
+            + self.key.key.retained_heap_bytes()
+            + self.rows.capacity() * std::mem::size_of::<Arc<Row>>()
+            + self
+                .rows
+                .iter()
+                .map(|row| crate::memtable::sharded::estimate_row_size(row))
+                .sum::<usize>()
+    }
+
     /// Creates a new mutation with a freshly-generated UUID.
     ///
     /// The id is minted per mutation on purpose: replay dedup keys on it alone,

@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-common
 status: implemented
-last_updated: 2026-12-14
+last_updated: 2026-12-17
 executive_summary: >
   The leaf crate at the bottom of the Ferrosa dependency graph. It owns the
   shared low-level type vocabulary — Token/DecoratedKey, CellValue, the full
@@ -188,3 +188,9 @@ production capacity sizing and caller backpressure remain integration work.
 
 Allocation-probe unit tests serialize their process-global counter fixtures;
 production allocation recording remains atomic and gains no mutex.
+
+## COPY batch ownership
+
+`SharedText::from_frame` validates UTF-8 and retains an immutable byte slice. The
+caller supplies the backing allocation capacity for memory accounting. Invalid input
+returns a UTF-8 error.

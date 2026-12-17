@@ -44,7 +44,7 @@ use ferrosa_sql::{CopyFormatKind, CopyFromStdinStmt, InsertStmt, ScalarValue, Va
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::codec;
-use crate::copy_decode::{CopyDecoder, CopyOptions, CopyRow};
+use crate::copy_decode::{CopyDecoder, CopyOptions, TextRow};
 use crate::extended::Session;
 use crate::messages::{BackendMessage, FrontendMessage};
 use crate::mvcc::MvccCommitError;
@@ -199,14 +199,13 @@ where
     let mut buffer = TxnWriteSet::copy_batch();
 
     loop {
-        match codec::read_frontend(frames) {
-            Ok(Some(FrontendMessage::CopyData { data })) => {
-                // Once a failure is pending the payload is discarded, not decoded: the client is
-                // still sending and these bytes have nowhere to go.
+        let capacity = frames.capacity();
+        let message = match codec::take_frame(frames) {
+            Ok(Some((b'd', frame))) => {
                 if failure.is_none() {
-                    match decoder.push(data) {
+                    match decoder.push_frame(frame.freeze(), capacity) {
                         Ok(rows) => {
-                            if let Err(err) = stage_rows(
+                            failure = stage_rows(
                                 ctx,
                                 session,
                                 stmt,
@@ -217,19 +216,27 @@ where
                                 &mut inserted,
                             )
                             .await
-                            {
-                                failure = Some(err);
-                            }
+                            .err();
                         }
                         Err(e) => {
-                            failure = Some(bad_payload(&format!("invalid COPY payload: {e}")));
+                            failure = Some(bad_payload(&format!("invalid COPY payload: {e}")))
                         }
                     }
                 }
+                continue;
             }
+            Ok(Some((tag, frame))) => codec::parse_frame(tag, frame),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match message {
             Ok(Some(FrontendMessage::CopyDone)) => {
                 if failure.is_none() {
-                    match decoder.finish() {
+                    match decoder.finish().map(|rows| {
+                        rows.into_iter()
+                            .map(crate::copy_decode::owned_text)
+                            .collect()
+                    }) {
                         Ok(rows) => {
                             if let Err(err) = stage_rows(
                                 ctx,
@@ -350,7 +357,7 @@ async fn stage_rows(
     columns: &[String],
     in_txn: bool,
     buffer: &mut TxnWriteSet,
-    rows: Vec<CopyRow>,
+    rows: Vec<TextRow>,
     inserted: &mut u64,
 ) -> Result<(), BackendMessage> {
     if in_txn {
@@ -481,7 +488,7 @@ async fn insert_rows(
     stmt: &CopyFromStdinStmt,
     columns: &[String],
     buffer: &mut TxnWriteSet,
-    rows: Vec<CopyRow>,
+    rows: Vec<TextRow>,
     inserted: &mut u64,
     flush_locally: bool,
 ) -> Result<(), BackendMessage> {
@@ -517,6 +524,8 @@ async fn insert_rows(
             };
             ins.rows.push(copy_values(row));
         }
+        #[cfg(test)]
+        tests::record_text_addresses(&ins);
         let msgs = query::execute_insert(
             dml_context(ctx, Some(buffer)),
             &ins,
@@ -541,28 +550,9 @@ async fn insert_rows(
     Ok(())
 }
 
-fn copy_values(row: CopyRow) -> Vec<ScalarValue> {
+fn copy_values(row: TextRow) -> Vec<ScalarValue> {
     row.into_iter()
-        .map(|field| {
-            ScalarValue::Literal(match field {
-                None => Value::Null,
-                // A payload field is TEXT whatever the column's type: the format has no types,
-                // and it is `resolve_dml_value` that decides what the text means for the column
-                // it lands in. Coercing here would be a second, divergent notion of the types.
-                //
-                // `from_utf8` MOVES the field's own allocation into the String instead of
-                // copying it (`from_utf8_lossy(..).into_owned()` always allocated a second
-                // buffer). A COPY payload is valid UTF-8 in the overwhelming majority of
-                // cases, so this is a move; invalid UTF-8 still degrades to a lossy String
-                // exactly as before, so no input changes meaning.
-                Some(bytes) => Value::Text(match String::from_utf8(bytes) {
-                    Ok(text) => text.into(),
-                    Err(not_utf8) => String::from_utf8_lossy(not_utf8.as_bytes())
-                        .into_owned()
-                        .into(),
-                }),
-            })
-        })
+        .map(|field| ScalarValue::Literal(field.map_or(Value::Null, Value::Text)))
         .collect()
 }
 
@@ -805,6 +795,62 @@ mod tests {
             }
         }
         counts
+    }
+
+    thread_local! {
+        static ADDRESSES: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn record_text_addresses(ins: &InsertStmt) {
+        ADDRESSES.with_borrow_mut(|slot| {
+            if let Some(out) = slot {
+                for field in ins.rows.iter().flatten() {
+                    if let ScalarValue::Literal(Value::Text(text)) = field {
+                        out.push(text.as_ptr() as usize);
+                    }
+                }
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn copy_cost_plain_fields_reach_sql_as_frame_slices() {
+        let (_dir, ctx) = make_ctx().await;
+        let stmt = parse_copy("COPY kv (k) FROM STDIN");
+        let (client, mut server) = tokio::io::duplex(4096);
+        let mut frames = BytesMut::from(copy_data(b"abc\ndef\n").as_slice());
+        frames.extend_from_slice(&frame(b'c', &[]));
+        let mut wire = frames.split();
+        let start = wire.as_ptr() as usize;
+        let mut session = Session::new(superuser());
+        ADDRESSES.set(Some(Vec::new()));
+        drive(
+            &mut server,
+            &mut wire,
+            &mut [0; 128],
+            &ctx,
+            &mut session,
+            &stmt,
+        )
+        .await
+        .unwrap();
+        drop(client);
+        std::hint::black_box(&frames);
+        let addresses = ADDRESSES.take().unwrap();
+        for key in ["abc", "def"] {
+            assert_eq!(row_count(&ctx, key).await, 1);
+        }
+        assert_eq!(addresses, [start + 5, start + 9]);
+    }
+
+    #[tokio::test]
+    async fn copy_cost_one_epoch_per_relation_and_shared_reservation_keys() {
+        crate::mvcc::DUPLICATE_KEYS.set(0);
+        let counts = copy_counts(&crate::mvcc::EPOCH_WRITES).await;
+        assert_eq!(
+            (counts, crate::mvcc::DUPLICATE_KEYS.get()),
+            (vec![1, 1, 1], 0)
+        );
     }
 
     #[tokio::test]
