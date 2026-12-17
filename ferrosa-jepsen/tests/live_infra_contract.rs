@@ -74,10 +74,6 @@ fn live_infra_tests_are_feature_gated_not_false_passes() {
         ),
         ("tests/smoke_tier.rs", "smoke_tier_end_to_end"),
         ("tests/t3_topology.rs", "t3_topology_brings_up_two_dcs"),
-        (
-            "tests/tier_multi_dc.rs",
-            "tier_multi_dc_one_hour_bank_workload",
-        ),
     ];
 
     for (file, test_name) in cases {

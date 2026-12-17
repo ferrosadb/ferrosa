@@ -1086,11 +1086,10 @@ jobs:
                --skip ssh_execute_command \
                --skip ssh_upload_file
           # Workflow, compose-file and tier-config assertions: no cluster needed.
-          # The three skipped here start containers.
+          # The two skipped here start containers.
           cargo test -p ferrosa-jepsen --all-features --test ci_workflow --test host_port_band --test live_infra_contract --test rustfs_credentials --test smoke_tier --test t3_topology --test tier_multi_dc \
             -- --skip smoke_tier_end_to_end \
-               --skip t3_topology_brings_up_two_dcs \
-               --skip tier_multi_dc_one_hour_bank_workload
+               --skip t3_topology_brings_up_two_dcs
 
   # Reuses the node image artifact from build-node-image so this live
   # PostgreSQL fault schedule does not compile a second server binary.
