@@ -727,7 +727,7 @@ pub struct PairSchemaSyncHandler {
     schema: Arc<Schema>,
     engine: Arc<StorageEngine>,
     role: Arc<ArcSwap<PairRole>>,
-    /// Refuse a snapshot that lacks a table holding local data, instead of
+    /// Refuse a snapshot that lacks a table this node holds, instead of
     /// dropping it. Set for the cluster shape: see [`Self::for_cluster`].
     refuse_ambiguous_drops: bool,
 }
@@ -754,8 +754,11 @@ impl PairSchemaSyncHandler {
     /// a table absent from its snapshot is ambiguous: a missed DROP or a sender
     /// that never learned the CREATE. Drops in a cluster come from Raft
     /// (`DropTable`, or a snapshot install that already refuses this case,
-    /// CL-22). A snapshot that would drop a table holding local data is
-    /// refused whole, loudly, rather than deleting it.
+    /// CL-22), so a push never drops one: a snapshot that lacks a table this
+    /// node holds is refused whole, loudly.
+    ///
+    /// Whether the table looks empty does not matter. Its rows may be in the
+    /// memtable only, and a write may land between such a check and the drop.
     pub fn for_cluster(
         schema: Arc<Schema>,
         engine: Arc<StorageEngine>,
@@ -849,8 +852,16 @@ impl PairSchemaSyncHandler {
         // Cluster shape: absence is not drop proof. Refuse the whole snapshot
         // before anything is applied or deleted (CL-22's rule, applied to the
         // schema push).
-        if self.refuse_ambiguous_drops {
-            self.refuse_data_bearing_drops(&dropped, snapshot)?;
+        if self.refuse_ambiguous_drops && !dropped.is_empty() {
+            let absent: Vec<String> = dropped.iter().map(|(ks, t)| format!("{ks}.{t}")).collect();
+            return Err(format!(
+                "schema sync refused: snapshot {} lacks {} table(s) this node holds ({}), and in \
+                 a cluster absence is not proof of a DROP (the sender may be a deposed or lagging \
+                 leader); nothing applied, nothing deleted. A real DROP arrives through Raft",
+                snapshot.version,
+                absent.len(),
+                absent.join(", ")
+            ));
         }
 
         for (keyspace, ks) in &snapshot.keyspaces {
@@ -887,35 +898,6 @@ impl PairSchemaSyncHandler {
 
         for (keyspace, table) in dropped {
             self.finish_missed_drop(&keyspace, &table)?;
-        }
-        Ok(())
-    }
-
-    /// Cluster shape: fail when a table the snapshot lacks still holds local
-    /// data (SSTables or persisted index registrations). Nothing is applied.
-    fn refuse_data_bearing_drops(
-        &self,
-        dropped: &[(String, String)],
-        snapshot: &SchemaSnapshot,
-    ) -> std::result::Result<(), String> {
-        for (keyspace, table) in dropped {
-            let tid = ferrosa_storage::TableId::new(keyspace, table);
-            let data_bearing =
-                crate::raft::state_machine::table_has_local_artifacts(&self.engine, &tid).map_err(
-                    |e| {
-                        format!(
-                    "schema sync refused: could not check absent table {tid} for local data: {e}"
-                )
-                    },
-                )?;
-            if data_bearing {
-                return Err(format!(
-                    "schema sync refused: snapshot {} lacks table {tid}, which holds local data, \
-                     and in a cluster absence is not proof of a DROP (the sender may be a deposed \
-                     or lagging leader); nothing applied, nothing deleted",
-                    snapshot.version
-                ));
-            }
         }
         Ok(())
     }

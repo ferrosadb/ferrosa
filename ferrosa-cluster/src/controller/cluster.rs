@@ -402,17 +402,16 @@ pub(super) fn should_run_bootstrap_streaming(has_recovered_topology_state: bool)
 /// Whether THIS node may send a peer its schema snapshot on join.
 ///
 /// **Only the Raft leader may send.** The receiving handler
-/// (`PairSchemaSyncHandler`) does not merely add tables: it treats every table
-/// its own schema holds that the incoming snapshot lacks as a table that was
-/// dropped, and unregisters it -- releasing the table and deleting its local
-/// SSTable directory, exactly as `DropTable` would.
+/// (`PairSchemaSyncHandler`) does not merely add tables. In pair mode, and in
+/// cluster mode on builds before t_6da20a45, it treats a table the incoming
+/// snapshot lacks as dropped: it unregisters the table and deletes its local
+/// SSTable directory, exactly as `DropTable` would. This build refuses such a
+/// snapshot in cluster mode, but an older receiver may still be in the cluster.
 ///
-/// That is correct when the snapshot comes from the authoritative side and the
-/// receiver is behind. It is **destructive in the other direction**: a node
-/// holding a stale schema would tell a healthy peer that the newer tables it
-/// never learned about had been dropped, and the healthy peer would delete them.
-/// A naive "send my schema when a peer joins" therefore turns a benign
-/// divergence into data loss.
+/// Sending is therefore **destructive in the wrong direction**: a node holding a
+/// stale schema would tell a healthy peer that the newer tables it never learned
+/// about had been dropped, and the healthy peer would delete them. A naive "send
+/// my schema when a peer joins" turns a benign divergence into data loss.
 ///
 /// The leader is the authority for schema: DDL is committed through Raft, so the
 /// leader's applied schema is the cluster's. Leadership can move between the
