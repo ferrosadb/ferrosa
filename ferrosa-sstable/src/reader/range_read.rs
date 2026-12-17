@@ -286,6 +286,7 @@ mod tests {
             chunk_size: 65_536,
             verify_output: true,
             format: Default::default(),
+            output_cache: Default::default(),
         };
         let row = |clustering: Vec<u8>| Row {
             cells: vec![(0, CellValue::live(clustering.clone(), 1_000))],

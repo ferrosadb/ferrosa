@@ -367,7 +367,7 @@ static VIOLATIONS: AtomicU64 = AtomicU64::new(0);
 static VIOLATION_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Restores the thread's previous scope on drop, including on a panic. Leaving the outermost
-/// scope also marks the thread outside for [`quiesce`].
+/// scope also marks the thread outside for [`quiesce()`].
 struct Restore(Option<Scope>);
 
 impl Drop for Restore {

@@ -84,6 +84,7 @@ fn table_as(
         chunk_size: 4_096,
         verify_output: true,
         format,
+        output_cache: Default::default(),
     };
     let mut writer = SSTableWriter::new(options, header);
     writer
