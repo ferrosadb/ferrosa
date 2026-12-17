@@ -180,6 +180,8 @@ mod tests {
             MsgType::RaftRepairSnapshotResponse as u8,
             MsgType::SchemaDropRecordRequest as u8,
             MsgType::SchemaDropRecordResponse as u8,
+            MsgType::SchemaAppliedRequest as u8,
+            MsgType::SchemaAppliedResponse as u8,
             MsgType::MutationForward as u8,
             MsgType::MutationAck as u8,
             MsgType::ReadRequest as u8,

@@ -13,20 +13,25 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use uuid::Uuid;
 
-use common::raft_harness::TestCluster;
+use common::raft_harness::{HarnessRaftKnobs, TestCluster};
 use ferrosa_cluster::membership::{MembershipChanger, MembershipError};
-use ferrosa_cluster::raft::uuid_to_node_id;
+use ferrosa_cluster::raft::{uuid_to_node_id, FerrosRaft};
 
 /// Seed voters of `TestCluster::with_voters(3)`.
 const SEEDS: [u64; 3] = [1, 2, 3];
 
 /// A 3-voter cluster plus a fourth voter `node_id` (host `host`) that leads.
 async fn cluster_led_by_a_new_voter(port: u16) -> (TestCluster, Uuid, u64) {
-    let cluster = TestCluster::with_voters(3).await;
+    led_by_a_new_voter(port, HarnessRaftKnobs::default()).await
+}
+
+async fn led_by_a_new_voter(port: u16, knobs: HarnessRaftKnobs) -> (TestCluster, Uuid, u64) {
+    let cluster = TestCluster::with_voters_and_knobs(3, knobs).await;
     cluster.pin_leadership(Duration::from_secs(10)).await;
     let host = Uuid::new_v4();
     let node_id = uuid_to_node_id(host);
@@ -211,6 +216,96 @@ async fn hand_off_retries_when_the_old_leader_still_leads() {
     cluster.shutdown().await;
 }
 
+/// The first (term, state) a node campaigned in, once it has.
+type OwnCampaign = Arc<Mutex<Option<(u64, openraft::ServerState)>>>;
+
+/// Record the first (term, state) in which `raft` campaigns for itself in a
+/// term after the current one, from every metrics change it publishes.
+fn watch_for_own_campaign(raft: &FerrosRaft) -> (tokio::task::JoinHandle<()>, OwnCampaign) {
+    let mut rx = raft.metrics();
+    let (start_term, node_id) = {
+        let m = rx.borrow();
+        (m.current_term, m.id)
+    };
+    let seen = Arc::new(Mutex::new(None));
+    let campaigned = seen.clone();
+    let watcher = tokio::spawn(async move {
+        loop {
+            {
+                let m = rx.borrow_and_update();
+                let own_vote = m.vote.leader_id().voted_for() == Some(node_id);
+                let newer = m.vote.leader_id().get_term() > start_term;
+                if m.state == openraft::ServerState::Candidate || (own_vote && newer) {
+                    campaigned
+                        .lock()
+                        .expect("watch lock")
+                        .get_or_insert((m.current_term, m.state));
+                }
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    (watcher, seen)
+}
+
+/// t_21ff8f9a. Every voter is healthy and no vote is dropped, so the first
+/// voter asked to take over must do so, and the old leader must not run
+/// against it. The other voters still hold the old leader's lease when the
+/// TimeoutNow arrives and refuse the first vote request. The chosen voter asks
+/// again when its own election timer fires. That timer is the slow one here
+/// (at least 1.4 s, against at most 0.8 s for the old leader) and still fires
+/// inside the 2 s transfer window. An old leader that campaigns meanwhile wins
+/// back the leadership it is handing over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_old_leader_does_not_campaign_against_the_voter_it_chose() {
+    let knobs = HarnessRaftKnobs {
+        election_timeout_of: Some((SEEDS[0], 1400, 1500)),
+        ..HarnessRaftKnobs::default()
+    };
+    let (cluster, host, node_id) = led_by_a_new_voter(9992, knobs).await;
+    assert_eq!(
+        cluster.pin_leadership(Duration::from_secs(10)).await,
+        node_id,
+        "setup: the added voter must lead"
+    );
+    for seed in SEEDS {
+        cluster.block_votes_from(seed, false);
+    }
+    ticks(&cluster, node_id, true);
+    ticks(&cluster, SEEDS[0], true);
+    let raft = cluster.raft_for_node_id(node_id).expect("raft handle");
+    let (watcher, campaigned) = watch_for_own_campaign(&raft);
+    let res = MembershipChanger::new(raft.clone(), cluster.membership_network())
+        .demote_voter_to_learner(host)
+        .await;
+    watcher.abort();
+    let campaigned = *campaigned.lock().expect("watch lock");
+    let deliveries = SEEDS.map(|s| cluster.timeout_now_delivered(s));
+    assert_eq!(
+        campaigned, None,
+        "the old leader campaigned (term, state) while handing over to voter {}; the hand-off \
+         returned {res:?}, TimeoutNow deliveries per voter {deliveries:?}",
+        SEEDS[0]
+    );
+    match res {
+        Err(MembershipError::NotLeader {
+            leader_node_id: Some(l),
+        }) => assert_eq!(l, SEEDS[0], "deliveries per voter: {deliveries:?}"),
+        other => panic!(
+            "expected voter {} to take over, got {other:?} (deliveries per voter: {deliveries:?})",
+            SEEDS[0]
+        ),
+    }
+    assert_eq!(
+        deliveries,
+        [1, 0, 0],
+        "one transfer to the first voter is enough"
+    );
+    cluster.shutdown().await;
+}
+
 /// Pinning must recognize a leader added after the bootstrap voters. Otherwise
 /// it can never settle this valid four-voter cluster.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -276,30 +371,7 @@ async fn hand_off_never_campaigns_when_tick_elections_are_off() {
     let raft = cluster.raft_for_node_id(node_id).expect("raft handle");
     let start_term = raft.metrics().borrow().current_term;
     ticks(&cluster, node_id, false);
-    // Every metrics change the old leader publishes during the hand-off.
-    let campaigned = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let watcher = {
-        let mut rx = raft.metrics();
-        let campaigned = campaigned.clone();
-        tokio::spawn(async move {
-            loop {
-                {
-                    let m = rx.borrow_and_update();
-                    let own_vote = m.vote.leader_id().voted_for() == Some(node_id);
-                    let newer = m.vote.leader_id().get_term() > start_term;
-                    if m.state == openraft::ServerState::Candidate || (own_vote && newer) {
-                        campaigned
-                            .lock()
-                            .expect("watch lock")
-                            .get_or_insert((m.current_term, m.state));
-                    }
-                }
-                if rx.changed().await.is_err() {
-                    return;
-                }
-            }
-        })
-    };
+    let (watcher, campaigned) = watch_for_own_campaign(&raft);
     let res = MembershipChanger::new(raft.clone(), cluster.membership_network())
         .demote_voter_to_learner(host)
         .await;

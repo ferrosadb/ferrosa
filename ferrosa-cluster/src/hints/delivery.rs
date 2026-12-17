@@ -402,7 +402,12 @@ mod tests {
                         name: "val".into(),
                         type_name: "org.apache.cassandra.db.marshal.UTF8Type".into(),
                     }],
-                    extensions: Default::default(),
+                    // Every table has an id, as CREATE TABLE gives it.
+                    extensions: std::iter::once((
+                        ferrosa_schema::TABLE_ID_EXTENSION.to_string(),
+                        Uuid::new_v5(&Uuid::NAMESPACE_OID, table.as_bytes()).to_string(),
+                    ))
+                    .collect(),
                 })
                 .unwrap();
         }
@@ -428,22 +433,21 @@ mod tests {
         )
     }
 
-    /// RED for t_20ed2fe1. A hint for a table that was dropped since can never
-    /// be applied: the peer does not acknowledge it, delivery stops there, and
-    /// the next attempt starts with the same hint. Every later hint for that
-    /// peer, for tables that still exist, was never delivered.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_hint_for_a_dropped_table_does_not_block_the_hints_after_it() {
+    /// A peer that applies forwarded mutations to `remote`, and the local peer
+    /// manager connected to it.
+    async fn peer_serving(
+        remote: &Arc<StorageEngine>,
+    ) -> (
+        Uuid,
+        Arc<PeerManager>,
+        Arc<ferrosa_net::rpc::server::RpcServer>,
+    ) {
         use ferrosa_net::config::NetConfig;
         let net = NetConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             data_lane_timeout: Duration::from_secs(1),
             ..NetConfig::default()
         };
-        let (local_dir, peer_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-        let local = engine_with_tables(local_dir.path(), &["gone", "kept"]);
-        let remote = engine_with_tables(peer_dir.path(), &["gone", "kept"]);
-
         let peer = Uuid::new_v4();
         let registry = Arc::new(ferrosa_net::rpc::HandlerRegistry::new());
         registry.register(
@@ -462,15 +466,33 @@ mod tests {
             Arc::new(NoopListener),
         ));
         peers.ensure_peer(peer, &addr.to_string()).await.unwrap();
+        (peer, peers, server)
+    }
+
+    /// Store a hint for one row of `ks.table`, as the coordinator does.
+    fn hint_one_row(store: &HintStore, peer: Uuid, table: &str) {
+        let row = crate::pair::coordinator::encode_mutation(&one_row_mutation(table)).to_vec();
+        store
+            .store(peer, "ks", table, vec![1, 2, 3], row, 1000)
+            .unwrap();
+    }
+
+    /// RED for t_20ed2fe1. A hint for a table that was dropped since can never
+    /// be applied: the peer does not acknowledge it, delivery stops there, and
+    /// the next attempt starts with the same hint. Every later hint for that
+    /// peer, for tables that still exist, was never delivered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hint_for_a_dropped_table_does_not_block_the_hints_after_it() {
+        let (local_dir, peer_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let local = engine_with_tables(local_dir.path(), &["gone", "kept"]);
+        let remote = engine_with_tables(peer_dir.path(), &["gone", "kept"]);
+
+        let (peer, peers, server) = peer_serving(&remote).await;
 
         let hints_dir = TempDir::new().unwrap();
         let store = make_store(&hints_dir);
         for table in ["gone", "kept"] {
-            let mutation = one_row_mutation(table);
-            let row = crate::pair::coordinator::encode_mutation(&mutation).to_vec();
-            store
-                .store(peer, "ks", table, vec![1, 2, 3], row, 1000)
-                .unwrap();
+            hint_one_row(&store, peer, table);
         }
         // The DROP reaches both nodes after the hints were stored.
         let gone = ferrosa_storage::TableId::new("ks", "gone");
@@ -493,6 +515,48 @@ mod tests {
             store.pending_count(peer),
             0,
             "nothing is left to deliver to the peer"
+        );
+        server.shutdown(Duration::from_millis(50)).await;
+    }
+
+    /// t_8962cef3. A hint names its table by keyspace and name only. When the
+    /// table is dropped and created again before the hint is delivered, the
+    /// dropped table's row must not appear in the new table. The drop deleted
+    /// it, and the client was told so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hint_for_a_dropped_table_is_not_applied_to_its_replacement() {
+        let (local_dir, peer_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let local = engine_with_tables(local_dir.path(), &["t"]);
+        let remote = engine_with_tables(peer_dir.path(), &["t"]);
+        let (peer, peers, server) = peer_serving(&remote).await;
+
+        let hints_dir = TempDir::new().unwrap();
+        let store = make_store(&hints_dir);
+        hint_one_row(&store, peer, "t");
+
+        // The same CREATE TABLE gives the new table the same new id on each node.
+        let new_id = Uuid::new_v4().to_string();
+        let table = TableId::new("ks", "t");
+        for engine in [&local, &remote] {
+            let mut schema = engine.table_schema(&table).unwrap();
+            engine.unregister_table(&table).unwrap();
+            schema
+                .extensions
+                .insert(ferrosa_schema::TABLE_ID_EXTENSION.into(), new_id.clone());
+            engine.register_table(schema).unwrap();
+        }
+
+        let config = HintConfig {
+            delivery_interval_ms: 0,
+            ..HintConfig::default()
+        };
+        HintDeliveryTask::run(peer, store.clone(), peers, local.clone(), &config).await;
+
+        let key = one_row_mutation("t").key;
+        let found = remote.read(&table, &key).unwrap();
+        assert!(
+            found.is_none(),
+            "a row of the dropped table came back in the new table of the same name: {found:?}"
         );
         server.shutdown(Duration::from_millis(50)).await;
     }

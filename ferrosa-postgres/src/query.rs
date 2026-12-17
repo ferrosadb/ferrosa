@@ -9425,6 +9425,88 @@ mod txn_buffer_tests {
         }
     }
 
+    /// Creates the table, then reports the DDL as unconfirmed: what the cluster
+    /// path does when its limit expires just after the apply.
+    struct AppliedThenUnconfirmed<'a> {
+        schema: &'a Schema,
+        /// The id the table gets, when another client's CREATE is the one applied.
+        others_id: Option<uuid::Uuid>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ddl::DdlExecutor for AppliedThenUnconfirmed<'_> {
+        async fn create_table(&self, mut table: TableMetadata) -> Result<(), String> {
+            if let Some(id) = self.others_id {
+                table.id = id;
+            }
+            self.schema
+                .create_table_internal(table)
+                .map_err(|e| e.to_string())?;
+            Err("DDL proposal not agreed".to_string())
+        }
+        async fn drop_table(&self, _keyspace: &str, _table: &str) -> Result<(), String> {
+            Err("not used".to_string())
+        }
+        async fn alter_table(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+            _updates: ferrosa_schema::TableUpdates,
+        ) -> Result<(), String> {
+            Err("not used".to_string())
+        }
+        async fn create_index(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+            _name: &str,
+            _columns: &[String],
+        ) -> Result<(), String> {
+            Err("not used".to_string())
+        }
+    }
+
+    async fn create_unconfirmed(others_id: Option<uuid::Uuid>) -> Vec<BackendMessage> {
+        let schema = schema_with_kv();
+        let ddl = AppliedThenUnconfirmed {
+            schema: &schema,
+            others_id,
+        };
+        let sql = "CREATE TABLE fresh (id int PRIMARY KEY)";
+        let Ok(Statement::CreateTable(stmt)) = ferrosa_sql::parse_statement(sql) else {
+            panic!("expected CreateTable");
+        };
+        crate::ddl::execute_create_table(
+            crate::ddl::DdlEnv {
+                executor: Some(&ddl),
+                schema: &schema,
+                view: schema.snapshot(),
+                default_schema: "public",
+                probe: None,
+            },
+            &stmt,
+        )
+        .await
+    }
+
+    /// t_3c5eef9f. The client must not be told that the table it has just created
+    /// "already exists": it would take its own table for someone else's.
+    #[tokio::test]
+    async fn a_create_table_that_was_applied_is_not_answered_already_exists() {
+        let msgs = create_unconfirmed(None).await;
+        assert!(
+            matches!(&msgs[..], [BackendMessage::CommandComplete { tag }] if tag == "CREATE TABLE"),
+            "this statement created the table: {msgs:?}"
+        );
+    }
+
+    /// The table in the schema is another client's: that is a name clash.
+    #[tokio::test]
+    async fn a_create_table_that_lost_to_another_client_is_answered_already_exists() {
+        let msgs = format!("{:?}", create_unconfirmed(Some(uuid::Uuid::new_v4())).await);
+        assert!(msgs.contains("42P07"), "{msgs}");
+    }
+
     fn alter(sql: &str) -> ferrosa_sql::AlterTableStmt {
         match ferrosa_sql::parse_statement(sql) {
             Ok(Statement::AlterTable(a)) => *a,

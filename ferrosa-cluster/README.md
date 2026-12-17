@@ -465,6 +465,12 @@ build; the codec's own cost is its delta against `none`.
   `coordinator::range_read_stream::tests::a_source_starved_before_it_was_polled_is_not_reported_as_wedged`
   (negative control: disabling the admission probe restores the unproductive
   message).
+- **A DDL returns once every live voter has applied it.** After the commit the
+  leader asks each voter (`raft::schema_applied`, behind `CAP_SCHEMA_APPLIED`),
+  and the voter answers when its own state machine has applied the entry, so a
+  client can use the new schema through any node (CL-117). The wait shares the
+  DDL's 5 s budget. A voter that is down, stuck or on an older build is named in
+  the log and does not fail the DDL.
 - **A DDL proposal is bounded, and an unconfirmed one fails loud and
   retryable.** `ddl_path::execute_via_raft` awaits `raft.client_write` under the
   same 5 s `DDL_AGREEMENT_TIMEOUT` every other wait on that path uses. openraft

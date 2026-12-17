@@ -15,7 +15,7 @@ set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 SELECT=(--all-features --workspace --lib --tests
-        --exclude ferrosa-jepsen --exclude ferrosa-loadgen)
+        --exclude ferrosa-jepsen)
 
 # Exactly the ci.yml "Run tests" exclusion set. Keep in sync if that changes.
 # ci.yml additionally excludes the whole `accord_apply_decode_residency` binary
@@ -40,7 +40,7 @@ SKIP=(--skip ::slow:: --skip accord::perf --skip conflict_index_residency_projec
 
 echo "=== warming the build (shared target dir) ==="
 cargo build --all-features --workspace --lib --tests \
-  --exclude ferrosa-jepsen --exclude ferrosa-loadgen >/dev/null 2>&1
+  --exclude ferrosa-jepsen >/dev/null 2>&1
 echo "warm."
 
 # ci.yml builds the asc bundle before testing and points FERROSA_ASC_BUNDLE at it.

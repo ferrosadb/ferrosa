@@ -124,6 +124,10 @@ It is a near-leaf in the dependency graph: it depends only on `ferrosa-common`
   (`0x19`) / `SchemaDropRecordResponse` (`0x1A`): whether it recorded a DROP of
   given types, indexes or functions. A peer without the bit is never asked and
   counts as unable to say, never as "no" (ferrosa-cluster CL-107);
+  `CAP_SCHEMA_APPLIED` (1<<18) — the peer serves `SchemaAppliedRequest`
+  (`0x1B`) / `SchemaAppliedResponse` (`0x1C`): it answers once it has applied a
+  committed DDL. A DDL waits only for voters with the bit (ferrosa-cluster
+  CL-117);
   `CAP_RESULT_CURSOR_PAGE`
   `CAP_PAIR_DISSOLVE` gates `PairDissolve` / `PairDissolveAck` (0x4A/0x4B),
   phase 1 of the operator downgrade from cluster to pair (t_47bbeb66).

@@ -5,6 +5,7 @@ observe setup order and failure propagation; actual ASC compilation is tested
 by the workspace test against a bundle produced by the real pinned builder.
 """
 
+import re
 import json
 import os
 import subprocess
@@ -99,6 +100,13 @@ else:
         proc, calls, _ = self.run_mirror(supplied=True, pushed=("no-such-ref", "HEAD"))
         self.assertNotEqual(0, proc.returncode)
         self.assertEqual([], calls)
+
+    def test_a_push_leaves_out_only_the_crates_pr_ci_excludes(self):
+        suite = (ROOT / "scripts/ci/pr-test-suite.sh").read_text()
+        excluded = re.findall(r"--exclude (\S+?)\)?(?=\s)", re.search(r"(?m)^SELECTION=.*\n", suite).group(0))
+        left_out = re.search(r"(?m)^\s+(ferrosa-[-\w |]+)\) echo \"pre-push: \$crate changed", MIRROR.read_text())
+        self.assertTrue(excluded)
+        self.assertEqual([c.strip() for c in left_out.group(1).split("|")], excluded)
 
     def test_live_s3_archive_is_excluded_from_credential_free_lanes(self):
         # The S3 test lives inline in the cluster library, outside the generic

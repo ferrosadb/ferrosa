@@ -177,21 +177,21 @@ jobs:
           FERROSA_TEST_CONTAINERS: "1"
         run: |
           cargo test --workspace --all-targets --all-features --no-fail-fast \
-            --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
+            --exclude ferrosa-jepsen \
             -- ::slow::
 
       # `--ignored` runs ONLY the cluster-gated tests, the same set PR CI's
       # `integration` job runs against its own cluster. Nothing here re-runs
       # the fast suite; that already ran on the commit that produced this tree.
       #
-      # jepsen and loadgen are excluded exactly as PR CI excludes them; they run
-      # in their own workflows (Elle, Multi-DC Jepsen).
+      # jepsen is excluded exactly as PR CI excludes it; it runs in its own jobs
+      # and workflows (Jepsen Smoke Tier, Elle, Multi-DC Jepsen).
       - name: Run the ignored (cluster-gated) tests
         env:
           FERROSA_TEST_CONTAINERS: "1"
         run: |
           cargo test --workspace --all-targets --all-features --no-fail-fast \
-            --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
+            --exclude ferrosa-jepsen \
             -- --ignored
 
       - name: Collect cluster logs on failure
@@ -215,7 +215,7 @@ jobs:
         run: |
           set -euo pipefail
           slow_count=$(cargo test --workspace --all-targets --all-features \
-                    --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
+                    --exclude ferrosa-jepsen \
                     -- ::slow:: --list 2>/dev/null \
                   | grep -c ': test$' || true)
           echo "slow tests selected: $slow_count"
@@ -227,7 +227,7 @@ jobs:
           fi
 
           ignored_count=$(cargo test --workspace --all-targets --all-features \
-                    --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
+                    --exclude ferrosa-jepsen \
                     -- --ignored --list 2>/dev/null \
                   | grep -c ': test$' || true)
           echo "ignored tests selected: $ignored_count"
