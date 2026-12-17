@@ -1185,6 +1185,11 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   a read set of any size. The staging is `ferrosa-storage`'s `row_read_set` (FMEA ST-WS-03); the
   front-end gate is
   `ferrosa-postgres/tests/pg_full_scan_memory_bound.rs::keyed_read_set_residency_stays_flat_through_the_postgres_front_end`.
+- `wait_log.rs` — bounded, throttled diagnostics for stalled waits (CL-108). A
+  stall report gives a total, a count per phase and the oldest eight
+  transactions, at most once per 30 s per replica, with
+  `suppressed_since_last_report` counting the repeats. The error is never
+  dropped without being counted.
 - `coordinator.rs` / `state_machine.rs` — PreAccept → {fast path | Accept} →
   Commit → [read-vote] → Apply, fast/slow quorum math, HLC timestamps + `TxnId`.
   Accept is dependency-monotonic: replicas retain dependencies seen locally

@@ -1717,7 +1717,7 @@ impl DepWaitApplier {
             tracing::error!(
                 txn = park.txn_id.0.time,
                 dep_count = park.unresolved_deps.len(),
-                unresolved_deps = ?park.unresolved_deps,
+                unresolved_deps = ?super::wait_log::Bounded(&park.unresolved_deps),
                 "accord apply: reclaiming a parked write-set whose dependency never arrived \
                  within the bound — the write-set was NOT applied (fail loud, never a silent drop)"
             );

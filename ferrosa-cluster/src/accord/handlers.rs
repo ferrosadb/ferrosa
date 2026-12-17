@@ -17,6 +17,7 @@ use ferrosa_net::message::Message;
 use ferrosa_net::rpc::handler::{PeerId, RpcHandler};
 
 use super::state_machine::{execute_apply_durability, AccordStateMachine, ApplyStep, SmResponse};
+use super::wait_log::Bounded;
 use super::wire::{
     AcceptOkPayload, AcceptPayload, ApplyOkPayload, ApplyPayload, ApplyV2Payload, CommitOkPayload,
     CommitPayload, PreAcceptOkPayload, PreAcceptPayload, PreAcceptV2Payload, ReadVoteOkPayload,
@@ -368,15 +369,20 @@ pub(crate) async fn await_conflicting_deps_applied_within(
             // Committed-but-unapplied txn look the same from the log, and they
             // need different fixes.
             let owned_key = key.to_vec();
-            let stuck =
-                on_state_machine(state, move |sm| sm.pending_conflicts_detail(&owned_key, &t))
-                    .await;
-            tracing::error!(
-                pending = ?stuck,
-                "accord: ReadVote dep-wait stalled for {:?} with the dependency set and the \
-                 apply watermark both frozen — abstaining (fail-loud)",
-                timeout
-            );
+            let report = on_state_machine(state, move |sm| {
+                let suppressed = sm.wait_log_throttles().read_stall.permit()?;
+                Some((suppressed, sm.pending_conflicts_detail(&owned_key, &t)))
+            })
+            .await;
+            if let Some(Some((suppressed, pending))) = report {
+                tracing::error!(
+                    ?pending,
+                    suppressed_since_last_report = suppressed,
+                    "accord: ReadVote dep-wait stalled for {:?} with the dependency set and the \
+                     apply watermark both frozen — abstaining (fail-loud)",
+                    timeout
+                );
+            }
             return false;
         }
 
@@ -455,17 +461,23 @@ pub(crate) async fn await_txn_applied_within(
             // Name the poison (see `AccordStateMachine::dep_detail`): a dep this
             // replica never registered needs a different fix from one that is
             // registered here but stuck.
-            let detail = on_state_machine(state, move |sm| sm.dep_detail(&txn_id)).await;
-            let phase = Some(phase);
-            tracing::error!(
-                txn_id = ?txn_id,
-                ?phase,
-                dependency_count,
-                result_bytes,
-                deps = ?detail,
-                "accord: Apply timed out after {:?} waiting for ordered dependencies — refusing ApplyOK",
-                timeout
-            );
+            let report = on_state_machine(state, move |sm| {
+                let suppressed = sm.wait_log_throttles().apply_timeout.permit()?;
+                Some((suppressed, sm.dep_detail(&txn_id)))
+            })
+            .await;
+            if let Some(Some((suppressed, detail))) = report {
+                tracing::error!(
+                    txn_id = ?txn_id,
+                    ?phase,
+                    dependency_count,
+                    result_bytes,
+                    deps = ?Bounded(&detail),
+                    suppressed_since_last_report = suppressed,
+                    "accord: Apply timed out after {:?} waiting for ordered dependencies — refusing ApplyOK",
+                    timeout
+                );
+            }
             return false;
         }
 
@@ -1105,6 +1117,71 @@ mod tests {
             applied,
             "an engine completing unrelated resolutions is alive; the wait must not abstain"
         );
+    }
+
+    /// Records every event's fields as one string.
+    #[derive(Clone, Default)]
+    struct CapturedEvents(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for CapturedEvents {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Every read that meets a stuck backlog reports the same stall. The report
+    /// must stay small however long the backlog is, and must not repeat for each
+    /// read: a live node logged 6 MB per read, 270 GB in eleven hours (t_243e5110).
+    #[tokio::test]
+    async fn a_stalled_backlog_logs_one_bounded_line_not_one_list_per_read() {
+        let sm = AccordStateMachine::new(1, std::sync::Arc::new(MockSyncWriter::new()));
+        let state: AccordState = std::sync::Arc::new(parking_lot::Mutex::new(sm));
+        let key = b"backlog-key";
+        for t in 1000..1500 {
+            commit_on(&state, key, TxnId::new(1, ts(t)), t, t, vec![]);
+        }
+
+        let log = CapturedEvents::default();
+        let guard = tracing::subscriber::set_default(log.clone());
+        for _ in 0..3 {
+            let bound = std::time::Duration::from_millis(20);
+            assert!(
+                !await_conflicting_deps_applied_within(&state, key, ts(10_000), bound).await,
+                "setup: the backlog must stall the read"
+            );
+        }
+        drop(guard);
+
+        let events = log.0.lock().unwrap();
+        let stalls: Vec<&String> = events
+            .iter()
+            .filter(|line| line.contains("dep-wait stalled"))
+            .collect();
+        assert_eq!(stalls.len(), 1, "one report per interval: {stalls:?}");
+        assert!(stalls[0].contains("total: 500"), "{}", stalls[0]);
+        assert!(stalls[0].len() < 2_000, "{} bytes", stalls[0].len());
     }
 
     /// The BACKSTOP: if neither the dependency set (or its phases) nor the engine

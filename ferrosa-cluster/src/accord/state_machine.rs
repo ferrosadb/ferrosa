@@ -42,6 +42,7 @@ use crate::accord::apply::{
     DepWaitApplier, MutationView, NoopStorageApplier, StorageApplier, StorageReader,
 };
 use crate::accord::finalized::{DecidedBy, FinalizedTxns};
+use crate::accord::wait_log::{PendingConflict, PendingConflicts, TxnPhaseName, WaitLogThrottles};
 
 // ---------------------------------------------------------------------------
 // Response types
@@ -156,6 +157,8 @@ pub struct AccordStateMachine {
     /// always re-checks the unapplied-conflict condition under the lock after a
     /// wake — a spurious or coalesced wake just costs one extra re-check.
     applied_notify: Arc<Notify>,
+    /// Keeps one persistent stall from logging on every read that meets it.
+    wait_log_throttles: WaitLogThrottles,
     /// Monotone count of dependency RESOLUTIONS this replica's apply path has
     /// performed: advanced once per transaction advanced to `Applied`, and once
     /// per transaction finalized without state (a dep resolved without a write).
@@ -345,6 +348,7 @@ impl AccordStateMachine {
             applying: HashSet::new(),
             reader: None,
             applied_notify: Arc::new(Notify::new()),
+            wait_log_throttles: WaitLogThrottles::default(),
             applied_epoch: 0,
             clock: None,
             finalized: FinalizedTxns::default(),
@@ -375,6 +379,7 @@ impl AccordStateMachine {
             applying: HashSet::new(),
             reader: None,
             applied_notify: Arc::new(Notify::new()),
+            wait_log_throttles: WaitLogThrottles::default(),
             applied_epoch: 0,
             clock: None,
             finalized: FinalizedTxns::default(),
@@ -408,6 +413,7 @@ impl AccordStateMachine {
             applying: HashSet::new(),
             reader: Some(reader),
             applied_notify: Arc::new(Notify::new()),
+            wait_log_throttles: WaitLogThrottles::default(),
             applied_epoch: 0,
             clock: None,
             finalized: FinalizedTxns::default(),
@@ -581,8 +587,8 @@ impl AccordStateMachine {
         signature
     }
 
-    /// Diagnostic detail for every conflicting transaction a read at `t` is
-    /// still waiting on: `(t0, node, phase, deps, agreed t)`.
+    /// Diagnostic summary of the conflicting transactions a read at `t` is still
+    /// waiting on: how many, in which phases, and the oldest few.
     ///
     /// Names the poison. The live symptom of the barrier stall is only the
     /// message "dependencies were not applied locally"; a dependency that is
@@ -590,28 +596,27 @@ impl AccordStateMachine {
     /// never clears, and `Committed` with an earlier `t` is the one that should
     /// have applied. Without the phase and the agreed timestamp the two are
     /// indistinguishable from the log.
-    pub fn pending_conflicts_detail(
-        &self,
-        key: &[u8],
-        t: &Timestamp,
-    ) -> Vec<(u64, u64, &'static str, usize, u64)> {
-        self.unapplied_conflicts_before(key, t)
-            .into_iter()
-            .map(|dep_id| {
-                let (phase, deps, agreed_t) = self
-                    .txn_states
-                    .get(&dep_id)
-                    .map(|state| (state.phase, state.deps.len(), state.t.time))
-                    .unwrap_or((TxnPhase::PreAccepted, 0, 0));
-                let phase = match phase {
-                    TxnPhase::PreAccepted => "PreAccepted",
-                    TxnPhase::Accepted => "Accepted",
-                    TxnPhase::Committed => "Committed",
-                    TxnPhase::Applied => "Applied",
-                };
-                (dep_id.0.time, dep_id.0.node, phase, deps, agreed_t)
-            })
-            .collect()
+    ///
+    /// Bounded: the backlog behind one stuck transaction grows without limit, so
+    /// listing it made each stalled vote log megabytes (t_243e5110).
+    pub fn pending_conflicts_detail(&self, key: &[u8], t: &Timestamp) -> PendingConflicts {
+        PendingConflicts::summarize(self.unapplied_conflicts_before(key, t).into_iter().map(
+            |dep_id| {
+                let state = self.txn_states.get(&dep_id);
+                PendingConflict {
+                    t0: dep_id.0.time,
+                    node: dep_id.0.node,
+                    phase: state.map_or(TxnPhaseName::Absent, |state| state.phase.into()),
+                    deps: state.map_or(0, |state| state.deps.len()),
+                    agreed_t: state.map_or(0, |state| state.t.time),
+                }
+            },
+        ))
+    }
+
+    /// Throttles for this replica's stalled-wait diagnostics.
+    pub(crate) fn wait_log_throttles(&self) -> &WaitLogThrottles {
+        &self.wait_log_throttles
     }
 
     /// Diagnostic detail for a transaction's resolved dependency list: for each

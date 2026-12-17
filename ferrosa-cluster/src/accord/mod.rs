@@ -58,6 +58,7 @@ pub mod transaction_commit;
 pub mod transport;
 pub mod two_phase_ddl;
 pub mod uda_integration;
+pub mod wait_log;
 pub(crate) mod wire;
 
 pub use apply::{
