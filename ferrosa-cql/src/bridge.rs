@@ -1158,7 +1158,7 @@ pub use ferrosa_row_bridge::{
     partition_to_rows, partition_to_rows_with_clustering, partition_to_rows_with_storage_mapping,
     projected_column_raw_encodable, visit_partition_rows_with_clustering,
     write_partition_raw_rows_projected, write_partition_raw_rows_with_storage_mapping,
-    RowDecodeError,
+    RowDecodeError, RowKey,
 };
 
 // ---------------------------------------------------------------------------
@@ -2233,11 +2233,15 @@ mod tests {
 
     // --- build_row tests ---
 
+    fn row_key(names: &[&str], values: &[CqlValue]) -> RowKey {
+        RowKey::row(names.iter().copied(), values).unwrap()
+    }
+
     #[test]
     fn build_row_simple() {
         let row = build_row(
             &[(0, CqlValue::Text("alice".into()))],
-            &[], // no clustering
+            RowKey::partition(),
             1000,
             None,
         );
@@ -2251,7 +2255,7 @@ mod tests {
         // An explicit NULL in INSERT/UPDATE deletes the column (Cassandra
         // semantics). It must become a cell tombstone so reads return null —
         // not a live empty-bytes cell, which reads back as "" for text.
-        let row = build_row(&[(0, CqlValue::Null)], &[], 1000, None);
+        let row = build_row(&[(0, CqlValue::Null)], RowKey::partition(), 1000, None);
         assert_eq!(row.cells.len(), 1);
         assert!(
             row.cells[0].1.is_tombstone(),
@@ -2265,7 +2269,7 @@ mod tests {
     fn build_row_with_clustering() {
         let row = build_row(
             &[(0, CqlValue::Int(42))],
-            &[CqlValue::Text("ck1".into())],
+            row_key(&["a"], &[CqlValue::Text("ck1".into())]),
             2000,
             None,
         );
@@ -2276,7 +2280,12 @@ mod tests {
 
     #[test]
     fn build_row_with_ttl() {
-        let row = build_row(&[(0, CqlValue::Int(42))], &[], 3000, Some(3600));
+        let row = build_row(
+            &[(0, CqlValue::Int(42))],
+            RowKey::partition(),
+            3000,
+            Some(3600),
+        );
         assert!(row.cells[0].1.is_expiring());
         assert!(row.primary_key_liveness.has_ttl());
         assert_eq!(row.primary_key_liveness.ttl, 3600);
@@ -2286,7 +2295,10 @@ mod tests {
     fn build_row_multi_clustering() {
         let row = build_row(
             &[(0, CqlValue::Int(1))],
-            &[CqlValue::Text("a".into()), CqlValue::Int(42)],
+            row_key(
+                &["a", "b"],
+                &[CqlValue::Text("a".into()), CqlValue::Int(42)],
+            ),
             1000,
             None,
         );
@@ -2319,7 +2331,7 @@ mod tests {
                 (0, CqlValue::Float(0.95f32.to_bits())),
                 (1, CqlValue::Text("concept".into())),
             ],
-            &[],
+            RowKey::partition(),
             5000,
             None,
         );
@@ -2333,7 +2345,7 @@ mod tests {
 
     #[test]
     fn build_delete_row_row_level() {
-        let row = build_delete_row(&[], &[CqlValue::Int(1)], 5000);
+        let row = build_delete_row(&[], row_key(&["a"], &[CqlValue::Int(1)]), 5000);
         assert!(!row.deletion.is_live());
         assert_eq!(row.deletion.marked_for_delete_at, 5000);
         assert!(row.cells.is_empty());
@@ -2341,7 +2353,7 @@ mod tests {
 
     #[test]
     fn build_delete_row_column_level() {
-        let row = build_delete_row(&[0, 1], &[CqlValue::Int(1)], 6000);
+        let row = build_delete_row(&[0, 1], row_key(&["a"], &[CqlValue::Int(1)]), 6000);
         assert!(row.deletion.is_live());
         assert_eq!(row.cells.len(), 2);
         assert!(row.cells[0].1.is_tombstone());
@@ -3625,7 +3637,7 @@ mod tests {
 
     #[test]
     fn build_delete_row_no_clustering_is_partition_delete() {
-        let row = build_delete_row(&[], &[], 7000);
+        let row = build_delete_row(&[], RowKey::partition(), 7000);
         assert!(!row.deletion.is_live());
         assert_eq!(row.deletion.marked_for_delete_at, 7000);
         assert!(row.cells.is_empty());

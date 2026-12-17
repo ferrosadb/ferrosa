@@ -3963,7 +3963,11 @@ pub(crate) async fn execute_insert(
             Ok(k) => k,
             Err(e) => return vec![error_response("22000", &e.to_string())],
         };
-        let row = ferrosa_row_bridge::build_row(&regular_cells, &ck_values, timestamp, None);
+        let row_key = match row_key(meta, &ck_values) {
+            Ok(row_key) => row_key,
+            Err(error) => return vec![error],
+        };
+        let row = ferrosa_row_bridge::build_row(&regular_cells, row_key, timestamp, None);
         mutations.push(PgWrite(
             Mutation::new(
                 ks.to_string(),
@@ -5208,7 +5212,8 @@ fn build_update_mutation(
     let timestamp = dml_timestamp();
     let key = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
         .map_err(|error| error_response("22000", &error.to_string()))?;
-    let row = ferrosa_row_bridge::build_row(&regular_cells, ck_values, timestamp, None);
+    let row =
+        ferrosa_row_bridge::build_row(&regular_cells, row_key(meta, ck_values)?, timestamp, None);
     let mutation = Mutation::new(
         ctx.ks.to_string(),
         ctx.table.to_string(),
@@ -5692,10 +5697,21 @@ async fn update_rows_by_predicate(
     complete_tag("UPDATE", written)
 }
 
+/// The storage key of the row with these clustering values.
+pub(crate) fn row_key(
+    meta: &ferrosa_schema::metadata::table::TableMetadata,
+    ck_values: &[CqlValue],
+) -> Result<ferrosa_row_bridge::RowKey, BackendMessage> {
+    let names = meta.clustering_key.iter().map(|(name, _)| name.as_str());
+    ferrosa_row_bridge::RowKey::row(names, ck_values)
+        .map_err(|error| error_response("22000", &error.to_string()))
+}
+
 /// Build the storage mutation a resolved-row `DELETE` writes for ONE row.
 pub(crate) fn build_delete_mutation(
     ks: &str,
     table: &str,
+    meta: &ferrosa_schema::metadata::table::TableMetadata,
     pk_values: &[CqlValue],
     ck_values: &[CqlValue],
 ) -> Result<Mutation, BackendMessage> {
@@ -5703,7 +5719,7 @@ pub(crate) fn build_delete_mutation(
     let key = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
         .map_err(|error| error_response("22000", &error.to_string()))?;
     // Empty delete-columns => row-level tombstone.
-    let row = ferrosa_row_bridge::build_delete_row(&[], ck_values, timestamp);
+    let row = ferrosa_row_bridge::build_delete_row(&[], row_key(meta, ck_values)?, timestamp);
     Ok(Mutation::new(
         ks.to_string(),
         table.to_string(),
@@ -5766,8 +5782,9 @@ async fn apply_delete_row(
     {
         return Err(vec![error_response(&code, &message)]);
     }
-    let mutation = build_delete_mutation(ctx.ks, ctx.table, &row.pk_values, &row.ck_values)
-        .map_err(|message| vec![message])?;
+    let mutation =
+        build_delete_mutation(ctx.ks, ctx.table, ctx.meta, &row.pk_values, &row.ck_values)
+            .map_err(|message| vec![message])?;
     apply_or_buffer_silent(
         ctx.engine,
         ctx.schema,
@@ -6697,7 +6714,7 @@ pub(crate) async fn execute_delete(
         return vec![error_response(&code, &message)];
     }
 
-    let mutation = match build_delete_mutation(ks, table, &pk_values, &ck_values) {
+    let mutation = match build_delete_mutation(ks, table, meta, &pk_values, &ck_values) {
         Ok(mutation) => mutation,
         Err(msg) => return vec![msg],
     };
@@ -10205,7 +10222,12 @@ mod txn_buffer_tests {
                 (0u16, CqlValue::Text(k.into())),
                 (1u16, CqlValue::Text(v.into())),
             ];
-            let row = ferrosa_row_bridge::build_row(&cells, &[], 1, None);
+            let row = ferrosa_row_bridge::build_row(
+                &cells,
+                ferrosa_row_bridge::RowKey::partition(),
+                1,
+                None,
+            );
             mutations.push(Mutation::new(
                 "public".into(),
                 "kv".into(),
@@ -10244,7 +10266,7 @@ mod txn_buffer_tests {
         for meta in [&old, &keep] {
             let row = ferrosa_row_bridge::build_row(
                 &[(0, CqlValue::Text("pending".into()))],
-                &[],
+                ferrosa_row_bridge::RowKey::partition(),
                 1,
                 None,
             );

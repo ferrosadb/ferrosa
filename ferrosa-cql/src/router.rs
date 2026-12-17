@@ -11065,7 +11065,12 @@ pub async fn route_prepared_insert_fast_taking(
         let ck_values: Vec<CqlValue> = ck_vals.into_iter().map(|(_, v)| v).collect();
 
         let decorated_key = bridge::build_decorated_key_owned(pk_values, &layout.pk_types)?;
-        let mut row = bridge::build_row(&regular_cells, &ck_values, timestamp, ttl);
+        let mut row = bridge::build_row(
+            &regular_cells,
+            row_key(table_meta, &ck_values)?,
+            timestamp,
+            ttl,
+        );
         if !collection_cells.is_empty() {
             row.cells.extend(collection_cells);
             row.cells.sort_by_key(|(idx, _)| *idx);
@@ -11327,7 +11332,7 @@ async fn route_insert(
     let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
     let mut row = bridge::build_row(
         &regular_cells,
-        &ck_values,
+        row_key(table_meta, &ck_values)?,
         timestamp,
         using_ttl_as_i32(&s.using_ttl)?,
     );
@@ -12449,7 +12454,12 @@ async fn route_update(
         regular_cells.push((col_idx, value));
     }
 
-    let mut row = bridge::build_row(&regular_cells, &ck_values, timestamp, ttl);
+    let mut row = bridge::build_row(
+        &regular_cells,
+        row_key(table_meta, &ck_values)?,
+        timestamp,
+        ttl,
+    );
     // A static mutation contains cells only. Row liveness would create a
     // fictitious clustering row and is rejected by the storage validator.
     if ck_values.is_empty() && !table_meta.clustering_key.is_empty() {
@@ -12987,7 +12997,12 @@ fn materialize_insert(
         .collect::<Result<Vec<_>, _>>()?;
 
     let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
-    let mut row = bridge::build_row(&regular_cells, &ck_values, timestamp, ttl);
+    let mut row = bridge::build_row(
+        &regular_cells,
+        row_key(table_meta, &ck_values)?,
+        timestamp,
+        ttl,
+    );
     if !collection_cells.is_empty() {
         row.cells.extend(collection_cells);
         row.cells.sort_by_key(|(idx, _)| *idx);
@@ -13186,7 +13201,12 @@ fn materialize_update(
     }
 
     let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
-    let mut row = bridge::build_row(&regular_cells, &ck_values, timestamp, ttl);
+    let mut row = bridge::build_row(
+        &regular_cells,
+        row_key(table_meta, &ck_values)?,
+        timestamp,
+        ttl,
+    );
     // A static mutation contains cells only. Row liveness would create a
     // fictitious clustering row and is rejected by the storage validator.
     if ck_values.is_empty() && !table_meta.clustering_key.is_empty() {
@@ -13276,6 +13296,7 @@ fn statement_clustering_values(
              Name each row by its full key"
         ))
     };
+    refuse_restrictions_outside_the_key(verb, where_clauses, table_meta)?;
     for wc in where_clauses {
         if let Some(columns) = wc.tuple_column_names() {
             if let Some(column) = columns.iter().find(|c| ck_names.contains(c)) {
@@ -13318,7 +13339,58 @@ fn statement_clustering_values(
             "not at all while an earlier clustering column is fixed with =",
         ));
     }
+    row_key(table_meta, &values)?;
     Ok(values)
+}
+
+/// What a statement with these clustering values writes to: the row they name,
+/// or the partition when it gives none.
+fn row_key(table_meta: &TableMetadata, ck_values: &[CqlValue]) -> Result<bridge::RowKey, CqlError> {
+    if ck_values.is_empty() {
+        return Ok(bridge::RowKey::partition());
+    }
+    let names = table_meta.clustering_key.iter().map(|(n, _)| n.as_str());
+    Ok(bridge::RowKey::row(names, ck_values)?)
+}
+
+/// An UPDATE or DELETE names what it writes by key alone. A restriction on any
+/// other column, or a second one on the same column, used to be ignored:
+/// `DELETE FROM t WHERE pk = 1 AND v = 2` deleted partition 1 (t_2f8f982c).
+fn refuse_restrictions_outside_the_key(
+    verb: &str,
+    where_clauses: &[WhereClause],
+    table_meta: &TableMetadata,
+) -> Result<(), CqlError> {
+    let in_key = |column: &String| {
+        table_meta.partition_key.contains(column)
+            || table_meta
+                .clustering_key
+                .iter()
+                .any(|(name, _)| name == column)
+    };
+    for (n, wc) in where_clauses.iter().enumerate() {
+        let columns = wc
+            .tuple_column_names()
+            .unwrap_or_else(|| std::slice::from_ref(&wc.column));
+        if let Some(column) = columns.iter().find(|column| !in_key(column)) {
+            let why = if table_meta.columns.contains_key(column.as_str()) {
+                "is not part of the primary key; use IF to make the write conditional on it"
+            } else {
+                "does not exist"
+            };
+            return Err(CqlError::Invalid(format!(
+                "{verb} restricts column '{column}' in WHERE, but that column {why}"
+            )));
+        }
+        let repeated = |earlier: &WhereClause| earlier.op == wc.op && earlier.column == wc.column;
+        if where_clauses[..n].iter().any(repeated) {
+            return Err(CqlError::Invalid(format!(
+                "{verb} restricts column '{}' more than once in WHERE",
+                wc.column
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Materialize a DELETE statement into its key, row, and table ID without
@@ -13413,6 +13485,7 @@ fn build_delete_mutation(
     ck_values: &[CqlValue],
     timestamp: i64,
 ) -> Result<ferrosa_sstable::types::Row, CqlError> {
+    let key = row_key(table_meta, ck_values)?;
     let mut whole_columns: Vec<u16> = Vec::with_capacity(targets.len());
     let mut element_cells: Vec<(u16, ferrosa_common::CellValue)> = Vec::new();
     for target in targets {
@@ -13429,18 +13502,14 @@ fn build_delete_mutation(
         }
     }
     if element_cells.is_empty() {
-        return Ok(bridge::build_delete_row(
-            &whole_columns,
-            ck_values,
-            timestamp,
-        ));
+        return Ok(bridge::build_delete_row(&whole_columns, key, timestamp));
     }
     // An element-only delete must not become the row tombstone that
     // `build_delete_row(&[])` means, so start from an empty live row.
     let mut row = if whole_columns.is_empty() {
-        bridge::build_row(&[], ck_values, timestamp, None)
+        bridge::build_row(&[], key, timestamp, None)
     } else {
-        bridge::build_delete_row(&whole_columns, ck_values, timestamp)
+        bridge::build_delete_row(&whole_columns, key, timestamp)
     };
     row.deletion = ferrosa_sstable::types::DeletionTime::LIVE;
     row.primary_key_liveness = ferrosa_sstable::types::LivenessInfo::NONE;

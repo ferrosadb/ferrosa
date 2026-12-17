@@ -157,7 +157,7 @@ pub(super) fn members<'a>(
             &state.schema,
         )?;
         validate_assignments(u, meta, batch)?;
-        let row_key = bridge::build_row(&[], &ck, 0, None).clustering;
+        let row_key = row_key(meta, &ck)?.into_clustering();
         if !targets.insert((
             read.keyspace.clone(),
             read.table.clone(),
