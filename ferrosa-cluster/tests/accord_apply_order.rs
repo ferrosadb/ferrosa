@@ -309,6 +309,68 @@ fn chain() -> Replica {
     replica
 }
 
+/// The last message about `A` that reaches a replica before a partition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CutAfter {
+    PreAccept,
+    Commit,
+}
+
+/// C6.2: `B` depends on `A`, and a partition keeps the rest of `A` from one
+/// replica while all of `B` reaches it. The replica must not write `B` until the
+/// partition heals and `A` is written, whichever message was the last to pass.
+/// The replicas on the other side write both at once.
+///
+/// Not covered: a replica that received nothing about `A`. It does not wait, by
+/// the rule on `AccordStateMachine::ordered_deps`; whether that is safe is
+/// forge task t_c109fc06.
+#[test]
+fn dep_wait_ordering_under_partition() {
+    let deps = [vec![], vec![A]];
+    for cut in [CutAfter::PreAccept, CutAfter::Commit] {
+        let mut cut_off = Replica::new(&deps);
+        let mut majority = [Replica::new(&deps), Replica::new(&deps)];
+
+        for replica in &mut majority {
+            replica.step(Step::Commit { i: A, later: 0 });
+            replica.step(Step::Apply(A));
+        }
+        if cut == CutAfter::Commit {
+            cut_off.step(Step::Commit { i: A, later: 0 });
+        }
+        for replica in majority.iter_mut().chain([&mut cut_off]) {
+            replica.step(Step::Commit { i: B, later: 0 });
+            replica.step(Step::Apply(B));
+        }
+        // Maintenance runs while the partition lasts. It must not let `B` pass.
+        cut_off.step(Step::Prune);
+        cut_off.step(Step::Retry);
+
+        for replica in &majority {
+            assert_eq!(
+                replica.written(),
+                [A, B],
+                "cut after {cut:?}: majority side"
+            );
+        }
+        assert_eq!(
+            cut_off.written(),
+            [0usize; 0],
+            "cut after {cut:?}: B was written while the A it depends on is missing"
+        );
+
+        // Healed: what the partition held back is delivered.
+        cut_off.step(Step::Commit { i: A, later: 0 });
+        cut_off.step(Step::Apply(A));
+        assert_eq!(
+            cut_off.written(),
+            [A, B],
+            "cut after {cut:?}: after the heal"
+        );
+        cut_off.finish();
+    }
+}
+
 /// `D` waits for `B` when `A` and `B` apply and are pruned. A transaction that
 /// was already past its decision then registers on the pruned `B`, which must not
 /// make `D` wait for it again.
