@@ -53,8 +53,8 @@ if [ "$scope" != --workspace ]; then
   SCOPE=()
   for crate in $scope; do
     case "$crate" in
-      # CI's "Run tests" step leaves these two out as well.
-      ferrosa-jepsen | ferrosa-loadgen) echo "pre-push: $crate changed; its tests do not run here or in CI's test step" >&2 ;;
+      # CI's test shards leave it out as well; its own jobs run it.
+      ferrosa-jepsen) echo "pre-push: $crate changed; its tests run in CI's Jepsen jobs, not here" >&2 ;;
       *) SCOPE+=(-p "$crate") ;;
     esac
   done
