@@ -5,7 +5,7 @@
 //! asserts does not need that type, so [`check`] generates and shrinks here.
 //!
 //! Correctness: every case is run, a failing case is reduced to a smaller failing
-//! one within [`MAX_SHRINK_STEPS`], and the reduced input is printed and fails the
+//! one within `MAX_SHRINK_STEPS`, and the reduced input is printed and fails the
 //! test with its own assertion message.
 //!
 //! Last revised: 2026-12-17
