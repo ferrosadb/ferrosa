@@ -438,7 +438,10 @@ latest change have not yet been measured.
   - **Transactional.** Inside a `BEGIN` the rows BUFFER into the transaction's write-set
     (the seam `INSERT` and `TRUNCATE` share), become visible at `COMMIT` and are discarded
     by `ROLLBACK` — the old `25001` refusal is gone. Autocommit instead stages the rows and
-    applies them in bounded `FLUSH_EVERY` batches. Either staging structure is a
+    applies them in bounded `FLUSH_EVERY` batches. Each autocommit batch tracks
+    partition tokens so a new key can skip replaying the pending write set.
+    A possible match takes the full duplicate check. Each batch uses the atomic
+    WAL commit path with a durability barrier before publication. Either staging structure is a
     threshold-bounded, spilling write-set: a write-set past
     `FERROSA_WRITE_SET_SPILL_THRESHOLD_BYTES` SPILLS rather than growing front-end memory,
     and there is deliberately **no** capacity refusal — a COPY is never declined for being

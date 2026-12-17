@@ -385,7 +385,12 @@ contains earlier revisions, staged measurements and placement controls.
 
 The connection reuses one response buffer, flushing at Sync, simple-query completion,
 explicit Flush (including error-pending state), and an 8 KiB streaming threshold.
-COPY flushes pending replies before its input handshake. Common scalar DataRows
+COPY flushes pending replies before its input handshake.
+The private autocommit batch indexes staged partition tokens across input frames.
+An absent token bypasses pending-row decoding while retaining the committed read.
+A matching token requires exact comparison, including on token collisions.
+The index resets after each batch. Explicit transactions retain their full overlay.
+Common scalar DataRows
 encode directly into that buffer; specialized codecs retain their checked fallback.
 A failed row rolls back its partial bytes while preserving earlier rows. Collecting
 ReplySink callers keep the existing message interface. Ownership/allocation tests,

@@ -6246,6 +6246,10 @@ pub(crate) fn read_current_row_for_update(
 ) -> Result<Option<Row>, BackendMessage> {
     use std::collections::HashMap;
 
+    // A miss in the private COPY batch rules out pending writes only. Always
+    // probe committed storage, even when the client sends a row per frame.
+    let decorated = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
+        .map_err(|e| error_response("22000", &e.to_string()))?;
     // The SQL key tuple the write-set overlay is keyed by: pk ++ ck, in key order.
     let mut key: Vec<SqlValue> = Vec::with_capacity(pk_values.len() + ck_values.len());
     for v in pk_values.iter().chain(ck_values.iter()) {
@@ -6257,7 +6261,7 @@ pub(crate) fn read_current_row_for_update(
     // Rows this transaction has already written, merged over their committed base —
     // so an earlier `UPDATE` in the same transaction is seen, not the stale base.
     let mut overlay: HashMap<Vec<SqlValue>, Option<Row>> = HashMap::new();
-    if let Some(buffer) = txn {
+    if let Some(buffer) = txn.filter(|b| b.may_contain_partition(decorated.token.0)) {
         let writes = buffer.pending_writes().map_err(|e| {
             error_response(
                 "58000",
@@ -6289,8 +6293,6 @@ pub(crate) fn read_current_row_for_update(
         let partition = match fetched {
             Some(found) => found.cloned(),
             None => {
-                let decorated = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
-                    .map_err(|e| error_response("22000", &e.to_string()))?;
                 let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
                 let table_id = ferrosa_storage::TableId::new(ks, table);
                 engine

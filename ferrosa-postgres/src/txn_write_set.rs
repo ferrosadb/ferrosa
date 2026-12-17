@@ -50,6 +50,9 @@ pub struct TxnWriteSet {
     pub(crate) writers: WriterLease,
     unowned_tables: std::collections::BTreeSet<(String, uuid::Uuid)>,
     stage: WriteSetStage,
+    // Only the bounded autocommit COPY batch opts in. Membership is a hint:
+    // token collisions must still take the full overlay path.
+    copy_tokens: Option<std::collections::HashSet<i64>>,
     /// Number of writes staged. Tracked apart from the stage so `len` is O(1)
     /// and independent of residency.
     count: usize,
@@ -89,6 +92,7 @@ impl TxnWriteSet {
             read_committed: false,
             writers: WriterLease::default(),
             unowned_tables: Default::default(),
+            copy_tokens: None,
             stage: WriteSetStage::new(root),
             count: 0,
             tables: std::collections::BTreeSet::new(),
@@ -103,12 +107,27 @@ impl TxnWriteSet {
             read_committed: false,
             writers: WriterLease::default(),
             unowned_tables: Default::default(),
+            copy_tokens: None,
             stage: WriteSetStage::with_threshold(root, bytes),
             count: 0,
             tables: Default::default(),
             incarnations: Default::default(),
             ddl: Default::default(),
         }
+    }
+
+    /// A private COPY batch, discarded on flush. Never used for an open transaction.
+    pub(crate) fn copy_batch() -> Self {
+        Self {
+            copy_tokens: Some(Default::default()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn may_contain_partition(&self, token: i64) -> bool {
+        self.copy_tokens
+            .as_ref()
+            .is_none_or(|tokens| tokens.contains(&token))
     }
 
     /// Stage one buffered write. The mutation is serialized to a frame and handed
@@ -145,6 +164,9 @@ impl TxnWriteSet {
         let mut frame = vec![0u8; mutation.serialized_size()];
         mutation.serialize_into(&mut frame);
         self.stage.append(&frame)?;
+        if let Some(tokens) = &mut self.copy_tokens {
+            tokens.insert(mutation.key.token.0);
+        }
         self.count += 1;
         Ok(())
     }
@@ -213,6 +235,8 @@ impl TxnWriteSet {
     pub(crate) fn pending_writes(&mut self) -> Result<Vec<PgWrite>> {
         let mut out: Vec<PgWrite> = Vec::with_capacity(self.count);
         self.stage.for_each_staged(&mut |frame| {
+            #[cfg(test)]
+            PENDING_DECODED.set(PENDING_DECODED.get() + 1);
             let mutation = Mutation::deserialize_from(frame).map_err(|e| {
                 Error::InvalidData(format!(
                     "txn write-set: staged entry is not a decodable mutation frame: {e}"
@@ -390,4 +414,9 @@ mod ownership_tests {
             if fields.iter().any(|(kind, value)| *kind == b'C' && value == "40001"))
         );
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PENDING_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
