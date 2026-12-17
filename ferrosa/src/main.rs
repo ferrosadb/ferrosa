@@ -2922,7 +2922,7 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
     // Parse and validate the authoritative registry snapshot before opening
     // storage or serving any protocol. Corrupt or storage-only legacy input is
     // quarantined and aborts startup instead of becoming an empty live schema.
-    let local_schema_snapshot = load_local_schema(Path::new(&data_dir))?;
+    let mut local_schema_snapshot = load_local_schema(Path::new(&data_dir))?;
     let host_id = load_or_generate_host_id(Path::new(&data_dir));
 
     // Pin the data dir the storage engine will use to the one we just resolved
@@ -3115,8 +3115,11 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
             storage_config,
             intent,
             &host_id.to_string(),
+            &storage_upload_handle,
         )
         .await?;
+        // The restore replaced the schema file that was read above.
+        local_schema_snapshot = load_local_schema(&restore_data_dir)?;
         // Only now that the engine has actually opened. Marking earlier would
         // skip a restore that never happened.
         intent.mark_applied(&restore_data_dir)?;

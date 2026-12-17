@@ -1201,9 +1201,25 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   moved, not deleted, with a WARN naming the dir; nothing prunes these dirs
   yet). Without a point in time the node serves exactly the snapshot, with no
   replay; with one, it replays the archive from the snapshot boundary up to the
-  cutoff. A snapshot first gets the SSTables its own flush wrote into the live
-  manifest (`sync_sstables_to_s3`), and refuses after 30 attempts rather than
-  silently leaving them out.
+  cutoff.
+
+  The snapshot's schema replaces `schema.json` too (FMEA ST-158), so an empty
+  node can name its tables; the old schema files are set aside with the rest. A
+  snapshot without a schema (older builds could write one) is restored under
+  the node's own schema, with an ERROR. The restored engine uploads like any
+  other. Before it opens, `RestoreManager::make_live` makes the live manifest
+  list what the snapshot lists, or the next snapshot or cold start would bring
+  the undone writes back. Files that leave the manifest are not deleted: a
+  snapshot named `pre-restore-<unix_ms>` lists the manifest as it was. This
+  relies on each node having an object-store prefix of its own.
+
+  A snapshot lists every SSTable the node serves from its unpinned tables
+  (FMEA ST-156). It waits for upload passes to end, with no time limit, and is
+  refused, naming the cause, when a file cannot be uploaded or when the node
+  has no schema in the object store yet. Files a snapshot lists outlive their
+  compaction (FMEA ST-157): the delayed delete asks the live manifest and every
+  snapshot first, and keeps the file if it cannot get an answer. Deleting a
+  snapshot releases the files nothing else lists.
 - **Quarantine + self-heal** (`quarantine.rs`, `self_heal/`) — malformed rows
   found at flush/replay are written to a durable `quarantine/*.jsonl` sidecar
   instead of crashing; the self-heal controller detects corrupt SSTables and

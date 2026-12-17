@@ -33,8 +33,8 @@ use crate::snapshot::metadata::{
 /// Stateless lifecycle manager for named PITR snapshots stored in S3.
 ///
 /// All state is in object storage; the struct itself is `Clone`-friendly
-/// (wraps an `Arc`). Multiple nodes can share the same prefix safely because
-/// snapshot creation is idempotent-checked (GET before PUT).
+/// (wraps an `Arc`). A prefix belongs to one node: a snapshot copies that
+/// node's live manifest, and a restore rewrites it.
 pub struct SnapshotManager {
     store: Arc<dyn ObjectStore>,
     prefix: String,

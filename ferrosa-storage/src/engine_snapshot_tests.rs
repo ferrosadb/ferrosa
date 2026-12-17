@@ -168,6 +168,10 @@ const SNAPSHOT_PREFIX: &str = "snapshot-waits";
 /// On the paused clock: longer than any number of tries would last.
 const A_DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
+/// A schema with nothing in it.
+const EMPTY_SCHEMA: &[u8] = br#"{"version":"00000000-0000-0000-0000-000000000001",
+    "keyspaces":{},"tables":[],"roles":{},"grants":{}}"#;
+
 type SnapshotResult = ferrosa_common::Result<crate::snapshot::metadata::SnapshotMetadata>;
 
 /// An engine with one table that uploads to a [`GatedUploads`].
@@ -250,7 +254,7 @@ async fn snapshot_generations(uploads: &Arc<GatedUploads>) -> Vec<String> {
 #[tokio::test(start_paused = true)]
 async fn a_snapshot_waits_while_a_running_pass_uploads_its_files() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(EMPTY_SCHEMA)).await;
     uploads.set_all(UploadGate::Held);
     let first = flush_and_name(&engine, "k1");
     let pass = {
@@ -281,7 +285,7 @@ async fn a_snapshot_waits_while_a_running_pass_uploads_its_files() {
 #[tokio::test(start_paused = true)]
 async fn a_failed_upload_ends_the_snapshot_with_its_cause() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(EMPTY_SCHEMA)).await;
     flush_and_name(&engine, "k1");
     uploads.set_all(UploadGate::Refused);
 
@@ -299,7 +303,7 @@ async fn a_failed_upload_ends_the_snapshot_with_its_cause() {
 #[tokio::test(start_paused = true)]
 async fn a_snapshot_does_not_wait_for_a_later_flush() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(EMPTY_SCHEMA)).await;
     uploads.set_all(UploadGate::Held);
     let covered = flush_and_name(&engine, "k1");
     let snapshot = start_snapshot(&engine, &uploads);
@@ -321,7 +325,7 @@ async fn a_snapshot_does_not_wait_for_a_later_flush() {
 #[tokio::test(start_paused = true)]
 async fn a_snapshot_names_a_quarantined_generation() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(EMPTY_SCHEMA)).await;
     let damaged = flush_and_name(&engine, "k1");
     engine.note_upload_checksum_failure(&table_id(), &damaged, "checksum mismatch (test)");
     assert_eq!(
@@ -367,7 +371,7 @@ async fn a_snapshot_without_a_schema_object_is_refused() {
 #[tokio::test(start_paused = true)]
 async fn a_snapshot_can_be_restored_after_its_files_were_compacted_away() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(EMPTY_SCHEMA)).await;
     let covered = [
         flush_and_name(&engine, "k1"),
         flush_and_name(&engine, "k2"),
@@ -430,17 +434,64 @@ async fn restore_into(
 #[tokio::test(start_paused = true)]
 async fn a_restore_onto_an_empty_node_brings_the_schema_back() {
     let dir = tempfile::tempdir().unwrap();
-    let schema: &[u8] = br#"{"version":1,"keyspaces":{},"tables":[]}"#;
-    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(schema)).await;
+    let schema = serde_json::to_vec(&registry_schema()).unwrap();
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(&schema)).await;
     flush_and_name(&engine, "k1");
     start_snapshot(&engine, &uploads).await.unwrap().unwrap();
 
     let empty = tempfile::tempdir().unwrap();
-    restore_into(empty.path(), &uploads).await.unwrap();
+    let restored = restore_into(empty.path(), &uploads).await.unwrap();
 
-    let restored = std::fs::read(empty.path().join("schema.json"))
-        .expect("the restore left the snapshot's schema in the object store");
-    assert_eq!(restored, schema);
+    assert_eq!(
+        schema_version_in(empty.path()),
+        Some(registry_schema().version.to_string()),
+        "the schema the restored node loads"
+    );
+    // Nobody registers the table: the restored schema has to.
+    let row = restored.read(&table_id(), &make_key("k1")).unwrap();
+    assert!(row.is_some(), "k1 cannot be read on the restored node");
+}
+
+/// The registry's schema for [`test_schema`]'s table.
+fn registry_schema() -> SchemaSnapshot {
+    use ferrosa_schema::metadata::column::{ClusteringOrder, ColumnKind, ColumnMetadata};
+    use ferrosa_schema::metadata::table::{TableMetadata, TableParams};
+
+    let column = |name: &str, kind, position, column_type: &str| {
+        let column = ColumnMetadata {
+            name: name.to_string(),
+            kind,
+            position,
+            column_type: column_type.to_string(),
+            clustering_order: ClusteringOrder::None,
+            mask: None,
+            char_width: None,
+        };
+        (name.to_string(), column)
+    };
+    let (keyspace, name) = (test_schema().keyspace, test_schema().table);
+    let table = TableMetadata {
+        keyspace: keyspace.clone(),
+        name: name.clone(),
+        id: uuid::Uuid::from_u128(7),
+        columns: [
+            column("pk", ColumnKind::PartitionKey, 0, "text"),
+            column("ck", ColumnKind::Clustering, 0, "int"),
+            column("val", ColumnKind::Regular, -1, "text"),
+        ]
+        .into_iter()
+        .collect(),
+        partition_key: vec!["pk".to_string()],
+        clustering_key: vec![("ck".to_string(), ClusteringOrder::Asc)],
+        params: TableParams::default(),
+        flags: Default::default(),
+        extensions: Default::default(),
+        is_system: false,
+    };
+    let mut schema = SchemaSnapshot::new();
+    schema.version = uuid::Uuid::from_u128(1);
+    schema.tables.insert((keyspace, name), table);
+    schema
 }
 
 /// A restored node has the same duty as any other: what it flushes must reach
@@ -448,7 +499,7 @@ async fn a_restore_onto_an_empty_node_brings_the_schema_back() {
 #[tokio::test(start_paused = true)]
 async fn a_restored_node_uploads_what_it_flushes() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(EMPTY_SCHEMA)).await;
     flush_and_name(&engine, "k1");
     start_snapshot(&engine, &uploads).await.unwrap().unwrap();
 
@@ -460,12 +511,76 @@ async fn a_restored_node_uploads_what_it_flushes() {
     );
 }
 
+/// A restore undoes the writes made after the snapshot. If the live manifest
+/// kept listing their files, the next snapshot or cold start would bring them
+/// back. The files themselves stay, listed by a snapshot of their own.
+#[tokio::test(start_paused = true)]
+async fn a_restore_undoes_later_files_in_the_live_manifest_and_keeps_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(EMPTY_SCHEMA)).await;
+    let covered = flush_and_name(&engine, "k1");
+    start_snapshot(&engine, &uploads).await.unwrap().unwrap();
+    let later = flush_and_name(&engine, "k2");
+    engine.sync_sstables_to_s3().await.unwrap();
+
+    let empty = tempfile::tempdir().unwrap();
+    restore_into(empty.path(), &uploads).await.unwrap();
+
+    let (live, _) = crate::manifest::Manifest::load(uploads.as_ref(), SNAPSHOT_PREFIX)
+        .await
+        .unwrap();
+    let live: Vec<&str> = live.sstables[&table_id().to_string()]
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
+    assert_eq!(live, [covered.as_str()], "the live manifest after the restore");
+
+    let snapshots = crate::snapshot::SnapshotManager::new(uploads.clone(), SNAPSHOT_PREFIX);
+    let keeper = snapshots
+        .snapshot_listing(&table_id().to_string(), &later)
+        .await
+        .unwrap()
+        .expect("no snapshot keeps the file the restore took out of the live manifest");
+    assert!(keeper.starts_with("pre-restore-"), "{keeper}");
+}
+
+/// The schema on disk belongs to the state a restore replaces.
+#[tokio::test(start_paused = true)]
+async fn a_restore_replaces_the_local_schema_and_sets_it_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(EMPTY_SCHEMA)).await;
+    flush_and_name(&engine, "k1");
+    start_snapshot(&engine, &uploads).await.unwrap().unwrap();
+
+    let used = tempfile::tempdir().unwrap();
+    let newer = String::from_utf8_lossy(EMPTY_SCHEMA).replace("0001", "0002");
+    std::fs::write(used.path().join("schema.json"), &newer).unwrap();
+    restore_into(used.path(), &uploads).await.unwrap();
+
+    assert_eq!(
+        schema_version_in(used.path()).as_deref(),
+        Some("00000000-0000-0000-0000-000000000001")
+    );
+    let aside = std::fs::read_dir(used.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("pre-restore-"))
+        })
+        .expect("the replaced schema was not set aside");
+    assert_eq!(
+        std::fs::read_to_string(aside.join("schema.json")).unwrap(),
+        newer
+    );
+}
+
 /// Two snapshots list the same file after a compaction replaced it. It must
 /// outlive the first one, and go when the second goes.
 #[tokio::test(start_paused = true)]
 async fn the_last_snapshot_to_go_releases_its_files() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(EMPTY_SCHEMA)).await;
     let replaced = flush_and_name(&engine, "k1");
     flush_and_name(&engine, "k2");
     for name in ["first", "second"] {
@@ -510,7 +625,7 @@ async fn the_last_snapshot_to_go_releases_its_files() {
 #[tokio::test(start_paused = true)]
 async fn an_unreadable_snapshot_keeps_files_from_being_deleted() {
     let dir = tempfile::tempdir().unwrap();
-    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(EMPTY_SCHEMA)).await;
     let replaced = flush_and_name(&engine, "k1");
     flush_and_name(&engine, "k2");
     start_snapshot(&engine, &uploads).await.unwrap().unwrap();
@@ -538,4 +653,12 @@ async fn uploaded_files_of(uploads: &Arc<GatedUploads>, generation: &str) -> usi
         .try_fold(0, |n, _| async move { Ok(n + 1) })
         .await
         .unwrap()
+}
+
+/// The version of the schema a node would load from `dir`.
+fn schema_version_in(dir: &std::path::Path) -> Option<String> {
+    crate::schema_snapshot::SchemaSnapshotStore::new(dir)
+        .load()
+        .unwrap()
+        .map(|schema| schema.version.to_string())
 }

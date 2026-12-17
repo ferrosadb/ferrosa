@@ -12576,6 +12576,7 @@ impl StorageEngine {
         config: StorageEngineConfig,
         intent: &crate::restore::RestoreIntent,
         node_id: &str,
+        uploads: &tokio::runtime::Handle,
     ) -> ferrosa_common::Result<Self> {
         let os_config = config.object_store.clone().ok_or_else(|| {
             ferrosa_common::Error::InvalidFormat(format!(
@@ -12588,16 +12589,26 @@ impl StorageEngine {
         let store: std::sync::Arc<dyn object_store::ObjectStore> =
             std::sync::Arc::from(os_config.build_object_store()?);
 
-        Self::open_from_snapshot_with_store(
-            config,
-            &intent.snapshot,
-            point_in_time,
-            node_id,
-            intent.force,
-            store,
-            &os_config.prefix,
-        )
-        .await
+        // On the upload runtime, because the engine uploads on the runtime
+        // this is called from.
+        let (intent, node_id) = (intent.clone(), node_id.to_string());
+        uploads
+            .spawn(async move {
+                Self::open_from_snapshot_with_store(
+                    config,
+                    &intent.snapshot,
+                    point_in_time,
+                    &node_id,
+                    intent.force,
+                    store,
+                    &os_config.prefix,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| {
+                ferrosa_common::Error::InvalidFormat(format!("the snapshot restore stopped: {e}"))
+            })?
     }
 
     /// Opens a StorageEngine by restoring from a named snapshot.
@@ -12605,8 +12616,9 @@ impl StorageEngine {
     /// Steps:
     /// 1. Loads and validates the snapshot manifest (SHA-256 integrity check).
     /// 2. Validates the node ID (cross-node restore requires `force = true`).
-    /// 3. Downloads SSTables from the snapshot manifest to
-    ///    `{config.data_dir}/sstables/`.
+    /// 3. Writes the snapshot's schema to `{config.data_dir}/schema.json` and
+    ///    downloads its SSTables to `{config.data_dir}/sstables/`, after the
+    ///    local ones are set aside. The live manifest then lists the same.
     /// 4. Downloads archived commit log segments from S3 to
     ///    `{config.commit_log.log_dir}`.
     /// 5. Validates segment continuity from the snapshot's commit-log position.
@@ -12627,6 +12639,8 @@ impl StorageEngine {
     /// * `force` — allow restoring a snapshot from a different node
     /// * `store` — injected object store (use for tests; production uses S3)
     /// * `prefix` — S3 key prefix under which the snapshot lives
+    ///
+    /// The restored engine uploads on the tokio runtime this is called from.
     pub async fn open_from_snapshot_with_store(
         config: StorageEngineConfig,
         snapshot_name: &str,
@@ -12646,10 +12660,23 @@ impl StorageEngine {
         // 2. Validate node ID — cross-node restore requires force = true.
         crate::restore::validation::validate_node_id(&metadata.node_id, node_id, force)?;
 
+        // Read before anything local is touched: a schema that does not parse
+        // must not cost the node the one it has.
+        let schema = restore_mgr.load_snapshot_schema(snapshot_name).await?;
+        if schema.is_none() {
+            tracing::error!(
+                snapshot = snapshot_name,
+                "restore: the snapshot holds no schema; its files are read under the node's own"
+            );
+        }
+
         // 3. Set aside the local state the snapshot replaces (t_7c6be59d):
         //    SSTables, commit-log segments and checkpoint written after the
         //    snapshot would otherwise be served next to it.
-        crate::restore::set_aside::set_aside_local_state(&config, snapshot_name)?;
+        crate::restore::set_aside::set_aside_local_state(&config, snapshot_name, schema.is_some())?;
+        if let Some(schema) = &schema {
+            crate::schema_snapshot::SchemaSnapshotStore::new(&config.data_dir).persist(schema)?;
+        }
 
         // 3b. Download SSTables to {data_dir}/sstables/.
         let sstable_dir = config.data_dir.join("sstables");
@@ -12663,6 +12690,8 @@ impl StorageEngine {
             .download_sstables(&manifest, &sstable_dir)
             .await?;
 
+        let uploads = tokio::runtime::Handle::current();
+
         // A restore without a point in time IS the snapshot's state: replaying
         // the archive past the snapshot boundary (as this did before
         // t_7c6be59d) brought back every write the restore was asked to undo.
@@ -12671,7 +12700,8 @@ impl StorageEngine {
                 snapshot = snapshot_name,
                 "restore: no point in time, so the snapshot's state is served without replay"
             );
-            return StorageEngine::new(config, None);
+            restore_mgr.make_live(&metadata, &manifest).await?;
+            return StorageEngine::new(config, Some(&uploads));
         };
 
         // 4. Download archived commit log segments.
@@ -12693,7 +12723,8 @@ impl StorageEngine {
         )?;
 
         // 6. Open the engine normally; SSTables are on disk from step 3.
-        let engine = StorageEngine::new(config, None)?;
+        restore_mgr.make_live(&metadata, &manifest).await?;
+        let engine = StorageEngine::new(config, Some(&uploads))?;
 
         // 7. Replay archived commit log segments from the snapshot boundary
         //    forward to `point_in_time` (inclusive).
@@ -18640,11 +18671,9 @@ impl StorageEngine {
             .await
             .unwrap();
 
-        // Schema snapshot — collect under lock, drop before await.
-        let schema_json = {
-            let tables = self.tables.load();
-            serde_json::to_vec_pretty(&StorageSchemaView(&tables)).unwrap()
-        };
+        // The registry owns this file in production. An engine test has no
+        // registry, so it publishes an empty one, not the engine's own list.
+        let schema_json = serde_json::to_vec_pretty(&SchemaSnapshot::new()).unwrap();
         crate::manifest::save_schema_snapshot(store.as_ref(), prefix, &schema_json)
             .await
             .unwrap();
@@ -27923,7 +27952,7 @@ mod tests {
                 .save_with_retry(store.as_ref(), prefix)
                 .await
                 .unwrap();
-            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
                 .await
                 .unwrap();
 
@@ -27934,7 +27963,15 @@ mod tests {
                 offset: 0,
             };
             snap_mgr
-                .create_snapshot("test-snap", &manifest, b"{}", pos, "node-1", None, false)
+                .create_snapshot(
+                    "test-snap",
+                    &manifest,
+                    EMPTY_SCHEMA,
+                    pos,
+                    "node-1",
+                    None,
+                    false,
+                )
                 .await
                 .unwrap();
 
@@ -27979,7 +28016,7 @@ mod tests {
                 .save_with_retry(store.as_ref(), prefix)
                 .await
                 .unwrap();
-            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
                 .await
                 .unwrap();
 
@@ -27990,7 +28027,15 @@ mod tests {
                 offset: 0,
             };
             snap_mgr
-                .create_snapshot("test-snap", &manifest, b"{}", pos, "node-1", None, false)
+                .create_snapshot(
+                    "test-snap",
+                    &manifest,
+                    EMPTY_SCHEMA,
+                    pos,
+                    "node-1",
+                    None,
+                    false,
+                )
                 .await
                 .unwrap();
 
@@ -28043,7 +28088,7 @@ mod tests {
                 .save_with_retry(store.as_ref(), prefix)
                 .await
                 .unwrap();
-            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
                 .await
                 .unwrap();
 
@@ -28057,7 +28102,7 @@ mod tests {
                 .create_snapshot(
                     "test-snap-force",
                     &manifest,
-                    b"{}",
+                    EMPTY_SCHEMA,
                     pos,
                     "node-1",
                     None,
@@ -28139,7 +28184,7 @@ mod tests {
                 .save_with_retry(store.as_ref(), prefix)
                 .await
                 .unwrap();
-            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
                 .await
                 .unwrap();
 
@@ -28215,7 +28260,7 @@ mod tests {
             .save_with_retry(store.as_ref(), prefix)
             .await
             .unwrap();
-        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
             .await
             .unwrap();
 
@@ -28640,7 +28685,7 @@ mod tests {
             .save_with_retry(store.as_ref(), prefix)
             .await
             .unwrap();
-        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
             .await
             .unwrap();
 
@@ -28834,7 +28879,7 @@ mod tests {
             .save_with_retry(store.as_ref(), prefix)
             .await
             .unwrap();
-        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
             .await
             .unwrap();
 
@@ -29021,7 +29066,7 @@ mod tests {
             .save_with_retry(store.as_ref(), prefix)
             .await
             .unwrap();
-        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
             .await
             .unwrap();
         let config = StorageEngineConfig {
@@ -38874,7 +38919,7 @@ mod tests {
             .save_with_retry(store.as_ref(), prefix)
             .await
             .unwrap();
-        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
             .await
             .unwrap();
         let pos = crate::commitlog::CommitLogPosition {
@@ -38882,7 +38927,15 @@ mod tests {
             offset: 0,
         };
         crate::snapshot::SnapshotManager::new(Arc::clone(&store), prefix.to_string())
-            .create_snapshot("adopt-snap", &manifest, b"{}", pos, "node-1", None, false)
+            .create_snapshot(
+                "adopt-snap",
+                &manifest,
+                EMPTY_SCHEMA,
+                pos,
+                "node-1",
+                None,
+                false,
+            )
             .await
             .unwrap();
         StorageEngine::open_from_snapshot_with_store(
