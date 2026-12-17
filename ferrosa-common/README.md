@@ -163,6 +163,10 @@ HLC reading the system clock:
 - **`error`** — workspace `Error`/`Result`, including the typed `CorruptSstable`
   repair signal.
 - **`accord`** — Accord timestamps, ballots, HLC, and per-txn state.
+- **`accord_deps`** — `DepSet`, a transaction's dependency set as a persistent
+  B-tree. Lists that differ by a few entries share the rest (`DepSet::sharing`),
+  every list is exact, and it encodes as a `HashSet<TxnId>` does, so `TxnState`
+  on the wire is unchanged (t_243e5110).
 - **`schema`** — `TableSchema` and the marshal-type / clustering validators.
   `vector_dimension` reads a vector column's dimension from either spelling
   (`vector<float, 3>` or `VectorType(...FloatType,3)`, element class
@@ -206,7 +210,7 @@ back:
 | Cells | `CellValue::{live,expiring,tombstone,is_live,is_tombstone,is_expiring}` |
 | Types | `DataType`, `CqlType::type_id`, `CqlValue` |
 | Errors | `Error`, `ErrorKind`, `Result`, `Error::{kind,into_kind,corrupt_sstable,corrupt_sstable_range,is_object_store_unavailable,is_backpressure}` |
-| Accord | `Timestamp`, `TxnId`, `BallotNumber`/`AcceptedBallot`/`PromisedBallot`, `HybridLogicalClock`, `BallotGenerator`, `TxnPhase`, `TxnState` |
+| Accord | `Timestamp`, `TxnId`, `BallotNumber`/`AcceptedBallot`/`PromisedBallot`, `HybridLogicalClock`, `BallotGenerator`, `TxnPhase`, `TxnState`, `accord_deps::DepSet` |
 | Schema | `TableSchema`, `ColumnDefinition`, `PinConfig`, `fixed_width_for_marshal_type`, `validate_cell_bytes`, `validate_clustering_shape` |
 | Geometry | `Geometry`, `marshal_wkb`, `parse_wkb` |
 | TimeUUID keys | `timeuuid::v1_timeuuid`, `timeuuid::SYNTHETIC_KEY_COLUMN`, `timeuuid::is_reserved_column_name`, `timeuuid::UUID_EPOCH_OFFSET` |
@@ -221,7 +225,7 @@ back:
 - **NONE** — `ferrosa-common` is the **leaf crate**. It depends on no other
   Ferrosa crate, by design: it sits at the bottom of the graph so the cycle-prone
   shared types (`CqlType`/`CqlValue`, `TableSchema`) can be reused without
-  pulling in `ferrosa-cql`. External deps only: `num-bigint`, `serde`, `uuid`,
+  pulling in `ferrosa-cql`. External deps only: `imbl` (`DepSet`), `num-bigint`, `serde`, `uuid`,
   `tokio` (rt, sync — `TaskPool`'s blocking admission semaphore), `tracing`
   (`TaskPool` saturation/recovery edges and rejected capacity overrides),
   `crossbeam-channel` (T-021, `CancelToken`'s `closed()` channel),

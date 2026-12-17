@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod accord;
+pub mod accord_deps;
 pub mod cancel;
 pub mod cell;
 pub mod cell_bytes;

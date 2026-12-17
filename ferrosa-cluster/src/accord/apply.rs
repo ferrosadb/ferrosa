@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ferrosa_common::accord::{Timestamp, TxnId};
+use ferrosa_common::accord_deps::DepSet;
 use ferrosa_storage::write_set_spill::WriteSetSpill;
 use ferrosa_storage::{Mutation, StorageEngine};
 use parking_lot::Mutex;
@@ -115,12 +116,16 @@ struct ParkedApply {
 /// arrives is the OOM case, and it must be bounded by the configured buffer
 /// rather than by how much was parked. So a write-set whose payloads reach the
 /// staged floor is written to a [`WriteSetSpill`] and the park keeps only the
-/// `Arc<WriteSetSpill>` plus the per-entry index/`(t, deps)` metadata; the bytes
-/// are read back exactly once, when the park resolves.
+/// `Arc<WriteSetSpill>` plus the per-entry index and `t`; the bytes are read back
+/// when the park resolves.
+///
+/// No dependency list is kept: the wait graph holds the one this park waits on,
+/// and every entry of it has resolved by the time the payloads are used. A copy
+/// per park grew with the length of the backlog (t_243e5110).
 enum ParkedWriteSet {
     /// Small write-set (below the staging floor): the payloads stay resident,
     /// because a disk round-trip costs more than the bytes it would save.
-    Resident(Vec<ApplyMutation>),
+    Resident(Vec<ParkedMutation>),
     /// Large write-set: payloads live in `spill`, addressed by `entries`. The
     /// `Arc<WriteSetSpill>` keeps the staging file AND its mapping alive for as
     /// long as the park can be needed, and frees both on its last drop.
@@ -130,12 +135,16 @@ enum ParkedWriteSet {
     },
 }
 
-/// One staged park entry: where its payload lives in the spill, plus the small
-/// per-entry metadata (`t`, `deps`) that stays resident.
+/// One payload that has to outlive the call it arrived in.
+struct ParkedMutation {
+    data: Vec<u8>,
+    t: Timestamp,
+}
+
+/// One staged park entry: where its payload lives in the spill, and its `t`.
 struct StagedMutation {
     index: usize,
     t: Timestamp,
-    deps: Vec<TxnId>,
 }
 
 impl ParkedWriteSet {
@@ -167,7 +176,17 @@ impl ParkedWriteSet {
         f: impl FnOnce(&[MutationView<'_>]) -> Result<T, ApplyError>,
     ) -> Result<T, ApplyError> {
         match self {
-            Self::Resident(mutations) => f(&borrow_mutations(mutations)),
+            Self::Resident(mutations) => {
+                let views: Vec<MutationView<'_>> = mutations
+                    .iter()
+                    .map(|m| MutationView {
+                        data: &m.data,
+                        t: m.t,
+                        deps: &[],
+                    })
+                    .collect();
+                f(&views)
+            }
             Self::Staged { spill, entries } => {
                 let views = entries
                     .iter()
@@ -184,7 +203,7 @@ impl ParkedWriteSet {
                         Ok(MutationView {
                             data,
                             t: entry.t,
-                            deps: &entry.deps,
+                            deps: &[],
                         })
                     })
                     .collect::<Result<Vec<_>, ApplyError>>()?;
@@ -206,14 +225,24 @@ fn borrow_mutations(mutations: &[ApplyMutation]) -> Vec<MutationView<'_>> {
         .collect()
 }
 
-/// Owned copies of borrowed mutations, for a write-set that must outlive its call.
-fn own_mutations(mutations: &[MutationView<'_>]) -> Vec<ApplyMutation> {
+/// Owned copies of borrowed payloads, for a write-set that must outlive its call.
+fn own_mutations(mutations: &[MutationView<'_>]) -> Vec<ParkedMutation> {
     mutations
         .iter()
-        .map(|m| ApplyMutation {
+        .map(|m| ParkedMutation {
             data: m.data.to_vec(),
             t: m.t,
-            deps: m.deps.to_vec(),
+        })
+        .collect()
+}
+
+/// The payloads of an owned write-set, moved out of it.
+fn take_mutations(mutations: Vec<ApplyMutation>) -> Vec<ParkedMutation> {
+    mutations
+        .into_iter()
+        .map(|m| ParkedMutation {
+            data: m.data,
+            t: m.t,
         })
         .collect()
 }
@@ -225,7 +254,7 @@ fn own_mutations(mutations: &[MutationView<'_>]) -> Vec<ApplyMutation> {
 /// peak residency is one payload, not the whole set.
 fn build_parked_set(
     txn_id: TxnId,
-    mutations: Vec<ApplyMutation>,
+    mutations: Vec<ParkedMutation>,
     floor: u64,
 ) -> Result<ParkedWriteSet, ApplyError> {
     let total: u64 = mutations.iter().map(|m| m.data.len() as u64).sum();
@@ -233,10 +262,10 @@ fn build_parked_set(
         return Ok(ParkedWriteSet::Resident(mutations));
     }
     let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(mutations.len());
-    let mut meta: Vec<(Timestamp, Vec<TxnId>)> = Vec::with_capacity(mutations.len());
+    let mut meta: Vec<Timestamp> = Vec::with_capacity(mutations.len());
     for m in mutations {
         blobs.push(m.data);
-        meta.push((m.t, m.deps));
+        meta.push(m.t);
     }
     let reservation = ferrosa_storage::write_set_spill::reserve_write_set_stage().map_err(|e| {
         ApplyError::from(crate::accord::apply::ApplyErrorInfo {
@@ -253,7 +282,7 @@ fn build_parked_set(
     let entries = meta
         .into_iter()
         .enumerate()
-        .map(|(index, (t, deps))| StagedMutation { index, t, deps })
+        .map(|(index, t)| StagedMutation { index, t })
         .collect();
     Ok(ParkedWriteSet::Staged {
         spill: Arc::new(spill),
@@ -261,21 +290,13 @@ fn build_parked_set(
     })
 }
 
-/// The union of every write-set entry's dependency set, first-seen order preserved.
+/// The union of every write-set entry's dependency set.
 ///
 /// Dependencies are **Txn-level**: the dep-wait graph is keyed by `TxnId` (deps are a
 /// property of the transaction, not of the key), so a multi-key write-set is gated by
-/// the union of its entries' deps. Preserving first-seen order keeps the wait edges
-/// registered in the same order the owned path registered them.
-fn union_write_set_deps<'a, I: IntoIterator<Item = &'a TxnId>>(deps: I) -> Vec<TxnId> {
-    let mut seen: HashSet<TxnId> = HashSet::new();
-    let mut out: Vec<TxnId> = Vec::new();
-    for dep in deps {
-        if seen.insert(*dep) {
-            out.push(*dep);
-        }
-    }
-    out
+/// the union of its entries' deps.
+fn union_write_set_deps<'a, I: IntoIterator<Item = &'a TxnId>>(deps: I) -> DepSet {
+    deps.into_iter().copied().collect()
 }
 
 /// Resident cost of the parked write-sets — the observability surface for the
@@ -405,7 +426,9 @@ pub struct MutationView<'a> {
     pub data: &'a [u8],
     /// Agreed execution timestamp for this transaction.
     pub t: Timestamp,
-    /// Dependency set (transactions that must be applied before this one).
+    /// Dependency set (transactions that must be applied before this one). Empty
+    /// where the set travels on its own ([`DepWaitApplier::try_apply_waiting_on`])
+    /// and once every dependency has resolved: storage never reads it.
     pub deps: &'a [TxnId],
 }
 
@@ -1688,7 +1711,7 @@ impl DepWaitApplier {
     fn park(
         &self,
         txn_id: TxnId,
-        mutations: Vec<ApplyMutation>,
+        mutations: Vec<ParkedMutation>,
         refused: Option<String>,
     ) -> Result<(), ApplyError> {
         let set = build_parked_set(txn_id, mutations, self.park_spill_floor_bytes)?;
@@ -1710,7 +1733,7 @@ impl DepWaitApplier {
     /// Keep a write-set storage refused, for [`Self::retry_refused`]. The
     /// transaction is committed and its Apply is not sent again, so this replica
     /// holds the only copy that can still reach its storage.
-    fn hold_refused(&self, txn_id: TxnId, mutations: Vec<ApplyMutation>, error: &ApplyError) {
+    fn hold_refused(&self, txn_id: TxnId, mutations: Vec<ParkedMutation>, error: &ApplyError) {
         match self.park(txn_id, mutations, Some(error.reason.clone())) {
             Ok(()) => tracing::error!(
                 %error,
@@ -1819,8 +1842,8 @@ impl DepWaitApplier {
         let graph = self.graph.lock();
         let mut root = txn_id;
         for _ in 0..=max_hops {
-            match graph.deps_of(&root).and_then(|deps| deps.iter().min()) {
-                Some(dep) => root = *dep,
+            match graph.earliest_dep_of(&root) {
+                Some(dep) => root = dep,
                 None => break,
             }
         }
@@ -1918,7 +1941,7 @@ impl DepWaitApplier {
     fn register_waits_or_refuse(
         &self,
         txn_id: TxnId,
-        deps: &[TxnId],
+        deps: &DepSet,
     ) -> Result<Option<Vec<TxnId>>, ApplyError> {
         let started = Instant::now();
         let (outcome, parked_total) = {
@@ -2007,13 +2030,13 @@ impl DepWaitApplier {
     ) -> Result<Vec<(TxnId, Vec<u8>)>, ApplyError> {
         // Txn-level deps: the union across every write in the set (the graph is
         // TxnId-keyed; deps are a property of the transaction, not the key).
-        let deps: Vec<TxnId> = union_write_set_deps(mutations.iter().flat_map(|m| m.deps.iter()));
+        let deps = union_write_set_deps(mutations.iter().flat_map(|m| m.deps.iter()));
 
         if let Some(added) = self.register_waits_or_refuse(txn_id, &deps)? {
             // Park the WHOLE write-set so the cascade replays every key's REAL
             // data when the last dependency resolves — not an empty placeholder,
             // and not just the first key.
-            if let Err(e) = self.park(txn_id, mutations, None) {
+            if let Err(e) = self.park(txn_id, take_mutations(mutations), None) {
                 // Staging the parked payloads failed: fail loud and roll back
                 // exactly the waits this call registered, so the apply can be
                 // retried rather than the write silently dropped.
@@ -2029,7 +2052,7 @@ impl DepWaitApplier {
             .applier
             .apply_writeset_borrowed(txn_id, &borrow_mutations(&mutations));
         if let Err(error) = outcome {
-            self.hold_refused(txn_id, mutations, &error);
+            self.hold_refused(txn_id, take_mutations(mutations), &error);
             return Err(error);
         }
         self.forget_held(&txn_id);
@@ -2062,9 +2085,23 @@ impl DepWaitApplier {
         txn_id: TxnId,
         mutations: &[MutationView<'_>],
     ) -> Result<Vec<(TxnId, Vec<u8>)>, ApplyError> {
-        let deps: Vec<TxnId> = union_write_set_deps(mutations.iter().flat_map(|m| m.deps.iter()));
+        let deps = union_write_set_deps(mutations.iter().flat_map(|m| m.deps.iter()));
+        self.try_apply_waiting_on(txn_id, &deps, mutations)
+    }
 
-        if let Some(added) = self.register_waits_or_refuse(txn_id, &deps)? {
+    /// [`Self::try_apply_writeset_borrowed`] for a caller that holds the
+    /// transaction's dependency set itself, and not a copy in every view.
+    ///
+    /// The set is shared, not copied, when the write-set parks: the state machine
+    /// passes the one in its `TxnState`, so a stalled transaction's dependencies
+    /// are held once.
+    pub fn try_apply_waiting_on(
+        &self,
+        txn_id: TxnId,
+        deps: &DepSet,
+        mutations: &[MutationView<'_>],
+    ) -> Result<Vec<(TxnId, Vec<u8>)>, ApplyError> {
+        if let Some(added) = self.register_waits_or_refuse(txn_id, deps)? {
             // Park the WHOLE write-set: the parked representation must outlive this
             // call, so the borrowed payloads are materialized here (a large set spills
             // to disk in `build_parked_set`).
@@ -2122,11 +2159,7 @@ impl DepWaitApplier {
 
     /// The dependencies `waiter` is still parked on (empty when it is not parked).
     pub fn parked_deps_of(&self, waiter: &TxnId) -> Vec<TxnId> {
-        self.graph
-            .lock()
-            .deps_of(waiter)
-            .map(|deps| deps.iter().copied().collect())
-            .unwrap_or_default()
+        self.graph.lock().deps_of(waiter).unwrap_or_default()
     }
 
     /// Release `waiter` from its wait on `dep`, which executes after it and so

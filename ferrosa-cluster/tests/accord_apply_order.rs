@@ -1,0 +1,374 @@
+//! Which transactions a replica has applied, and in what order, compared after
+//! every event with a model that keeps every dependency (t_243e5110, CL-109).
+//!
+//! The wait graph stores shared lists and one watched dependency per waiter, not
+//! the edges themselves. These tests hold it to the edges: a transaction applies
+//! exactly when its write-set is here and everything it depends on has ended, is
+//! gone, or executes after it. They drive `AccordStateMachine`, both through the
+//! call that holds the state lock and through the three steps that do not.
+//!
+//! Most tests are a chain, `C` behind `A` and `B` with `B` behind `A`, and each
+//! ends `B` a different way.
+//!
+//! Last revised: 2026-12-17
+//! Last changed: first version.
+
+// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
+#![allow(clippy::result_large_err)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
+
+use ferrosa_cluster::accord::apply::{ApplyError, ApplyErrorInfo, ApplyMutation, StorageApplier};
+use ferrosa_cluster::accord::state_machine::{
+    execute_apply_durability, execute_apply_retry, AccordStateMachine, ApplyStep,
+};
+use ferrosa_common::accord::{BallotNumber, Timestamp, TxnId};
+use ferrosa_storage::accord::sync_writer::MockSyncWriter;
+
+/// Nanoseconds between the proposed timestamps of consecutive transactions.
+const STEP: u64 = 100;
+
+fn stamp(time: u64) -> Timestamp {
+    Timestamp::new(0, time, 1)
+}
+
+fn txn(i: usize) -> TxnId {
+    TxnId(stamp(1_000 + i as u64 * STEP))
+}
+
+fn index(id: &TxnId) -> usize {
+    ((id.0.time - 1_000) / STEP) as usize
+}
+
+/// Records what reaches storage, or refuses it. As the `StorageApplier` contract
+/// asks, a write-set it already holds is a no-op, counted in `repeats`.
+#[derive(Default)]
+struct Storage {
+    refusing: AtomicBool,
+    written: parking_lot::Mutex<Vec<usize>>,
+    repeats: parking_lot::Mutex<Vec<usize>>,
+}
+
+impl StorageApplier for Storage {
+    fn apply(&self, txn_id: TxnId, _mutation: ApplyMutation) -> Result<(), ApplyError> {
+        if self.refusing.load(SeqCst) {
+            return Err(ApplyError::from(ApplyErrorInfo {
+                txn_id,
+                reason: "injected storage refusal".into(),
+            }));
+        }
+        let mut written = self.written.lock();
+        if written.contains(&index(&txn_id)) {
+            self.repeats.lock().push(index(&txn_id));
+        } else {
+            written.push(index(&txn_id));
+        }
+        Ok(())
+    }
+}
+
+/// One event at a replica. Every transaction is PreAccepted before the first.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// Committed at its proposed timestamp, or `later` places past it.
+    Commit { i: usize, later: u64 },
+    /// The write-set arrives, through the call that holds the state lock.
+    Apply(usize),
+    /// The write-set arrives through the lock-free path, and maintenance prunes
+    /// between the decision and the durable step.
+    ApplyAcrossPrune(usize),
+    /// Ended without a write: a failed condition or an invalidated transaction.
+    EndWithoutWrite(usize),
+    /// Maintenance forgets everything that has applied.
+    Prune,
+    /// Storage starts refusing, or stops.
+    Refuse(bool),
+    /// Maintenance offers refused write-sets to storage again.
+    Retry,
+}
+
+/// What must be true of a replica, from the full dependency lists.
+#[derive(Default)]
+struct Model {
+    deps: Vec<BTreeSet<usize>>,
+    /// Execution time, once committed.
+    at: BTreeMap<usize, u64>,
+    arrived: BTreeSet<usize>,
+    /// Refused by storage and waiting for a retry.
+    refused: BTreeSet<usize>,
+    ended: BTreeSet<usize>,
+    written: BTreeSet<usize>,
+}
+
+impl Model {
+    /// `i` must not be written before `dep` has ended.
+    fn waits_for(&self, i: usize, dep: usize) -> bool {
+        !self.ended.contains(&dep) && self.at.get(&dep).is_none_or(|t| *t < self.at[&i])
+    }
+
+    fn settle(&mut self, refusing: bool) {
+        loop {
+            let ready = self.arrived.iter().copied().find(|i| {
+                !self.ended.contains(i)
+                    && !self.refused.contains(i)
+                    && !self.deps[*i].iter().any(|dep| self.waits_for(*i, *dep))
+            });
+            let Some(i) = ready else { break };
+            if refusing {
+                self.refused.insert(i);
+            } else {
+                self.ended.insert(i);
+                self.written.insert(i);
+            }
+        }
+    }
+}
+
+struct Replica {
+    sm: AccordStateMachine,
+    storage: Arc<Storage>,
+    model: Model,
+}
+
+impl Replica {
+    fn new(deps: &[Vec<usize>]) -> Self {
+        let storage = Arc::new(Storage::default());
+        let mut sm =
+            AccordStateMachine::with_applier(1, Arc::new(MockSyncWriter::new()), storage.clone());
+        for i in 0..deps.len() {
+            sm.handle_preaccept(txn(i), txn(i).0, b"key", BallotNumber(0), 0);
+        }
+        let model = Model {
+            deps: deps.iter().map(|d| d.iter().copied().collect()).collect(),
+            ..Model::default()
+        };
+        Self { sm, storage, model }
+    }
+
+    fn commit(&mut self, i: usize, later: u64) {
+        if self.model.ended.contains(&i) || self.model.at.contains_key(&i) {
+            return;
+        }
+        // The last digits keep two execution times from being equal.
+        let t = txn(i).0.time + later * STEP + u64::from(later > 0) * (1 + i as u64);
+        let deps = self.model.deps[i].iter().map(|d| txn(*d)).collect();
+        self.sm.handle_commit(txn(i), txn(i).0, stamp(t), deps);
+        self.model.at.insert(i, t);
+    }
+
+    /// A coordinator sends an Apply only once the commit is acknowledged.
+    fn arrives(&mut self, i: usize) -> bool {
+        let sent = self.model.at.contains_key(&i) && !self.model.ended.contains(&i);
+        if sent {
+            self.model.arrived.insert(i);
+            // Offered to storage again, whatever it said before.
+            self.model.refused.remove(&i);
+        }
+        sent
+    }
+
+    fn apply_unlocked(&mut self, i: usize, between: impl FnOnce(&mut Self)) {
+        if !self.arrives(i) {
+            return between(self);
+        }
+        let ApplyStep::Durable(work) = self.sm.begin_apply_owned(txn(i), vec![b"w".to_vec()])
+        else {
+            panic!("a committed write owes durable work");
+        };
+        between(self);
+        let outcome = execute_apply_durability(*work);
+        self.sm.finish_apply(txn(i), outcome);
+    }
+
+    fn step(&mut self, step: Step) {
+        let before = self.storage.written.lock().len();
+        let ended_before = self.model.ended.clone();
+        match step {
+            Step::Commit { i, later } => self.commit(i, later),
+            Step::Apply(i) => {
+                if self.arrives(i) {
+                    self.sm.handle_apply_writeset(txn(i), vec![b"w".to_vec()]);
+                }
+            }
+            Step::ApplyAcrossPrune(i) => self.apply_unlocked(i, |r| {
+                r.sm.prune_applied();
+            }),
+            Step::EndWithoutWrite(i) => {
+                if self.model.ended.insert(i) {
+                    self.model.refused.remove(&i);
+                    self.sm.handle_apply_writeset(txn(i), Vec::new());
+                }
+            }
+            Step::Prune => {
+                self.sm.prune_applied();
+            }
+            Step::Refuse(on) => self.storage.refusing.store(on, SeqCst),
+            Step::Retry => {
+                self.model.refused.clear();
+                if let Some(work) = self.sm.begin_apply_retry() {
+                    let outcome = execute_apply_retry(work);
+                    self.sm.finish_apply_retry(outcome);
+                }
+            }
+        }
+        self.model.settle(self.storage.refusing.load(SeqCst));
+        self.check(step, before, ended_before);
+    }
+
+    fn check(&self, step: Step, before: usize, ended_before: BTreeSet<usize>) {
+        let written = self.storage.written.lock();
+        let got: BTreeSet<usize> = written.iter().copied().collect();
+        let repeats = self.storage.repeats.lock();
+        assert!(repeats.is_empty(), "{step:?}: {repeats:?} written twice");
+        assert_eq!(
+            got, self.model.written,
+            "{step:?}: written (left) differs from what the full dependency lists allow (right)"
+        );
+        // Within the step, each one only after what it waits for.
+        let mut ended = ended_before;
+        ended.extend(self.model.ended.difference(&self.model.written));
+        for i in &written[before..] {
+            for dep in &self.model.deps[*i] {
+                let first = self.model.at.get(dep).is_none_or(|t| *t < self.model.at[i]);
+                assert!(
+                    !first || ended.contains(dep),
+                    "{step:?}: {i} was written before {dep}, which executes first"
+                );
+            }
+            ended.insert(*i);
+        }
+    }
+
+    fn written(&self) -> Vec<usize> {
+        self.storage.written.lock().clone()
+    }
+
+    /// Everything arrives in the end, so everything must end.
+    fn finish(&mut self) {
+        self.step(Step::Refuse(false));
+        self.step(Step::Retry);
+        for i in 0..self.model.deps.len() {
+            self.step(Step::Commit { i, later: 0 });
+        }
+        for i in 0..self.model.deps.len() {
+            self.step(Step::Apply(i));
+        }
+        assert_eq!(self.model.ended.len(), self.model.deps.len());
+        assert_eq!(
+            self.sm.stalled_applies(std::time::Duration::ZERO),
+            None,
+            "nothing may stay parked"
+        );
+    }
+}
+
+const A: usize = 0;
+const B: usize = 1;
+const C: usize = 2;
+const D: usize = 3;
+
+/// `B` behind `A`, `C` behind both, `D` behind all three; committed in order.
+fn chain() -> Replica {
+    let mut replica = Replica::new(&[vec![], vec![A], vec![A, B], vec![A, B, C]]);
+    for i in [A, B, C, D] {
+        replica.step(Step::Commit { i, later: 0 });
+    }
+    replica
+}
+
+/// `D` waits for `B` when `A` and `B` apply and are pruned. A transaction that
+/// was already past its decision then registers on the pruned `B`, which must not
+/// make `D` wait for it again.
+#[test]
+fn a_pruned_transaction_stays_resolved_for_the_ones_behind_it() {
+    let mut replica = chain();
+    replica.step(Step::Apply(D));
+    replica.step(Step::Apply(A));
+    replica.step(Step::Apply(B));
+    replica.step(Step::ApplyAcrossPrune(C));
+    assert_eq!(replica.written(), [A, B, C, D]);
+    replica.finish();
+}
+
+/// `B` is ended without a write while `C` is behind it. `C` must still wait for
+/// `A`, which only its own list says now.
+#[test]
+fn an_invalidated_transaction_leaves_the_ones_behind_it_waiting_for_the_rest() {
+    let mut replica = chain();
+    replica.step(Step::Apply(B));
+    replica.step(Step::Apply(C));
+    replica.step(Step::EndWithoutWrite(B));
+    assert_eq!(replica.written(), [0usize; 0], "A has not applied");
+    replica.step(Step::Apply(A));
+    assert_eq!(replica.written(), [A, C]);
+    replica.finish();
+}
+
+/// Storage refuses `B` as the cascade reaches it. `C` and `D` must not pass it,
+/// and must follow once it is taken.
+#[test]
+fn a_refused_transaction_holds_the_ones_behind_it_until_the_retry() {
+    let mut replica = chain();
+    replica.step(Step::Apply(D));
+    replica.step(Step::Apply(C));
+    replica.step(Step::Apply(A));
+    replica.step(Step::Refuse(true));
+    replica.step(Step::Apply(B));
+    assert_eq!(replica.written(), [A]);
+    replica.step(Step::Refuse(false));
+    replica.step(Step::Retry);
+    assert_eq!(replica.written(), [A, B, C, D]);
+    replica.finish();
+}
+
+/// Everything behind `B` is here and `A` has applied, and `B`'s write-set comes
+/// last.
+#[test]
+fn a_late_transaction_holds_the_ones_behind_it_and_then_releases_them() {
+    let mut replica = chain();
+    for i in [D, C, A] {
+        replica.step(Step::Apply(i));
+    }
+    replica.step(Step::Prune);
+    assert_eq!(replica.written(), [A]);
+    replica.step(Step::Apply(B));
+    assert_eq!(replica.written(), [A, B, C, D]);
+    replica.finish();
+}
+
+/// `B` commits with a later timestamp than it was proposed with, after `C` and
+/// `D` parked behind it. Neither waits for `B` any more, both still wait for `A`,
+/// and `B` now follows them.
+#[test]
+fn a_transaction_committed_later_than_proposed_releases_the_ones_behind_it() {
+    let mut replica = Replica::new(&[vec![], vec![A, C, D], vec![A, B], vec![A, B, C]]);
+    for i in [A, C, D] {
+        replica.step(Step::Commit { i, later: 0 });
+    }
+    replica.step(Step::Apply(C));
+    replica.step(Step::Apply(D));
+    replica.step(Step::Commit { i: B, later: 5 });
+    assert_eq!(replica.written(), [0usize; 0], "A has not applied");
+    replica.step(Step::Apply(B));
+    replica.step(Step::Apply(A));
+    assert_eq!(replica.written(), [A, C, D, B]);
+    replica.finish();
+}
+
+/// `C` waits for `B` and is then ended without a write. `B`, whose list names `C`
+/// too, is past its decision when `C` is pruned, so it registers on `C`. That is
+/// no cycle: `C` waits for nothing any more. The graph used to keep half of its
+/// edge, and refused the committed write of `B` for good.
+#[test]
+fn a_transaction_that_ended_while_waiting_closes_no_cycle() {
+    let mut replica = Replica::new(&[vec![], vec![C], vec![B]]);
+    replica.step(Step::Commit { i: C, later: 1 });
+    replica.step(Step::Commit { i: B, later: 0 });
+    replica.step(Step::Apply(C));
+    replica.step(Step::EndWithoutWrite(C));
+    replica.step(Step::ApplyAcrossPrune(B));
+    assert_eq!(replica.written(), [B]);
+    replica.finish();
+}

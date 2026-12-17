@@ -31,6 +31,7 @@ use ferrosa_common::accord::{
     AcceptedBallot, BallotNumber, HybridLogicalClock, PromisedBallot, Timestamp, TxnId, TxnPhase,
     TxnState,
 };
+use ferrosa_common::accord_deps::DepSet;
 use ferrosa_storage::accord::conflict_index::{
     ConflictIndex, InFlightWrite, TxnStatus, DEFAULT_CONFLICT_INDEX_RESERVE,
 };
@@ -207,7 +208,7 @@ pub struct ApplyDurableWork {
     engine: Arc<DepWaitApplier>,
     txn_id: TxnId,
     t: Timestamp,
-    deps: Vec<TxnId>,
+    deps: DepSet,
     writes: Vec<Vec<u8>>,
 }
 
@@ -251,10 +252,13 @@ pub fn execute_apply_durability(work: ApplyDurableWork) -> ApplyDurableOutcome {
         .map(|data| MutationView {
             data,
             t: work.t,
-            deps: &work.deps,
+            deps: &[],
         })
         .collect();
-    match work.engine.try_apply_writeset_borrowed(work.txn_id, &views) {
+    match work
+        .engine
+        .try_apply_waiting_on(work.txn_id, &work.deps, &views)
+    {
         Ok(applied) => ApplyDurableOutcome {
             applied,
             storage_ok: true,
@@ -307,7 +311,7 @@ enum ApplyDecision {
     /// A no-write finalize for a registered txn: marker it, then cascade.
     NoWriteFinalize,
     /// A real write-set: the agreed execution `t` and the raw dependency set.
-    Persist { t: Timestamp, deps: Vec<TxnId> },
+    Persist { t: Timestamp, deps: DepSet },
 }
 
 impl AccordStateMachine {
@@ -910,11 +914,13 @@ impl AccordStateMachine {
         // Track whether THIS call created the TxnState, so a persist failure can
         // roll back cleanly (a retried/duplicate PreAccept must not be erased).
         // Create or update TxnState.
+        let deps_vec: Vec<TxnId> = deps.into_iter().collect();
+        let stored_deps = self.shared_deps(&txn_id, deps_vec.clone());
         let state = self
             .txn_states
             .entry(txn_id)
             .or_insert_with(|| TxnState::new(txn_id, t0));
-        state.pre_accept(t, deps.clone());
+        state.pre_accept(t, stored_deps);
 
         // Persist before reply.
         let data = format!("PreAccepted:{}:{}", txn_id.0.time, t.time);
@@ -935,7 +941,6 @@ impl AccordStateMachine {
             return SmResponse::None;
         }
 
-        let deps_vec: Vec<TxnId> = deps.into_iter().collect();
         SmResponse::PreAcceptOK {
             txn_id,
             t,
@@ -987,8 +992,9 @@ impl AccordStateMachine {
 
         // Dependencies observed locally during PreAccept are monotonic. A
         // delayed Accept must not erase a conflict this replica already saw.
-        let mut deps_set: HashSet<TxnId> = deps.iter().copied().collect();
-        deps_set.extend(state.deps.iter().copied());
+        let mut merged = deps;
+        merged.extend(state.deps.iter().copied());
+        let deps_set = self.shared_deps(&txn_id, merged);
         let accepted_deps: Vec<TxnId> = deps_set.iter().copied().collect();
 
         // Persist BEFORE advancing in-memory state, as Commit and Apply do. A
@@ -1066,7 +1072,7 @@ impl AccordStateMachine {
         }
 
         // Durable — now safe to advance committed state and wake dependents.
-        let deps_set: HashSet<TxnId> = deps.into_iter().collect();
+        let deps_set = self.shared_deps(&txn_id, deps);
         if let Some(state) = self.txn_states.get_mut(&txn_id) {
             state.commit(t, deps_set);
         }
@@ -1213,7 +1219,7 @@ impl AccordStateMachine {
                 } else {
                     ApplyDecision::Persist {
                         t: state.t,
-                        deps: state.deps.iter().copied().collect(),
+                        deps: state.deps.clone(),
                     }
                 }
             }
@@ -1240,12 +1246,31 @@ impl AccordStateMachine {
     /// abandonment (measured live: ~30% of explicit transactions hit that bound).
     /// The read path refuses to wait on such a dependency too
     /// (`unapplied_conflicts_before`), so the apply path is not stricter than it.
-    /// Filtering before the graph sees the set is the whole fix: no extra lock, no
-    /// clone of any state, and the existing allocation is reused.
-    fn ordered_deps(&self, deps: Vec<TxnId>, t: &Timestamp) -> Vec<TxnId> {
-        deps.into_iter()
-            .filter(|dep| self.waits_for(dep, t))
-            .collect()
+    /// Filtering before the graph sees the set is the whole fix. The result shares
+    /// its storage with the transaction's own set, and is that set when nothing
+    /// has to go.
+    fn ordered_deps(&self, deps: DepSet, t: &Timestamp) -> DepSet {
+        let mut ordered = deps.clone();
+        for dep in deps.iter().filter(|dep| !self.waits_for(dep, t)) {
+            ordered.remove(dep);
+        }
+        ordered
+    }
+
+    /// `wanted` as the set to store for `txn_id`, sharing what it has in common
+    /// with a set this replica already holds.
+    ///
+    /// Two are likely to be nearly the same: the one stored for this transaction
+    /// in an earlier phase, and that of the newest dependency, which was ordered
+    /// behind all the others. The content is `wanted` whatever it shares with.
+    fn shared_deps(&self, txn_id: &TxnId, wanted: Vec<TxnId>) -> DepSet {
+        let newest = wanted.iter().max().copied();
+        let bases = [Some(*txn_id), newest]
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.txn_states.get(&id))
+            .map(|state| &state.deps);
+        DepSet::sharing(wanted, bases)
     }
 
     /// Whether a transaction executing at `t` must wait for `dep` to apply on
@@ -1331,18 +1356,14 @@ impl AccordStateMachine {
                     .collect();
                 let views: Vec<MutationView<'_>> = writes
                     .iter()
-                    .map(|data| MutationView {
-                        data,
-                        t,
-                        deps: &deps,
-                    })
+                    .map(|data| MutationView { data, t, deps: &[] })
                     .collect();
                 let applied = {
                     // Serialize with the lock-free path: the engine's park/cascade
                     // decision is a check-then-act the state lock no longer covers.
                     let _gate = self.apply_gate.lock();
                     self.apply_engine
-                        .try_apply_writeset_borrowed(txn_id, &views)
+                        .try_apply_waiting_on(txn_id, &deps, &views)
                 };
                 let applied = match applied {
                     Ok(applied) => applied,

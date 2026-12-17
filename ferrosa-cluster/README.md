@@ -1259,7 +1259,8 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   this, two transactions whose PreAccepts crossed each waited on the other until
   the dependency wait failed both, with every replica live (FMEA CL-28). A
   dependency cycle among parked transactions is refused loudly, never dropped.
-  A committed write-set is **kept until it applies** (FMEA CL-109). The
+  A committed write-set is **kept until it applies** (FMEA CL-109), for as long
+  as the process runs: a restart loses it (t_1cd00fbb). The
   coordinator returns at quorum and does not send an Apply again, so this replica
   holds the only copy that can still reach its storage. One that storage refuses
   (disk reserve, memtable backpressure, a failed fsync) is kept too, and the
@@ -1435,11 +1436,18 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   ordering unions dependencies across ALL keys: PreAccept fans `AccordPreAcceptV2`
   (every key) so each replica registers the txn under all its keys and returns the
   dep union, serializing transactions that overlap on a non-first key (t_276e12).
-- `dep_wait.rs` — waits-for graph, kept acyclic. `register_waits` adds all of a
+- `dep_wait.rs` — waits-for graph, kept acyclic. It stores no edges: a waiter
+  holds the same shared `DepSet` its `TxnState` does, and an edge exists while
+  that list names a dependency that has not resolved since the waiter registered.
+  One stalled transaction makes every later one on its key name the whole
+  backlog, so N waiters have N²/2 edges; storing them, and one list per
+  transaction, held 1.6 GB at 4,000 (t_243e5110). Each waiter watches its newest
+  unresolved dependency and looks at its list again only when that one resolves.
+  What a transaction waits on did not change. `register_waits` adds all of a
   waiter's edges and searches for a cycle ONCE (`find_cycle_through`): only a path
   from a newly added dependency back to the waiter can close one, so the search is
-  iterative and bidirectional (forward along `waiting_on` from the new deps,
-  backward along `waited_by` from the waiter, cheaper side first, stopping when
+  iterative and bidirectional (forward from the new deps to what they wait on,
+  backward from the waiter to what waits on it, cheaper side first, stopping when
   either side is exhausted) and costs about one unit per dependency on an in-order
   backlog. A refusal rolls back exactly the edges that call added. The per-
   dependency full re-walk it replaced pinned a node's apply thread (CL-103,
