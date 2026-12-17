@@ -2,7 +2,7 @@
 //!
 //! An omitted column takes, in order:
 //!
-//! 1. a D15 id from [`crate::serial_id::next_id`] when it is `bigserial`;
+//! 1. a durable standalone SERIAL/BIGSERIAL reservation or a legacy/cluster D15 id;
 //! 2. its recorded `DEFAULT` ([`crate::pg_default::column_default`]), compiled
 //!    once per statement by `ferrosa_sql::compile_default` and evaluated per row
 //!    at the statement's time;
@@ -28,6 +28,7 @@ use crate::query::{column_value_to_cql, error_response};
 /// How one omitted column is filled.
 enum Fill {
     Serial,
+    Reserved(std::ops::RangeInclusive<i64>),
     Default(DefaultExpr),
 }
 
@@ -58,7 +59,10 @@ impl InsertDefaults {
     /// # Errors
     ///
     /// A recorded DEFAULT that does not compile: never skipped.
-    pub(crate) fn compile(
+    pub(crate) async fn compile(
+        engine: &ferrosa_storage::StorageEngine,
+        schema: &Schema,
+        count: usize,
         meta: &TableMetadata,
         supplied: &[String],
     ) -> Result<Self, BackendMessage> {
@@ -67,7 +71,26 @@ impl InsertDefaults {
             if supplied.iter().any(|s| s == column) {
                 continue;
             }
-            if crate::pg_default::is_bigserial(meta, column) {
+            if let Some(id) = crate::serial_int4::sequence(meta, column)
+                .map_err(|e| error_response("58000", &e))?
+            {
+                if schema.deployment_mode()
+                    != ferrosa_common::deployment_mode::DeploymentMode::Standalone
+                {
+                    return Err(error_response(
+                        "0A000",
+                        "SERIAL requires a standalone deployment",
+                    ));
+                }
+                let first =
+                    crate::serial_int4::allocate(engine.data_dir().to_path_buf(), id, Some(count))
+                        .await
+                        .map_err(|e| error_response("58000", &e))?;
+                fills.push((
+                    column.clone(),
+                    Fill::Reserved(first..=first + (count as i64 - 1)),
+                ));
+            } else if crate::pg_default::is_bigserial(meta, column) {
                 fills.push((column.clone(), Fill::Serial));
             } else if let Some(sql) = crate::pg_default::column_default(meta, column) {
                 let compiled = ferrosa_sql::compile_default(sql)
@@ -84,22 +107,26 @@ impl InsertDefaults {
     ///
     /// The DEFAULT's evaluation error, or a value its column cannot store.
     pub(crate) fn apply(
-        &self,
+        &mut self,
         ctx: &FillCtx<'_>,
         row: &mut RowFill<'_>,
     ) -> Result<(), BackendMessage> {
-        for (column, fill) in &self.fills {
+        for (column, fill) in &mut self.fills {
             debug_assert!(
                 !row.col_values.contains_key(column),
                 "a supplied column is never filled"
             );
             let value = match fill {
+                Fill::Reserved(ids) => SqlValue::Int(
+                    ids.next()
+                        .ok_or_else(|| error_response("58000", "SERIAL reservation exhausted"))?,
+                ),
                 Fill::Serial => SqlValue::Int(crate::serial_id::next_id()),
                 Fill::Default(expr) => expr
                     .eval(ctx.timestamp_micros)
                     .map_err(|e| crate::query::exec_error_response(&e))?,
             };
-            let meta = &ctx.meta.columns[column];
+            let meta = &ctx.meta.columns[column.as_str()];
             let ty = ferrosa_row_bridge::parse_cql_type_in_keyspace(
                 &meta.column_type,
                 ctx.ks,

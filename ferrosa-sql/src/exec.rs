@@ -44,6 +44,8 @@ use crate::types::{ColumnType, Row, Value};
 pub enum SortDir {
     Asc,
     Desc,
+    AscNullsFirst,
+    DescNullsLast,
 }
 
 /// One column of a (possibly multi-key) sort.
@@ -64,8 +66,10 @@ pub struct SortKey {
 /// invisible change.
 pub(crate) fn order_cmp(a: &Value, b: &Value, dir: SortDir) -> Ordering {
     match dir {
-        SortDir::Asc => a.sort_cmp(b),
-        SortDir::Desc => a.sort_cmp(b).reverse(),
+        SortDir::AscNullsFirst if a.is_null() || b.is_null() => b.is_null().cmp(&a.is_null()),
+        SortDir::DescNullsLast if a.is_null() || b.is_null() => a.is_null().cmp(&b.is_null()),
+        SortDir::Asc | SortDir::AscNullsFirst => a.sort_cmp(b),
+        SortDir::Desc | SortDir::DescNullsLast => a.sort_cmp(b).reverse(),
     }
 }
 

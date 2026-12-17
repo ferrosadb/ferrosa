@@ -330,6 +330,8 @@ mod tests {
             id: PreparedCache::compute_id(query),
             query: query.to_string(),
             statement: Statement::Select(SelectStatement {
+                partition_selection: None,
+                json: false,
                 keyspace: Some("ks".into()),
                 table: "t".into(),
                 columns: vec![SelectColumn::Star],

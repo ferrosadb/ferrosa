@@ -554,14 +554,16 @@ fn execute_streaming_inner<'a>(
                 .await?,
             )),
             PhysicalPlan::CreateRelationships {
+                return_clause,
                 parts,
                 filter,
                 rels,
                 endpoint_tables,
-            } => Ok(produced(
+            } => {
                 create_rel::execute_match_create(
                     parts,
                     create_rel::MatchCreate {
+                        return_clause: return_clause.as_ref(),
                         filter: filter.as_ref(),
                         rels: &rels,
                         endpoint_tables: &endpoint_tables,
@@ -575,8 +577,8 @@ fn execute_streaming_inner<'a>(
                         start,
                     },
                 )
-                .await?,
-            )),
+                .await
+            }
             PhysicalPlan::SetProperties {
                 expand,
                 assignments,
@@ -598,11 +600,13 @@ fn execute_streaming_inner<'a>(
                 .await
             }
             PhysicalPlan::RemoveProperties {
+                return_clause,
                 expand,
                 items,
                 variable_tables,
-            } => Ok(produced(
+            } => {
                 execute_remove(
+                    return_clause.as_ref(),
                     write_path,
                     *expand,
                     keyspace,
@@ -613,15 +617,17 @@ fn execute_streaming_inner<'a>(
                     start,
                     schema,
                 )
-                .await?,
-            )),
+                .await
+            }
             PhysicalPlan::DeleteNodes {
+                return_clause,
                 expand,
                 variables,
                 detach,
                 variable_tables,
             } => Ok(produced(
                 execute_delete(
+                    return_clause.as_ref(),
                     write_path,
                     *expand,
                     keyspace,
@@ -704,7 +710,11 @@ fn return_only_stream<'a>(
         edges_deleted: 0,
         execution_ms: start.elapsed().as_millis() as u64,
     };
-    (columns, Box::pin(row.take(limit)), stats)
+    (
+        columns,
+        Box::pin(row.skip(return_clause.skip).take(limit)),
+        stats,
+    )
 }
 
 /// Present an operator result that is already complete (a write, or a
@@ -1059,6 +1069,22 @@ fn graph_eval_expr<'a>(
                 )
                 .await
             }
+            Expr::Function { name, args }
+                if name.eq_ignore_ascii_case("size")
+                    && matches!(args.as_slice(), [Expr::PatternComprehension { .. }]) =>
+            {
+                let result = graph_eval_expr(
+                    &args[0],
+                    write_path,
+                    keyspace,
+                    schema,
+                    bindings,
+                    current_var,
+                    current_key,
+                )
+                .await?;
+                Ok(serde_json::json!(result.as_array().map(Vec::len)))
+            }
             // No graph-aware sub-evaluation needed for other expression kinds.
             _ => eval::eval_expr(expr, bindings),
         }
@@ -1097,17 +1123,29 @@ async fn eval_pattern_comprehension(
         )));
     }
     let hop = &hops[0];
-    if matches!(hop.direction, Direction::In) {
-        return Err(GraphError::Validation(
-            "incoming pattern comprehensions require a reverse adjacency index".into(),
-        ));
-    }
-
-    let neighbor_ids = outgoing_neighbor_ids(
+    let inferred_label = if hop.target_label.is_none() && !matches!(hop.direction, Direction::Both)
+    {
+        schema
+            .zip(hop.rel_type.as_deref())
+            .and_then(|(schema, kind)| resolve_table_by_graph_label(schema, keyspace, kind))
+            .and_then(|meta| {
+                meta.extensions
+                    .get(if matches!(hop.direction, Direction::In) {
+                        "graph.source_label"
+                    } else {
+                        "graph.target_label"
+                    })
+                    .cloned()
+            })
+    } else {
+        None
+    };
+    let neighbor_ids = comprehension_neighbor_ids(
         write_path,
         keyspace,
         schema,
         current_key,
+        hop.direction,
         hop.rel_type.as_deref(),
     )
     .await?;
@@ -1119,7 +1157,7 @@ async fn eval_pattern_comprehension(
             keyspace,
             schema,
             &neighbor_id,
-            hop.target_label.as_deref(),
+            hop.target_label.as_deref().or(inferred_label.as_deref()),
             hop.target_props.as_slice(),
             hop.target_var.as_deref().unwrap_or("_comprehension_target"),
         )
@@ -1142,13 +1180,14 @@ async fn eval_pattern_comprehension(
     Ok(serde_json::Value::Array(out))
 }
 
-/// Collect outgoing neighbor vertex ids for a source vertex over an optional
+/// Collect neighbor vertex ids for a source vertex over an optional
 /// relationship type, using the adjacency index with an edge-table fallback.
-async fn outgoing_neighbor_ids(
+async fn comprehension_neighbor_ids(
     write_path: &dyn GraphWrite,
     keyspace: &str,
     schema: Option<&Schema>,
     source_key: &DecoratedKey,
+    direction: Direction,
     rel_type: Option<&str>,
 ) -> Result<Vec<Vec<u8>>> {
     let adj_ks = adjacency_keyspace_name(keyspace);
@@ -1164,7 +1203,7 @@ async fn outgoing_neighbor_ids(
         if let Some(partition) = write_path.read(&adj_table_id, key).await? {
             for row in &partition.rows {
                 if let Some(neighbor_id) =
-                    traversable_neighbor_id(row, rel_type, Some(DIRECTION_OUT))
+                    traversable_neighbor_id(row, rel_type, expected_adjacency_direction(direction))
                 {
                     neighbor_ids.push(neighbor_id);
                 }
@@ -1172,7 +1211,7 @@ async fn outgoing_neighbor_ids(
         }
     }
 
-    if neighbor_ids.is_empty() {
+    if neighbor_ids.is_empty() && !matches!(direction, Direction::In) {
         if let (Some(schema_ref), Some(rel_type)) = (schema, rel_type) {
             if let Some(edge_meta) = resolve_table_by_graph_label(schema_ref, keyspace, rel_type) {
                 if edge_meta
@@ -1297,6 +1336,7 @@ fn execute_unwind(
         };
         let rows: RowStream<'static> = Box::pin(
             futures::stream::iter(states)
+                .skip(return_clause.skip)
                 .map(move |state| eval_return_items(&return_clause.items, &state.bindings))
                 .take(limit),
         );
@@ -1307,6 +1347,7 @@ fn execute_unwind(
         rows.push(eval_return_items(&return_clause.items, &state.bindings)?);
     }
     sort_projected_rows_by_bindings(&mut rows, &states, &return_clause)?;
+    rows.drain(..return_clause.skip.min(rows.len()));
     if let Some(limit) = return_clause.limit {
         rows.truncate(limit.max(0) as usize);
     }
@@ -1611,8 +1652,6 @@ async fn execute_expand_streaming<'a>(
     parts: ExpandParts,
     ctx: ExpandCtx<'a>,
 ) -> StreamingPlanResult<'a> {
-    use futures::StreamExt as _;
-
     let plan = ExpandPlan {
         anchor: &parts.anchor,
         hops: &parts.hops,
@@ -1677,8 +1716,7 @@ async fn execute_expand_streaming<'a>(
         .items
         .iter()
         .any(|item| expr_has_pattern_comprehension(&item.expr));
-    let distinct = parts.return_clause.distinct;
-    let limit = parts.return_clause.limit.map(|limit| limit.max(0) as usize);
+    let tail = parts.return_clause.clone();
     // Stats are returned up front (see `execute_streaming`), so `execution_ms`
     // is measured here rather than after the last row. For a streamed Expand it
     // therefore EXCLUDES projection time, where the buffered path included it.
@@ -1690,7 +1728,7 @@ async fn execute_expand_streaming<'a>(
         return_clause,
         ..
     } = parts;
-    let mut rows = project_states_stream(
+    let rows = project_states_stream(
         states,
         ExpandProjection {
             return_clause,
@@ -1702,14 +1740,7 @@ async fn execute_expand_streaming<'a>(
             schema: ctx.schema,
         },
     );
-    if distinct {
-        rows = dedup_stream(rows);
-    }
-    if let Some(limit) = limit {
-        // `rows.truncate(limit)` becomes `take(limit)`: the states past the
-        // limit are never projected at all.
-        rows = Box::pin(rows.take(limit));
-    }
+    let rows = crate::executor::spill::distinct_then_limit(rows, &tail);
     Ok((columns, rows, stats))
 }
 
@@ -1763,7 +1794,8 @@ async fn expand_to_states(plan: ExpandPlan<'_>, ctx: ExpandCtx<'_>) -> Result<Ex
     // These operators must see the candidate set before limiting. Without
     // them, a no-hop anchor can stop as soon as enough matching rows survive.
     // Never cap anchors feeding hops: early anchors may have no matching edges.
-    let limit_is_safe = return_clause.order_by.is_empty()
+    let limit_is_safe = return_clause.skip == 0
+        && return_clause.order_by.is_empty()
         && !return_clause.distinct
         && with_pipeline.is_none()
         && post_filters.is_empty()
@@ -2681,161 +2713,220 @@ async fn execute_optional_hops(
         .flat_map(|hop| hop.var.iter().chain(hop.rel_var.iter()))
         .cloned()
         .collect();
-    let mut current_states = states;
-    let adj_ks = adjacency_keyspace_name(keyspace);
-    let adj_table_id = TableId::new(&adj_ks, "adjacency");
-
-    for hop in optional_hops {
-        check_timeout(start, config.query_timeout)?;
-        let mut next_states = Vec::new();
-        let mut frontier = current_states.into_stream();
-        while let Some(state) = frontier.next().await {
-            let state = &state?;
-            let before_len = next_states.len();
-            let vertex_key = &state.current_key;
-            if matches!(hop.direction, Direction::In) {
-                return Err(GraphError::Validation(
-                    "incoming OPTIONAL MATCH requires a reverse adjacency index".into(),
-                ));
-            }
-            if let Some(partition) = write_path.read(&adj_table_id, vertex_key).await? {
-                stats.edges_read += partition.rows.len();
-                let edge_meta = hop
-                    .edge_table
-                    .as_ref()
-                    .and_then(|et| table_metadata_for(schema, &et.keyspace, &et.table));
-                let vertex_meta = hop
-                    .vertex_table
-                    .as_ref()
-                    .and_then(|vt| table_metadata_for(schema, &vt.keyspace, &vt.table));
-                for row in &partition.rows {
-                    if !adjacency_row_matches_direction(&row.clustering, hop.direction) {
-                        continue;
-                    }
-                    let Some(neighbor_id) = traversable_neighbor_id(
-                        row,
-                        hop.edge_label.as_deref(),
-                        expected_adjacency_direction(hop.direction),
-                    ) else {
-                        continue;
-                    };
-                    let edge_match = if !hop.prop_filters.is_empty() || hop.rel_var.is_some() {
-                        if let (Some(et), Some(meta)) =
-                            (hop.edge_table.as_ref(), edge_meta.as_ref())
-                        {
-                            let edge_tid = TableId::new(&et.keyspace, &et.table);
-                            find_edge_match(
-                                write_path,
-                                &edge_tid,
-                                meta,
-                                &state.bindings,
-                                &hop.prop_filters,
-                                vertex_key.key.as_bytes(),
-                                &neighbor_id,
-                                schema,
-                            )
-                            .await?
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if !hop.prop_filters.is_empty()
-                        && !edge_row_passes_filters(edge_match.as_ref(), &hop.prop_filters)
-                    {
-                        continue;
-                    }
-                    let mut target_bindings = HashMap::new();
-                    if let Some(var_name) = &hop.var {
-                        if let Some(value) = state.bindings.get(var_name) {
-                            target_bindings.insert(var_name.clone(), value.clone());
-                        }
-                    }
-                    if let Some(edge_match) = edge_match.as_ref() {
-                        target_bindings.insert("_edge".to_string(), edge_match.json.clone());
-                    }
-                    let neighbor_json = if let (Some(vertex_tid), Some(meta)) = (
-                        hop.vertex_table
-                            .as_ref()
-                            .map(|vt| TableId::new(&vt.keyspace, &vt.table)),
-                        vertex_meta.as_ref(),
-                    ) {
-                        find_vertex_match(
-                            write_path,
-                            &vertex_tid,
-                            meta,
-                            &target_bindings,
-                            &neighbor_id,
-                            hop.target_props
-                                .iter()
-                                .filter(|(name, _)| name != "__where__")
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .as_slice(),
-                            hop.var.as_deref().unwrap_or("_optional_hop"),
-                            schema,
-                        )
-                        .await?
-                        .map(|matched| matched.json)
-                    } else {
-                        None
-                    };
-                    if hop.vertex_table.is_some() && neighbor_json.is_none() {
-                        continue;
-                    }
-                    let mut bindings = state.bindings.clone();
-                    if let Some(var_name) = &hop.var {
-                        bindings.insert(
-                            var_name.clone(),
-                            neighbor_json.unwrap_or_else(|| {
-                                serde_json::Value::String(hex::encode(&neighbor_id))
-                            }),
-                        );
-                    }
-                    let neighbor_key =
-                        DecoratedKey::new(ferrosa_common::PartitionKey::new(neighbor_id.clone()));
-                    if let Some(rel_var) = &hop.rel_var {
-                        let edge_json = edge_binding_json(
-                            row,
-                            edge_match.as_ref(),
-                            hop.edge_label.as_deref(),
-                            vertex_key,
-                            &neighbor_id,
-                        );
-                        bindings.insert(rel_var.clone(), edge_json);
-                    }
-                    push_state_with_fan_out_limit(
-                        &mut next_states,
-                        ExpandState {
-                            current_key: neighbor_key,
-                            bindings,
-                        },
-                        config.max_fan_out_per_hop,
-                    )?;
-                }
-            }
-            if next_states.len() == before_len {
-                let mut bindings = state.bindings.clone();
-                for var in &optional_vars {
-                    bindings
-                        .entry(var.clone())
-                        .or_insert(serde_json::Value::Null);
-                }
-                push_state_with_fan_out_limit(
+    let mut result = Vec::new();
+    let adj_table_id = TableId::new(adjacency_keyspace_name(keyspace), "adjacency");
+    let mut outer = states.into_stream();
+    while let Some(original) = outer.next().await {
+        let mut original = original?;
+        // Borrow the driving row on the first hop. Keep it for the null
+        // extension only if no complete optional path survives.
+        let mut current = None;
+        for hop in optional_hops {
+            check_timeout(start, config.query_timeout)?;
+            let mut next_states = Vec::new();
+            for state in current
+                .as_deref()
+                .unwrap_or(std::slice::from_ref(&original))
+            {
+                expand_optional_state(
+                    write_path,
+                    schema,
+                    config,
+                    &adj_table_id,
+                    hop,
+                    state,
                     &mut next_states,
-                    ExpandState {
-                        current_key: state.current_key.clone(),
-                        bindings,
-                    },
-                    config.max_fan_out_per_hop,
-                )?;
+                    stats,
+                )
+                .await?;
             }
+            stats.vertices_read += next_states.len();
+            current = Some(next_states);
         }
-        stats.vertices_read += next_states.len();
-        current_states = Frontier::Resident(next_states);
+        let matches = current.unwrap_or_default();
+        if matches.is_empty() {
+            for var in &optional_vars {
+                original
+                    .bindings
+                    .entry(var.clone())
+                    .or_insert(serde_json::Value::Null);
+            }
+            push_state_with_fan_out_limit(&mut result, original, config.max_fan_out_per_hop)?;
+        }
+
+        for state in matches {
+            push_state_with_fan_out_limit(&mut result, state, config.max_fan_out_per_hop)?;
+        }
     }
-    Ok(current_states)
+    Ok(Frontier::Resident(result))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn expand_optional_state(
+    write_path: &dyn GraphWrite,
+    schema: Option<&Schema>,
+    config: &GraphEngineConfig,
+    adj_table_id: &TableId,
+    hop: &Hop,
+    state: &ExpandState,
+    next_states: &mut Vec<ExpandState>,
+    stats: &mut QueryStats,
+) -> Result<()> {
+    let source;
+    let vertex_key = if let Some(var) = &hop.source_var {
+        let node = state.bindings.get(var).ok_or_else(|| {
+            GraphError::Validation(format!("unbound OPTIONAL MATCH source {var}"))
+        })?;
+        if node.is_null() {
+            return Ok(());
+        }
+        let key = node
+            .get("__ferrosa_key")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| hex::decode(id).ok())
+            .ok_or_else(|| {
+                GraphError::Validation(format!("missing OPTIONAL MATCH key for {var}"))
+            })?;
+        source = DecoratedKey::new(PartitionKey::new(key));
+        &source
+    } else {
+        &state.current_key
+    };
+    if matches!(hop.direction, Direction::In) {
+        return Err(GraphError::Validation(
+            "incoming OPTIONAL MATCH requires a reverse adjacency index".into(),
+        ));
+    }
+    if let Some(partition) = write_path.read(adj_table_id, vertex_key).await? {
+        stats.edges_read += partition.rows.len();
+        let edge_meta = hop
+            .edge_table
+            .as_ref()
+            .and_then(|et| table_metadata_for(schema, &et.keyspace, &et.table));
+        let vertex_meta = hop
+            .vertex_table
+            .as_ref()
+            .and_then(|vt| table_metadata_for(schema, &vt.keyspace, &vt.table));
+        for row in &partition.rows {
+            if !adjacency_row_matches_direction(&row.clustering, hop.direction) {
+                continue;
+            }
+            let Some(neighbor_id) = traversable_neighbor_id(
+                row,
+                hop.edge_label.as_deref(),
+                expected_adjacency_direction(hop.direction),
+            ) else {
+                continue;
+            };
+            // The adjacency entry follows the traversal direction. The edge
+            // table and the relationship value always use stored orientation.
+            // traversable_neighbor_id validated the direction component above.
+            let incoming = row.clustering.get(2) == Some(&DIRECTION_IN);
+            let (source, target) = if incoming {
+                (neighbor_id.as_slice(), vertex_key.key.as_bytes())
+            } else {
+                (vertex_key.key.as_bytes(), neighbor_id.as_slice())
+            };
+            let edge_match = if !hop.prop_filters.is_empty() || hop.rel_var.is_some() {
+                if let (Some(et), Some(meta)) = (hop.edge_table.as_ref(), edge_meta.as_ref()) {
+                    let edge_tid = TableId::new(&et.keyspace, &et.table);
+                    find_edge_match(
+                        write_path,
+                        &edge_tid,
+                        meta,
+                        &state.bindings,
+                        &hop.prop_filters,
+                        source,
+                        target,
+                        schema,
+                    )
+                    .await?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if !hop.prop_filters.is_empty()
+                && !edge_row_passes_filters(edge_match.as_ref(), &hop.prop_filters)
+            {
+                continue;
+            }
+            let mut target_bindings = HashMap::new();
+            if let Some(var_name) = &hop.var {
+                if let Some(value) = state.bindings.get(var_name) {
+                    target_bindings.insert(var_name.clone(), value.clone());
+                }
+            }
+            if let Some(edge_match) = edge_match.as_ref() {
+                target_bindings.insert("_edge".to_string(), edge_match.json.clone());
+            }
+            let neighbor_json = if let (Some(vertex_tid), Some(meta)) = (
+                hop.vertex_table
+                    .as_ref()
+                    .map(|vt| TableId::new(&vt.keyspace, &vt.table)),
+                vertex_meta.as_ref(),
+            ) {
+                find_vertex_match(
+                    write_path,
+                    &vertex_tid,
+                    meta,
+                    &target_bindings,
+                    &neighbor_id,
+                    hop.target_props
+                        .iter()
+                        .filter(|(name, _)| name != "__where__")
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .as_slice(),
+                    hop.var.as_deref().unwrap_or("_optional_hop"),
+                    schema,
+                )
+                .await?
+                .map(|matched| matched.json)
+            } else {
+                None
+            };
+            if hop.vertex_table.is_some() && neighbor_json.is_none() {
+                continue;
+            }
+            if let Some(bound) = hop.var.as_ref().and_then(|v| state.bindings.get(v)) {
+                if neighbor_json.as_ref() != Some(bound) {
+                    continue;
+                }
+            }
+            let mut bindings = state.bindings.clone();
+            if let Some(var_name) = &hop.var {
+                bindings.insert(
+                    var_name.clone(),
+                    neighbor_json
+                        .unwrap_or_else(|| serde_json::Value::String(hex::encode(&neighbor_id))),
+                );
+            }
+            let neighbor_key =
+                DecoratedKey::new(ferrosa_common::PartitionKey::new(neighbor_id.clone()));
+            if let Some(rel_var) = &hop.rel_var {
+                let edge_json = edge_binding_json(
+                    row,
+                    edge_match.as_ref(),
+                    hop.edge_label.as_deref(),
+                    if incoming { &neighbor_key } else { vertex_key },
+                    target,
+                );
+                bindings.insert(rel_var.clone(), edge_json);
+            }
+            push_state_with_fan_out_limit(
+                next_states,
+                ExpandState {
+                    current_key: neighbor_key,
+                    bindings,
+                },
+                config.max_fan_out_per_hop,
+            )?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Add one result state while enforcing the fan-out limit before growing the
@@ -3098,7 +3189,7 @@ fn edge_binding_json(
     if let Some(label) = edge_label {
         map.insert(
             "_type".to_string(),
-            serde_json::Value::String(label.to_string()),
+            serde_json::Value::String(label.split('#').next().unwrap_or(label).to_string()),
         );
     }
 
@@ -3174,7 +3265,7 @@ pub(super) fn row_to_json(
         if let Some(label) = meta.extensions.get("graph.label") {
             map.insert(
                 "__ferrosa_labels".to_string(),
-                serde_json::Value::Array(vec![serde_json::Value::String(label.clone())]),
+                serde_json::Value::Array(label.split(':').map(serde_json::Value::from).collect()),
             );
         }
     }
@@ -3212,6 +3303,12 @@ pub(super) fn row_to_json(
                 let Some(cell_idx) = meta.storage_column_index(&column.name) else {
                     continue;
                 };
+                if is_text_list(&column.column_type) {
+                    if let Some(list) = decode_text_list(row, cell_idx) {
+                        map.insert(column.name.clone(), list);
+                    }
+                    continue;
+                }
                 if let Some((_, cell)) = row.cells.iter().find(|(idx, _)| *idx == cell_idx) {
                     let value = match &cell.value {
                         Some(bytes) => decode_bytes_to_json(&column.column_type, bytes),
@@ -3911,6 +4008,30 @@ async fn hydrate_hop_neighbor(
         Direction::Out => DIRECTION_OUT,
         Direction::Both => row.clustering.get(2).copied().unwrap_or(DIRECTION_OUT),
     };
+    // Cypher trails may revisit a vertex but cannot traverse one relationship twice.
+    // Normalize incoming adjacency to storage direction. A colon prefix keeps
+    // these spillable keys outside the grammar for user variables.
+    let origin = vertex_key.key.as_bytes();
+    let (src, dst) = if neighbor_direction == DIRECTION_IN {
+        (neighbor_id.as_slice(), origin)
+    } else {
+        (origin, neighbor_id.as_slice())
+    };
+    let label_len = row
+        .clustering
+        .get(3..5)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+        .unwrap_or_default();
+    let label = row.clustering.get(5..5 + label_len).unwrap_or_default();
+    let edge_id = format!(
+        ":trail:{}:{}:{}",
+        hex::encode(src),
+        hex::encode(label),
+        hex::encode(dst)
+    );
+    if state.bindings.contains_key(&edge_id) {
+        return Ok(None);
+    }
     let need_edge =
         hop.rel_var.is_some() || !hop.prop_filters.is_empty() || hop.vertex_table.is_none();
     let resolved_edge = if hop.edge_table.is_none() && need_edge {
@@ -3923,10 +4044,9 @@ async fn hydrate_hop_neighbor(
         .as_ref()
         .or(resolved_edge.as_ref().map(|e| &e.0));
     let eff_edge_meta = edge_meta.or(resolved_edge.as_ref().map(|e| &e.1));
-    let eff_edge_label = hop
-        .edge_label
-        .as_deref()
-        .or(eff_edge_table.map(|e| e.label.as_str()));
+    let eff_edge_label = eff_edge_table
+        .map(|e| e.label.as_str())
+        .or(hop.edge_label.as_deref());
     let resolved_vertex = if hop.vertex_table.is_none() {
         match eff_edge_meta {
             Some(em) => Some(resolve_opposite_vertex(schema, em, neighbor_direction)?),
@@ -3950,8 +4070,8 @@ async fn hydrate_hop_neighbor(
                 meta,
                 &state.bindings,
                 &hop.prop_filters,
-                vertex_key.key.as_bytes(),
-                &neighbor_id,
+                src,
+                dst,
                 schema,
             )
             .await?
@@ -4013,16 +4133,30 @@ async fn hydrate_hop_neighbor(
     }
 
     if let Some(rel_var) = &hop.rel_var {
-        let edge_json = edge_binding_json(
+        let mut edge_json = edge_binding_json(
             row,
             edge_match.as_ref(),
             eff_edge_label,
-            vertex_key,
-            &neighbor_id,
+            if neighbor_direction == DIRECTION_IN {
+                &neighbor_key
+            } else {
+                vertex_key
+            },
+            dst,
         );
+        if let Some(meta) = eff_edge_meta {
+            let endpoints: Vec<_> = ["graph.source", "graph.target"]
+                .iter()
+                .filter_map(|k| meta.extensions.get(*k))
+                .collect();
+            edge_json["__ferrosa_endpoints"] = serde_json::json!(endpoints);
+            edge_json["_src"] = serde_json::json!(hex::encode(src));
+            edge_json["_dst"] = serde_json::json!(hex::encode(dst));
+        }
         bindings.insert(rel_var.clone(), edge_json);
     }
 
+    bindings.insert(edge_id, serde_json::Value::Null);
     Ok(Some(ExpandState {
         current_key: neighbor_key,
         bindings,
@@ -4468,8 +4602,8 @@ fn fallback_merge_key_type(
 async fn execute_merge(
     write_path: &dyn GraphWrite,
     merges: &[MergeOp],
-    set_clause: &[(String, String, Expr)],
-    _return_clause: Option<&crate::parser::ReturnClause>,
+    set_clause: &[crate::parser::Assignment],
+    return_clause: Option<&crate::parser::ReturnClause>,
     _config: &GraphEngineConfig,
     start: Instant,
     schema: Option<&Schema>,
@@ -4487,6 +4621,7 @@ async fn execute_merge(
     // var_name -> (table_id, key, clustering) so that SET can update the same row
     // that MERGE created or matched, including edge rows.
     let mut var_keys: HashMap<String, (TableId, DecoratedKey, Vec<u8>, bool)> = HashMap::new();
+    let mut created = std::collections::HashSet::new();
     let mut var_rows: HashMap<String, serde_json::Value> = HashMap::new();
 
     for op in merges {
@@ -4498,8 +4633,8 @@ async fn execute_merge(
             .map(|var_name| {
                 set_clause
                     .iter()
-                    .filter(|(var, _, _)| var == var_name)
-                    .map(|(_, property, expr)| (property.clone(), expr.clone()))
+                    .filter(|a| &a.var == var_name && a.on_create.is_none())
+                    .map(|a| (a.property.clone(), a.value.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -4585,7 +4720,9 @@ async fn execute_merge(
         let key = shape.key.clone();
         let clustering = shape.clustering.clone();
 
-        let skip_partition_read = merge_can_bind_schema_key_only_vertex_without_read(op, &shape);
+        let skip_partition_read = return_clause.is_none()
+            && !set_clause.iter().any(|a| a.on_create.is_some())
+            && merge_can_bind_schema_key_only_vertex_without_read(op, &shape);
 
         // Step 2: read-before-write — check for existing row unless this is a
         // schema-aware key-only vertex MERGE. Scoped graph vertex tables can have
@@ -4698,13 +4835,27 @@ async fn execute_merge(
                 };
                 Some(row_to_json(&meta, &partition, &row))
             }) {
+                let mut row_json = row_json;
+                if !row_exists {
+                    created.insert(var_name.clone());
+                }
+                if op.table.graph_type == "edge" {
+                    row_json["_type"] = serde_json::json!(op.table.label);
+                }
                 var_rows.insert(var_name.clone(), row_json);
             }
         }
     }
 
     // Step 4: apply trailing SET assignments.
-    for (var, property, val_expr) in set_clause {
+    for assignment in set_clause {
+        let (var, property, val_expr) = (&assignment.var, &assignment.property, &assignment.value);
+        if assignment
+            .on_create
+            .is_some_and(|flag| flag != created.contains(var))
+        {
+            continue;
+        }
         let Some((table_id, key, clustering, used_schema_layout)) = var_keys.get(var) else {
             return Err(GraphError::Validation(format!(
                 "execute_merge: SET references variable '{}' which was not bound by any MERGE; \
@@ -4779,11 +4930,22 @@ async fn execute_merge(
                 );
                 e
             })?;
+        let value = eval::eval_expr(val_expr, &var_rows)?;
+        if let Some(row) = var_rows.get_mut(var) {
+            row[property] = value;
+        }
         stats.vertices_written += 1;
     }
 
     stats.execution_ms = start.elapsed().as_millis() as u64;
 
+    if let Some(rc) = return_clause {
+        return Ok(GraphResult {
+            columns: build_columns(rc),
+            rows: vec![eval_return_items(&rc.items, &var_rows)?],
+            stats,
+        });
+    }
     Ok(GraphResult {
         columns: vec!["status".to_string()],
         rows: vec![vec![serde_json::Value::String(format!(
@@ -5214,6 +5376,68 @@ async fn infer_schema_aware_merge_shape(
     }))
 }
 
+fn is_text_list(ty: &str) -> bool {
+    ty.eq_ignore_ascii_case("list<text>") || ty.eq_ignore_ascii_case("list<varchar>")
+}
+
+/// Reconcile list entries using the same path, deletion and TTL rules as CQL.
+fn decode_text_list(row: &Row, index: u16) -> Option<serde_json::Value> {
+    use ferrosa_common::{CqlType, CqlValue};
+    let cells: Vec<_> = row
+        .cells
+        .iter()
+        .filter_map(|(idx, cell)| (*idx == index).then_some(cell))
+        .collect();
+    if cells.is_empty() {
+        return None;
+    }
+    let ty = CqlType::List(Box::new(CqlType::Varchar));
+    let now = i32::try_from(now_micros() / 1_000_000).unwrap_or(i32::MAX);
+    let Ok(Some(CqlValue::List(items))) =
+        ferrosa_row_bridge::assemble_column_cells(&ty, &cells, now)
+    else {
+        return None;
+    };
+    let values = items
+        .into_iter()
+        .map(|v| match v {
+            CqlValue::Text(s) => Some(serde_json::Value::String(s.to_string())),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(serde_json::Value::Array(values))
+}
+
+/// List cell paths reserve 14 bits for the element sequence. Reject an
+/// unrepresentable list before it can overwrite an earlier element.
+fn append_text_list(
+    cells: &mut Vec<(u16, CellValue)>,
+    index: u16,
+    expr: &Expr,
+    timestamp: i64,
+) -> Result<()> {
+    let Expr::List(items) = expr else {
+        return Err(GraphError::Validation("list<text> requires a list".into()));
+    };
+    if items.is_empty() || items.len() > 1 << 14 {
+        return Err(GraphError::Validation(
+            "non-frozen text lists require 1 to 16384 elements".into(),
+        ));
+    }
+    cells.reserve(items.len());
+    for (seq, item) in items.iter().enumerate() {
+        let Expr::Literal(Literal::String(value)) = item else {
+            return Err(GraphError::Validation(
+                "list<text> requires string elements".into(),
+            ));
+        };
+        let path = ferrosa_row_bridge::list_cell_path(timestamp, seq as u16);
+        let cell = CellValue::live(value.as_bytes().to_vec(), timestamp).with_path(path);
+        cells.push((index, cell));
+    }
+    Ok(())
+}
+
 fn encode_storage_ordered_cells(
     meta: &ferrosa_schema::metadata::table::TableMetadata,
     property_exprs: &HashMap<String, Expr>,
@@ -5231,6 +5455,16 @@ fn encode_storage_ordered_cells(
                             meta.keyspace, meta.name, column.name
                         ))
                     })?;
+                    if is_text_list(&column.column_type) {
+                        append_text_list(&mut create_cells, storage_idx, expr, timestamp)?;
+                        continue;
+                    }
+                    if matches!(expr, Expr::List(_)) {
+                        return Err(GraphError::Validation(format!(
+                            "column {} does not accept a text list",
+                            column.name
+                        )));
+                    }
                     let bytes = encode_expr_for_column_type(expr, &column.column_type)?;
                     create_cells.push((storage_idx, CellValue::live(bytes, timestamp)));
                 }
@@ -5887,6 +6121,35 @@ async fn execute_set(
     }))
 }
 
+/// Keep mutation RETURN rows in the same spill pipeline as SET.
+fn mutation_returns(
+    clause: Option<&ReturnClause>,
+    config: &GraphEngineConfig,
+    label: &str,
+) -> Result<Option<crate::executor::spill::RowAcc>> {
+    use crate::executor::spill::{OrderSemantics, RowAcc};
+    clause
+        .map(|rc| {
+            RowAcc::new(
+                &build_columns(rc),
+                rc,
+                config,
+                label,
+                OrderSemantics::Bindings,
+            )
+        })
+        .transpose()
+}
+
+/// Evaluate against post-mutation bindings, retaining them only for sort keys.
+fn project_mutation(
+    sink: &mut crate::executor::spill::RowAcc,
+    clause: &ReturnClause,
+    bindings: &HashMap<String, serde_json::Value>,
+) -> Result<()> {
+    sink.push(eval_return_items(&clause.items, bindings)?, bindings)
+}
+
 /// Encode one variable's `REMOVE n.prop` items as cell tombstones.
 fn remove_cells(
     keyspace: &str,
@@ -5937,6 +6200,7 @@ fn remove_cells(
 /// than silently no-op (URS-QEC-X01).
 #[allow(clippy::too_many_arguments)]
 async fn execute_remove(
+    projection: Option<&ReturnClause>,
     write_path: &dyn GraphWrite,
     expand: PhysicalPlan,
     keyspace: &str,
@@ -5946,7 +6210,7 @@ async fn execute_remove(
     virtual_tables: Option<&VirtualTableRegistry>,
     start: Instant,
     schema: Option<&Schema>,
-) -> Result<GraphResult> {
+) -> StreamingPlanResult<'static> {
     // Fail loud on label removal: there is no storage representation for
     // dropping a label (label == table membership), so never fake success.
     for item in items {
@@ -5978,6 +6242,7 @@ async fn execute_remove(
     let local_deletion_time = timestamp.div_euclid(1_000_000).clamp(0, i32::MAX as i64) as i32;
     let strategy = graph_replication_strategy(schema, keyspace)?;
 
+    let mut returned = mutation_returns(projection, config, "graph_remove_return")?;
     while let Some(row_values) = matched.next().await {
         let row_values = row_values?;
         for (col_idx, col_name) in columns.iter().enumerate() {
@@ -6034,18 +6299,30 @@ async fn execute_remove(
                 .await?;
             stats.vertices_written += 1;
         }
+        if let (Some(rc), Some(acc)) = (projection, returned.as_mut()) {
+            let mut bindings: HashMap<_, _> = columns.iter().cloned().zip(row_values).collect();
+            for item in items {
+                if let RemoveItem::Property { var, property } = item {
+                    if let Some(serde_json::Value::Object(map)) = bindings.get_mut(var) {
+                        map.remove(property);
+                    }
+                }
+            }
+            project_mutation(acc, rc, &bindings)?;
+        }
     }
-
     stats.execution_ms = start.elapsed().as_millis() as u64;
-
-    Ok(GraphResult {
+    if let (Some(rc), Some(acc)) = (projection, returned) {
+        return Ok((build_columns(rc), acc.into_stream(rc)?, stats));
+    }
+    Ok(produced(GraphResult {
         columns: vec!["status".to_string()],
         rows: vec![vec![serde_json::Value::String(format!(
             "removed properties on {} vertices",
             stats.vertices_written
         ))]],
         stats,
-    })
+    }))
 }
 
 /// Build a pure-tombstone [`Mutation`] for one row in `keyspace.table`.
@@ -6423,6 +6700,7 @@ async fn check_plain_delete_constraint(
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_delete(
+    projection: Option<&ReturnClause>,
     write_path: &dyn GraphWrite,
     expand: PhysicalPlan,
     keyspace: &str,
@@ -6493,8 +6771,36 @@ async fn execute_delete(
     let mut detach_batch: Option<detach_delete::DetachBatch<'_>> = None;
 
     // For each matched vertex in the specified variables, write a tombstone.
+    let mut count = 0_i64;
+    let counted = if let Some(rc) = projection {
+        let Some(Expr::Function { name, args }) = rc.items.first().map(|i| &i.expr) else {
+            return Err(GraphError::Validation(
+                "DELETE RETURN requires count(variable)".into(),
+            ));
+        };
+        let [Expr::Var(v)] = args.as_slice() else {
+            return Err(GraphError::Validation(
+                "DELETE RETURN requires count(variable)".into(),
+            ));
+        };
+        if rc.items.len() != 1
+            || !name.eq_ignore_ascii_case("count")
+            || (v != "*" && !variables.contains(v))
+        {
+            return Err(GraphError::Validation(
+                "DELETE RETURN requires count of a deleted variable".into(),
+            ));
+        }
+        columns.iter().position(|c| c == v)
+    } else {
+        None
+    };
     while let Some(row_values) = matched.next().await {
         let row_values = row_values?;
+        if counted.is_none_or(|idx| !row_values[idx].is_null()) {
+            count += 1;
+        }
+
         for (col_idx, col_name) in columns.iter().enumerate() {
             if !variables.iter().any(|v| v == col_name) {
                 continue;
@@ -6629,6 +6935,13 @@ async fn execute_delete(
     }
     stats.execution_ms = start.elapsed().as_millis() as u64;
 
+    if let Some(rc) = projection {
+        return Ok(GraphResult {
+            columns: build_columns(rc),
+            rows: vec![vec![serde_json::json!(count)]],
+            stats,
+        });
+    }
     Ok(GraphResult {
         columns: vec!["status".to_string()],
         rows: vec![vec![serde_json::Value::String(format!(
@@ -6653,6 +6966,7 @@ fn metadata_node_count_anchor<'a>(
     if !group_keys.is_empty()
         || projections.is_empty()
         || result_clause.distinct
+        || result_clause.skip > 0
         || result_clause.limit.is_some()
         || !result_clause.order_by.is_empty()
     {
@@ -6918,6 +7232,11 @@ async fn execute_aggregate(
 
         result_rows.push(output_row);
     }
+    sort_rows(&mut result_rows, &columns, &return_clause.order_by);
+    result_rows.drain(..return_clause.skip.min(result_rows.len()));
+    if let Some(limit) = return_clause.limit {
+        result_rows.truncate(limit.max(0) as usize);
+    }
 
     let stats = QueryStats {
         vertices_read: inner_stats.vertices_read,
@@ -7148,7 +7467,7 @@ fn column_name_for_item(item: &ReturnItem) -> String {
 }
 
 /// Convert an expression to a display-friendly column name.
-pub(super) fn expr_to_column_name(expr: &Expr) -> String {
+pub(crate) fn expr_to_column_name(expr: &Expr) -> String {
     match expr {
         Expr::Property { var, name } => format!("{var}.{name}"),
         Expr::Var(v) => v.clone(),
@@ -7679,6 +7998,7 @@ mod tests {
                     direction: SortDir::Asc,
                 })
                 .collect(),
+            skip: 0,
             limit: None,
         }
     }
@@ -7959,6 +8279,7 @@ mod tests {
                     },
                     direction,
                 }],
+                skip: 0,
                 limit: None,
             };
 
@@ -8210,6 +8531,7 @@ mod tests {
                 distinct: false,
                 items,
                 order_by: vec![],
+                skip: 0,
                 limit: None,
             },
         }
@@ -8811,11 +9133,12 @@ mod tests {
         execute_merge(
             &write_path,
             &merges,
-            &[(
-                "r".to_string(),
-                "weight".to_string(),
-                Expr::Literal(Literal::Float(1.0)),
-            )],
+            &[crate::parser::Assignment {
+                var: "r".to_string(),
+                property: "weight".to_string(),
+                value: Expr::Literal(Literal::Float(1.0)),
+                on_create: None,
+            }],
             None,
             &GraphEngineConfig::default(),
             Instant::now(),
@@ -9888,6 +10211,7 @@ mod tests {
             items: items.clone(),
             distinct: false,
             order_by: Vec::new(),
+            skip: 0,
             limit: Some(2),
         };
         let (_columns, rows, _stats) =
@@ -9902,6 +10226,7 @@ mod tests {
             items,
             distinct: false,
             order_by: Vec::new(),
+            skip: 0,
             limit: None,
         };
         let (_columns, rows, _stats) = execute_unwind(&list, "x", None, unlimited, Instant::now())
@@ -9988,6 +10313,7 @@ mod tests {
                 alias: None,
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
 
@@ -10001,6 +10327,7 @@ mod tests {
                 alias: None,
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
 
@@ -10368,6 +10695,7 @@ mod tests {
                     })
                     .collect(),
                 order_by: vec![],
+                skip: 0,
                 limit,
             },
         }
@@ -10618,6 +10946,7 @@ mod tests {
                     alias: Some("a".to_string()),
                 }],
                 order_by: vec![],
+                skip: 0,
                 limit: None,
             },
         };
@@ -10693,6 +11022,7 @@ mod tests {
                 distinct: false,
                 items: vec![],
                 order_by: vec![],
+                skip: 0,
                 limit: None,
             },
         };
@@ -10885,6 +11215,7 @@ mod tests {
                     alias: Some("x".to_string()),
                 }],
                 order_by: vec![],
+                skip: 0,
                 limit: None,
             },
         };
@@ -10928,6 +11259,7 @@ mod tests {
                 alias: None,
             }],
             order_by: vec![],
+            skip: 0,
             limit,
         }
     }
@@ -10990,6 +11322,7 @@ mod tests {
                 alias: None,
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
         let states = || {
@@ -11039,6 +11372,7 @@ mod tests {
                 alias: None,
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
         let stream: crate::executor::stream::RowStream<'_> = {
@@ -11071,6 +11405,7 @@ mod tests {
                 alias: None,
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
         let mut stream = project_states_stream(

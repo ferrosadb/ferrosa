@@ -4,7 +4,7 @@
 //! against ferrosa's CQL-backed triple store.
 //! Correctness: legacy RDF identity tests and COUNT/JSON/protocol regressions.
 //! Last revised: 2026-10-27
-//! Last changed: Plan bounded COUNT and reject unsupported aggregate input algebra.
+//! Last changed: Keep aggregate input projection and ordering inside the reduction.
 
 use spargebra::algebra::GraphPattern;
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
@@ -127,6 +127,11 @@ pub struct OrderCondition {
 pub enum PlanStep {
     /// Evaluate one storage operation against the current solutions.
     Triple(usize),
+    Values(Vec<std::collections::HashMap<String, crate::results::Binding>>),
+    Union(Vec<PlanStep>, Vec<PlanStep>),
+    Optional(Vec<PlanStep>, Option<spargebra::algebra::Expression>),
+    Minus(Vec<PlanStep>),
+    Exists(Vec<PlanStep>, bool),
     /// Apply a filter at its algebra position.
     Filter(usize),
     /// Bind an expression result, retaining the solution on expression errors.
@@ -139,7 +144,12 @@ pub enum PlanStep {
         left: Vec<PlanStep>,
         right: Vec<PlanStep>,
     },
-    /// Fold an independently scoped input into COUNT accumulators.
+    /// Apply an aggregate input subquery's ORDER BY and projection locally.
+    ProjectOrdered {
+        projection: Vec<String>,
+        order_by: Vec<OrderCondition>,
+    },
+    /// Fold an independently scoped input into aggregate accumulators.
     Count {
         input: Vec<PlanStep>,
         variables: Vec<String>,
@@ -147,12 +157,14 @@ pub enum PlanStep {
     },
 }
 
-/// A validated COUNT expression; `None` denotes COUNT(*).
+/// A validated aggregate expression; `None` denotes COUNT(*).
 #[derive(Debug, Clone)]
 pub struct CountAggregate {
-    /// Expression whose successfully bound values are counted.
+    /// The reduction applied to each group's values.
+    pub function: spargebra::algebra::AggregateFunction,
+    /// Expression supplying the values to reduce.
     pub expression: Option<spargebra::algebra::Expression>,
-    /// Count distinct RDF terms or complete solution mappings.
+    /// Admit distinct RDF terms or complete solution mappings.
     pub distinct: bool,
 }
 
@@ -199,29 +211,62 @@ pub enum GraphQueryMode {
     Describe(TripleScope),
 }
 
+/// A FROM-only dataset has no named graphs. Reject graph overrides before
+/// planning so an explicit GRAPH cannot re-open a partition outside it.
+fn uses_named_graph(pattern: &GraphPattern) -> bool {
+    use spargebra::algebra::{Expression as E, GraphPattern as G};
+    match pattern {
+        G::Graph { .. } => true,
+        G::Union { left, right }
+        | G::Minus { left, right }
+        | G::Join { left, right }
+        | G::LeftJoin { left, right, .. } => uses_named_graph(left) || uses_named_graph(right),
+        G::Filter { inner, expr } => {
+            let test = if let E::Not(expr) = expr {
+                expr.as_ref()
+            } else {
+                expr
+            };
+            uses_named_graph(inner)
+                || matches!(test,E::Exists(pattern) if uses_named_graph(pattern))
+        }
+        G::Extend { inner, .. }
+        | G::Project { inner, .. }
+        | G::OrderBy { inner, .. }
+        | G::Group { inner, .. }
+        | G::Distinct { inner }
+        | G::Reduced { inner }
+        | G::Slice { inner, .. }
+        | G::Service { inner, .. } => uses_named_graph(inner),
+        G::Bgp { .. } | G::Values { .. } | G::Path { .. } => false,
+    }
+}
+
 /// Plan a SPARQL SELECT, ASK, CONSTRUCT, or DESCRIBE query.
 pub fn plan_query(query: &Query, scope: &TripleScope) -> Result<QueryPlan, SparqlError> {
-    // A `FROM`/`FROM NAMED` dataset clause names the graphs the query reads. This
-    // engine reads one graph per plan, chosen by the request (`TripleScope`), so a
-    // clause cannot be honoured — and ignoring it made `SELECT ?x FROM <g> WHERE …`
-    // scan the DEFAULT graph and return nothing (t_680e039c). The protocol layer
-    // already refuses the equivalent `default-graph-uri` override by name; refusing
-    // it here too is what makes the two request forms agree instead of answering the
-    // same question two different ways.
-    let dataset = match query {
-        Query::Select { dataset, .. }
-        | Query::Ask { dataset, .. }
-        | Query::Construct { dataset, .. }
-        | Query::Describe { dataset, .. } => dataset,
+    let pattern = match query {
+        Query::Select { pattern, .. }
+        | Query::Ask { pattern, .. }
+        | Query::Construct { pattern, .. }
+        | Query::Describe { pattern, .. } => pattern,
     };
-    if dataset.is_some() {
-        return Err(SparqlError::Plan(
-            "a FROM / FROM NAMED dataset clause is not implemented; name the graph in \
-             the request (the `default-graph-uri` parameter is refused for the same \
-             reason) or use an explicit GRAPH pattern"
-                .into(),
-        ));
-    }
+    let from_scope;
+    let scope = if let Some(dataset) = query.dataset() {
+        if uses_named_graph(pattern) {
+            return Err(SparqlError::Plan(
+                "GRAPH with a FROM dataset is unsupported".into(),
+            ));
+        }
+        if dataset.default.len() != 1 || dataset.named.as_ref().is_some_and(|v| !v.is_empty()) {
+            return Err(SparqlError::Plan(
+                "only one FROM and no FROM NAMED are supported".into(),
+            ));
+        }
+        from_scope = scope.with_isolated_graph(dataset.default[0].as_str());
+        &from_scope
+    } else {
+        scope
+    };
     match query {
         Query::Select {
             pattern, base_iri, ..
@@ -396,6 +441,20 @@ fn collect_ops(
             collect_ops(
                 inner, scope, ops, projection, limit, offset, distinct, order_by, filters, steps,
             )?;
+            use spargebra::algebra::Expression;
+            let (condition, positive) = match expr {
+                Expression::Not(inner) => (inner.as_ref(), false),
+                other => (other, true),
+            };
+            if let Expression::Exists(pattern) = condition {
+                let mut test = Vec::new();
+                collect_ops(
+                    pattern, scope, ops, projection, limit, offset, distinct, order_by, filters,
+                    &mut test,
+                )?;
+                steps.push(PlanStep::Exists(test, positive));
+                return Ok(());
+            }
             steps.push(PlanStep::Filter(filters.len()));
             filters.push(expr.clone());
         }
@@ -418,22 +477,32 @@ fn collect_ops(
             variables,
             aggregates,
         } => {
-            validate_count_input(inner)?;
+            // Only a direct projected subquery can own these local modifiers.
+            let body = match inner.as_ref() {
+                GraphPattern::Project { inner, .. } => match inner.as_ref() {
+                    GraphPattern::OrderBy { inner, .. } => inner.as_ref(),
+                    other => other,
+                },
+                other => other,
+            };
+            validate_aggregate_input(body)?;
             use spargebra::algebra::{AggregateExpression, AggregateFunction};
             let mut counts = Vec::with_capacity(aggregates.len());
             for (variable, aggregate) in aggregates {
                 let count = match aggregate {
                     AggregateExpression::CountSolutions { distinct } => CountAggregate {
+                        function: AggregateFunction::Count,
                         expression: None,
                         distinct: *distinct,
                     },
                     AggregateExpression::FunctionCall {
-                        name: AggregateFunction::Count,
+                        name,
                         expr,
                         distinct,
-                    } => {
+                    } if !matches!(name, AggregateFunction::Custom(_)) => {
                         crate::bind::validate(expr)?;
                         CountAggregate {
+                            function: name.clone(),
                             expression: Some(expr.clone()),
                             distinct: *distinct,
                         }
@@ -447,10 +516,27 @@ fn collect_ops(
                 counts.push((variable.as_str().to_owned(), count));
             }
             let mut input = Vec::new();
+            let mut local_projection = Vec::new();
+            let mut local_order = Vec::new();
             collect_ops(
-                inner, scope, ops, projection, limit, offset, distinct, order_by, filters,
+                inner,
+                scope,
+                ops,
+                &mut local_projection,
+                limit,
+                offset,
+                distinct,
+                &mut local_order,
+                filters,
                 &mut input,
             )?;
+            if matches!(inner.as_ref(), GraphPattern::Project { .. }) {
+                crate::executor::validate_order_by(&local_order)?;
+                input.push(PlanStep::ProjectOrdered {
+                    projection: local_projection,
+                    order_by: local_order,
+                });
+            }
             steps.push(PlanStep::Count {
                 input,
                 variables: variables.iter().map(|v| v.as_str().to_owned()).collect(),
@@ -552,23 +638,50 @@ fn collect_ops(
                 ops.push((tp, op));
             }
         }
-        GraphPattern::Union { left, right } => {
-            // BUG-S14: UNION support — concat both sides.
-            collect_ops(
-                left, scope, ops, projection, limit, offset, distinct, order_by, filters, steps,
-            )?;
-            // UNION appends the right side's patterns too.
-            collect_ops(
-                right, scope, ops, projection, limit, offset, distinct, order_by, filters, steps,
-            )?;
+        GraphPattern::Values {
+            variables,
+            bindings,
+        } => {
+            use crate::results::Binding;
+            use spargebra::term::GroundTerm;
+            let mut rows = Vec::new();
+            for row in bindings {
+                let mut values = std::collections::HashMap::new();
+                for (var, term) in variables.iter().zip(row) {
+                    let binding = match term {
+                        None => continue,
+                        Some(GroundTerm::NamedNode(n)) => Binding::uri(n.as_str()),
+                        Some(GroundTerm::Literal(l)) => Binding::from_literal(l),
+                        _ => return Err(SparqlError::Plan("triple VALUES not supported".into())),
+                    };
+                    values.insert(var.as_str().to_owned(), binding);
+                }
+                rows.push(values);
+            }
+            steps.push(PlanStep::Values(rows));
         }
-        GraphPattern::LeftJoin { left, .. } => {
-            // OPTIONAL → evaluate left side; right side patterns are optional.
-            // For now, just evaluate the left side (inner patterns).
+        GraphPattern::Union { left, right }
+        | GraphPattern::Minus { left, right }
+        | GraphPattern::LeftJoin { left, right, .. } => {
+            let mut lhs = Vec::new();
+            let mut rhs = Vec::new();
             collect_ops(
-                left, scope, ops, projection, limit, offset, distinct, order_by, filters, steps,
+                left, scope, ops, projection, limit, offset, distinct, order_by, filters, &mut lhs,
             )?;
-            tracing::warn!("OPTIONAL (LeftJoin) right side not yet evaluated");
+            collect_ops(
+                right, scope, ops, projection, limit, offset, distinct, order_by, filters, &mut rhs,
+            )?;
+            match pattern {
+                GraphPattern::Union { .. } => steps.push(PlanStep::Union(lhs, rhs)),
+                GraphPattern::LeftJoin { expression, .. } => {
+                    steps.extend(lhs);
+                    steps.push(PlanStep::Optional(rhs, expression.clone()));
+                }
+                _ => {
+                    steps.extend(lhs);
+                    steps.push(PlanStep::Minus(rhs));
+                }
+            }
         }
         GraphPattern::Graph { name, inner } => {
             // `GRAPH <iri> { … }` re-scopes its inner patterns onto that named
@@ -782,16 +895,23 @@ pub fn extract_describe_iris(pattern: &spargebra::algebra::GraphPattern) -> Vec<
     }
 }
 
-/// COUNT may only consume algebra the evaluator implements without changing its
+/// Aggregates may only consume algebra the evaluator implements without changing its
 /// bag of solutions. In particular, the older UNION/OPTIONAL/subquery shortcuts
 /// must never silently produce a plausible but incorrect aggregate.
-fn validate_count_input(pattern: &GraphPattern) -> Result<(), SparqlError> {
+fn validate_aggregate_input(pattern: &GraphPattern) -> Result<(), SparqlError> {
     match pattern {
-  GraphPattern::Bgp{..}|GraphPattern::Path{..}=>Ok(()),
-  GraphPattern::Filter{inner,..}|GraphPattern::Extend{inner,..}|GraphPattern::Graph{inner,..}=>validate_count_input(inner),
-  GraphPattern::Join{left,right}=>{validate_count_input(left)?;validate_count_input(right)},
-  _=>Err(SparqlError::Plan("COUNT over this input algebra is not implemented (UNION, OPTIONAL, subqueries and blocking input operators)".into()))
- }
+        GraphPattern::Bgp { .. } | GraphPattern::Path { .. } => Ok(()),
+        GraphPattern::Filter { inner, .. }
+        | GraphPattern::Extend { inner, .. }
+        | GraphPattern::Graph { inner, .. } => validate_aggregate_input(inner),
+        GraphPattern::Join { left, right } => {
+            validate_aggregate_input(left)?;
+            validate_aggregate_input(right)
+        }
+        _ => Err(SparqlError::Plan(
+            "aggregate input algebra is not implemented (UNION, OPTIONAL, nested subqueries and blocking input operators)".into(),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -991,49 +1111,18 @@ mod tests {
         );
     }
 
-    /// t_680e039c — a `FROM <graph>` dataset clause must not be silently ignored.
-    ///
-    /// `plan_query` matched `Query::Select { .. }` without reading `dataset`, so
-    /// `SELECT ?name FROM <urn:cov> WHERE { ?p foaf:name ?name }` planned a scan of
-    /// the DEFAULT graph, found nothing there, and returned an empty result. The
-    /// protocol layer refuses the equivalent `default-graph-uri` override BY NAME
-    /// (`protocol::validate`), so the same request was refused one way and silently
-    /// answered the other — the inconsistency is the defect.
-    ///
-    /// RED as written: the plan is built and the scan runs against an empty graph, so
-    /// the `is_err` assertion fails. It fails on the behaviour, not on a symbol.
     #[test]
-    fn a_from_dataset_clause_is_refused_by_name_not_ignored() {
-        let query = spargebra::SparqlParser::new()
-            .parse_query(
-                "PREFIX foaf: <http://xmlns.com/foaf/0.1/> \
-                 SELECT ?name FROM <urn:cov> WHERE { ?p foaf:name ?name }",
-            )
-            .expect("spargebra parses a FROM clause");
-        let err = plan_query(&query, &TripleScope::new("default", "urn:cov"))
-            .expect_err("a FROM clause must be refused, never planned against the default graph");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("FROM"),
-            "the refusal names the clause it cannot honour: {msg}"
-        );
-
-        // A query with no FROM still plans normally.
-        let query = spargebra::SparqlParser::new()
-            .parse_query("SELECT ?s WHERE { ?s ?p ?o }")
-            .unwrap();
-        assert!(plan_query(&query, &TripleScope::new("default", "default")).is_ok());
-
-        // ASK and CONSTRUCT carry a dataset too and must refuse the same way.
+    fn unsupported_dataset_combinations_are_refused() {
         for sql in [
-            "ASK FROM <urn:cov> WHERE { ?s ?p ?o }",
-            "CONSTRUCT { ?s ?p ?o } FROM <urn:cov> WHERE { ?s ?p ?o }",
+            "SELECT * FROM <urn:a> FROM <urn:b> WHERE { ?s ?p ?o }",
+            "ASK FROM NAMED <urn:g> WHERE { ?s ?p ?o }",
+            "ASK FROM <urn:g> WHERE { GRAPH <urn:other> { ?s ?p ?o } }",
         ] {
             let query = spargebra::SparqlParser::new().parse_query(sql).unwrap();
-            assert!(
-                plan_query(&query, &TripleScope::new("default", "urn:cov")).is_err(),
-                "{sql} must refuse the FROM clause too"
-            );
+            assert!(plan_query(&query, &TripleScope::new("default", "default"))
+                .unwrap_err()
+                .to_string()
+                .contains("FROM"));
         }
     }
 }

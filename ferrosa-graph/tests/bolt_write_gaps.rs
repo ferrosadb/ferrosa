@@ -772,3 +772,275 @@ async fn merge_vertex_is_idempotent() {
     assert_eq!(first, 1);
     assert_eq!(h.name_count("Zed").await, 1);
 }
+
+#[tokio::test]
+async fn coverage_update_projection() {
+    let h = Harness::new();
+    h.create_person(&Uuid::new_v4().to_string(), "Ann", 10)
+        .await;
+    for (tail, expected) in [
+        ("SET p += {age: 41} RETURN p.age", json!(41)),
+        ("REMOVE p.age RETURN p.age", Value::Null),
+        ("DELETE p RETURN count(p)", json!(1)),
+    ] {
+        let result = h
+            .ok(&format!("MATCH (p:Person {{name:'Ann'}}) {tail}"))
+            .await;
+        assert_eq!(result.rows, vec![vec![expected]]);
+    }
+}
+
+#[tokio::test]
+async fn coverage_merge_projection() {
+    let h = Harness::new();
+    let id = Uuid::new_v4();
+    for expected in [12, 13] {
+        let result = h.ok(&format!("MERGE (p:Person {{id:'{id}'}}) ON CREATE SET p.age = 12 ON MATCH SET p.age = 13 RETURN p.age")).await;
+        assert_eq!(result.rows, vec![vec![json!(expected)]]);
+    }
+}
+
+#[tokio::test]
+async fn coverage_relationship_projection() {
+    let h = Harness::new();
+    for name in ["Ann", "Bob"] {
+        h.create_person(&Uuid::new_v4().to_string(), name, 10).await;
+    }
+    let result = h.ok("MATCH (a:Person {name:'Ann'}), (b:Person {name:'Bob'}) CREATE (a)-[r:KNOWS]->(b) RETURN type(r)").await;
+    assert_eq!(result.rows, vec![vec![json!("KNOWS")]]);
+}
+
+#[tokio::test]
+async fn coverage_relationship_not_reused() {
+    let h = Harness::new();
+    for name in ["Ann", "Bob"] {
+        h.create_person(&Uuid::new_v4().to_string(), name, 10).await;
+    }
+    h.ok("MATCH (a:Person {name:'Ann'}), (b:Person {name:'Bob'}) CREATE (a)-[:KNOWS]->(b)")
+        .await;
+    assert!(h
+        .ok("MATCH (:Person)-[:KNOWS]->(b)<-[:KNOWS]-(c:Person) RETURN c.name")
+        .await
+        .rows
+        .is_empty());
+    assert_eq!(
+        h.ok("MATCH (:Person)-[r:KNOWS|KNOWS]->() RETURN type(r)")
+            .await
+            .rows,
+        vec![vec![json!("KNOWS")]]
+    );
+}
+
+#[tokio::test]
+async fn coverage_scalar_projection() {
+    let h = Harness::new();
+    for (query,expected) in [
+        ("RETURN -7 / 2, 7 % 3, 2 ^ 10",json!([-3,1,1024.0])),
+        ("RETURN toBoolean('true'), toInteger('x')",json!([true,null])),
+        ("RETURN ceil(1.2), floor(-1.2), round(2.5), sign(-4), sqrt(16)",json!([2.0,-2.0,3.0,-1,4.0])),
+        ("RETURN size('héllo'), reverse('abc'), substring('abcdef',1,3), toUpper('abc'), toLower('AB'), split('a,b', ','), trim(' x '), replace('aX','X','-')",json!([5,"cba","bcd","ABC","ab",["a","b"],"x","a-"])),
+        ("RETURN [x IN range(1,6) WHERE x % 2 = 0 | x*x]",json!([[4,16,36]])),
+        ("RETURN 'hello' STARTS WITH 'he' AND 'hello' ENDS WITH 'lo'",json!([true])),
+    ] {assert_eq!(json!(h.ok(query).await.rows[0]),expected,"{query}");}
+    assert!(h.run("RETURN 1 + 'a' - 2").await.is_err());
+}
+
+#[tokio::test]
+async fn coverage_all_vertices() {
+    let h = Harness::new();
+    h.create_person(&Uuid::new_v4().to_string(), "Ann", 10)
+        .await;
+    assert_eq!(
+        h.ok("MATCH (n) RETURN count(n)").await.rows,
+        vec![vec![json!(1)]]
+    );
+    h.ok("MATCH (n) DETACH DELETE n").await;
+    assert_eq!(
+        h.ok("MATCH (n) RETURN count(n)").await.rows,
+        vec![vec![json!(0)]]
+    );
+}
+
+#[tokio::test]
+async fn coverage_grouped_with() {
+    let h = Harness::new();
+    for name in ["Ann", "Bob"] {
+        h.create_person(&Uuid::new_v4().to_string(), name, 10).await;
+    }
+    assert_eq!(h.ok("MATCH (p:Person) WITH p.age AS age, count(p) AS c, collect(p.name) AS names WHERE c > 1 RETURN age,c,size(names)").await.rows,vec![vec![json!(10),json!(2),json!(2)]]);
+    assert_eq!(
+        h.ok("MATCH (p:Person) RETURN p.name, count(*) AS n ORDER BY p.name DESC LIMIT 1")
+            .await
+            .rows,
+        vec![vec![json!("Bob"), json!(1)]]
+    );
+}
+
+#[tokio::test]
+async fn coverage_optional_count_and_properties() {
+    let h = Harness::new();
+    h.create_person(&Uuid::new_v4().to_string(), "Ann", 10)
+        .await;
+    let result = h
+        .ok("MATCH (p:Person) OPTIONAL MATCH (p)-[r:KNOWS|KNOWS]->() RETURN p.name,count(r)")
+        .await;
+    assert_eq!(result.rows, vec![vec![json!("Ann"), json!(0)]]);
+    let result = h
+        .ok("MATCH (p:Person) RETURN labels(p),keys(p),properties(p)")
+        .await;
+    assert_eq!(result.rows[0][0], json!(["Person"]));
+    assert_eq!(result.rows[0][2]["name"], json!("Ann"));
+    assert!(result.rows[0][1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|k| !k.as_str().unwrap().starts_with('_')));
+}
+
+#[tokio::test]
+async fn coverage_incoming_comprehension() {
+    let h = Harness::new();
+    for name in ["Ann", "Bob"] {
+        h.create_person(&Uuid::new_v4().to_string(), name, 10).await;
+    }
+    h.ok("MATCH (a:Person {name:'Ann'}), (b:Person {name:'Bob'}) CREATE (a)-[:KNOWS]->(b)")
+        .await;
+    let result=h.ok("MATCH (p:Person {name:'Bob'}) RETURN [(p)<-[:KNOWS]-(q) | q.name] AS people, COUNT { (p)<-[:KNOWS]-() } AS n").await;
+    assert_eq!(result.rows, vec![vec![json!(["Ann"]), json!(1)]]);
+}
+
+#[tokio::test]
+async fn coverage_top_level_call() {
+    let h = Harness::new();
+    h.create_person(&Uuid::new_v4().to_string(), "Ann", 10)
+        .await;
+    assert_eq!(
+        h.ok("CALL { MATCH (p:Person) RETURN p.age AS age } RETURN age")
+            .await
+            .rows,
+        vec![vec![json!(10)]]
+    );
+    assert_eq!(h.ok("CALL { MATCH (:Person) RETURN 1 AS x UNION ALL MATCH (:Person) RETURN 1 AS x } RETURN count(x)").await.rows,vec![vec![json!(2)]]);
+}
+
+#[tokio::test]
+async fn coverage_variable_path_and_type_count() {
+    let h = Harness::new();
+    for name in ["Ann", "Bob", "Cam"] {
+        h.create_person(&Uuid::new_v4().to_string(), name, 10).await;
+    }
+    for (a, b) in [("Ann", "Bob"), ("Bob", "Cam"), ("Cam", "Ann")] {
+        h.ok(&format!(
+            "MATCH (a:Person {{name:'{a}'}}), (b:Person {{name:'{b}'}}) CREATE (a)-[:KNOWS]->(b)"
+        ))
+        .await;
+    }
+    assert_eq!(
+        h.ok("MATCH (:Person {name:'Ann'})-[:KNOWS*]->(x) RETURN DISTINCT x.name ORDER BY x.name")
+            .await
+            .rows,
+        vec![vec![json!("Ann")], vec![json!("Bob")], vec![json!("Cam")]]
+    );
+    assert_eq!(
+        h.ok("MATCH (:Person {name:'Ann'})-[:KNOWS*1..2]->(x) RETURN count(DISTINCT x)")
+            .await
+            .rows,
+        vec![vec![json!(2)]]
+    );
+    assert_eq!(
+        h.ok("MATCH ()-[r:KNOWS|KNOWS]->() RETURN type(r) AS t,count(*) AS n ORDER BY t")
+            .await
+            .rows,
+        vec![vec![json!("KNOWS"), json!(3)]]
+    );
+}
+
+#[tokio::test]
+async fn coverage_conditional_and_reduce() {
+    let h = Harness::new();
+    let result=h.ok("RETURN CASE WHEN 2 < 1 THEN bad() WHEN 2 < 3 THEN 'yes' ELSE 'no' END, reduce(s = 0, x IN [1, 2, 3] | s + x)").await;
+    assert_eq!(result.rows, vec![vec![json!("yes"), json!(6)]]);
+    assert_eq!(result.columns[1], "reduce(s = 0, x IN [1, 2, 3] | s + x)");
+}
+
+#[tokio::test]
+async fn coverage_window_and_regex() {
+    let h = Harness::new();
+    for (name, age) in [("Ann", 1), ("Bob", 3), ("Cam", 2), ("Amy", 5)] {
+        h.create_person(&Uuid::new_v4().to_string(), name, age)
+            .await;
+    }
+    assert_eq!(
+        h.ok("MATCH (p:Person) RETURN p.name ORDER BY p.age DESC SKIP 1 LIMIT 2")
+            .await
+            .rows,
+        vec![vec![json!("Bob")], vec![json!("Cam")]]
+    );
+    assert_eq!(
+        h.ok("MATCH (p:Person) WHERE p.name =~ 'A[mn].' RETURN p.name ORDER BY p.name")
+            .await
+            .rows,
+        vec![vec![json!("Amy")], vec![json!("Ann")]]
+    );
+}
+
+#[tokio::test]
+async fn coverage_catalog() {
+    let h = Harness::new();
+    assert_eq!(
+        h.ok("CALL db.labels() YIELD label RETURN label ORDER BY label")
+            .await
+            .rows,
+        vec![vec![json!("Person")]]
+    );
+    assert_eq!(
+        h.ok("CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType")
+            .await
+            .rows,
+        vec![vec![json!("KNOWS")]]
+    );
+}
+
+#[tokio::test]
+async fn coverage_point_and_calendar() {
+    let h = Harness::new();
+    for (query,expected) in [
+        ("WITH point({x:1.5,y:2.5}) AS p RETURN p.x,p.y,p.srid",json!([1.5,2.5,7203])),
+        ("RETURN point.distance(point({x:0,y:0}),point({x:3,y:4})) AS d",json!([5.0])),
+        ("WITH datetime('2024-01-02T03:04:05.678Z') AS t RETURN t.year,t.month,t.day,t.hour,t.millisecond",json!([2024,1,2,3,678])),
+        ("RETURN duration.between(date('2024-01-01'), date('2024-03-01')).days AS d",json!([0])),
+        ("WITH date('2024-02-29') + duration({days:1}) AS d RETURN d.month,d.day",json!([3,1])),
+        ("WITH localtime('13:30:54') AS t RETURN t.hour,t.minute,t.second",json!([13,30,54])),
+    ]{assert_eq!(json!(h.ok(query).await.rows[0]),expected,"{query}");}
+}
+
+#[tokio::test]
+async fn coverage_collect_slice_unwind() {
+    let h = Harness::new();
+    for name in ["B", "A"] {
+        h.create_person(&Uuid::new_v4().to_string(), name, 10).await;
+    }
+    let result=h.ok("MATCH (p:Person) WITH collect(p.name)[0..3] AS t UNWIND t AS who RETURN who ORDER BY who").await;
+    assert_eq!(result.rows, vec![vec![json!("A")], vec![json!("B")]]);
+}
+
+#[tokio::test]
+async fn coverage_path_values() {
+    let h = Harness::new();
+    for name in ["Ann", "Bob", "Cam"] {
+        h.create_person(&Uuid::new_v4().to_string(), name, 10).await;
+    }
+    for (a, b) in [("Ann", "Bob"), ("Bob", "Cam")] {
+        h.ok(&format!(
+            "MATCH (a:Person {{name:'{a}'}}), (b:Person {{name:'{b}'}}) CREATE (a)-[:KNOWS]->(b)"
+        ))
+        .await;
+    }
+    let result=h.ok("MATCH p = (:Person {name:'Ann'})-[:KNOWS*2]->(:Person) RETURN [n IN nodes(p) | n.name], size(relationships(p))").await;
+    assert_eq!(
+        result.rows,
+        vec![vec![json!(["Ann", "Bob", "Cam"]), json!(2)]]
+    );
+    assert_eq!(result.columns[0], "[n IN nodes(p) | n.name]");
+    assert_eq!(h.ok("MATCH p = shortestPath((a:Person {name:'Ann'})-[:KNOWS*..5]-(b:Person {name:'Cam'})) RETURN length(p)").await.rows,vec![vec![json!(2)]]);
+}

@@ -43,7 +43,7 @@ use ferrosa_storage::accord::row_read_set::{RowReadSet, StagedRowReads};
 
 /// What a prepared statement parses to: a table query, a no-`FROM` expression
 /// query (`SELECT version()`, `SELECT 1`), or parameterized DML (`INSERT` /
-/// `UPDATE` / `DELETE`). Transaction-control and session statements are handled
+/// `UPDATE` / `DELETE`). Transaction-control statements are handled
 /// on the simple-query path, not prepared here. The statement variants are boxed
 /// — `SelectStmt` (and, for size parity, the DML statements) are far larger than
 /// the `Exprs` variant.
@@ -56,9 +56,9 @@ pub enum PreparedKind {
     Delete(Box<DeleteStmt>),
     /// A general `UPDATE`/`DELETE` (`FROM`, `WITH`, a general `WHERE`, `RETURNING`).
     Dml(Box<ferrosa_sql::DmlStmt>),
-    /// A parameterless utility statement (DDL): no `$N`, no result rows. Ecto sends every
+    /// A parameterless utility statement (DDL or settings). SHOW returns one row. Ecto sends every
     /// migration statement as an unnamed prepared statement, so DDL has to be preparable;
-    /// executing it runs the same executor the simple-query path uses
+    /// executing DDL runs the same executor the simple-query path uses
     /// (`query::execute_utility`). Which statements qualify is `query::is_utility`.
     Utility(Box<Statement>),
     /// A statement of the procedural lane (D13): `DO`, PL/pgSQL function and trigger DDL,
@@ -92,6 +92,7 @@ pub struct Session {
     /// The authenticated role every statement on this connection is authorized
     /// against (t_e1c819ad). Set once at login; never defaulted.
     auth: ferrosa_schema::AuthContext,
+    pub(crate) settings: crate::settings::Settings,
     statements: HashMap<String, PreparedStatement>,
     portals: HashMap<String, Portal>,
     /// Set when an error occurs mid-sequence; skip messages until `Sync`.
@@ -188,6 +189,7 @@ impl Session {
     pub fn new(auth: ferrosa_schema::AuthContext) -> Self {
         Self {
             auth,
+            settings: Default::default(),
             statements: HashMap::new(),
             portals: HashMap::new(),
             error_pending: false,
@@ -486,6 +488,7 @@ impl Session {
     /// the buffered write-set. After `end_txn` no buffered write survives, so a
     /// rolled-back (or committed) transaction never re-applies on the next one.
     pub fn end_txn(&mut self) {
+        self.settings.pending = None;
         self.extended_implicit = false;
         self.implicit_txn = false;
         // PostgreSQL destroys a transaction's portals when it ends; their

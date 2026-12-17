@@ -47,9 +47,11 @@ pub enum Statement {
     Rollback,
     /// `SET <name> [=|TO] <value>`.
     Set { name: String, value: String },
+    /// `SHOW <name>`.
+    Show { name: String },
     /// `RESET <name>` (`RESET ALL` carries name `ALL`).
     Reset { name: String },
-    /// `INSERT INTO t (cols) VALUES (...)`. Boxed for size parity with `Select`.
+    /// `INSERT INTO t [(cols)] VALUES (...)`. Boxed for size parity with `Select`.
     Insert(Box<InsertStmt>),
     /// `UPDATE t SET ... WHERE ...`. Boxed for size parity with `Select`.
     Update(Box<UpdateStmt>),
@@ -88,6 +90,8 @@ pub enum Statement {
     Comment(Box<CommentStmt>),
     /// `CREATE TYPE [schema.]name AS ENUM ('label', ...)` (see [`CreateTypeStmt`]).
     CreateType(Box<CreateTypeStmt>),
+    /// Register the built-in vector extension. No external library or script.
+    CreateExtension { if_not_exists: bool },
     /// `ALTER TYPE [schema.]name ADD VALUE [IF NOT EXISTS] 'label'` (see [`AlterTypeStmt`]).
     AlterType(Box<AlterTypeStmt>),
     /// `CREATE INDEX [IF NOT EXISTS] name ON t [USING m] (cols) [WHERE pred]`.
@@ -103,7 +107,9 @@ pub struct CreateIndexStmt {
     pub name: String,
     pub table: TableRef,
     pub if_not_exists: bool,
-    /// `btree` (the default), `hash` or `gin`, lower-cased.
+    /// Single explicit pgvector operator class, only for HNSW.
+    pub vector_opclass: Option<String>,
+    /// `btree` (the default), `hash`, `gin` or `hnsw`, lower-cased.
     pub method: String,
     /// `(column, descending)`, in key order.
     pub columns: Vec<(String, bool)>,
@@ -405,9 +411,7 @@ pub struct ColumnDef {
     pub default: Option<String>,
     /// `T[]`: a one-dimensional array of `ty` (stored as a frozen CQL list).
     pub array: bool,
-    /// `bigserial` / `serial8`: `ty` is [`PgType::BigInt`] and the column's value, when an
-    /// INSERT omits it, is a server-generated unique id (D15). `serial`/`smallserial` are
-    /// refused at parse time (an id does not fit).
+    /// Omitted INSERT values use a durable standalone sequence (Integer) or D15 id (BigInt).
     pub serial: bool,
 }
 
@@ -420,6 +424,8 @@ pub enum PgType {
     Integer,
     BigInt,
     Real,
+    /// Fixed-width vector of single-precision floats.
+    Vector(u32),
     DoublePrecision,
     Numeric {
         precision: Option<u32>,
@@ -460,6 +466,7 @@ impl PgType {
             | PgType::Integer
             | PgType::BigInt
             | PgType::Real
+            | PgType::Vector(_)
             | PgType::DoublePrecision
             | PgType::Numeric { .. }
             | PgType::Boolean
@@ -499,10 +506,7 @@ impl UnsupportedClause {
     pub fn name(self) -> &'static str {
         match self {
             UnsupportedClause::Check => "CHECK",
-            UnsupportedClause::Serial => {
-                "SERIAL/SMALLSERIAL (a server-generated id needs 64 bits: use bigserial; there \
-                 are no sequences, D15)"
-            }
+            UnsupportedClause::Serial => "SMALLSERIAL",
             UnsupportedClause::DefaultExpr => "DEFAULT",
             UnsupportedClause::ForeignSchema => "schema other than public",
             UnsupportedClause::Unique => "UNIQUE",
@@ -510,16 +514,17 @@ impl UnsupportedClause {
     }
 }
 
-/// `INSERT INTO [schema.]table (col, ...) VALUES (val, ...) [RETURNING ...]`.
-/// Single-row, with literal or `$N` values (one per named column). The optional
+/// `INSERT INTO [schema.]table [(col, ...)] VALUES (val, ...) [RETURNING ...]`.
+/// One or more rows of scalar values or `$N` parameters. The optional
 /// `returning` clause names the columns to echo back (see [`Returning`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsertStmt {
     pub table: TableRef,
+    /// Empty if omitted. Resolve against the first row's width and the table's
+    /// visible columns in declaration order.
     pub columns: Vec<String>,
-    /// One entry per `VALUES (…)` tuple; every inner vec has one value per
-    /// column in `columns` (checked at parse time). A single-row INSERT is a
-    /// one-element `rows`.
+    /// One entry per VALUES tuple. All tuples have the same width, equal
+    /// to the number of named columns when the column list is explicit.
     pub rows: Vec<Vec<ScalarValue>>,
     /// `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ...`, if present.
     pub on_conflict: Option<OnConflict>,
@@ -1103,6 +1108,16 @@ impl SelectItem {
 /// condition keeps a row only when it is TRUE.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScalarExpr {
+    Fold {
+        function: FoldFunction,
+        arg: Box<ScalarExpr>,
+    },
+    /// A projected window over simple column keys with the default RANGE frame.
+    Window {
+        function: WindowFunction,
+        partition: Vec<ColumnRef>,
+        order: Vec<(ColumnRef, SortDir)>,
+    },
     Column(ColumnRef),
     Literal(Value),
     /// A `$N` placeholder (1-based).
@@ -1181,6 +1196,34 @@ pub enum UnaryOp {
     Not,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FoldFunction {
+    StringAgg {
+        delimiter: String,
+        order: Vec<(ColumnRef, SortDir)>,
+    },
+    BoolAnd,
+    BoolOr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowFunction {
+    RowNumber,
+    Rank,
+    Lag(ColumnRef),
+    Sum(ColumnRef),
+}
+impl WindowFunction {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::RowNumber => "row_number",
+            Self::Rank => "rank",
+            Self::Lag(_) => "lag",
+            Self::Sum(_) => "sum",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     /// `jsonb -> text|int`: member or element, NULL when absent.
@@ -1195,6 +1238,8 @@ pub enum BinOp {
     Div,
     Mod,
     Concat,
+    /// Case-sensitive SQL pattern match with the default backslash escape.
+    Like,
     Cmp(CmpOp),
     And,
     Or,
@@ -1221,6 +1266,8 @@ pub struct Cte {
 pub enum JoinKind {
     Inner,
     Left,
+    Right,
+    Full,
 }
 
 /// `[INNER | LEFT] JOIN table ON condition`.
@@ -1277,7 +1324,8 @@ impl SelectStmt {
     /// Whether this query needs the general planner (anything the legacy
     /// single-table / single-equi-join pipeline cannot run).
     pub fn is_general(&self) -> bool {
-        !self.ctes.is_empty()
+        self.order_by.iter().any(|item| item.distance.is_some())
+            || !self.ctes.is_empty()
             || !self.joins.is_empty()
             || matches!(&self.projection, Projection::Items(items)
                 if items.iter().any(|i| matches!(i, SelectItem::Expr { .. })))
@@ -1366,10 +1414,12 @@ impl ScalarExpr {
             ScalarExpr::Column(_)
             | ScalarExpr::Literal(_)
             | ScalarExpr::Param(_)
+            | ScalarExpr::Window { .. }
             | ScalarExpr::Aggregate { .. }
             | ScalarExpr::Exists { .. }
             | ScalarExpr::Subquery(_)
             | ScalarExpr::ArraySubquery(_) => {}
+            ScalarExpr::Fold { arg, .. } => f(arg),
             ScalarExpr::Cast { expr, .. }
             | ScalarExpr::Unary { expr, .. }
             | ScalarExpr::IsNull { expr, .. } => f(expr),
@@ -1423,7 +1473,9 @@ impl ScalarExpr {
             ScalarExpr::Column(_)
             | ScalarExpr::Literal(_)
             | ScalarExpr::Param(_)
+            | ScalarExpr::Window { .. }
             | ScalarExpr::Aggregate { .. } => Ok(()),
+            ScalarExpr::Fold { arg, .. } => f(arg),
             ScalarExpr::Exists { query, .. }
             | ScalarExpr::Subquery(query)
             | ScalarExpr::ArraySubquery(query) => q(query),
@@ -1484,6 +1536,8 @@ pub enum AggArg {
 /// aggregate mode; that resolution happens in the planner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderItem {
+    /// A distance from this source column to a constant, sorted as a hidden projection.
+    pub distance: Option<ScalarExpr>,
     pub column: ColumnRef,
     pub dir: SortDir,
 }
@@ -1504,6 +1558,13 @@ pub struct TableRef {
 /// `EXISTS`), never a sibling FROM item (no `LATERAL`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowSource {
+    /// The parser stores both operands as local CTEs so relation and parameter
+    /// traversal, including wire-side rewriting, sees both queries.
+    Set {
+        left: String,
+        right: String,
+        op: SetOperation,
+    },
     /// `(VALUES (e, …), …) AS alias(cols)`: one row per list, all the same width.
     Values {
         rows: Vec<Vec<ScalarExpr>>,
@@ -1523,6 +1584,15 @@ pub enum RowSource {
         stop: Box<ScalarExpr>,
         columns: Vec<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOperation {
+    RecursiveUnionAll,
+    UnionAll,
+    Union,
+    Except,
+    Intersect,
 }
 
 impl TableRef {
@@ -1552,6 +1622,7 @@ impl TableRef {
         out.push(self);
         match self.rows.as_deref() {
             None => {}
+            Some(RowSource::Set { .. }) => {}
             Some(RowSource::Values { rows, .. }) => {
                 for row in rows {
                     row.iter().for_each(|e| e.collect_tables(out));

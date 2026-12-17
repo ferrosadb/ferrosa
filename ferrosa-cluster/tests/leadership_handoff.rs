@@ -170,24 +170,36 @@ async fn hand_off_retries_when_the_old_leader_still_leads() {
         node_id,
         "the added voter must lead the settled retry scenario"
     );
-    // Configure the original fault scenario while every voter is settled and
-    // tick elections are pinned, then restore ordinary elections for the run.
+    // Keep seed timers pinned until transfer. A vote filter alone does
+    // not prevent a local campaign or a competing election timeout.
     for seed in &SEEDS[1..] {
         cluster.block_votes_until_transferred_to(*seed);
         cluster.block_votes_from(*seed, false);
     }
-    cluster.unpin_leadership();
+    ticks(&cluster, node_id, true);
     let changer = MembershipChanger::new(
         cluster.raft_for_node_id(node_id).expect("raft handle"),
         cluster.membership_network(),
     );
-    let res = changer.demote_voter_to_learner(host).await;
+    // Let the old leader reclaim after the deliberately failed transfer.
+    // Once a retry arrives, let that target retry its election after voter
+    // leases expire, without an unrelated timer racing it.
+    let handoff = changer.demote_voter_to_learner(host);
+    tokio::pin!(handoff);
+    let res = tokio::select! {
+        res = &mut handoff => res,
+        seed = cluster.wait_for_transfer_to(&SEEDS[1..]) => {
+            ticks(&cluster, node_id, false);
+            ticks(&cluster, seed, true);
+            handoff.await
+        }
+    };
 
     match res {
         Err(MembershipError::NotLeader {
             leader_node_id: Some(l),
         }) => assert!(
-            SEEDS[1..].contains(&l),
+            SEEDS[1..].contains(&l) && cluster.timeout_now_delivered(l) > 0,
             "a later attempt hands leadership to another voter, got {l}"
         ),
         other => panic!("expected NotLeader naming the voter that took over, got {other:?}"),

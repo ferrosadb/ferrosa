@@ -9,7 +9,8 @@
 //!   byte-for-byte with what the client sent). An empty value means "no default" — table
 //!   extensions can be set but not deleted, so `ALTER COLUMN … DROP DEFAULT` writes "".
 //! * `pg.column_serial.<column>` = `bigserial`: the column's value, when an INSERT omits it,
-//!   is a D15 id from [`crate::serial_id`]. `serial`/`smallserial` are refused at DDL time.
+//!   uses the standalone int8 counter in `pg.bigserial_sequence.<column>` when present.
+//!   Otherwise it uses a D15 id from [`crate::serial_id`]. `serial4:<uuid>` names an int4 counter.
 //!
 //! Last revised: 2026-11-08
 
@@ -21,7 +22,7 @@ use ferrosa_schema::TableMetadata;
 pub(crate) const DEFAULT_PREFIX: &str = "pg.column_default.";
 /// Prefix of a `bigserial` column's extension.
 pub(crate) const SERIAL_PREFIX: &str = "pg.column_serial.";
-/// The one serial kind recorded (D15).
+/// The D15 serial kind.
 pub(crate) const BIGSERIAL: &str = "bigserial";
 
 /// The extension recording `sql_text` as `column`'s DEFAULT (`""` clears it).

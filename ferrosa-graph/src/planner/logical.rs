@@ -59,6 +59,29 @@ impl LogicalPlan {
     }
 }
 
+/// Return only vertex tables for which every requested label is present.
+pub(crate) fn matching_vertices<'a>(
+    snap: &'a SchemaSnapshot,
+    keyspace: &str,
+    wanted: &str,
+) -> Vec<&'a str> {
+    snap.tables
+        .values()
+        .filter(|m| {
+            m.keyspace == keyspace
+                && m.extensions
+                    .get("graph.type")
+                    .is_some_and(|t| t == "vertex")
+        })
+        .filter_map(|m| m.extensions.get("graph.label").map(String::as_str))
+        .filter(|set| {
+            wanted
+                .split(':')
+                .all(|w| set.split(':').any(|l| l.eq_ignore_ascii_case(w)))
+        })
+        .collect()
+}
+
 /// Resolve a graph label to a table in the schema snapshot.
 ///
 /// Scans `snap.tables` for a table in the given keyspace whose
@@ -123,6 +146,7 @@ fn permission_for_statement(stmt: &Statement) -> Permission {
         // time), so this is a conservative safety net for a direct check.
         Statement::Unwind { write: Some(_), .. } => Permission::Modify,
         Statement::Match { .. }
+        | Statement::WithChain { .. }
         | Statement::MatchWith { .. }
         | Statement::MatchWithOptional { .. }
         | Statement::Unwind { .. }
@@ -143,6 +167,56 @@ fn permission_for_statement(stmt: &Statement) -> Permission {
     }
 }
 
+/// When all directed alternatives have a common starting label, use
+/// that vertex table as the anchor even if the query omits both labels.
+/// Normal resolution below checks the inferred table and every edge.
+fn infer_start_label(
+    snap: &SchemaSnapshot,
+    keyspace: &str,
+    statement: &mut Statement,
+) -> Result<()> {
+    let Statement::Match { pattern, .. } = statement else {
+        return Ok(());
+    };
+    let [Pattern::Path(elements)] = pattern.as_mut_slice() else {
+        return Ok(());
+    };
+    let [Pattern::Node { label, .. }, Pattern::Rel {
+        rel_type: Some(types),
+        direction,
+        length_range: None,
+        ..
+    }, Pattern::Node { label: None, .. }] = elements.as_mut_slice()
+    else {
+        return Ok(());
+    };
+    if label.is_some() {
+        return Ok(());
+    }
+    let key = match direction {
+        crate::parser::Direction::Out => "graph.source_label",
+        crate::parser::Direction::In => "graph.target_label",
+        crate::parser::Direction::Both => return Ok(()),
+    };
+    let mut inferred = None;
+    for kind in types.split('|') {
+        let edge = resolve_label(snap, keyspace, kind)?;
+        let Some(name) = snap
+            .tables
+            .get(&(edge.keyspace, edge.table))
+            .and_then(|m| m.extensions.get(key))
+        else {
+            return Ok(());
+        };
+        if inferred.as_ref().is_some_and(|prev| prev != name) {
+            return Ok(());
+        }
+        inferred = Some(name.clone());
+    }
+    *label = inferred;
+    Ok(())
+}
+
 /// Validate a Cypher statement: resolve labels and check permissions.
 ///
 /// Returns a `LogicalPlan` with all bindings resolved.
@@ -152,6 +226,9 @@ pub fn validate(
     keyspace: &str,
     statement: Statement,
 ) -> Result<LogicalPlan> {
+    let mut statement = statement;
+    infer_start_label(snap, keyspace, &mut statement)?;
+    let statement = super::anonymous::name_anonymous_nodes(statement);
     let perm = permission_for_statement(&statement);
     let mut bindings = HashMap::new();
 
@@ -248,6 +325,11 @@ pub fn validate(
         // inner subquery), which validates the outer and inner statements
         // separately. A `CallSubquery` reaching whole-statement validation is an
         // internal invariant violation — fail loud.
+        Statement::WithChain { .. } => {
+            return Err(GraphError::Validation(
+                "WITH chain requires engine orchestration".into(),
+            ))
+        }
         Statement::CallSubquery { .. } => {
             return Err(GraphError::Validation(
                 "CALL {} subquery must be orchestrated by the engine before validation".to_string(),
@@ -358,6 +440,9 @@ fn check_return_variables(
         | Statement::Unwind { return_clause, .. }
         | Statement::Return { return_clause } => Some(return_clause),
         Statement::Create { return_clause, .. }
+        | Statement::Remove { return_clause, .. }
+        | Statement::Delete { return_clause, .. }
+        | Statement::MatchCreate { return_clause, .. }
         | Statement::Merge { return_clause, .. }
         | Statement::Set { return_clause, .. } => return_clause.as_ref(),
         _ => None,
@@ -418,12 +503,13 @@ fn resolve_pattern_labels(
                         if let Some(resolved) = resolved_labels.into_iter().next() {
                             bindings.insert(var_name.clone(), resolved);
                         }
-                    } else {
+                    } else if perm != Permission::Select {
                         return Err(GraphError::Validation(
-                            "relationship variables over type alternatives are not yet supported"
-                                .to_string(),
+                            "writes over relationship type alternatives are not supported".into(),
                         ));
                     }
+                    // The read executor resolves the actual relationship table per adjacency row.
+                    // Every candidate has already passed its own permission check.
                 } else if labels.len() == 1 {
                     // An ANONYMOUS relationship still needs its edge table reachable.
                     // The write planner resolves a MERGE relationship BY LABEL among
@@ -553,6 +639,7 @@ mod tests {
                     alias: None,
                 }],
                 order_by: vec![],
+                skip: 0,
                 limit: None,
             },
         };
@@ -584,6 +671,7 @@ mod tests {
                 distinct: false,
                 items: vec![],
                 order_by: vec![],
+                skip: 0,
                 limit: None,
             },
         };
@@ -723,6 +811,7 @@ mod tests {
                     },
                 ],
                 order_by: vec![],
+                skip: 0,
                 limit: None,
             },
         };

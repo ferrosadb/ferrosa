@@ -51,12 +51,11 @@ impl Accumulator for CountAcc {
     }
 }
 
-/// Sums numeric values as f64. Non-numeric (and null) values are ignored.
-/// Returns the additive identity `0` when no numeric values were accumulated,
-/// matching openCypher semantics (`sum()` over zero rows is `0`, not null).
-pub struct SumAcc {
-    sum: f64,
-    has_value: bool,
+/// Keep integer input exact until a floating operand or integer overflow
+/// promotes the accumulator, matching Neo4j. Ignore nonnumeric inputs.
+pub enum SumAcc {
+    Integer(i64),
+    Float(f64),
 }
 
 impl Default for SumAcc {
@@ -67,27 +66,31 @@ impl Default for SumAcc {
 
 impl SumAcc {
     pub fn new() -> Self {
-        Self {
-            sum: 0.0,
-            has_value: false,
-        }
+        Self::Integer(0)
     }
 }
 
 impl Accumulator for SumAcc {
     fn accumulate(&mut self, value: &Value) {
-        if let Some(n) = value.as_f64() {
-            self.sum += n;
-            self.has_value = true;
+        match self {
+            Self::Integer(n) => {
+                if let Some(sum) = value.as_i64().and_then(|i| n.checked_add(i)) {
+                    *n = sum;
+                } else if let Some(f) = value.as_f64() {
+                    *self = Self::Float(*n as f64 + f);
+                }
+            }
+            Self::Float(n) => {
+                if let Some(f) = value.as_f64() {
+                    *n += f;
+                }
+            }
         }
     }
-
     fn finish(&self) -> Value {
-        if self.has_value {
-            serde_json::json!(self.sum)
-        } else {
-            // openCypher: sum() over zero numeric inputs is the identity 0.
-            serde_json::json!(0)
+        match self {
+            Self::Integer(n) => Value::from(*n),
+            Self::Float(f) => Value::from(*f),
         }
     }
 
@@ -335,7 +338,20 @@ mod tests {
         acc.accumulate(&serde_json::json!(10));
         acc.accumulate(&serde_json::json!(20));
         acc.accumulate(&serde_json::json!(30));
-        assert_eq!(acc.finish(), serde_json::json!(60.0));
+        assert_eq!(acc.finish(), serde_json::json!(60));
+    }
+
+    #[test]
+    fn sum_preserves_large_integers_and_promotes_on_overflow_or_float() {
+        let mut acc = SumAcc::new();
+        acc.accumulate(&Value::from(i64::MAX));
+        assert_eq!(acc.finish().as_i64(), Some(i64::MAX));
+        acc.accumulate(&Value::from(1));
+        assert!(acc.finish().is_f64());
+        let mut acc = SumAcc::new();
+        acc.accumulate(&Value::from(1));
+        acc.accumulate(&Value::from(1.0));
+        assert_eq!(acc.finish(), Value::from(2.0));
     }
 
     #[test]
@@ -345,7 +361,7 @@ mod tests {
         acc.accumulate(&serde_json::json!("not a number"));
         acc.accumulate(&serde_json::json!(20));
         acc.accumulate(&Value::Null);
-        assert_eq!(acc.finish(), serde_json::json!(30.0));
+        assert_eq!(acc.finish(), serde_json::json!(30));
     }
 
     #[test]

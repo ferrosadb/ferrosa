@@ -778,15 +778,25 @@ async fn read_entry_state(
     vertex_key: &DecoratedKey,
     clustering: &[u8],
 ) -> ferrosa_common::Result<EntryState> {
-    let Some(partition) = write_path
-        .pk_read(
-            &index.table_id,
-            vertex_key,
-            INDEX_CONSISTENCY,
-            &index.strategy,
-        )
-        .await?
-    else {
+    // A local catch-up already knows the entire adjacency key. Keep the
+    // replica-wide read for distributed repair: it must observe tombstones
+    // on every replica and preserve the quorum reconciliation contract.
+    let partition = match write_path {
+        WritePath::Direct(engine) => {
+            engine.read_clustering_row(&index.table_id, vertex_key, clustering)?
+        }
+        _ => {
+            write_path
+                .pk_read(
+                    &index.table_id,
+                    vertex_key,
+                    INDEX_CONSISTENCY,
+                    &index.strategy,
+                )
+                .await?
+        }
+    };
+    let Some(partition) = partition else {
         return Ok(EntryState::Absent);
     };
     let Some(row) = partition
@@ -1453,6 +1463,47 @@ mod tests {
         assert_eq!(m.entries_checked, 0);
         assert_eq!(m.entries_repaired, 0);
         assert_eq!(m.orphans_removed, 0);
+    }
+
+    #[tokio::test]
+    async fn catch_up_probes_one_entry_without_materializing_the_hub() {
+        use crate::allocation_test_support::allocated_bytes;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = test_storage_engine(tmp.path());
+        let schema = test_schema();
+        setup_edge_and_adjacency(&schema, &storage, "social", "knows");
+        for id in 0..128u32 {
+            write_edge(&storage, "social", "knows", b"alice", &id.to_be_bytes());
+        }
+        let wp = WritePath::direct(storage.clone());
+        let metrics = reconcile_once(&schema, &wp, "social").await;
+        assert_eq!(metrics.entries_repaired, 256);
+        let ks = adjacency_keyspace_name("social");
+        let index = AdjacencyIndex {
+            table_id: TableId::new(&ks, "adjacency"),
+            strategy: crate::executor::expand::graph_replication_strategy(Some(&schema), &ks)
+                .unwrap(),
+        };
+        let key = DecoratedKey::new(PartitionKey::new(b"alice".to_vec()));
+        // Exercise the persistent read path followed on restart, not an active memtable.
+        storage.flush(&index.table_id).unwrap();
+        let read = || storage.read(&index.table_id, &key).unwrap().unwrap();
+        let hub = read();
+        assert_eq!(hub.rows.len(), 128);
+        let row = &hub.rows[64];
+        let at = edge_written_at(row).unwrap();
+        let probe = || {
+            futures::executor::block_on(read_entry_state(&wp, &index, &key, &row.clustering))
+                .unwrap()
+        };
+        assert!(matches!(probe(),EntryState::Live(t) if t==at));
+        let (_, full) = allocated_bytes(read);
+        let (state, one) = allocated_bytes(probe);
+        assert!(matches!(state,EntryState::Live(t) if t==at));
+        assert!(
+            one < full,
+            "one adjacency lookup allocated {one} bytes vs {full} for the full partition"
+        );
     }
 
     #[tokio::test]

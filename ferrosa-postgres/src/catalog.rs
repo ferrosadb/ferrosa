@@ -250,6 +250,18 @@ pub fn pg_class(schema: &Schema) -> InMemoryTable {
         }
     }
 
+    for index in snapshot
+        .indexes
+        .values()
+        .filter(|idx| crate::pg_index::is_pg_vector_index(idx))
+    {
+        rows.push(Row::new(vec![
+            oid_val(index_oid(&index.keyspace, &index.name)),
+            Value::Text(index.name.clone().into()),
+            oid_val(namespace_oid(&index.keyspace)),
+            Value::Text("i".into()),
+        ]));
+    }
     InMemoryTable::new(rel_schema, rows)
 }
 
@@ -506,6 +518,27 @@ pub fn pg_index(schema: &Schema) -> InMemoryTable {
         ]));
     }
 
+    for index in snapshot
+        .indexes
+        .values()
+        .filter(|idx| crate::pg_index::is_pg_vector_index(idx))
+    {
+        let Some(meta) = snapshot
+            .tables
+            .get(&(index.keyspace.clone(), index.table.clone()))
+        else {
+            continue;
+        };
+        let Some(nums) = attnums_of(meta, &index.target_columns) else {
+            continue;
+        };
+        rows.push(Row::new(vec![
+            oid_val(index_oid(&index.keyspace, &index.name)),
+            oid_val(relation_oid(&index.keyspace, &index.table)),
+            Value::Bool(false),
+            attnum_vector(&nums),
+        ]));
+    }
     InMemoryTable::new(rel_schema, rows)
 }
 
@@ -577,7 +610,9 @@ fn primary_key_attnums(keyspace: &str, table: &str, meta: &TableMetadata) -> Opt
 }
 
 /// The `pg_catalog` relations this front end serves (projected or streamed).
-pub(crate) const CATALOG_RELATIONS: [&str; 9] = [
+pub(crate) const CATALOG_RELATIONS: [&str; 11] = [
+    "pg_extension",
+    "pg_available_extensions",
     "pg_namespace",
     "pg_class",
     "pg_attribute",
@@ -879,7 +914,48 @@ fn qualify_in_scalar(expr: &mut ferrosa_sql::ScalarExpr, ctes: &[String]) {
 ///
 /// Propagates a [`PgTypeError`] from [`pg_attribute`] / [`pg_type`].
 pub fn catalog_tables(schema: &Schema) -> Result<Vec<(String, InMemoryTable)>, PgTypeError> {
+    let snap = schema.snapshot();
+    let installed = snap.vector_extension.as_ref();
+    let extensions = InMemoryTable::new(
+        RelSchema::new(vec![
+            Column::new("oid", ColumnType::Oid),
+            Column::new("extname", ColumnType::Text),
+            Column::new("extowner", ColumnType::Oid),
+            Column::new("extnamespace", ColumnType::Oid),
+            Column::new("extrelocatable", ColumnType::Bool),
+            Column::new("extversion", ColumnType::Text),
+        ]),
+        installed
+            .into_iter()
+            .map(|e| {
+                Row::new(vec![
+                    oid_val(e.oid),
+                    Value::Text("vector".into()),
+                    oid_val(synthetic_oid("role", &e.owner)),
+                    oid_val(e.namespace_oid),
+                    Value::Bool(false),
+                    Value::Text(e.version.clone().into()),
+                ])
+            })
+            .collect(),
+    );
+    let available = InMemoryTable::new(
+        RelSchema::new(vec![
+            Column::new("name", ColumnType::Text),
+            Column::new("default_version", ColumnType::Text),
+            Column::new("installed_version", ColumnType::Text),
+            Column::new("comment", ColumnType::Text),
+        ]),
+        vec![Row::new(vec![
+            Value::Text("vector".into()),
+            Value::Text(crate::pg_extension::VERSION.into()),
+            installed.map_or(Value::Null, |e| Value::Text(e.version.clone().into())),
+            Value::Text("Ferrosa built-in vector operations".into()),
+        ])],
+    );
     Ok(vec![
+        ("pg_extension".into(), extensions),
+        ("pg_available_extensions".into(), available),
         ("pg_namespace".to_string(), pg_namespace(schema)),
         ("pg_class".to_string(), pg_class(schema)),
         ("pg_attribute".to_string(), pg_attribute(schema)?),
@@ -934,7 +1010,12 @@ pub(crate) fn resolve_regclass(schema: &Schema, default_schema: &str, name: &str
             && table == primary_key_index_name(tbl)
             && !crate::pg_key::of(meta).is_empty()
     });
-    is_index.then(|| index_oid(&keyspace, &table))
+    let vector = snapshot.indexes.values().any(|index| {
+        index.keyspace == keyspace
+            && index.name == table
+            && crate::pg_index::is_pg_vector_index(index)
+    });
+    (is_index || vector).then(|| index_oid(&keyspace, &table))
 }
 
 /// Split a `regclass` name into its parts: `ks.tbl`, `"ks"."tbl"`, or `tbl`.
@@ -1600,13 +1681,15 @@ mod tests {
     }
 
     #[test]
-    fn catalog_tables_exposes_all_six_relations() {
+    fn catalog_tables_exposes_materialized_relations() {
         let schema = schema_with_ks_tbl();
         let tables = catalog_tables(&schema).expect("catalog projects");
         let names: Vec<&str> = tables.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
             names,
             vec![
+                "pg_extension",
+                "pg_available_extensions",
                 "pg_namespace",
                 "pg_class",
                 "pg_attribute",
@@ -1625,4 +1708,74 @@ mod tests {
         let b = pg_class(&schema_with_ks_tbl());
         assert_eq!(rows_of(&a), rows_of(&b));
     }
+}
+/// Small information_schema projections backed by the same live metadata as pg_attribute.
+pub(crate) fn information_schema(
+    schema: &Schema,
+    relation: &str,
+) -> Result<Option<InMemoryTable>, PgTypeError> {
+    let mut columns = vec![
+        Column::new("table_schema", ColumnType::Text),
+        Column::new("table_name", ColumnType::Text),
+    ];
+    match relation {
+        "tables" => columns.push(Column::new("table_type", ColumnType::Text)),
+        "columns" => columns.extend([
+            Column::new("column_name", ColumnType::Text),
+            Column::new("ordinal_position", ColumnType::Int),
+            Column::new("data_type", ColumnType::Text),
+            Column::new("is_nullable", ColumnType::Text),
+        ]),
+        _ => return Ok(None),
+    }
+    let snapshot = schema.snapshot();
+    let mut rows = Vec::new();
+    for (ks, table) in sorted_tables(&snapshot) {
+        let name = Value::Text(table.clone().into());
+        let namespace = Value::Text(ks.clone().into());
+        if relation == "tables" {
+            rows.push(Row::new(vec![
+                namespace,
+                name,
+                Value::Text("BASE TABLE".into()),
+            ]));
+            continue;
+        }
+        let Some(meta) = snapshot.tables.get(&(ks, table)) else {
+            continue;
+        };
+        let key = crate::pg_key::of(meta);
+        for (col, (_, ordinal)) in meta.columns.values().zip(column_attnums(meta)) {
+            if ordinal < 1 {
+                continue;
+            }
+            let ty = crate::pg_types::pg_type_of_table_column(meta, col, schema)?;
+            let data_type = if crate::pg_enum::column_enum(meta, &col.name).is_some() {
+                "USER-DEFINED"
+            } else {
+                match ty.typname {
+                    "int4" => "integer",
+                    "int8" => "bigint",
+                    "float8" => "double precision",
+                    "bool" => "boolean",
+                    "timestamp" => "timestamp without time zone",
+                    "timestamptz" => "timestamp with time zone",
+                    "time" => "time without time zone",
+                    n if n.starts_with('_') => "ARRAY",
+                    n => n,
+                }
+            };
+            let required =
+                key.contains(&col.name) || crate::pg_constraint::is_not_null(meta, &col.name);
+            rows.push(Row::new(vec![
+                namespace.clone(),
+                name.clone(),
+                Value::Text(col.name.clone().into()),
+                Value::Int(ordinal),
+                Value::Text(data_type.into()),
+                Value::Text(if required { "NO" } else { "YES" }.into()),
+            ]));
+        }
+    }
+    Ok(Some(InMemoryTable::new(RelSchema::new(columns), rows)))
 }

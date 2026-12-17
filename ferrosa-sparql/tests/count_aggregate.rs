@@ -243,3 +243,162 @@ async fn streamed_count_obeys_bind_filter_and_constant_constraints() {
         1
     );
 }
+
+async fn aggregate_row(
+    engine: &SparqlEngine,
+    query: &str,
+) -> std::collections::HashMap<String, ferrosa_sparql::results::Binding> {
+    let SparqlResult::Select(mut result) = engine.execute(query, KS).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(result.results.bindings.len(), 1);
+    result.results.bindings.pop().unwrap()
+}
+
+#[tokio::test]
+async fn numeric_aggregates_preserve_multiplicity_and_types() {
+    let (engine, _dir) = fixture();
+    engine.execute_update("INSERT DATA { GRAPH <urn:g> { <urn:a> <urn:p> 2 . <urn:b> <urn:p> 2 . <urn:c> <urn:p> 11 } }", KS).await.unwrap();
+    let row = aggregate_row(
+        &engine,
+        "SELECT (COUNT(?x) AS ?n) (SUM(?x) AS ?sum) (AVG(?x) AS ?avg) (MIN(?x) AS ?min)
+        (MAX(?x) AS ?max) (SUM(DISTINCT ?x) AS ?unique) (AVG(DISTINCT ?x) AS ?mean)
+        WHERE { GRAPH <urn:g> { ?s <urn:p> ?x } }",
+    )
+    .await;
+    for (name, value) in [
+        ("n", "3"),
+        ("sum", "15"),
+        ("min", "2"),
+        ("max", "11"),
+        ("unique", "13"),
+    ] {
+        assert_eq!(row[name].scalar_value(), Some(value));
+        assert_eq!(
+            row[name].datatype(),
+            Some("http://www.w3.org/2001/XMLSchema#integer")
+        );
+    }
+    for (name, value) in [("avg", 5.0), ("mean", 6.5)] {
+        assert_eq!(
+            row[name].scalar_value().unwrap().parse::<f64>().unwrap(),
+            value
+        );
+        assert_eq!(
+            row[name].datatype(),
+            Some("http://www.w3.org/2001/XMLSchema#decimal")
+        );
+    }
+}
+
+#[tokio::test]
+async fn spilled_aggregate_partials_merge_before_having() {
+    let (engine, _dir) = fixture();
+    engine
+        .execute_update(
+            "INSERT DATA { <urn:a> <urn:p> 4, 8 . <urn:b> <urn:p> 5 }",
+            KS,
+        )
+        .await
+        .unwrap();
+    let row = aggregate_row(
+        &engine,
+        "SELECT ?s (SUM(?x) AS ?sum) (AVG(?x) AS ?mean) (MIN(?x) AS ?lo) (MAX(?x) AS ?hi)
+        WHERE { ?s <urn:p> ?x } GROUP BY ?s HAVING (SUM(?x) > 5) ORDER BY ?s",
+    )
+    .await;
+    for (name, value) in [("s", "urn:a"), ("sum", "12"), ("lo", "4"), ("hi", "8")] {
+        assert_eq!(row[name].scalar_value(), Some(value));
+    }
+    assert_eq!(
+        row["mean"].scalar_value().unwrap().parse::<f64>().unwrap(),
+        6.0
+    );
+}
+
+#[tokio::test]
+async fn empty_aggregate_results() {
+    let (engine, _dir) = fixture();
+    let row = aggregate_row(
+        &engine,
+        "SELECT (SUM(?x) AS ?sum) (AVG(?x) AS ?avg) (MIN(?x) AS ?lo) (MAX(?x) AS ?hi)
+        (SAMPLE(?x) AS ?sample) (GROUP_CONCAT(?x) AS ?all) WHERE { ?s <urn:p> ?x }",
+    )
+    .await;
+    assert_eq!(row["sum"].scalar_value(), Some("0"));
+    assert_eq!(row["avg"].scalar_value(), Some("0"));
+    assert_eq!(row["all"].scalar_value(), Some(""));
+    for name in ["lo", "hi", "sample"] {
+        assert!(!row.contains_key(name));
+    }
+}
+
+#[tokio::test]
+async fn concatenation_observes_subquery_order_and_projection() {
+    let (engine, _dir) = fixture();
+    engine
+        .execute_update(
+            r#"INSERT DATA { <urn:a> <urn:p> "z" . <urn:b> <urn:p> "a" . <urn:c> <urn:p> "a" }"#,
+            KS,
+        )
+        .await
+        .unwrap();
+    let row = aggregate_row(&engine,
+        r#"SELECT (GROUP_CONCAT(?x; SEPARATOR="|") AS ?all) (SAMPLE(?x) AS ?sample) (COUNT(DISTINCT ?x) AS ?n)
+        (COUNT(?s) AS ?hidden) WHERE { SELECT ?x WHERE { ?s <urn:p> ?x } ORDER BY ?x }"#).await;
+    assert_eq!(row["all"].scalar_value(), Some("a|a|z"));
+    assert!(matches!(row["sample"].scalar_value(), Some("a" | "z")));
+    assert_eq!(row["n"].scalar_value(), Some("2"));
+    assert_eq!(row["hidden"].scalar_value(), Some("0"));
+}
+
+#[tokio::test]
+async fn decimal_sums_are_exact_and_type_errors_do_not_discard_the_group() {
+    let (engine, _dir) = fixture();
+    engine
+        .execute_update(
+            r#"INSERT DATA { <urn:a> <urn:p> 0.1, 0.2 . <urn:b> <urn:p> "1", 2 }"#,
+            KS,
+        )
+        .await
+        .unwrap();
+    let row = aggregate_row(
+        &engine,
+        "SELECT (SUM(?x) AS ?sum) (AVG(?x) AS ?avg) WHERE { <urn:a> <urn:p> ?x }",
+    )
+    .await;
+    assert_eq!(row["sum"].scalar_value(), Some("0.3"));
+    assert_eq!(row["avg"].scalar_value(), Some("0.15"));
+    let mixed = aggregate_row(
+        &engine,
+        "SELECT (SUM(?x) AS ?sum) (AVG(?x) AS ?avg) (COUNT(?x) AS ?n) WHERE { <urn:b> <urn:p> ?x }",
+    )
+    .await;
+    assert_eq!(mixed["n"].scalar_value(), Some("2"));
+    assert!(!mixed.contains_key("sum") && !mixed.contains_key("avg"));
+}
+
+#[tokio::test]
+async fn aggregate_subquery_joins_only_its_projected_result() {
+    let (engine, _dir) = fixture();
+    seed(&engine).await;
+    let row = aggregate_row(
+        &engine,
+        "SELECT ?s ?a WHERE { ?s <urn:p> ?a { SELECT (MAX(?x) AS ?a) WHERE { ?y <urn:p> ?x } } }",
+    )
+    .await;
+    assert_eq!(row["s"].scalar_value(), Some("urn:c"));
+    assert_eq!(row["a"].scalar_value(), Some("2"));
+    assert_eq!(row.len(), 2);
+}
+
+#[tokio::test]
+async fn aggregate_precision_overflow_returns_a_query_error() {
+    let (engine, _dir) = fixture();
+    engine.execute_update(
+        r#"INSERT DATA { <urn:a> <urn:p> "79228162514264337593543950335"^^<http://www.w3.org/2001/XMLSchema#decimal>, 0.1 }"#, KS).await.unwrap();
+    let result = engine
+        .execute("SELECT (SUM(?x) AS ?sum) WHERE { ?s <urn:p> ?x }", KS)
+        .await;
+    assert!(matches!(result,Err(e) if e.to_string().contains("precision or range")));
+}

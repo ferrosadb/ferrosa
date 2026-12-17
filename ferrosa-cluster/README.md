@@ -1775,3 +1775,10 @@ cleanly instead of receiving an unknown message type. The legacy key-only
 node serves range scans through the streaming path; with
 `FERROSA_BULK_STREAMING_RANGE_READ=0` every `range_read_*stream*` entry point,
 projected and unprojected, refuses rather than return a partial scan.
+
+### Standalone PostgreSQL extension registration
+
+Pair and Raft schema projections initialize vector_extension to None.
+The PostgreSQL built-in registration belongs to a standalone database and
+does not change the peer wire format. Pair and cluster nodes cannot install
+the extension through their DDL paths.

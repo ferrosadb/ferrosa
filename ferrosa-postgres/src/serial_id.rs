@@ -18,8 +18,8 @@
 //! (`distinct_nodes_never_collide`); ids are positive and fit a signed `bigint`
 //! (`fits_a_positive_bigint`); one node never repeats (`next_strictly_increases`,
 //! `same_node_distinct_pairs`). Ids are NOT dense and NOT ordered across nodes. `serial`
-//! (int4) cannot hold one (`serial_cannot_hold_an_id`), so `serial`/`smallserial` are refused
-//! at DDL time.
+//! (int4) cannot hold one (`serial_cannot_hold_an_id`), so standalone `serial` uses a separate
+//! durable counter. `smallserial` is refused.
 //!
 //! The node tag. Uniqueness across nodes needs distinct tags, and nothing in the front end
 //! assigns small unique node numbers yet. The tag is `FERROSA_PG_SERIAL_NODE_TAG` (0–1023)

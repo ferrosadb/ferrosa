@@ -65,20 +65,20 @@ fn eval_expr(expr: &Expression, bindings: &HashMap<String, Binding>) -> Value {
             Value::Boolean(values_equal(&l, &r))
         }
 
-        Expression::Greater(left, right) => {
+        Expression::Greater(left, right)
+        | Expression::GreaterOrEqual(left, right)
+        | Expression::Less(left, right)
+        | Expression::LessOrEqual(left, right) => {
             let l = eval_expr(left, bindings);
             let r = eval_expr(right, bindings);
-            Value::Boolean(compare_values(&l, &r).is_some_and(|c| c > 0))
+            Value::Boolean(compare_values(&l, &r).is_some_and(|c| match expr {
+                Expression::Greater(..) => c > 0,
+                Expression::GreaterOrEqual(..) => c >= 0,
+                Expression::Less(..) => c < 0,
+                _ => c <= 0,
+            }))
         }
 
-        Expression::Less(left, right) => {
-            let l = eval_expr(left, bindings);
-            let r = eval_expr(right, bindings);
-            Value::Boolean(compare_values(&l, &r).is_some_and(|c| c < 0))
-        }
-
-        // GreaterOrEqual and LessOrEqual are represented as Not(Less) and Not(Greater)
-        // by spargebra, so we handle them via Not.
         Expression::And(left, right) => {
             let l = eval_filter(left, bindings);
             let r = eval_filter(right, bindings);
@@ -180,6 +180,17 @@ fn eval_function(
             .unwrap_or(Value::Null)
     };
     match func {
+        F::IsLiteral | F::IsIri | F::IsBlank => {
+            let Some(term) = args.first().and_then(|expr| eval_term(expr, bindings)) else {
+                return Value::Null;
+            };
+            Value::Boolean(matches!(
+                (func, term),
+                (F::IsLiteral, Binding::Literal { .. })
+                    | (F::IsIri, Binding::Uri { .. })
+                    | (F::IsBlank, Binding::BlankNode { .. })
+            ))
+        }
         // STR(x): the lexical/string form of the value.
         F::Str => match arg0() {
             Value::Null => Value::Null,
@@ -381,6 +392,10 @@ pub fn order_cmp(
     let va = eval_expr(expr, a);
     let vb = eval_expr(expr, b);
     cmp_values(&va, &vb)
+}
+
+pub(crate) fn compare_bindings(a: &Binding, b: &Binding) -> std::cmp::Ordering {
+    cmp_values(&binding_to_value(a), &binding_to_value(b))
 }
 
 fn cmp_values(a: &Value, b: &Value) -> std::cmp::Ordering {

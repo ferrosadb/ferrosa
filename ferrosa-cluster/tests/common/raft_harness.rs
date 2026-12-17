@@ -104,6 +104,7 @@ enum RpcEnvelope {
 #[derive(Clone, Default)]
 struct NodeRegistry {
     inner: Arc<StdMutex<NodeRegistryInner>>,
+    transfer_delivered: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Default)]
@@ -249,6 +250,8 @@ impl NodeRegistry {
     fn record_timeout_now(&self, target: u64) {
         let mut g = self.inner.lock().expect("registry lock");
         *g.timeout_now_delivered.entry(target).or_default() += 1;
+        drop(g);
+        self.transfer_delivered.notify_one();
     }
 
     fn timeout_now_delivered(&self, target: u64) -> usize {
@@ -1221,6 +1224,20 @@ impl TestCluster {
     /// How many leadership-transfer (TimeoutNow) directives reached `target`.
     pub fn timeout_now_delivered(&self, target: u64) -> usize {
         self.registry.timeout_now_delivered(target)
+    }
+
+    /// Wait for any listed target to receive TimeoutNow. One observer per
+    /// cluster. Counts retain deliveries even when notifications coalesce.
+    pub async fn wait_for_transfer_to(&self, targets: &[u64]) -> u64 {
+        loop {
+            if let Some(&target) = targets
+                .iter()
+                .find(|&&id| self.timeout_now_delivered(id) > 0)
+            {
+                return target;
+            }
+            self.registry.transfer_delivered.notified().await;
+        }
     }
 
     /// Heal every recorded partition / isolation, and every vote block.

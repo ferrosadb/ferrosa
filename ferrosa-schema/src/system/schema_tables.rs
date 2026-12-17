@@ -219,6 +219,11 @@ fn reported_position(c: &crate::metadata::column::ColumnMetadata) -> i32 {
 ///
 /// Includes columns for virtual system tables alongside user table columns.
 pub fn query_columns(snap: &SchemaSnapshot) -> Vec<ColumnRow> {
+    query_columns_with_vectors(snap, false)
+}
+
+/// Render native vector metadata only for clients with a vector-aware schema parser.
+pub fn query_columns_with_vectors(snap: &SchemaSnapshot, native: bool) -> Vec<ColumnRow> {
     let mut rows = system_column_rows();
     rows.extend(snap.tables.values().flat_map(|t| {
         t.columns.values().map(move |c| ColumnRow {
@@ -237,7 +242,11 @@ pub fn query_columns(snap: &SchemaSnapshot) -> Vec<ColumnRow> {
             // Advertise vectors as `blob` to drivers — the on-disk
             // representation is bytes anyway, and DML still works because
             // INSERT/SELECT serialize vectors as blob bytes.
-            column_type: rewrite_unsupported_types(&c.column_type),
+            column_type: if native && c.column_type.starts_with("vector<") {
+                c.column_type.clone()
+            } else {
+                rewrite_unsupported_types(&c.column_type)
+            },
             clustering_order: match c.clustering_order {
                 crate::metadata::column::ClusteringOrder::Asc => "asc".to_string(),
                 crate::metadata::column::ClusteringOrder::Desc => "desc".to_string(),

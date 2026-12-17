@@ -72,6 +72,14 @@ impl<F: FlushTarget> TableStore<F> {
         key: &DecoratedKey,
         row: Arc<Row>,
     ) -> Result<()> {
+        if crate::range_tombstone::tagged(&row) {
+            return self.range_deletions.write(
+                self.flush_dir(),
+                key,
+                &row,
+                &self.clustering_order(),
+            );
+        }
         crate::memtable::validate_legacy_collection_blobs(&row, &guard.indexes.schema)?;
         let catalog = Arc::clone(&guard.indexes.catalog);
 

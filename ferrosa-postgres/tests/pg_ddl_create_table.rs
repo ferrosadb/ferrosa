@@ -2001,3 +2001,195 @@ async fn a_char_column_is_blank_padded_to_its_declared_width() {
         "comparing against the unpadded literal still finds the padded row"
     );
 }
+
+#[tokio::test]
+async fn information_schema_projects_declared_columns_and_tables() {
+    let f = start().await;
+    f.client
+        .batch_execute(
+            "CREATE TABLE order_items (id int PRIMARY KEY, amount numeric NOT NULL, placed date)",
+        )
+        .await
+        .unwrap();
+    let tables=f.client.query("SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_name='order_items'",&[]).await.unwrap();
+    assert_eq!(tables.len(), 1);
+    let cols=f.client.query("SELECT column_name,data_type,is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name='order_items' ORDER BY ordinal_position",&[]).await.unwrap();
+    assert_eq!(
+        cols.iter()
+            .map(|r| (
+                r.get::<_, &str>(0),
+                r.get::<_, &str>(1),
+                r.get::<_, &str>(2)
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("id", "integer", "NO"),
+            ("amount", "numeric", "NO"),
+            ("placed", "date", "YES")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn hnsw_indexes_are_physical_and_visible_after_commit() {
+    let fx = start().await;
+    fx.client
+        .batch_execute("CREATE TABLE embeddings (id integer PRIMARY KEY, v vector(3))")
+        .await
+        .unwrap();
+    fx.client
+        .batch_execute(
+            "INSERT INTO embeddings (id,v) VALUES (1,'[2,0,0]'),(2,'[10,10,0]'),(3,'[1,0.1,0]')",
+        )
+        .await
+        .unwrap();
+    let table = ferrosa_storage::TableId::new("public", "embeddings");
+    fx.engine.flush(&table).unwrap();
+    for (name, class, metric, id) in [
+        ("hv_cos", "vector_cosine_ops", "cosine", 1i32),
+        ("hv_ip", "vector_ip_ops", "dot_product", 2),
+        ("hv_l2", "vector_l2_ops", "euclidean", 3),
+    ] {
+        let sql=format!("CREATE INDEX {name} ON embeddings USING hnsw (v {class}) WITH (m=16,ef_construction=64)");
+        if name == "hv_ip" {
+            fx.client.batch_execute("BEGIN").await.unwrap();
+        }
+        fx.client.batch_execute(&sql).await.unwrap();
+        if name == "hv_ip" {
+            assert!(!fx
+                .engine
+                .check_vector_indexes(&table, 0)
+                .unwrap()
+                .iter()
+                .any(|c| c.index_name == name));
+            fx.client.batch_execute("COMMIT").await.unwrap();
+        }
+        let snapshot = fx.schema.snapshot();
+        let idx = snapshot
+            .indexes
+            .get(&("public".into(), "embeddings".into(), name.into()))
+            .unwrap();
+        assert_eq!(idx.index_type.to_string(), "vector");
+        assert_eq!(idx.target_columns, ["v"]);
+        assert_eq!(idx.options["similarity_function"], metric);
+        assert_eq!(idx.options["method"], "hnsw");
+        assert_eq!(idx.options["m"], "16");
+        assert_eq!(idx.options["ef_construction"], "64");
+        let hits = fx
+            .engine
+            .ann_search_partitions(&table, name, &[1., 0., 0.], 1, 16)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{class}");
+        assert_eq!(hits[0].key.key.as_bytes(), id.to_be_bytes(), "{class}");
+        assert!(fx
+            .engine
+            .check_vector_indexes(&table, 1)
+            .unwrap()
+            .iter()
+            .any(|check| check.index_name == name && check.verify.pending == 0));
+    }
+    let list="SELECT c.relname FROM pg_class c JOIN pg_index i ON i.indexrelid=c.oid WHERE c.relname LIKE 'hv_%'";
+    assert_eq!(fx.client.query(list, &[]).await.unwrap().len(), 3);
+    fx.client
+        .batch_execute("DROP INDEX hv_cos,hv_ip,hv_l2")
+        .await
+        .unwrap();
+    assert!(fx
+        .engine
+        .check_vector_indexes(&table, 1)
+        .unwrap()
+        .is_empty());
+    assert!(fx.client.query(list, &[]).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hnsw_refuses_invalid_shapes_without_leaving_metadata() {
+    let fx = start().await;
+    fx.client
+        .batch_execute("CREATE TABLE embeddings (id integer PRIMARY KEY,v vector(3))")
+        .await
+        .unwrap();
+    for tail in [
+        "(id vector_l2_ops)",
+        "(v vector_unknown_ops)",
+        "(v vector_ip_ops) WITH (m=8)",
+        "(v vector_cosine_ops) WITH (ef_construction=64,ef_construction=64)",
+        "(v)",
+        "(v vector_l2_ops) WHERE id>0",
+    ] {
+        let sql = format!("CREATE INDEX bad ON embeddings USING hnsw {tail}");
+        assert!(fx.client.batch_execute(&sql).await.is_err(), "{sql}");
+    }
+    assert!(fx.schema.snapshot().indexes.is_empty());
+    fx.client
+        .batch_execute(
+            "BEGIN; CREATE INDEX bad ON embeddings USING hnsw (v vector_l2_ops); ROLLBACK",
+        )
+        .await
+        .unwrap();
+    assert!(fx.schema.snapshot().indexes.is_empty());
+}
+
+#[tokio::test]
+async fn ivfflat_single_list_is_a_physical_full_precision_index() {
+    let fx = start().await;
+    fx.client
+        .batch_execute("CREATE TABLE iv (id integer PRIMARY KEY, v vector(3))")
+        .await
+        .unwrap();
+    fx.client
+        .batch_execute("INSERT INTO iv(id,v) VALUES (1,'[1,0,0]'),(2,'[0,1,0]'),(3,'[5,1,4]')")
+        .await
+        .unwrap();
+    let table = ferrosa_storage::TableId::new("public", "iv");
+    fx.engine.flush(&table).unwrap();
+    for bad in ["lists=0", "lists=1,lists=1", "m=16", "lists=-1"] {
+        let sql = format!("CREATE INDEX bad ON iv USING ivfflat (v vector_l2_ops) WITH ({bad})");
+        assert!(fx.client.batch_execute(&sql).await.is_err());
+    }
+    assert!(fx.schema.snapshot().indexes.is_empty());
+    fx.client
+        .batch_execute("CREATE INDEX iv_idx ON iv USING ivfflat (v vector_l2_ops) WITH (lists=1)")
+        .await
+        .unwrap();
+    let snap = fx.schema.snapshot();
+    let idx = &snap.indexes[&("public".into(), "iv".into(), "iv_idx".into())];
+    assert_eq!(idx.options["method"], "ivfflat");
+    assert_eq!(idx.options["lists"], "1");
+    assert_eq!(
+        format!(
+            "{:?}",
+            fx.engine.vector_index_method(&table, "iv_idx").unwrap()
+        ),
+        "IvfFlat"
+    );
+    let hits = fx
+        .engine
+        .ann_search_partitions(&table, "iv_idx", &[0., 0.8, 0.], 1, 1)
+        .unwrap();
+    assert_eq!(hits[0].key.key.as_bytes(), 2i32.to_be_bytes());
+    let before = fx.engine.ivfflat_list_visits(&table).unwrap();
+    let row = fx
+        .client
+        .query_one("SELECT id FROM iv ORDER BY v <-> '[0,0.8,0]' LIMIT 1", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 2);
+    assert_eq!(fx.engine.ivfflat_list_visits(&table).unwrap() - before, 3);
+    fx.client
+        .batch_execute("DELETE FROM iv WHERE id=2")
+        .await
+        .unwrap();
+    let row = fx
+        .client
+        .query_one("SELECT id FROM iv ORDER BY v <-> '[0,0.8,0]' LIMIT 1", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 1);
+    fx.client.batch_execute("DROP INDEX iv_idx").await.unwrap();
+    assert!(fx
+        .engine
+        .check_vector_indexes(&table, 1)
+        .unwrap()
+        .is_empty());
+}

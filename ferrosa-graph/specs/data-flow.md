@@ -68,7 +68,7 @@ adjacency index for `(direction, edge_label, neighbor_id)`. Limits
 its input: `execute_aggregate` (executor/expand.rs:6046) folds each row into
 per-group `Accumulator`s, so `RETURN count(n)` keeps state proportional to the
 number of groups (bounded by `config.max_groups`), not the input row count.
-`ORDER BY` (with optional `LIMIT`) spills to disk via `executor::spill`
+`ORDER BY` (with optional `SKIP` and `LIMIT`) spills to disk via `executor::spill`
 (`OrderBySink`): each row is pushed as it is produced with its order terms as
 hidden trailing key columns (so `RETURN n.name ORDER BY n.age` spills too), and
 the merge streams to the transport with the keys stripped. Because traversal reads the index rather than the edge table, an

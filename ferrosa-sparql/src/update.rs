@@ -84,12 +84,19 @@ pub async fn execute_update(
             spargebra::GraphUpdateOperation::DeleteInsert {
                 delete,
                 insert,
-                using: _,
+                using,
                 pattern,
             } => {
-                let (d, i) =
-                    exec_delete_insert(delete, insert, pattern, keyspace, storage, write_path, cx)
-                        .await?;
+                let (d, i) = exec_delete_insert(
+                    delete,
+                    insert,
+                    pattern,
+                    keyspace,
+                    using.as_ref(),
+                    write_path,
+                    cx,
+                )
+                .await?;
                 total_deleted += d;
                 total_inserted += i;
             }
@@ -169,14 +176,14 @@ fn validate_update(update: &spargebra::Update) -> Result<(), SparqlError> {
                 delete,
                 insert,
                 pattern,
-                ..
+                using,
             } => {
                 // Every DELETE/INSERT template and the WHERE read must denote
                 // ONE graph. A request that reads one graph and writes another
                 // is the COPY/MOVE/ADD desugaring, which this engine does not
                 // honor — reject it up front, before any (possibly destructive)
                 // op runs, so the request is atomic.
-                let target = resolve_delete_insert_graph(insert, delete, pattern)?;
+                let target = resolve_delete_insert_graph(insert, delete, pattern, using.as_ref())?;
                 // Validate constants even in templates whose variables are unbound.
                 let empty = HashMap::new();
                 for tmpl in insert {
@@ -266,6 +273,7 @@ fn resolve_delete_insert_graph(
     insert: &[QuadPattern],
     delete: &[GroundQuadPattern],
     pattern: &spargebra::algebra::GraphPattern,
+    using: Option<&spargebra::algebra::QueryDataset>,
 ) -> Result<GraphDenotation, SparqlError> {
     let mut target: Option<GraphDenotation> = None;
     for tmpl in delete {
@@ -278,6 +286,17 @@ fn resolve_delete_insert_graph(
     }
     let mut where_graphs = Vec::new();
     collect_where_graphs(pattern, &mut where_graphs)?;
+    if let Some(dataset) = using {
+        // spargebra lowers WITH into a single default dataset and named templates.
+        if dataset.default.len() != 1 || dataset.named.is_some() {
+            return Err(SparqlError::Plan(
+                "explicit USING datasets are unsupported".into(),
+            ));
+        }
+        where_graphs.push(GraphDenotation::Named(
+            dataset.default[0].as_str().to_owned(),
+        ));
+    }
     if where_graphs.is_empty() {
         // A WHERE clause with no `GRAPH` block reads the default graph.
         where_graphs.push(GraphDenotation::Default);
@@ -388,14 +407,14 @@ async fn exec_delete_insert(
     insert: &[QuadPattern],
     pattern: &spargebra::algebra::GraphPattern,
     keyspace: &str,
-    _storage: &Arc<StorageEngine>,
+    using: Option<&spargebra::algebra::QueryDataset>,
     write_path: &Arc<WritePath>,
     cx: &ExecutionContext,
 ) -> Result<(usize, usize), SparqlError> {
     // Resolve the single graph this request reads and writes (already validated,
     // re-derived here so the executor keys its read, its deletes, and its
     // inserts against the SAME graph).
-    let target = resolve_delete_insert_graph(insert, delete, pattern)?;
+    let target = resolve_delete_insert_graph(insert, delete, pattern, using)?;
     let target_graph = target.storage_graph();
 
     // Same split as the read path: the keyspace names the table, the graph names

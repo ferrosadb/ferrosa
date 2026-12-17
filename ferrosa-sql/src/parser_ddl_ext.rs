@@ -26,6 +26,7 @@ impl Parser {
     pub(super) fn parse_create_any(&mut self) -> Result<Statement, ParseError> {
         match self.second_word().as_deref() {
             Some("TYPE") => self.parse_create_type(),
+            Some("EXTENSION") => self.parse_create_extension(),
             Some("INDEX") => self.parse_create_index(),
             Some("UNIQUE") => Err(ParseError::Unsupported(
                 "CREATE UNIQUE INDEX (uniqueness is not enforced by ferrosa indexes)".into(),
@@ -39,8 +40,38 @@ impl Parser {
         }
     }
 
+    fn parse_create_extension(&mut self) -> Result<Statement, ParseError> {
+        self.expect_ident_kw("CREATE")?;
+        self.expect_ident_kw("EXTENSION")?;
+        let if_not_exists = self.peek_is_kw("IF");
+        if if_not_exists {
+            self.next();
+            self.expect(&Tok::Not, "NOT")?;
+            self.expect_ident_kw("EXISTS")?;
+        }
+        let vector = match self.next() {
+            Some(Tok::Ident(name)) => name.eq_ignore_ascii_case("vector"),
+            Some(Tok::QuotedIdent(name)) => name == "vector",
+            token => {
+                return Err(ParseError::Unexpected {
+                    expected: "extension name",
+                    found: format!("{token:?}"),
+                })
+            }
+        };
+        if !vector || self.peek().is_some() {
+            return Err(ParseError::Unsupported(
+                "only CREATE EXTENSION [IF NOT EXISTS] vector is supported".into(),
+            ));
+        }
+        Ok(Statement::CreateExtension { if_not_exists })
+    }
+
     /// `DROP INDEX …` or `DROP TABLE …` (the latter in `parser_ddl`).
     pub(super) fn parse_drop_any(&mut self) -> Result<Statement, ParseError> {
+        if self.second_word().as_deref() == Some("EXTENSION") {
+            return Err(ParseError::Unsupported("DROP EXTENSION".into()));
+        }
         if self.second_word().as_deref() != Some("INDEX") {
             return self.parse_drop();
         }
@@ -95,7 +126,41 @@ impl Parser {
         self.expect(&Tok::On, "ON")?;
         let table = self.parse_qualified_table()?;
         let method = self.parse_index_method()?;
-        let columns = self.parse_index_columns()?;
+        let (columns, vector_opclass) = if matches!(method.as_str(), "hnsw" | "ivfflat") {
+            self.expect(&Tok::LParen, "(")?;
+            let column = self.ident()?;
+            let class = self.ident()?.to_ascii_lowercase();
+            if !matches!(
+                class.as_str(),
+                "vector_l2_ops" | "vector_ip_ops" | "vector_cosine_ops"
+            ) {
+                return Err(ParseError::Unsupported(format!(
+                    "vector operator class {class}"
+                )));
+            }
+            self.expect(&Tok::RParen, ")")?;
+            if method == "ivfflat" {
+                if class != "vector_l2_ops" {
+                    return Err(ParseError::Unsupported(
+                        "IVFFlat requires vector_l2_ops".into(),
+                    ));
+                }
+                self.expect_ident_kw("WITH")?;
+                self.expect(&Tok::LParen, "(")?;
+                self.expect_ident_kw("lists")?;
+                self.expect(&Tok::Eq, "=")?;
+                if !matches!(self.next(), Some(Tok::Int(1))) {
+                    return Err(ParseError::Unsupported("IVFFlat requires lists = 1".into()));
+                }
+                self.expect(&Tok::RParen, ")")?;
+            } else {
+                self.hnsw_options()?;
+            }
+            self.expect_end()?;
+            (vec![(column, false)], Some(class))
+        } else {
+            (self.parse_index_columns()?, None)
+        };
         let predicate = if matches!(self.peek(), Some(Tok::Where)) {
             self.next();
             let start = self.pos;
@@ -110,9 +175,41 @@ impl Parser {
             table,
             if_not_exists,
             method,
+            vector_opclass,
             columns,
             predicate,
         })))
+    }
+
+    /// Forward only values the storage builder can honor. Missing options
+    /// select exactly the same defaults as the explicit spellings.
+    fn hnsw_options(&mut self) -> Result<(), ParseError> {
+        if !self.peek_is_kw("WITH") {
+            return Ok(());
+        }
+        self.next();
+        self.expect(&Tok::LParen, "(")?;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let key = self.ident()?.to_ascii_lowercase();
+            self.expect(&Tok::Eq, "=")?;
+            let Some(Tok::Int(n)) = self.next() else {
+                return Err(ParseError::Unsupported(format!(
+                    "non-integer HNSW option {key}"
+                )));
+            };
+            if !seen.insert(key.clone())
+                || !matches!((key.as_str(), n), ("m", 16) | ("ef_construction", 64))
+            {
+                return Err(ParseError::Unsupported(format!(
+                    "duplicate or unsupported HNSW option {key}={n}"
+                )));
+            }
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::RParen, ")")
     }
 
     fn parse_index_method(&mut self) -> Result<String, ParseError> {
@@ -122,7 +219,7 @@ impl Parser {
         self.next();
         let method = self.ident()?.to_ascii_lowercase();
         match method.as_str() {
-            "btree" | "hash" | "gin" => Ok(method),
+            "btree" | "hash" | "gin" | "hnsw" | "ivfflat" => Ok(method),
             other => Err(ParseError::Unsupported(format!("index method {other}"))),
         }
     }
@@ -167,6 +264,9 @@ impl Parser {
 
     /// `ALTER TYPE …` or `ALTER TABLE …` (the latter in `parser_ddl`).
     pub(super) fn parse_alter_any(&mut self) -> Result<Statement, ParseError> {
+        if self.second_word().as_deref() == Some("EXTENSION") {
+            return Err(ParseError::Unsupported("ALTER EXTENSION".into()));
+        }
         match self.second_word().as_deref() {
             Some("TYPE") => self.parse_alter_type(),
             _ => self.parse_alter_table(),
@@ -581,7 +681,6 @@ fn token_text(tok: &Tok) -> String {
         Tok::Where => "WHERE",
         Tok::As => "AS",
         Tok::Group => "GROUP",
-        Tok::By => "BY",
         Tok::Having => "HAVING",
         Tok::Order => "ORDER",
         Tok::Asc => "ASC",
@@ -597,10 +696,12 @@ fn token_text(tok: &Tok) -> String {
         Tok::Dot => ".",
         Tok::LParen => "(",
         Tok::RParen => ")",
+        Tok::VectorDistance(c) => return format!("<{c}>"),
         Tok::Concat => "||",
         Tok::Arrow => "->",
         Tok::ArrowText => "->>",
         Tok::Question => "?",
+        Tok::Contains => "@>",
         Tok::Cast => "::",
         Tok::Eq => "=",
         Tok::Ne => "<>",
@@ -629,6 +730,34 @@ fn token_text(tok: &Tok) -> String {
 mod tests {
     use crate::ast::{AlterOperation, LockMode, Statement};
     use crate::parser::{parse_statement, ParseError};
+
+    #[test]
+    fn extension_registration_is_vector_only() {
+        assert!(matches!(
+            parse_statement("CREATE EXTENSION IF NOT EXISTS VeCtor"),
+            Ok(Statement::CreateExtension {
+                if_not_exists: true
+            })
+        ));
+        assert!(matches!(
+            parse_statement(r#"CREATE EXTENSION "vector""#),
+            Ok(Statement::CreateExtension {
+                if_not_exists: false
+            })
+        ));
+        for sql in [
+            r#"CREATE EXTENSION "VECTOR""#,
+            "CREATE EXTENSION public.vector",
+            "CREATE EXTENSION vector SCHEMA public",
+            "CREATE EXTENSION vector CASCADE",
+            "CREATE EXTENSION other",
+        ] {
+            assert!(
+                matches!(parse_statement(sql), Err(ParseError::Unsupported(_))),
+                "{sql}"
+            );
+        }
+    }
 
     #[test]
     fn ecto_migration_lock_parses() {
@@ -711,7 +840,7 @@ mod tests {
         assert_eq!(user_type.table, "oban_job_state");
         assert!(state.not_null);
         // A built-in refusal is not reinterpreted as a user type.
-        assert!(parse_statement("CREATE TABLE s (id serial PRIMARY KEY)").is_err());
+        assert!(parse_statement("CREATE TABLE s (id smallserial PRIMARY KEY)").is_err());
     }
 
     #[test]

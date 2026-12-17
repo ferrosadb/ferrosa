@@ -1,0 +1,12 @@
+{
+  "expected.json": "51a6e93bfb9323eeef2ddaf7a08b3788a0e799ab6cea8757d296dfeaa187ae75",
+  "references/bolt.jsonl": "8c5305f992878c58bdba4a5f2b4eb7416b475034d33249d4bb0428c85feef1f2",
+  "references/cql.jsonl": "703f03ee56647e102d4502ba412e12c67e158e4d5a84d7a0c6c0d89507598f32",
+  "references/pg.jsonl": "9da3d0decb800f60980e1f8ad6fe4e8097ff64fab4ad5bf7f9a21efc13f5d81c",
+  "references/sparql.jsonl": "f24eb03f81cc476569f0128d838ad31e5f0f4699161074d56288b725e11b3412",
+  "workloads/cql_coverage.yaml": "f784fd548f9df5c07539a0bf915fbfd43a7c6ddeb949cbd685860802fbf1872f",
+  "workloads/cypher_coverage.yaml": "1b4c778cfb015415df51aa3967fbbdaf7845034f567cedc55d8b893315c5200b",
+  "workloads/movies_graph_schema.yaml": "f4097112ade8cce3bcd760566e80ce02eedf74ba1f55bee7b80663e947e1d541",
+  "workloads/pg_coverage.yaml": "972f0f9c3126566992371cf9b57ad14e8396407dcaa44b20e66cbd9a00d57d93",
+  "workloads/sparql_coverage.yaml": "f27297c3a0192d33594cae736a229b3417453ced390b8617af30f4e9b3bb3edd"
+}

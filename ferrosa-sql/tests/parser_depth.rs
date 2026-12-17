@@ -85,3 +85,11 @@ fn long_arithmetic_chain_in_a_select_item() {
 fn long_concatenation_chain() {
     check(|d| format!("SELECT s{} FROM t", " || 'x'".repeat(d)));
 }
+
+#[test]
+fn array_subscripts_obey_the_expression_depth_limit() {
+    let n = ferrosa_sql::MAX_EXPR_DEPTH;
+    let parse = |count| parse_on_worker_stack(format!("SELECT arr{} FROM t", "[1]".repeat(count)));
+    assert_eq!(parse(n), Ok(()));
+    assert_eq!(parse(n + 1), Err(ferrosa_sql::ParseError::TooDeep));
+}

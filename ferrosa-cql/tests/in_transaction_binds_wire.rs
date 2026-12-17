@@ -1274,11 +1274,10 @@ async fn a_partition_delete_then_a_write_in_a_transaction_keeps_the_write() {
 /// WHOLE partition: the clustering restriction was read only for `=`, so a
 /// range left no clustering values and the delete became a partition delete.
 /// Row c=3, outside `c >= 1 AND c <= 2`, was lost. An UPDATE read its
-/// clustering key the same way. Storage has no range tombstone to write, so
-/// such a statement is refused by name, in a transaction and outside one, and
-/// every row survives unchanged.
+/// clustering key the same way. Transaction ranges, IN and range updates must still refuse.
+/// A standalone range must only touch the specified rows.
 #[tokio::test]
-async fn a_range_or_in_delete_is_refused_and_removes_nothing() {
+async fn range_delete_is_bounded_and_unsupported_mutations_preserve_rows() {
     let (addr, _dir, mut conn) = server_with_zone().await;
     conn.ok("CREATE TABLE tx.events (p text, c int, v text, PRIMARY KEY (p, c))")
         .await;
@@ -1308,9 +1307,7 @@ async fn a_range_or_in_delete_is_refused_and_removes_nothing() {
     conn.query(&format!("ROLLBACK TRANSACTION '{id}'")).await;
 
     for cql in [
-        "DELETE FROM tx.events WHERE p = 'p2' AND c >= 1 AND c <= 2",
         "DELETE FROM tx.events WHERE p = 'p2' AND c IN (1, 2)",
-        "DELETE FROM tx.events WHERE p = 'p2' AND c > 2",
         "UPDATE tx.events SET v = 'wide' WHERE p = 'p2' AND c >= 1",
         "UPDATE tx.events SET v = 'wide' WHERE p = 'p2' AND c IN (1, 2)",
     ] {
@@ -1327,6 +1324,15 @@ async fn a_range_or_in_delete_is_refused_and_removes_nothing() {
         all_old,
         "no refused DELETE removed any row"
     );
+    conn.ok("DELETE FROM tx.events WHERE p = 'p2' AND c >= 1 AND c <= 2")
+        .await;
+    assert_eq!(
+        events(&mut reader, "p2").await,
+        vec![(3, "old".to_string())]
+    );
+    conn.ok("DELETE FROM tx.events WHERE p = 'p2' AND c > 2")
+        .await;
+    assert!(events(&mut reader, "p2").await.is_empty());
 }
 
 /// The `(a, b, v)` rows of partition `p` in `tx.pairs`, in clustering order.
@@ -1384,7 +1390,6 @@ async fn a_clustering_prefix_delete_is_refused_and_removes_nothing() {
     for cql in [
         "DELETE FROM tx.pairs WHERE p = 'p3' AND a = 1",
         "DELETE v FROM tx.pairs WHERE p = 'p3' AND a = 1",
-        "DELETE FROM tx.pairs WHERE p = 'p3' AND a = 1 AND b >= 1",
         "DELETE FROM tx.pairs WHERE p = 'p3' AND a IN (1, 2)",
         "UPDATE tx.pairs SET v = 'wide' WHERE p = 'p3' AND a = 1",
     ] {
@@ -1409,6 +1414,12 @@ async fn a_clustering_prefix_delete_is_refused_and_removes_nothing() {
         pairs_rows(&mut reader, "p3").await,
         vec![(1, 1, "old".to_string()), (2, 1, "old".to_string())],
         "a full-key DELETE removes only its row"
+    );
+    conn.ok("DELETE FROM tx.pairs WHERE p = 'p3' AND a = 1 AND b >= 1")
+        .await;
+    assert_eq!(
+        pairs_rows(&mut reader, "p3").await,
+        vec![(2, 1, "old".to_string())]
     );
 }
 
@@ -1455,5 +1466,139 @@ async fn using_timestamp_inside_a_transaction_is_refused_and_writes_nothing() {
     assert!(
         reader.row("note", "t").await.is_none(),
         "the refused INSERT wrote nothing"
+    );
+}
+
+#[tokio::test]
+async fn scalar_range_delete_keeps_boundaries_and_suppresses_late_writes() {
+    let (addr, _dir, mut conn) = server_with_zone().await;
+    conn.ok("CREATE TABLE tx.events (p text, c int, v text, PRIMARY KEY (p, c))")
+        .await;
+    for c in [-2, -1, 0, 1, 2] {
+        conn.ok(&format!(
+            "INSERT INTO tx.events (p,c,v) VALUES ('range',{c},'old') USING TIMESTAMP 100"
+        ))
+        .await;
+    }
+    conn.ok("DELETE FROM tx.events USING TIMESTAMP 200 WHERE p='range' AND c > -2 AND c <= 1")
+        .await;
+    let mut reader = Conn::open(addr).await;
+    let edges = vec![(-2, "old".to_string()), (2, "old".to_string())];
+    assert_eq!(events(&mut reader, "range").await, edges);
+    conn.ok("INSERT INTO tx.events (p,c,v) VALUES ('range',0,'late') USING TIMESTAMP 150")
+        .await;
+    assert_eq!(events(&mut reader, "range").await, edges);
+    conn.ok("INSERT INTO tx.events (p,c,v) VALUES ('range',0,'new') USING TIMESTAMP 201")
+        .await;
+    assert_eq!(
+        events(&mut reader, "range").await,
+        vec![
+            (-2, "old".to_string()),
+            (0, "new".to_string()),
+            (2, "old".to_string())
+        ]
+    );
+    for invalid in [
+        "DELETE FROM tx.events WHERE p='range' AND c>1 AND c>0",
+        "DELETE FROM tx.events WHERE p='range' AND c>1 AND v='old'",
+        "DELETE FROM tx.events WHERE p='range' AND c>1 IF EXISTS",
+        "DELETE v FROM tx.events WHERE p='range' AND c>1",
+    ] {
+        conn.query(invalid).await.expect_error(invalid);
+    }
+}
+
+/// The original UPDATE was rejected at the dot. Check the entire stored value.
+#[tokio::test]
+async fn native_udt_field_update_preserves_siblings() {
+    let (_, _dir, mut conn) = server_with_zone().await;
+    conn.ok("CREATE TYPE tx.address (street text, zip int, tags frozen<set<text>>)")
+        .await;
+    conn.ok("CREATE TABLE tx.places (k int PRIMARY KEY, nad address, ad frozen<address>)")
+        .await;
+    conn.ok(
+        "INSERT INTO tx.places (k,nad) VALUES (1,{street:'Side',zip:54321,tags:{'work','po'}})",
+    )
+    .await;
+    conn.ok("UPDATE tx.places SET nad.zip = 99999 WHERE k = 1")
+        .await;
+    let reply = conn.ok("SELECT nad FROM tx.places WHERE k = 1").await;
+    let mut expected = BytesMut::new();
+    for field in [
+        text("Side"),
+        99999i32.to_be_bytes().to_vec(),
+        text_set(&["po", "work"]),
+    ] {
+        expected.put_i32(field.len() as i32);
+        expected.extend_from_slice(&field);
+    }
+    assert_eq!(
+        decode_rows(&reply.body),
+        vec![vec![Some(expected.to_vec())]]
+    );
+}
+
+#[tokio::test]
+async fn native_udt_prepared_field_uses_field_type_and_preserves_newer_siblings() {
+    let (_, _dir, mut conn) = server_with_zone().await;
+    conn.ok("CREATE TYPE tx.contact (name text, age int)").await;
+    conn.ok("CREATE TABLE tx.users (id int PRIMARY KEY, c contact, f frozen<contact>)")
+        .await;
+    let stmt = conn
+        .prepared("UPDATE tx.users USING TIMESTAMP 20 SET c.age=? WHERE id=?")
+        .await;
+    assert_eq!(
+        stmt.binds.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
+        [9, 9]
+    );
+    let reply = conn
+        .execute(
+            &stmt.id,
+            &[41i32.to_be_bytes().to_vec(), 1i32.to_be_bytes().to_vec()],
+        )
+        .await;
+    assert_eq!(reply.opcode, Opcode::Result, "{}", reply.error_text());
+    conn.ok("UPDATE tx.users USING TIMESTAMP 10 SET c.name='Jo', c.age=1 WHERE id=1")
+        .await;
+    let reply = conn.ok("SELECT c FROM tx.users WHERE id=1").await;
+    assert_eq!(
+        decode_rows(&reply.body),
+        vec![vec![Some(b"\0\0\0\x02Jo\0\0\0\x04\0\0\0\x29".to_vec())]]
+    );
+    conn.ok("UPDATE tx.users USING TIMESTAMP 30 SET c.age=null WHERE id=1")
+        .await;
+    let reply = conn.ok("SELECT c FROM tx.users WHERE id=1").await;
+    assert_eq!(
+        decode_rows(&reply.body),
+        vec![vec![Some(b"\0\0\0\x02Jo\xff\xff\xff\xff".to_vec())]]
+    );
+}
+
+#[tokio::test]
+async fn native_udt_invalid_targets_do_not_change_any_field() {
+    let (_, _dir, mut conn) = server_with_zone().await;
+    conn.ok("CREATE TYPE tx.details (a int, b int)").await;
+    conn.ok("CREATE TABLE tx.invalids (k int PRIMARY KEY, c details, f frozen<details>, s int)")
+        .await;
+    conn.ok("INSERT INTO tx.invalids (k,c,s) VALUES (1,{a:1,b:2},7)")
+        .await;
+    for set in [
+        "c.a=3,c.a=4",
+        "c.a=3,c={a:4,b:5}",
+        "c.b=9,c.x=4",
+        "f.a=3",
+        "s.a=3",
+        "c.b='oops'",
+        "c['a']=4",
+    ] {
+        let sql = format!("UPDATE tx.invalids SET {set} WHERE k=1");
+        conn.query(&sql).await.expect_error(&sql);
+    }
+    let reply = conn.ok("SELECT c FROM tx.invalids WHERE k=1").await;
+    assert_eq!(
+        decode_rows(&reply.body),
+        vec![vec![Some(
+            b"\0\0\0\x04\0\0\0\x01\0\0\0\x04\0\0\0\x02".to_vec()
+        )]]
     );
 }

@@ -275,3 +275,44 @@ on a blocking worker. A failed worker or rejected login returns HTTP 401.
 The handler receives the current authentication context and authorizes
 the requested operation. Neither a persistent connection nor a previous
 request grants the next request access.
+
+## Relationship creation over Bolt
+
+The relationship writer evaluates each property against the matched endpoints before publishing the edge. Each text element receives a distinct CQL timeuuid path. The sequence field has 14 bits. A longer list is rejected before storage so no two elements share a path. Reads use the row bridge to apply collection deletion and expiry rules before exposing a list to Cypher. The wire result of a write without RETURN has no columns or rows.
+
+### Projection and traversal
+
+The planner retains a write's projection through parameter binding and anonymous node naming. MERGE records each binding's existence before writing and uses it to select conditional assignments. DELETE counts matched bindings while replaying its spill run. For keyspace-wide vertex counts and detach deletes the engine plans every declared vertex label and validates permissions before executing any arm. Separate labels have separate execution plans and do not share a detach batch.
+
+Fixed-hop adjacency traversal records the source, type and target in storage direction across hops, so reversing direction cannot reuse the same relationship in a trail. Read patterns with alternative relationship types check access to every candidate and bind the actual type from the adjacency row.
+
+### Result shaping
+
+The executor sorts aggregate groups before limiting them. An aggregate WITH produces bindings for its filter and final projection. A single collected list can be sliced before UNWIND. Ordered MATCH uses the spill stream to remove duplicates, skip rows and take the requested limit. The parser retains the original source name for unaliased expressions with literal arguments.
+
+The parser expands a bounded fixed-length path into node and relationship bindings. Bolt represents a path as a node list, an unbound relationship list and signed traversal indices. The variable-length executor uses breadth-first discovery depth for shortest lengths. A directed cycle can return its start once when the traversal requires a positive first hop.
+
+The scalar evaluator uses `regex` for full-string predicates. Calendar and spatial values carry internal type metadata between evaluation and Bolt encoding. The `time` crate supplies date arithmetic, UTC offsets and local time parsing.
+
+## Multi-label imports and relationship identity
+
+Implicit vertex tables store one canonical label set per table. Subset node
+reads validate all matching tables before execution and apply one final
+projection across the combined rows. A property-bound MATCH before CREATE
+can select a unique backing table from several candidates. Ambiguous matches
+across tables fail. A directed one-hop read with both endpoint labels and
+a named binding can span multiple inferred edge tables. The planner validates
+each physical endpoint pair and the executor combines the bindings before
+aggregation, ordering and pagination. Traversals that require changing label
+sets across multiple hops remain unsupported.
+
+For an inferred, directed single hop with concrete endpoint labels, the first
+pair uses the ordinary edge table. A different ordered pair uses a distinct
+table and adjacency discriminator. The internal discriminator contains the
+full pair, while Cypher exposes the original relationship type. Explicit edge
+tables retain their declared source and target constraints. Existing edge
+tables without the inference marker retain their original constraints too.
+
+A writing UNWIND can feed a trailing WITH count(*) projection. It counts rows
+emitted by CREATE or MATCH ... CREATE. Missing matches contribute zero.
+The count filter runs after the batch and provides no rollback guarantee.

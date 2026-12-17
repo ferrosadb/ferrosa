@@ -75,6 +75,116 @@ fn adjacency_keyspace_metadata(
     }
 }
 
+mod edge_types;
+fn resolve_vertex_set(
+    snapshot: &ferrosa_schema::SchemaSnapshot,
+    keyspace: &str,
+    pattern: &mut Pattern,
+) -> Result<()> {
+    match pattern {
+        Pattern::Node {
+            label: Some(label), ..
+        } => {
+            match crate::planner::logical::matching_vertices(snapshot, keyspace, label).as_slice() {
+                [] => {}
+                [unique] => {
+                    if *unique != label {
+                        *label = unique.to_string();
+                    }
+                }
+                _ => {
+                    return Err(GraphError::Validation(format!(
+                        "label {label} spans multiple vertex tables in this pattern"
+                    )))
+                }
+            }
+        }
+        Pattern::Path(parts) => {
+            for part in parts {
+                resolve_vertex_set(snapshot, keyspace, part)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Resolve all participating vertex labels and check every permission before
+/// executing the first plan, including when the first label is empty.
+fn unlabelled_vertex_plans(
+    snap: &ferrosa_schema::SchemaSnapshot,
+    auth: &AuthContext,
+    keyspace: &str,
+    statement: &Statement,
+) -> Result<Option<Vec<PhysicalPlan>>> {
+    let pattern = match statement {
+        Statement::Match {
+            pattern,
+            where_clause: None,
+            return_clause,
+        } if return_clause.items.len() == 1
+            && return_clause.limit.is_none()
+            && return_clause.order_by.is_empty() =>
+        {
+            pattern
+        }
+        Statement::Delete {
+            pattern,
+            where_clause: None,
+            detach: true,
+            return_clause: None,
+            ..
+        } => pattern,
+        _ => return Ok(None),
+    };
+    let [Pattern::Node {
+        var: Some(var),
+        label: None,
+        props,
+    }] = pattern.as_slice()
+    else {
+        return Ok(None);
+    };
+    if !props.is_empty() {
+        return Ok(None);
+    }
+    match statement {
+        Statement::Match { return_clause, .. } => {
+            let Expr::Function { name, args } = &return_clause.items[0].expr else {
+                return Ok(None);
+            };
+            if !name.eq_ignore_ascii_case("count")
+                || !(args.is_empty() || matches!(args.as_slice(),[Expr::Var(v)] if v==var||v=="*"))
+            {
+                return Ok(None);
+            }
+        }
+        Statement::Delete { variables, .. } if variables.len() == 1 && variables[0] == *var => {}
+        _ => return Ok(None),
+    }
+    let mut plans = Vec::new();
+    for meta in snap.tables.values().filter(|m| {
+        m.keyspace == keyspace
+            && m.extensions
+                .get("graph.type")
+                .is_some_and(|v| v == "vertex")
+    }) {
+        let Some(label) = meta.extensions.get("graph.label") else {
+            continue;
+        };
+        let mut arm = statement.clone();
+        if let Statement::Match { pattern, .. } | Statement::Delete { pattern, .. } = &mut arm {
+            pattern[0] = Pattern::Node {
+                var: Some(var.clone()),
+                label: Some(label.clone()),
+                props: vec![],
+            };
+        }
+        plans.push(plan(validate(snap, auth, keyspace, arm)?)?);
+    }
+    Ok(Some(plans))
+}
+
 /// Present an already-complete, fixed-size [`GraphResult`] in the streaming
 /// shape: FOREACH's single status row and the missing-label empty result.
 /// Neither scales with stored data.
@@ -172,6 +282,7 @@ fn statement_writes(statement: &Statement) -> bool {
         Statement::Unwind { write, .. } => write.as_deref().is_some_and(statement_writes),
         Statement::Union { arms, .. } => arms.iter().any(statement_writes),
         Statement::Foreach { body, .. } => body.iter().any(statement_writes),
+        Statement::WithChain { source, .. } => statement_writes(source),
         Statement::CallSubquery { outer, inner, .. } => {
             statement_writes(outer) || statement_writes(inner)
         }
@@ -275,6 +386,18 @@ fn statement_requires_adjacency(statement: &Statement) -> bool {
         } => {
             pattern.iter().any(pattern_requires_adjacency)
                 || where_clause.as_ref().is_some_and(expr_requires_adjacency)
+                || return_clause_requires_adjacency(return_clause)
+        }
+        Statement::WithChain {
+            source,
+            stages,
+            return_clause,
+        } => {
+            statement_requires_adjacency(source)
+                || stages.iter().any(|w| {
+                    return_clause_requires_adjacency(&w.clause)
+                        || w.where_clause.as_ref().is_some_and(expr_requires_adjacency)
+                })
                 || return_clause_requires_adjacency(return_clause)
         }
         Statement::MatchWith {
@@ -1775,11 +1898,169 @@ impl GraphEngine {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    async fn bound_relationship_exists(
+        &self,
+        request: QueryRequest<'_>,
+        bindings: &HashMap<String, Value>,
+        start: &str,
+        hops: &[crate::parser::PatternPredicateHop],
+    ) -> Result<bool> {
+        use futures::TryStreamExt as _;
+        let unsupported = || {
+            GraphError::Validation(
+                "projected pattern requires one typed relationship and two bound endpoints".into(),
+            )
+        };
+        let [hop] = hops else {
+            return Err(unsupported());
+        };
+        let end = hop.target_var.as_deref().ok_or_else(unsupported)?;
+        if hop.rel_type.is_none() || hop.target_label.is_some() || !hop.target_props.is_empty() {
+            return Err(unsupported());
+        }
+        let snap = self.schema.snapshot();
+        let vertex = |name: &str| -> Result<Pattern> {
+            let mut node = Pattern::Node {
+                var: Some(name.to_owned()),
+                label: None,
+                props: vec![],
+            };
+            bind_vertex_key(
+                &snap,
+                request.keyspace,
+                &mut node,
+                bindings.get(name).ok_or_else(unsupported)?,
+            )?;
+            Ok(node)
+        };
+        let rel = Pattern::Rel {
+            var: None,
+            rel_type: hop.rel_type.clone(),
+            direction: hop.direction,
+            props: vec![],
+            length_range: None,
+        };
+        let probe = Statement::Match {
+            pattern: vec![Pattern::Path(vec![vertex(start)?, rel, vertex(end)?])],
+            where_clause: None,
+            return_clause: ReturnClause {
+                items: vec![ReturnItem {
+                    expr: Expr::Literal(Literal::Integer(1)),
+                    alias: None,
+                }],
+                distinct: false,
+                order_by: vec![],
+                limit: Some(1),
+                skip: 0,
+            },
+        };
+        let (_, mut rows, _) = self.execute_statement_streaming(probe, request).await?;
+        Ok(rows.try_next().await?.is_some())
+    }
+
     async fn execute_bound_stream(
         &self,
         statement: Statement,
         request: QueryRequest<'_>,
     ) -> Result<(Vec<String>, RowStream<'static>, QueryStats)> {
+        let mut statement = statement;
+        if let Statement::Unwind { expr, .. } = &mut statement {
+            if let Expr::Function { name, args } = expr {
+                if args.is_empty() && matches!(name.as_str(), "db.labels" | "db.relationshipTypes")
+                {
+                    let kind = if name == "db.labels" {
+                        "vertex"
+                    } else {
+                        "edge"
+                    };
+                    let snap = self.schema.snapshot();
+                    let labels = snap
+                        .tables
+                        .values()
+                        .filter(|m| {
+                            m.keyspace == request.keyspace
+                                && m.extensions.get("graph.type").is_some_and(|v| v == kind)
+                        })
+                        .filter(|m| {
+                            check_permission(
+                                &snap,
+                                request.auth,
+                                Permission::Select,
+                                &Resource::Table(m.keyspace.clone(), m.name.clone()),
+                            )
+                            .is_ok()
+                        })
+                        .filter_map(|m| m.extensions.get("graph.label"))
+                        .flat_map(|s| {
+                            s.split('#')
+                                .next()
+                                .unwrap_or_default()
+                                .split(':')
+                                .map(str::to_owned)
+                        })
+                        .collect::<std::collections::BTreeSet<_>>();
+                    *expr = Expr::List(
+                        labels
+                            .into_iter()
+                            .map(|v| Expr::Literal(Literal::String(v)))
+                            .collect(),
+                    );
+                }
+            }
+        }
+        if let Statement::WithChain {
+            source,
+            stages,
+            return_clause,
+        } = statement
+        {
+            use futures::TryStreamExt as _;
+            let (mut cols, mut rows, stats) =
+                self.execute_statement_streaming(*source, request).await?;
+            for (i, stage) in stages.iter().enumerate() {
+                let next = stages.get(i + 1).map_or(&return_clause, |s| &s.clause);
+                let mut projected = std::borrow::Cow::Borrowed(next);
+                let mut checks = vec![];
+                for (idx, item) in next.items.iter().enumerate() {
+                    let (inner, invert) = match &item.expr {
+                        Expr::Not(e) => (e.as_ref(), true),
+                        e => (e, false),
+                    };
+                    if let Expr::PatternPredicate {
+                        start_var,
+                        hops,
+                        negated,
+                    } = inner
+                    {
+                        let key = format!(" predicate {idx}");
+                        let field = &mut projected.to_mut().items[idx];
+                        if field.alias.is_none() {
+                            field.alias = Some(build_columns(next)[idx].clone());
+                        }
+                        field.expr = Expr::Var(key.clone());
+                        checks.push((key, start_var, hops, invert ^ *negated));
+                    }
+                }
+                let mut trailing = TrailingReturn::new(&projected, &self.config)?;
+                while let Some(row) = rows.try_next().await? {
+                    let mut binding: HashMap<_, _> = cols.iter().cloned().zip(row).collect();
+                    if let Some(filter) = &stage.where_clause {
+                        if eval_expr(filter, &binding)? != Value::Bool(true) {
+                            continue;
+                        }
+                    }
+                    for (key, var, hops, invert) in &checks {
+                        let exists = self
+                            .bound_relationship_exists(request, &binding, var, hops)
+                            .await?;
+                        binding.insert(key.clone(), Value::Bool(exists ^ invert));
+                    }
+                    trailing.feed(&binding)?;
+                }
+                (cols, rows) = trailing.finish(&self.config)?;
+            }
+            return Ok((cols, rows, stats));
+        }
         if let Statement::Foreach { var, list, body } = statement {
             let result = self.execute_foreach(&var, &list, &body, request).await?;
             return Ok(buffered_as_stream(result));
@@ -1791,6 +2072,17 @@ impl GraphEngine {
             return_clause,
         } = statement
         {
+            if imports.is_empty() {
+                let (columns, rows, stats) =
+                    self.execute_statement_streaming(*inner, request).await?;
+                if let Some(rc) = return_clause {
+                    let mut trailing = TrailingReturn::new(&rc, &self.config)?;
+                    trailing.feed_rows(&HashMap::new(), &columns, rows).await?;
+                    let (columns, rows) = trailing.finish(&self.config)?;
+                    return Ok((columns, rows, stats));
+                }
+                return Ok((columns, rows, stats));
+            }
             return self
                 .execute_call_subquery(*outer, &imports, *inner, return_clause, request)
                 .await;
@@ -1799,10 +2091,53 @@ impl GraphEngine {
             expr,
             var,
             write: Some(inner),
-            ..
+            with_pipeline,
+            return_clause,
         } = &statement
         {
-            return self.execute_unwind_write(expr, var, inner, request).await;
+            let post = with_pipeline
+                .as_ref()
+                .filter(|_| !return_clause.items.is_empty())
+                .map(|w| (w, return_clause));
+            return self
+                .execute_unwind_write(expr, var, inner, post, request)
+                .await;
+        }
+        if let Statement::MatchWith {
+            pattern,
+            where_clause,
+            with_pipeline,
+            return_clause,
+        } = &statement
+        {
+            if return_has_aggregate(&with_pipeline.clause) {
+                use futures::TryStreamExt as _;
+                validate(
+                    &self.schema.snapshot(),
+                    request.auth,
+                    request.keyspace,
+                    statement.clone(),
+                )?;
+                let grouped = Statement::Match {
+                    pattern: pattern.clone(),
+                    where_clause: where_clause.clone(),
+                    return_clause: with_pipeline.clause.clone(),
+                };
+                let (cols, mut rows, stats) =
+                    self.execute_statement_streaming(grouped, request).await?;
+                let mut trailing = TrailingReturn::new(return_clause, &self.config)?;
+                while let Some(row) = rows.try_next().await? {
+                    let binding = cols.iter().cloned().zip(row).collect();
+                    if let Some(filter) = &with_pipeline.where_clause {
+                        if eval_expr(filter, &binding)? != Value::Bool(true) {
+                            continue;
+                        }
+                    }
+                    trailing.feed(&binding)?;
+                }
+                let (columns, rows) = trailing.finish(&self.config)?;
+                return Ok((columns, rows, stats));
+            }
         }
         self.execute_statement_streaming(statement, request).await
     }
@@ -1981,6 +2316,73 @@ impl GraphEngine {
             "first-write scalar columns for keyspace '{keyspace}' are not ready after {:?}; retry",self.config.query_timeout)))?
     }
 
+    /// A property-bound MATCH can disambiguate a shared label (for example
+    /// Place on both City and Country). Resolve only a unique physical set.
+    /// The actual write still applies the complete pattern and predicate.
+    async fn bind_endpoint(
+        &self,
+        snapshot: &ferrosa_schema::SchemaSnapshot,
+        request: QueryRequest<'_>,
+        node: &mut Pattern,
+    ) -> Result<bool> {
+        use futures::TryStreamExt as _;
+        let Pattern::Node {
+            label: Some(label),
+            var: Some(name),
+            props,
+        } = node
+        else {
+            resolve_vertex_set(snapshot, request.keyspace, node)?;
+            return Ok(true);
+        };
+        let labels = crate::planner::logical::matching_vertices(snapshot, request.keyspace, label);
+        if labels.len() < 2 || props.is_empty() {
+            resolve_vertex_set(snapshot, request.keyspace, node)?;
+            return Ok(true);
+        }
+        let mut plans = Vec::new();
+        for candidate in labels {
+            let probe = Statement::Match {
+                pattern: vec![Pattern::Node {
+                    label: Some(candidate.to_owned()),
+                    var: Some(name.clone()),
+                    props: props.clone(),
+                }],
+                where_clause: None,
+                return_clause: ReturnClause {
+                    distinct: false,
+                    items: vec![ReturnItem {
+                        expr: Expr::Var(name.clone()),
+                        alias: None,
+                    }],
+                    order_by: vec![],
+                    skip: 0,
+                    limit: Some(1),
+                },
+            };
+            plans.push((
+                candidate,
+                validate(snapshot, request.auth, request.keyspace, probe)?,
+            ));
+        }
+        let mut found = None;
+        for (candidate, logical) in plans {
+            let (_, mut rows, _) =
+                execute_streaming_owned(plan(logical)?, self.owned_exec_ctx(request.keyspace))
+                    .await?;
+            if rows.try_next().await?.is_some() && found.replace(candidate).is_some() {
+                return Err(GraphError::Validation(format!(
+                    "ambiguous endpoint: {label} matches multiple vertex tables"
+                )));
+            }
+        }
+        let Some(candidate) = found else {
+            return Ok(false);
+        };
+        *label = candidate.to_owned();
+        Ok(true)
+    }
+
     /// Validate, plan, and execute a single non-orchestrated statement (i.e.
     /// not FOREACH / CALL {}, which the engine expands first), as a stream.
     /// Shared by the top-level query path and the orchestrators.
@@ -1994,6 +2396,95 @@ impl GraphEngine {
             auth,
             bolt_indexes,
         } = request;
+        let mut statement = statement;
+        // Bind MATCH endpoints to their full vertex identity before edge
+        // schema inference. Never choose arbitrarily between label sets.
+        let matched = match &mut statement {
+            Statement::MatchWithOptional {
+                pattern,
+                optional_pattern,
+                return_clause,
+                ..
+            } => {
+                let snapshot = self.schema.snapshot();
+                for path in pattern.iter_mut() {
+                    let Pattern::Path(parts) = path else { continue };
+                    for part in parts.iter_mut() {
+                        if !self.bind_endpoint(&snapshot, request, part).await? {
+                            return Ok((
+                                build_columns(return_clause),
+                                stream_from_rows(Vec::new()),
+                                QueryStats::default(),
+                            ));
+                        }
+                    }
+                    edge_types::specialize_path(&snapshot, keyspace, parts, &[]);
+                    for other in optional_pattern.iter_mut() {
+                        if let Pattern::Path(tail) = other {
+                            edge_types::specialize_path(&snapshot, keyspace, tail, parts);
+                        }
+                    }
+                }
+                None
+            }
+            Statement::MatchCreate {
+                pattern,
+                return_clause,
+                ..
+            } => {
+                let snapshot = self.schema.snapshot();
+                for p in pattern {
+                    if !self.bind_endpoint(&snapshot, request, p).await? {
+                        return Ok((
+                            return_clause
+                                .as_ref()
+                                .map(build_columns)
+                                .unwrap_or_default(),
+                            stream_from_rows(Vec::new()),
+                            QueryStats::default(),
+                        ));
+                    }
+                }
+                edge_types::specialize(&snapshot, keyspace, &mut statement);
+                None
+            }
+            Statement::Match {
+                pattern,
+                where_clause,
+                return_clause,
+            } if !matches!(pattern.as_slice(), [Pattern::Node { .. }]) => {
+                let snapshot = self.schema.snapshot();
+                if let [Pattern::Path(parts)] = pattern.as_slice() {
+                    if let Some(paths) = edge_types::shared_label_hops(
+                        &snapshot,
+                        keyspace,
+                        parts,
+                        return_clause.distinct && where_clause.is_some(),
+                        self.config.max_fan_out_per_hop,
+                    )? {
+                        let arms = edge_types::binding_queries(parts, paths, where_clause);
+                        let plans = arms
+                            .into_iter()
+                            .map(|arm| validate(&snapshot, auth, keyspace, arm))
+                            .collect::<Result<Vec<_>>>()?;
+                        self.ensure_adjacency_ready(keyspace).await?;
+                        return self.project_label_arms(plans, return_clause, request).await;
+                    }
+                }
+                Some(pattern)
+            }
+            Statement::Set { pattern, .. }
+            | Statement::Delete { pattern, .. }
+            | Statement::Remove { pattern, .. } => Some(pattern),
+            _ => None,
+        };
+        if let Some(matched) = matched {
+            let snapshot = self.schema.snapshot();
+            for p in matched {
+                resolve_vertex_set(&snapshot, keyspace, p)?;
+            }
+            edge_types::specialize(&snapshot, keyspace, &mut statement);
+        }
         // Create any table this write implies BEFORE the adjacency setup: that setup
         // only brings up a keyspace's adjacency index once the keyspace has an edge
         // table, so a first edge write has to exist first or it derives adjacency
@@ -2006,6 +2497,36 @@ impl GraphEngine {
             self.ensure_adjacency_ready(keyspace).await?;
         }
         let snap = self.schema.snapshot();
+        if let Some(plans) = unlabelled_vertex_plans(&snap, auth, keyspace, &statement)? {
+            use futures::TryStreamExt as _;
+            let mut count = 0_i64;
+            let mut stats = QueryStats::default();
+            for physical in plans {
+                let (_, mut rows, part) =
+                    execute_streaming_owned(physical, self.owned_exec_ctx(keyspace)).await?;
+                stats.vertices_read += part.vertices_read;
+                stats.edges_read += part.edges_read;
+                stats.vertices_deleted += part.vertices_deleted;
+                stats.edges_deleted += part.edges_deleted;
+                stats.execution_ms += part.execution_ms;
+                while let Some(row) = rows.try_next().await? {
+                    if matches!(statement, Statement::Match { .. }) {
+                        count += row.first().and_then(Value::as_i64).ok_or_else(|| {
+                            GraphError::Internal("expected per-label vertex count".into())
+                        })?;
+                    }
+                }
+            }
+            let (columns, rows) = if let Statement::Match { return_clause, .. } = &statement {
+                (build_columns(return_clause), vec![vec![Value::from(count)]])
+            } else {
+                (vec![], vec![])
+            };
+            return Ok((columns, stream_from_rows(rows), stats));
+        }
+        if let Some(result) = self.match_label_sets(&snap, &statement, request).await? {
+            return Ok(result);
+        }
         let logical = match validate(&snap, auth, keyspace, statement.clone()) {
             Ok(logical) => logical,
             Err(GraphError::Validation(msg))
@@ -2021,6 +2542,88 @@ impl GraphEngine {
         }
         let physical = plan(logical)?;
         execute_streaming_owned(physical, self.owned_exec_ctx(keyspace)).await
+    }
+
+    /// Multi-label vertices live in exactly one table, keyed by their full
+    /// label set. A subset read may see several such tables. Validate every
+    /// arm before opening any of them, then apply the projection once across
+    /// all arms so aggregates, ordering, DISTINCT and pagination stay global.
+    async fn match_label_sets(
+        &self,
+        snap: &ferrosa_schema::SchemaSnapshot,
+        stmt: &Statement,
+        request: QueryRequest<'_>,
+    ) -> Result<Option<(Vec<String>, RowStream<'static>, QueryStats)>> {
+        let Statement::Match {
+            pattern,
+            where_clause,
+            return_clause,
+        } = stmt
+        else {
+            return Ok(None);
+        };
+        let [Pattern::Node {
+            label: Some(wanted),
+            var: Some(var),
+            props,
+        }] = pattern.as_slice()
+        else {
+            return Ok(None);
+        };
+        let labels = crate::planner::logical::matching_vertices(snap, request.keyspace, wanted);
+        if labels.is_empty() || (labels.len() == 1 && labels[0].eq_ignore_ascii_case(wanted)) {
+            return Ok(None);
+        }
+        let mut plans = Vec::new();
+        for label in labels {
+            let arm = Statement::Match {
+                pattern: vec![Pattern::Node {
+                    var: Some(var.clone()),
+                    label: Some(label.to_owned()),
+                    props: props.clone(),
+                }],
+                where_clause: where_clause.clone(),
+                return_clause: ReturnClause {
+                    distinct: false,
+                    items: vec![ReturnItem {
+                        expr: Expr::Var(var.clone()),
+                        alias: None,
+                    }],
+                    order_by: vec![],
+                    skip: 0,
+                    limit: None,
+                },
+            };
+            let logical = validate(snap, request.auth, request.keyspace, arm)?;
+            plans.push(logical);
+        }
+        self.project_label_arms(plans, return_clause, request)
+            .await
+            .map(Some)
+    }
+
+    async fn project_label_arms(
+        &self,
+        plans: Vec<crate::planner::logical::LogicalPlan>,
+        return_clause: &ReturnClause,
+        request: QueryRequest<'_>,
+    ) -> Result<(Vec<String>, RowStream<'static>, QueryStats)> {
+        let mut result = TrailingReturn::new(return_clause, &self.config)?;
+        let mut stats = QueryStats::default();
+        for logical in plans {
+            if request.bolt_indexes {
+                self.ensure_bolt_indexes(&logical).await?;
+            }
+            let (columns, rows, part) =
+                execute_streaming_owned(plan(logical)?, self.owned_exec_ctx(request.keyspace))
+                    .await?;
+            stats.vertices_read += part.vertices_read;
+            stats.execution_ms += part.execution_ms;
+            stats.edges_read += part.edges_read;
+            result.feed_rows(&HashMap::new(), &columns, rows).await?;
+        }
+        let (columns, rows) = result.finish(&self.config)?;
+        Ok((columns, rows, stats))
     }
 
     /// Collect the engine's execution handles as owned values.
@@ -2061,6 +2664,7 @@ impl GraphEngine {
         expr: &Expr,
         var: &str,
         inner: &Statement,
+        post: Option<(&WithPipeline, &ReturnClause)>,
         request: QueryRequest<'_>,
     ) -> Result<(Vec<String>, RowStream<'static>, QueryStats)> {
         let list_value = eval_expr(expr, &HashMap::new())
@@ -2077,6 +2681,9 @@ impl GraphEngine {
 
         // Every element runs (and writes) before the first row is returned, in
         // list order; their rows go to one spill-backed run, not a `Vec`.
+        let mut aggregate = post
+            .map(|(w, _)| TrailingReturn::new(&w.clause, &self.config))
+            .transpose()?;
         let mut columns: Option<Vec<String>> = None;
         let mut run: Option<RowRun> = None;
         let mut stats = QueryStats::default();
@@ -2090,6 +2697,14 @@ impl GraphEngine {
             stats.edges_read += element_stats.edges_read;
             stats.vertices_deleted += element_stats.vertices_deleted;
             stats.edges_deleted += element_stats.edges_deleted;
+            if let Some(counter) = &mut aggregate {
+                use futures::TryStreamExt as _;
+                let mut rows = rows;
+                while rows.try_next().await?.is_some() {
+                    counter.feed(&HashMap::new())?;
+                }
+                continue;
+            }
             set_or_check_columns(&mut columns, &element_columns)?;
             let run = match run.as_mut() {
                 Some(run) => run,
@@ -2102,11 +2717,36 @@ impl GraphEngine {
             run.drain(rows).await?;
         }
 
+        if let (Some(counter), Some((pipeline, rc))) = (aggregate, post) {
+            let (columns, rows) = self.finish_write_count(counter, pipeline, rc).await?;
+            return Ok((columns, rows, stats));
+        }
         let rows = match run {
             Some(run) => run.finish()?,
             None => stream_from_rows(Vec::new()),
         };
         Ok((columns.unwrap_or_default(), rows, stats))
+    }
+
+    async fn finish_write_count(
+        &self,
+        counter: TrailingReturn<'_>,
+        pipeline: &WithPipeline,
+        rc: &ReturnClause,
+    ) -> Result<(Vec<String>, RowStream<'static>)> {
+        use futures::TryStreamExt as _;
+        let (cols, mut rows) = counter.finish(&self.config)?;
+        let mut output = TrailingReturn::new(rc, &self.config)?;
+        while let Some(row) = rows.try_next().await? {
+            let binding = cols.iter().cloned().zip(row).collect();
+            if let Some(filter) = &pipeline.where_clause {
+                if eval_expr(filter, &binding)? != Value::Bool(true) {
+                    continue;
+                }
+            }
+            output.feed(&binding)?;
+        }
+        output.finish(&self.config)
     }
 
     /// Execute `FOREACH (var IN list | body...)`: run each body update clause
@@ -2281,6 +2921,8 @@ impl GraphEngine {
         //    The outer match set is read COMPLETELY, into a spill-backed run,
         //    before the first inner execution: an inner write must not change
         //    the rows the outer MATCH is still producing (Halloween).
+        let following_match = matches!(&outer,Statement::Match{return_clause,..} if !return_clause.items.is_empty())
+            && matches!(&inner, Statement::Match { .. });
         let outer = project_imports(outer, imports)?;
         let (import_cols, outer_rows, _outer_stats) =
             self.execute_statement_streaming(outer, request).await?;
@@ -2316,6 +2958,15 @@ impl GraphEngine {
             let mut bound_inner = inner.clone();
             for name in imports {
                 if let Some(value) = import_bindings.get(name) {
+                    if following_match {
+                        bind_imported_vertex(
+                            &self.schema.snapshot(),
+                            request.keyspace,
+                            &mut bound_inner,
+                            value,
+                        )?;
+                        continue;
+                    }
                     let replacement = value_to_expr(value)?;
                     bound_inner = subst_var_statement(bound_inner, name, &replacement);
                 }
@@ -2607,6 +3258,7 @@ fn bind_expr_params(expr: Expr, params: &HashMap<String, Value>) -> Result<Expr>
                 .into_iter()
                 .map(|hop| {
                     Ok(crate::parser::PatternPredicateHop {
+                        target_var: hop.target_var,
                         rel_type: hop.rel_type,
                         direction: hop.direction,
                         target_label: hop.target_label,
@@ -2728,6 +3380,7 @@ fn bind_return_clause_params(
                 })
             })
             .collect::<Result<Vec<_>>>()?,
+        skip: clause.skip,
         limit: clause.limit,
     })
 }
@@ -2740,6 +3393,7 @@ fn bind_assignments_params(
         .into_iter()
         .map(|assignment| {
             Ok(Assignment {
+                on_create: assignment.on_create,
                 var: assignment.var,
                 property: assignment.property,
                 value: bind_expr_params(assignment.value, params)?,
@@ -2868,10 +3522,14 @@ fn bind_statement_params(
                 .transpose()?,
         },
         Statement::Remove {
+            return_clause,
             pattern,
             where_clause,
             items,
         } => Statement::Remove {
+            return_clause: return_clause
+                .map(|clause| bind_return_clause_params(clause, params))
+                .transpose()?,
             pattern: bind_patterns_params(pattern, params)?,
             where_clause: where_clause
                 .map(|expr| bind_expr_params(expr, params))
@@ -2881,11 +3539,15 @@ fn bind_statement_params(
             items,
         },
         Statement::Delete {
+            return_clause,
             pattern,
             where_clause,
             detach,
             variables,
         } => Statement::Delete {
+            return_clause: return_clause
+                .map(|clause| bind_return_clause_params(clause, params))
+                .transpose()?,
             pattern: bind_patterns_params(pattern, params)?,
             where_clause: where_clause
                 .map(|expr| bind_expr_params(expr, params))
@@ -2914,10 +3576,14 @@ fn bind_statement_params(
                 .transpose()?,
         },
         Statement::MatchCreate {
+            return_clause,
             pattern,
             where_clause,
             create,
         } => Statement::MatchCreate {
+            return_clause: return_clause
+                .map(|clause| bind_return_clause_params(clause, params))
+                .transpose()?,
             pattern: bind_patterns_params(pattern, params)?,
             where_clause: where_clause
                 .map(|expr| bind_expr_params(expr, params))
@@ -2932,6 +3598,26 @@ fn bind_statement_params(
                 .into_iter()
                 .map(|stmt| bind_statement_params(stmt, params))
                 .collect::<Result<Vec<_>>>()?,
+        },
+        Statement::WithChain {
+            source,
+            stages,
+            return_clause,
+        } => Statement::WithChain {
+            source: Box::new(bind_statement_params(*source, params)?),
+            stages: stages
+                .into_iter()
+                .map(|s| {
+                    Ok(WithPipeline {
+                        clause: bind_return_clause_params(s.clause, params)?,
+                        where_clause: s
+                            .where_clause
+                            .map(|e| bind_expr_params(e, params))
+                            .transpose()?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            return_clause: bind_return_clause_params(return_clause, params)?,
         },
         Statement::CallSubquery {
             outer,
@@ -2949,6 +3635,69 @@ fn bind_statement_params(
     })
 }
 
+/// Rebind using the complete physical identity, including composite keys.
+/// An arbitrary user-facing property named id is not sufficient.
+fn bind_imported_vertex(
+    snapshot: &ferrosa_schema::SchemaSnapshot,
+    ks: &str,
+    stmt: &mut Statement,
+    value: &Value,
+) -> Result<()> {
+    let invalid =
+        || GraphError::Validation("WITH requires a vertex with its complete primary key".into());
+    let Statement::Match { pattern, .. } = stmt else {
+        return Err(invalid());
+    };
+    let [Pattern::Path(parts)] = pattern.as_mut_slice() else {
+        return Err(invalid());
+    };
+    bind_vertex_key(snapshot, ks, parts.first_mut().ok_or_else(invalid)?, value)
+}
+
+fn bind_vertex_key(
+    snapshot: &ferrosa_schema::SchemaSnapshot,
+    ks: &str,
+    node: &mut Pattern,
+    value: &Value,
+) -> Result<()> {
+    let invalid = || GraphError::Validation("expected a vertex with complete primary key".into());
+    let Pattern::Node { label, props, .. } = node else {
+        return Err(invalid());
+    };
+    let full = value
+        .get("__ferrosa_labels")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)?
+        .join(":");
+    let meta = snapshot
+        .tables
+        .values()
+        .find(|m| {
+            m.keyspace == ks
+                && m.extensions.get("graph.label") == Some(&full)
+                && m.extensions
+                    .get("graph.type")
+                    .is_some_and(|t| t == "vertex")
+        })
+        .ok_or_else(invalid)?;
+    for key in meta
+        .partition_key
+        .iter()
+        .chain(meta.clustering_key.iter().map(|(k, _)| k))
+    {
+        props.push((
+            key.clone(),
+            value_to_expr(value.get(key).ok_or_else(invalid)?)?,
+        ));
+    }
+    *label = Some(full);
+    Ok(())
+}
+
 /// Rewrite the `outer` driving statement of a CALL {} subquery so it projects each
 /// imported variable as a column (`RETURN p, q, ...`). The parser builds the outer
 /// as a `MATCH` with an empty RETURN; here we fill in the projection so the engine
@@ -2958,6 +3707,9 @@ fn bind_statement_params(
 /// fails loud rather than silently dropping the correlation.
 fn project_imports(outer: Statement, imports: &[String]) -> Result<Statement> {
     match outer {
+        Statement::Match {
+            ref return_clause, ..
+        } if !return_clause.items.is_empty() => Ok(outer),
         Statement::Match {
             pattern,
             where_clause,
@@ -2975,6 +3727,7 @@ fn project_imports(outer: Statement, imports: &[String]) -> Result<Statement> {
                     })
                     .collect(),
                 order_by: vec![],
+                skip: 0,
                 limit: None,
             },
         }),
@@ -2993,17 +3746,18 @@ fn statement_is_returning(stmt: &Statement) -> bool {
         | Statement::MatchWithOptional { .. }
         | Statement::Unwind { .. }
         | Statement::Return { .. }
+        | Statement::WithChain { .. }
         | Statement::Union { .. } => true,
         Statement::Create { return_clause, .. } => return_clause.is_some(),
         Statement::Merge { return_clause, .. } => return_clause.is_some(),
         Statement::Set { return_clause, .. } => return_clause.is_some(),
         Statement::CallSubquery { return_clause, .. } => return_clause.is_some(),
-        Statement::Remove { .. }
-        | Statement::Delete { .. }
-        | Statement::MatchCreate { .. }
-        | Statement::Foreach { .. }
-        | Statement::Subscribe { .. }
-        | Statement::Unsubscribe { .. } => false,
+        Statement::Remove { return_clause, .. }
+        | Statement::Delete { return_clause, .. }
+        | Statement::MatchCreate { return_clause, .. } => return_clause.is_some(),
+        Statement::Foreach { .. } | Statement::Subscribe { .. } | Statement::Unsubscribe { .. } => {
+            false
+        }
     }
 }
 
@@ -3093,6 +3847,23 @@ struct AggregateSlot {
     acc: Box<dyn Accumulator>,
 }
 
+/// head(collect(x)) only needs the first non-null input of each group.
+#[derive(Default)]
+struct FirstValue(Value);
+impl Accumulator for FirstValue {
+    fn accumulate(&mut self, value: &Value) {
+        if self.0.is_null() && !value.is_null() {
+            self.0 = value.clone();
+        }
+    }
+    fn finish(&self) -> Value {
+        self.0.clone()
+    }
+    fn name(&self) -> &str {
+        "head(collect)"
+    }
+}
+
 impl AggregateSlot {
     /// Validate a RETURN aggregate expression and start its accumulator.
     ///
@@ -3110,6 +3881,23 @@ impl AggregateSlot {
         let Expr::Function { name, args } = expr else {
             return Err(unsupported());
         };
+        if name.eq_ignore_ascii_case("head") {
+            if let [Expr::Function { name, args }] = args.as_slice() {
+                if let [arg] = args.as_slice() {
+                    if name.eq_ignore_ascii_case("collect")
+                        && !matches!(arg, Expr::Distinct(_))
+                        && !expr_contains_aggregate(arg)
+                    {
+                        return Ok(Self {
+                            arg: Some(arg.clone()),
+                            count_star: false,
+                            seen: None,
+                            acc: Box::new(FirstValue::default()),
+                        });
+                    }
+                }
+            }
+        }
         if !is_aggregate_function(name) {
             return Err(unsupported());
         }
@@ -3412,7 +4200,7 @@ fn value_to_expr(value: &Value) -> Result<Expr> {
 /// `replacement` (the materialized current element). A nested FOREACH/comprehension
 /// that rebinds the same name shadows the outer binding, so substitution stops at
 /// the shadowing scope.
-fn subst_var_expr(expr: Expr, var: &str, replacement: &Expr) -> Expr {
+pub(crate) fn subst_var_expr(expr: Expr, var: &str, replacement: &Expr) -> Expr {
     let recur = |e: Expr| subst_var_expr(e, var, replacement);
     let boxed = |e: Box<Expr>| Box::new(subst_var_expr(*e, var, replacement));
     match expr {
@@ -3571,6 +4359,23 @@ fn subst_var_pattern(pattern: Pattern, var: &str, replacement: &Expr) -> Pattern
 /// rejected at parse time, so this is purely defensive).
 fn subst_var_statement(stmt: Statement, var: &str, replacement: &Expr) -> Statement {
     match stmt {
+        Statement::MatchCreate {
+            pattern,
+            where_clause,
+            create,
+            return_clause,
+        } => Statement::MatchCreate {
+            pattern: pattern
+                .into_iter()
+                .map(|p| subst_var_pattern(p, var, replacement))
+                .collect(),
+            create: create
+                .into_iter()
+                .map(|p| subst_var_pattern(p, var, replacement))
+                .collect(),
+            where_clause: where_clause.map(|w| subst_var_expr(w, var, replacement)),
+            return_clause,
+        },
         Statement::Create {
             patterns,
             return_clause,
@@ -3593,6 +4398,7 @@ fn subst_var_statement(stmt: Statement, var: &str, replacement: &Expr) -> Statem
             set_clause: set_clause
                 .into_iter()
                 .map(|a| Assignment {
+                    on_create: a.on_create,
                     var: a.var,
                     property: a.property,
                     value: subst_var_expr(a.value, var, replacement),
@@ -3614,6 +4420,7 @@ fn subst_var_statement(stmt: Statement, var: &str, replacement: &Expr) -> Statem
             assignments: assignments
                 .into_iter()
                 .map(|a| Assignment {
+                    on_create: a.on_create,
                     var: a.var,
                     property: a.property,
                     value: subst_var_expr(a.value, var, replacement),
@@ -3729,6 +4536,7 @@ fn subst_var_return_clause(rc: ReturnClause, var: &str, replacement: &Expr) -> R
                 direction: o.direction,
             })
             .collect(),
+        skip: rc.skip,
         limit: rc.limit,
     }
 }
@@ -3843,6 +4651,7 @@ fn fold_constants_statement(stmt: Statement) -> Result<Statement> {
                 .into_iter()
                 .map(|a| {
                     Ok(Assignment {
+                        on_create: a.on_create,
                         var: a.var,
                         property: a.property,
                         value: fold_expr(a.value)?,
@@ -3863,6 +4672,7 @@ fn fold_constants_statement(stmt: Statement) -> Result<Statement> {
                 .into_iter()
                 .map(|a| {
                     Ok(Assignment {
+                        on_create: a.on_create,
                         var: a.var,
                         property: a.property,
                         value: fold_expr(a.value)?,
@@ -3976,6 +4786,7 @@ fn format_plan(plan: &PhysicalPlan) -> String {
             out
         }
         PhysicalPlan::RemoveProperties {
+            return_clause: _,
             expand,
             items,
             variable_tables,
@@ -4009,6 +4820,7 @@ fn format_plan(plan: &PhysicalPlan) -> String {
             out
         }
         PhysicalPlan::DeleteNodes {
+            return_clause: _,
             expand,
             variables,
             detach,
@@ -4583,6 +5395,7 @@ mod tests {
                     alias: None,
                 }],
                 order_by: vec![],
+                skip: 0,
                 limit: None,
             },
         };
@@ -4857,6 +5670,7 @@ mod tests {
                 alias: Some(alias.to_string()),
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         }
     }
@@ -4930,6 +5744,7 @@ mod tests {
                 alias: Some("one".into()),
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         };
         let rows = vec![

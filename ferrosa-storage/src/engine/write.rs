@@ -115,6 +115,25 @@ impl InlineWriteRefusal {
 }
 
 impl StorageEngine {
+    /// The local marker journal is not part of object-store snapshots.
+    /// Callers must separately verify standalone (non-replicated) mode.
+    pub fn supports_local_range_tombstones(
+        &self,
+        table_id: &TableId,
+    ) -> ferrosa_common::Result<bool> {
+        let state = self.table_state(table_id).ok_or_else(|| {
+            ferrosa_common::Error::InvalidData(format!("table not registered: {table_id}"))
+        })?;
+        Ok(match &self.config.object_store {
+            Some(config) => config.is_local(),
+            None => self.object_store.is_none(),
+        } && self.archive_store_override.is_none()
+            && self.archiver_handle.is_none()
+            && !self.commit_log.strict_archive_enabled()
+            && state.store.clustering_column_count() > 0
+            && !self.has_observers_for_table(table_id))
+    }
+
     /// Writes a derived mutation (produced by an observer) to the commit log
     /// and the target table's memtable.
     ///
@@ -211,7 +230,7 @@ impl StorageEngine {
         row: Arc<Row>,
         timestamp: i64,
     ) -> ferrosa_common::Result<InlineWrite> {
-        if self.commit_log.append_waits_for_fsync() {
+        if crate::range_tombstone::tagged(&row) || self.commit_log.append_waits_for_fsync() {
             return Ok(InlineWrite::NeedsBlockingThread {
                 row,
                 reason: InlineWriteRefusal::SyncWaitsForFsync,
@@ -342,6 +361,17 @@ impl StorageEngine {
                     )));
                 }
             };
+            if crate::range_tombstone::tagged(&row) {
+                if !self.supports_local_range_tombstones(table_id)?
+                    || timestamp != row.deletion.marked_for_delete_at
+                    || key.key.as_bytes().len() > u16::MAX as usize
+                {
+                    return Err(ferrosa_common::Error::InvalidData(
+                        "unsupported local clustering range deletion".into(),
+                    ));
+                }
+                crate::range_tombstone::validate(&row, &state.store.clustering_order())?;
+            }
             if let Err(e) = self.check_memtable_write_admission(table_id, state) {
                 crate::metrics::observe_write_phase(
                     crate::metrics::WritePhase::AdmissionMemtable,
