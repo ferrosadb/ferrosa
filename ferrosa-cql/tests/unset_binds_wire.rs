@@ -1,4 +1,6 @@
 //! A bound UNSET value leaves its column untouched (t_55203bf0).
+//! The last test: a bound empty or null clustering value is refused
+//! (t_2f8f982c).
 //!
 //! Native protocol v4 (§3, `[value]`): a bound value's length -1 is null and -2
 //! is "not set". A not-set value in an INSERT or UPDATE means "this statement
@@ -405,4 +407,57 @@ async fn an_unset_primary_key_is_refused_by_name() {
         "the refusal names the unset column: {msg}"
     );
     assert_eq!(conn.ab(1).await, (some("a0"), some("b0")));
+}
+
+/// `cov.ck` with rows ('a'), ('b'), ('c') in partition 1.
+async fn clustered() -> (Conn, tempfile::TempDir) {
+    let (mut conn, dir) = seeded().await;
+    conn.ok("CREATE TABLE cov.ck (k int, c text, v text, PRIMARY KEY (k, c))")
+        .await;
+    for c in ["a", "b", "c"] {
+        conn.ok(&format!(
+            "INSERT INTO cov.ck (k, c, v) VALUES (1, '{c}', 'v')"
+        ))
+        .await;
+    }
+    (conn, dir)
+}
+
+impl Conn {
+    async fn ck_rows(&mut self) -> usize {
+        let reply = self.ok("SELECT c FROM cov.ck WHERE k = 1").await;
+        decode_rows(&reply.body).len()
+    }
+}
+
+/// A bound `''` or null for the only clustering column used to delete the
+/// whole partition (t_2f8f982c). It is refused by name; the other rows stay.
+#[tokio::test]
+async fn a_prepared_delete_of_an_empty_or_null_key_keeps_the_partition() {
+    let (mut conn, _dir) = clustered().await;
+    let id = conn
+        .prepare("DELETE FROM cov.ck WHERE k = ? AND c = ?")
+        .await;
+    for (what, c) in [("''", text("")), ("null", Bound::Null)] {
+        let executed = conn.execute(&id, &[int(1), c]).await;
+        assert_eq!(executed.opcode, Opcode::Error, "EXECUTE with c = {what}");
+        assert!(
+            executed.error_text().contains("'c'"),
+            "{}",
+            executed.error_text()
+        );
+    }
+    let batched = conn.batch_one(&id, &[int(1), text("")]).await;
+    assert_eq!(batched.opcode, Opcode::Error, "BATCH with c = ''");
+    assert!(
+        batched.error_text().contains("'c'"),
+        "{}",
+        batched.error_text()
+    );
+    assert_eq!(conn.ck_rows().await, 3);
+
+    conn.execute(&id, &[int(1), text("b")])
+        .await
+        .must_succeed("EXECUTE with c = 'b'");
+    assert_eq!(conn.ck_rows().await, 2, "a named row is still deleted");
 }

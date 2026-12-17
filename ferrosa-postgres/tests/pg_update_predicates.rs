@@ -570,3 +570,45 @@ async fn an_explicit_transaction_still_reports_40001() {
         "only the autocommit write landed"
     );
 }
+
+/// With one text clustering column, `''` encodes to no clustering bytes, which
+/// storage reads as the partition (t_2f8f982c). Writing such a row is refused
+/// by column name; a DELETE or UPDATE that names it touches nothing else.
+#[tokio::test]
+async fn an_empty_clustering_value_never_reaches_the_rest_of_the_partition() {
+    for protocol in PROTOCOLS {
+        let server = start_server_with_ddl().await;
+        let client = connect(server.port).await;
+        client
+            .batch_execute("CREATE TABLE kt (k TEXT, c TEXT, v TEXT, PRIMARY KEY (k, c))")
+            .await
+            .expect("create kt");
+        for c in ["a", "b"] {
+            let insert = format!("INSERT INTO kt (k, c, v) VALUES ('p', '{c}', 'v')");
+            affected(&client, protocol, &insert).await;
+        }
+        let refused = client
+            .execute("INSERT INTO kt (k, c, v) VALUES ('p', '', 'v')", &[])
+            .await
+            .expect_err("an empty only clustering value is refused");
+        let refusal = format!("{refused:?}");
+        assert!(refusal.contains("'c'"), "{refusal}");
+        for sql in [
+            "DELETE FROM kt WHERE k = 'p' AND c = ''",
+            "UPDATE kt SET v = 'w' WHERE k = 'p' AND c = ''",
+        ] {
+            assert_eq!(
+                affected(&client, protocol, sql).await,
+                0,
+                "{protocol:?}: {sql}"
+            );
+        }
+        let rows = client
+            .query("SELECT c, v FROM kt", &[])
+            .await
+            .expect("read kt");
+        let rows: Vec<(String, String)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        assert_eq!(rows.len(), 2, "{protocol:?}: {rows:?}");
+        assert!(rows.iter().all(|(_, v)| v == "v"), "{protocol:?}: {rows:?}");
+    }
+}
