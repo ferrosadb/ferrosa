@@ -285,6 +285,30 @@ mod tests {
         assert_eq!(decoded.mutations[0].keyspace, "ks1");
         assert_eq!(decoded.mutations[0].table, "tbl1");
         assert_eq!(decoded.mutations[1].table, "tbl2");
+        assert!(decoded.layouts.iter().all(Option::is_none), "none was sent");
+
+        // Each mutation keeps its own layout; one without stays without.
+        let column = ferrosa_common::schema::ColumnDefinition {
+            name: "v".into(),
+            type_name: "org.apache.cassandra.db.marshal.UTF8Type".into(),
+        };
+        let layout = ColumnLayout::from_schema(&ferrosa_common::schema::TableSchema {
+            keyspace: "ks1".into(),
+            table: "tbl2".into(),
+            key_type: column.type_name.clone(),
+            clustering_columns: vec![],
+            static_columns: vec![],
+            regular_columns: vec![column],
+            extensions: Default::default(),
+        })
+        .unwrap();
+        let labelled = BatchlogEntry {
+            layouts: vec![None, Some(Arc::new(layout.clone()))],
+            ..decoded
+        };
+        let decoded = BatchlogEntry::deserialize(&labelled.serialize()).unwrap();
+        assert_eq!(decoded.layout_of(0), None);
+        assert_eq!(decoded.layout_of(1), Some(&layout));
     }
 
     #[test]

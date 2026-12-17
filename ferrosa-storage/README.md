@@ -1487,6 +1487,8 @@ rows from one list to another by name and never by position.
 - `Mutation::serialize_with_layout_into` and `deserialize_with_layout` put a
   layout after a mutation's rows. Older decoders stop at the last row.
 - A batchlog entry keeps the layout of each mutation.
+- A read renumbers a memtable that an ALTER sealed, until its SSTable is
+  installed. Readers take the schema from the view they read, not the store's.
 - The commit log stores none: an ALTER flushes the table first.
 
 How nodes use it: `ferrosa-cluster/specs/row-column-layout.md`.

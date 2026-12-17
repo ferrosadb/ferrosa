@@ -9,7 +9,7 @@
 //! Hints were stored by the coordinator as the full encoded mutation bytes
 //! (the same payload sent over the wire by `coordinate_write`), with the column
 //! layout it had then. They are forwarded as stored unless the table's columns
-//! have changed here since, which renumbers them ([`crate::row_layout`]). A hint
+//! have changed here since, which renumbers them (`row_layout`). A hint
 //! stored by a build without layouts is forwarded as it is.
 //!
 //! # Failure handling

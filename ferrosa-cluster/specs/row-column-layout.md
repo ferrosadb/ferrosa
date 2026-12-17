@@ -68,6 +68,15 @@ A session carries one table, read under one layout. The layout follows the
 or rejects the session, which the sender already treats as "not moved". SSTable
 file streaming is not affected: a file carries its own column names.
 
+## Rows read while an ALTER runs
+
+A layout is only right if the rows beside it use it. `ALTER` publishes the new
+columns, then writes the old memtable to an SSTable. Until that file is
+installed, reads still merge the old memtable, and they took its rows by
+position. A read now takes its schema from the same view as its sources and
+renumbers a memtable written under another schema, as it already did for an
+older SSTable. `column_layout` comes from that view too.
+
 ## Mixed versions
 
 Old builds decode these bodies without checking for trailing bytes, so they

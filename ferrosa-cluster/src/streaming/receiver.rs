@@ -997,6 +997,44 @@ mod tests {
         assert!(stored.is_none(), "nothing may be stored: {stored:?}");
     }
 
+    /// One layout cannot number the rows of two tables, so nothing is stored.
+    #[test]
+    fn one_layout_sent_for_two_tables_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(dir.path());
+        register_table(&storage, "ks", "tbl");
+        register_table(&storage, "ks", "other");
+        let mut second = make_mutation(2);
+        second.table = "other".to_string();
+        let mutations = vec![make_mutation(1), second];
+        let checksum = compute_checksum(&mutations);
+        let session_id = 9141;
+        let mut session = StreamReceiver::begin(StreamStartPayload {
+            session_id,
+            source_node: 14,
+            token_range_start: i64::MIN,
+            token_range_end: i64::MAX,
+            estimated_bytes: 0,
+        });
+        session
+            .apply_chunk(StreamChunkPayload {
+                session_id,
+                mutations,
+            })
+            .unwrap();
+        let table = TableId::new("ks", "tbl");
+        session.sender_layout = Some((*storage.column_layout(&table).unwrap()).clone());
+        let end = StreamEndPayload {
+            session_id,
+            total_mutations: 2,
+            checksum,
+        };
+        let refused = session.finish(end, &storage).expect_err("two tables");
+        assert!(refused.to_string().contains("several tables"), "{refused}");
+        let key = DecoratedKey::new(PartitionKey::new(make_mutation(1).key));
+        assert!(storage.read(&table, &key).unwrap().is_none());
+    }
+
     /// Bootstrap/decommission/rebalance streaming must deliver a non-frozen
     /// collection's element cells with their paths intact.
     #[tokio::test]

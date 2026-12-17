@@ -243,7 +243,7 @@ pub enum ApplyStep {
 ///
 /// A write that names a table or column this node has not learned yet is tried
 /// again until the schema arrives, for at most
-/// [`SCHEMA_ARRIVAL_WAIT`](crate::row_layout::SCHEMA_ARRIVAL_WAIT): nothing
+/// `row_layout::SCHEMA_ARRIVAL_WAIT`: nothing
 /// sends this replica the Apply again. The gate is free during the wait.
 pub fn execute_apply_durability(work: ApplyDurableWork) -> ApplyDurableOutcome {
     use crate::row_layout::{SCHEMA_ARRIVAL_POLL, SCHEMA_ARRIVAL_WAIT};
@@ -489,7 +489,7 @@ impl AccordStateMachine {
 
     /// This node's columns of `keyspace.table`, for the replicas of a
     /// read-vote to answer in (see
-    /// [`StorageReader::column_layout`](crate::accord::apply::StorageReader::column_layout)).
+    /// [`StorageReader::column_layout`]).
     pub fn column_layout(
         &self,
         keyspace: &str,

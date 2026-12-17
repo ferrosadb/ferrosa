@@ -1045,20 +1045,51 @@ impl SealedMemtable {
 /// separates that schema from the one they were written under.
 struct MemtableRows<'a> {
     memtable: &'a dyn Memtable,
-    mapping: Option<ColumnOrdinalMapping>,
+    mapping: Option<MemtableMapping>,
+}
+
+struct MemtableMapping {
+    ordinals: ColumnOrdinalMapping,
+    /// How many columns the memtable's own schema has.
+    columns: usize,
+}
+
+impl MemtableMapping {
+    /// Whether `row` can be numbered by the memtable's own schema. Replay of an
+    /// older commit log can leave a row written after an ALTER in a memtable
+    /// bound to the schema before it. An ordinal past that schema proves it;
+    /// renumbering such a row would misplace its cells and lose the last ones.
+    fn applies_to(&self, row: &Row) -> bool {
+        let columns = self.columns;
+        row.cells.iter().all(|(at, _)| usize::from(*at) < columns)
+    }
+
+    fn renumber(&self, partition: &mut Partition) {
+        let static_row = partition.static_row.as_mut();
+        if let Some(row) = static_row.filter(|row| self.applies_to(row)) {
+            self.ordinals.remap_static_row(row);
+        }
+        for row in partition.rows.iter_mut().filter(|r| self.applies_to(r)) {
+            self.ordinals.remap_regular_row(Arc::make_mut(row));
+        }
+    }
 }
 
 impl<'a> MemtableRows<'a> {
     fn new(memtable: &'a dyn Memtable, bound: &Arc<TableSchema>, schema: &TableSchema) -> Self {
         let mapping = (!std::ptr::eq(Arc::as_ptr(bound), schema))
             .then(|| ColumnOrdinalMapping::for_memtable(schema, bound))
-            .filter(|mapping| !mapping.is_identity());
+            .filter(|ordinals| !ordinals.is_identity())
+            .map(|ordinals| MemtableMapping {
+                ordinals,
+                columns: bound.static_columns.len() + bound.regular_columns.len(),
+            });
         Self { memtable, mapping }
     }
 
     fn renumbered(&self, mut partition: Partition) -> Partition {
         if let Some(mapping) = &self.mapping {
-            mapping.remap_partition(&mut partition);
+            mapping.renumber(&mut partition);
         }
         partition
     }
@@ -1088,7 +1119,7 @@ impl<'a> MemtableRows<'a> {
         };
         Box::new(partitions.map(move |partition| {
             let mut partition = Arc::unwrap_or_clone(partition);
-            mapping.remap_partition(&mut partition);
+            mapping.renumber(&mut partition);
             Arc::new(partition)
         }))
     }
