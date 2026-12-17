@@ -1554,7 +1554,7 @@ impl CommitLog {
         mutation: &Mutation,
         ack: AckPolicy,
     ) -> ferrosa_common::Result<CommitLogPosition> {
-        self.append_record(mutation, ack, None)
+        self.append_record(mutation, ack, None, None)
     }
 
     pub(crate) fn append_transaction_record(
@@ -1562,7 +1562,16 @@ impl CommitLog {
         record: &Mutation,
         tables: &[TableId],
     ) -> ferrosa_common::Result<CommitLogPosition> {
-        self.append_record(record, AckPolicy::CallerSyncs, Some(tables))
+        self.append_record(record, AckPolicy::CallerSyncs, Some(tables), None)
+    }
+
+    /// Borrow the atomic batch's table identity for dirty registration.
+    pub(crate) fn append_in_table(
+        &self,
+        mutation: &Mutation,
+        table: &TableId,
+    ) -> ferrosa_common::Result<CommitLogPosition> {
+        self.append_record(mutation, AckPolicy::CallerSyncs, None, Some(table))
     }
 
     fn append_record(
@@ -1570,6 +1579,7 @@ impl CommitLog {
         mutation: &Mutation,
         ack: AckPolicy,
         batch_tables: Option<&[TableId]>,
+        cached_table: Option<&TableId>,
     ) -> ferrosa_common::Result<CommitLogPosition> {
         // DEBUG-level span so it costs nothing at the default INFO filter.
         let _span = tracing::debug_span!(
@@ -1589,7 +1599,7 @@ impl CommitLog {
 
         // Track the table before releasing the writer fence. Registered tables
         // use immutable snapshots and offset CAS, with no map-shard lock.
-        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+
         #[cfg(test)]
         if let Some(hook) = self.before_dirty_hook.lock().take() {
             hook();
@@ -1608,7 +1618,15 @@ impl CommitLog {
                 );
             }
         } else {
-            segment.mark_table_dirty(&table_id, position);
+            let owned;
+            let id = match cached_table {
+                Some(id) if id.keyspace == mutation.keyspace && id.table == mutation.table => id,
+                _ => {
+                    owned = TableId::new(&mutation.keyspace, &mutation.table);
+                    &owned
+                }
+            };
+            segment.mark_table_dirty(id, position);
         }
         observe_duration(
             &COMMITLOG_APPEND_MARK_DIRTY_NANOS_TOTAL,

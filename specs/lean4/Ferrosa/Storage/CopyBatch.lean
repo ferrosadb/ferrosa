@@ -91,4 +91,25 @@ theorem overwrite_slots (shape : α → Bool) (old row : α → Option β)
   | false => simp [fixed k h]
   | true => rfl
 
+/-- Cache the most recent qualified storage identity. Both components must
+match, including across changes of keyspace and replay pass boundaries. -/
+def reuseTable (cached : Option (String × String)) (ks name : String) :=
+  match cached with
+  | some (a, b) => if a = ks ∧ b = name then (a,b) else (ks,name)
+  | none => (ks,name)
+
+theorem reuse_exact (cached : Option (String × String)) (ks name : String) :
+    reuseTable cached ks name = (ks,name) := by
+  rcases cached with _ | ⟨a,b⟩
+  · rfl
+  · unfold reuseTable
+    split <;> simp_all
+
+/-- Local versions keep identity, key and both images. Partition routing
+bytes can be left out when the consumer factors through this projection. -/
+theorem local_projection (rows : List (α × β)) (applyLocal : α → α) :
+    (rows.map Prod.fst).map applyLocal =
+      rows.map (fun r => applyLocal r.1) := by
+  simp [List.map_map, Function.comp_def]
+
 end Ferrosa.CopyBatch

@@ -2683,3 +2683,10 @@ Atomic batches check row watermarks and entry sizes during one traversal. Table
 admission completes before WAL append. The existing durability barrier still
 precedes memtable application and observer notification. Typed producers can start
 an ordered spill using `WriteSetStage::spill_now`.
+
+## Batch allocation behavior
+
+Atomic batches cache the most recently used qualified table identity across visits.
+Every mutation checks both names. WAL dirty tracking verifies the supplied identity
+or reconstructs it from the mutation. A mixed batch keeps separate per-table
+positions and retains observer order and the durability barrier.

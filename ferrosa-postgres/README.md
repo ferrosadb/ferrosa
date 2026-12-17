@@ -1480,3 +1480,10 @@ Explicit NULL values overwrite earlier slots. Trigger images take ownership when
 needed. Local MVCC shares the immutable write-set root with an empty point-read set
 and retains prior reads otherwise. The COPY allocation test counts only the requesting
 thread.
+
+## Batch allocation behavior
+
+COPY looks up schema markers with stack storage for common identifiers. A local
+commit retains key and row images, while the Accord encoder also retains physical
+partition routing. The account allocation regression uses one current-thread batch of
+1,000 four-column rows. It excludes background workers.

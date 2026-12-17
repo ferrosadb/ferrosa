@@ -11177,6 +11177,7 @@ impl StorageEngine {
         // appended, and hold the admissions until the memtable apply is done:
         // one guard per mutation of the inbound batch.
         let mut admitted = Vec::new();
+        let mut last_table = None;
         if let Some(record) = &record {
             if CommitLog::entry_size(record) > self.commit_log.max_entry_size() {
                 return Err(ferrosa_common::Error::InvalidData(
@@ -11196,9 +11197,9 @@ impl StorageEngine {
             let max_entry = self.commit_log.max_entry_size();
             let mut checked = HashSet::new();
             source.for_each_mutation(&mut |m| {
-                let table_id = TableId::new(&m.keyspace, &m.table);
+                let table_id = batch_table(&mut last_table, m);
                 if watermarks == Watermarks::Enforce {
-                    admitted.push(self.admit_plain_write(&table_id, &m.key, m.timestamp)?);
+                    admitted.push(self.admit_plain_write(table_id, &m.key, m.timestamp)?);
                 }
                 self.check_write_admission()?;
 
@@ -11214,8 +11215,9 @@ impl StorageEngine {
                     )));
                 }
 
-                if checked.insert(table_id.clone()) {
-                    targets.push(table_id);
+                if !checked.contains(table_id) {
+                    checked.insert(table_id.clone());
+                    targets.push(table_id.clone());
                 }
                 Ok(())
             })?;
@@ -11257,9 +11259,13 @@ impl StorageEngine {
             }
         } else {
             source.for_each_mutation(&mut |m| {
-                let cl_pos = self.commit_log.append_for_explicit_sync(m)?;
-                let table_id = TableId::new(&m.keyspace, &m.table);
-                positions.insert(table_id, cl_pos);
+                let table_id = batch_table(&mut last_table, m);
+                let cl_pos = self.commit_log.append_in_table(m, table_id)?;
+                if let Some(previous) = positions.get_mut(table_id) {
+                    *previous = cl_pos;
+                } else {
+                    positions.insert(table_id.clone(), cl_pos);
+                }
                 Ok(())
             })?;
         }
@@ -11279,14 +11285,14 @@ impl StorageEngine {
         // Phase 2: Apply to memtables and update commit log positions.
         let tables = self.tables.load();
         source.for_each_mutation(&mut |m| {
-            let table_id = TableId::new(&m.keyspace, &m.table);
-            let state = tables.get(&table_id).ok_or_else(|| {
+            let table_id = batch_table(&mut last_table, m);
+            let state = tables.get(table_id).ok_or_else(|| {
                 ferrosa_common::Error::InvalidFormat(format!("table not registered: {table_id}"))
             })?;
             for row in &m.rows {
                 state.store.write(&m.key, row.clone())?;
             }
-            if let Some(&cl_pos) = positions.get(&table_id) {
+            if let Some(&cl_pos) = positions.get(table_id) {
                 state.last_commit_log_position.record(cl_pos);
                 if state
                     .first_unflushed_write_at_nanos
@@ -11309,12 +11315,12 @@ impl StorageEngine {
 
         // Phase 3: Notify observers, in the same order the log was appended.
         source.for_each_mutation(&mut |m| {
-            let table_id = TableId::new(&m.keyspace, &m.table);
+            let table_id = batch_table(&mut last_table, m);
             if record.is_some() {
                 self.commit_log.publish_transaction_mutation(m);
             }
-            self.dispatch_sync_observers(&table_id, m);
-            self.dispatch_async_observers(&table_id, || m.clone());
+            self.dispatch_sync_observers(table_id, m);
+            self.dispatch_async_observers(table_id, || m.clone());
             Ok(())
         })?;
 
@@ -18516,6 +18522,23 @@ mod cache_invariants;
 
 #[cfg(test)]
 mod flush_panic_recovery;
+
+#[cfg(test)]
+thread_local! {static BATCH_NAME_BUILDS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}
+
+/// Mutation borrows may expire on each visit. Retain just the last table
+/// identity across visits and passes, checking both names on every change.
+fn batch_table<'a>(last: &'a mut Option<TableId>, m: &Mutation) -> &'a TableId {
+    if last
+        .as_ref()
+        .is_none_or(|id| id.keyspace != m.keyspace || id.table != m.table)
+    {
+        #[cfg(test)]
+        BATCH_NAME_BUILDS.set(BATCH_NAME_BUILDS.get() + 1);
+        *last = Some(TableId::new(&m.keyspace, &m.table));
+    }
+    last.as_ref().expect("table installed on cache miss")
+}
 
 #[cfg(test)]
 mod tests {
@@ -32556,7 +32579,13 @@ mod tests {
         );
         assert_eq!(staged.len(), n, "every frame is staged");
 
+        BATCH_NAME_BUILDS.set(0);
         engine.write_atomic_batch(staged).expect("streamed commit");
+        assert_eq!(
+            BATCH_NAME_BUILDS.get(),
+            1,
+            "reuse the same table name across passes"
+        );
 
         for i in 0..n {
             let key = stream_key(format!("pk{i}").as_bytes(), i as i64 + 1);

@@ -47,9 +47,7 @@ pub(crate) fn not_null_extension(column: &str) -> (String, String) {
 
 /// Whether `column` of `meta` is recorded `NOT NULL`.
 pub(crate) fn is_not_null(meta: &TableMetadata, column: &str) -> bool {
-    meta.extensions
-        .get(&format!("{NOT_NULL_PREFIX}{column}"))
-        .is_some_and(|v| v == "true")
+    crate::pg_types::column_marker(meta, NOT_NULL_PREFIX, column).is_some_and(|v| v == "true")
 }
 
 fn null_violation(meta: &TableMetadata, column: &str) -> BackendMessage {

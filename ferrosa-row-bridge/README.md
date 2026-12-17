@@ -155,3 +155,9 @@ decode as one whole value.
 Use `codec::decode_value_owned` when a cell already owns its bytes. The text and blob
 decoders retain the immutable cell across PostgreSQL MVCC images. The borrowed wire
 decoder remains available for transient buffers.
+
+## Batch allocation behavior
+
+Row construction uses inline cell backing for fixed-width scalars and shares blob
+owners. Other values retain their normal wire encoding. Tombstones, expiration
+metadata and column ordering are unchanged.

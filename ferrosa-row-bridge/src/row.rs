@@ -1000,15 +1000,26 @@ pub fn build_row(
                 let local_deletion_time = i32::try_from(now_secs).unwrap_or(i32::MAX);
                 return (*idx, CellValue::tombstone(timestamp, local_deletion_time));
             }
-            let encoded = encode_value(val);
+            // Retain immutable blobs, and encode small scalars directly in
+            // their final inline owner without an intermediate heap Vec.
+            let encoded = if let CqlValue::Blob(bytes) = val {
+                bytes.clone()
+            } else if let Some((buf, len)) = fixed_width_encoding(val) {
+                let mut bytes = ferrosa_common::cell_bytes::CellBytesMut::default();
+                bytes.resize(len, 0);
+                bytes.as_mut().copy_from_slice(&buf[..len]);
+                bytes.freeze()
+            } else {
+                encode_value(val).into()
+            };
             let cell = match ttl {
-                Some(ttl_secs) => CellValue::expiring(
+                Some(ttl_secs) => CellValue::expiring_bytes(
                     encoded,
                     timestamp,
                     ttl_secs,
                     ttl_local_deletion_time(ttl_secs),
                 ),
-                None => CellValue::live(encoded, timestamp),
+                None => CellValue::live_bytes(encoded, timestamp),
             };
             (*idx, cell)
         })

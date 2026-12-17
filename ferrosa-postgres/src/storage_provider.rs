@@ -317,6 +317,9 @@ fn storage_to_table_indices(meta: &TableMetadata) -> Vec<usize> {
     pairs.into_iter().map(|(_, table_idx)| table_idx).collect()
 }
 
+#[cfg(test)]
+thread_local! {pub(crate) static PARTITION_COPIES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};}
+
 /// The per-table decode projections a row image needs — computed **once** per
 /// table for a commit, not once per row.
 ///
@@ -331,6 +334,7 @@ fn storage_to_table_indices(meta: &TableMetadata) -> Vec<usize> {
 /// defect" rule applied to the read path: remove the repeated allocation rather
 /// than shrink the schema.
 pub(crate) struct TableCodec {
+    storage_table: TableId,
     pub(crate) table_id: uuid::Uuid,
     /// Declared column names, in declared order.
     names: Vec<String>,
@@ -367,6 +371,7 @@ impl TableCodec {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
         Ok(Self {
+            storage_table: TableId::new(keyspace, table),
             table_id: meta.id,
             names,
             types,
@@ -1271,7 +1276,7 @@ pub(crate) fn staged_overlay(
 ///
 /// `writes` is an iterator of `&Mutation` (not `&[PgWrite]`) so a caller that
 /// already owns the mutations — the transactional-`COPY` commit's
-/// `prepare_row_changes_from_source` — does not have to CLONE the whole write-set into a
+/// `collect_images` — does not have to CLONE the whole write-set into a
 /// throwaway `Vec<PgWrite>` first. That clone was a full extra copy of every
 /// buffered row (a megabyte-per-thousand-rows of pure waste on the commit's
 /// peak), since this function makes a single pass.
@@ -1369,6 +1374,8 @@ where
                 values[*index] = value;
             }
             if let Some(partition_keys) = partition_keys.as_deref_mut() {
+                #[cfg(test)]
+                PARTITION_COPIES.set(PARTITION_COPIES.get() + 1);
                 partition_keys.insert(key.clone(), mutation.key.key.as_bytes().to_vec());
             }
 
@@ -1441,9 +1448,13 @@ pub(crate) fn read_row_image(
 ) -> Result<Option<(Vec<Value>, Row)>, String> {
     #[cfg(test)]
     IMAGE_PROBES.set(IMAGE_PROBES.get() + 1);
-    let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+    if codec.storage_table.keyspace != mutation.keyspace
+        || codec.storage_table.table != mutation.table
+    {
+        return Err("MVCC image codec belongs to a different table".into());
+    }
     let looked_up = engine
-        .read_clustering_row(&table_id, &mutation.key, clustering)
+        .read_clustering_row(&codec.storage_table, &mutation.key, clustering)
         .map_err(|error| error.to_string())?;
     let Some(partition) = looked_up else {
         return Ok(None);

@@ -253,6 +253,16 @@ pub(crate) struct RowChange {
     pub after: Option<Row>,
 }
 
+/// Local versions have no replication envelope. Only an immutable relation
+/// name and its incarnation are needed to locate the version tree.
+pub(crate) struct LocalChange {
+    pub table: Arc<str>,
+    pub table_id: uuid::Uuid,
+    pub key: Vec<Value>,
+    pub before: Option<Row>,
+    pub after: Option<Row>,
+}
+
 // Immutable HAMT paths and row payloads are structurally shared. A snapshot
 // owns its root through the registry; expiry drops ownership without a sweep.
 type SharedRow = Arc<Option<Row>>;
@@ -863,6 +873,8 @@ impl MvccManager {
             .collect()
     }
 
+    // Historical wire-format fixtures also exercise the local reservation logic.
+    #[cfg(test)]
     /// Reserve scopes and publish before-images before the single storage effect.
     pub(crate) fn commit(
         &self,
@@ -871,20 +883,42 @@ impl MvccManager {
         changes: Vec<RowChange>,
         apply: impl FnOnce() -> Result<(), ferrosa_common::Error>,
     ) -> Result<u64, MvccCommitError> {
+        self.commit_local(
+            snapshot,
+            read_tables,
+            changes
+                .into_iter()
+                .map(|c| LocalChange {
+                    table: c.table.into(),
+                    table_id: c.table_id,
+                    key: c.key,
+                    before: c.before,
+                    after: c.after,
+                })
+                .collect(),
+            apply,
+        )
+    }
+
+    /// Reserve scopes and publish before-images before the single storage effect.
+    pub(crate) fn commit_local(
+        &self,
+        snapshot: &MvccSnapshot,
+        read_tables: &HashSet<String>,
+        changes: Vec<LocalChange>,
+        apply: impl FnOnce() -> Result<(), ferrosa_common::Error>,
+    ) -> Result<u64, MvccCommitError> {
         let id = self.next_reservation.fetch_add(1, Ordering::Relaxed);
-        // Consecutive rows from a COPY batch share one relation name.
-        let mut last_table: Option<Arc<str>> = None;
+        // Missing baselines and deletions share one immutable absence marker.
+        let absent = Arc::new(None);
+        let image = |row: Option<Row>| match row {
+            None => absent.clone(),
+            some => Arc::new(some),
+        };
         let prepared: Vec<_> = changes
             .into_iter()
             .map(|change| {
-                let table = match &last_table {
-                    Some(name) if name.as_ref() == change.table => name.clone(),
-                    _ => {
-                        let name: Arc<str> = change.table.into();
-                        last_table = Some(name.clone());
-                        name
-                    }
-                };
+                let table = change.table;
                 let owned_key: Arc<[Value]> = change.key.into();
                 (
                     RowKey {
@@ -893,8 +927,8 @@ impl MvccManager {
                         key: owned_key.clone(),
                     },
                     owned_key,
-                    Arc::new(change.before),
-                    Arc::new(change.after),
+                    image(change.before),
+                    image(change.after),
                 )
             })
             .collect();

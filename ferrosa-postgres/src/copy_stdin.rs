@@ -781,6 +781,80 @@ mod tests {
     }
 
     #[test]
+    fn copy_cost_account_batch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_dir, ctx) = rt.block_on(make_ctx());
+        let mut table = ctx.schema.snapshot().tables[&("public".into(), "kv".into())].clone();
+        table.id = uuid::Uuid::new_v4();
+        table.name = "pgbench_accounts".into();
+        let key = table.columns["k"].clone();
+        let regular = table.columns["v"].clone();
+        table.columns.clear();
+        table.partition_key = vec!["aid".into()];
+        for name in ["aid", "bid", "abalance", "filler"] {
+            let mut c = if name == "aid" {
+                key.clone()
+            } else {
+                regular.clone()
+            };
+            c.name = name.into();
+            if name == "filler" {
+                c.char_width = Some(84);
+            } else {
+                c.column_type = "int".into();
+            }
+            table.columns.insert(name.into(), c);
+        }
+        ctx.schema.create_table_internal(table.clone()).unwrap();
+        ctx.engine
+            .register_table(table.to_storage_schema())
+            .unwrap();
+        let n = 1000;
+        let payload = (0..n)
+            .map(|i| format!("{i}\t1\t0\t{:84}\n", ""))
+            .collect::<String>();
+        let messages = [copy_data(payload.as_bytes()), frame(b'c', &[])];
+        let total = crate::mvcc::tests::allocation_probe::count(|| {
+            let (_, response) = rt.block_on(run_copy(
+                &ctx,
+                "COPY pgbench_accounts (aid, bid, abalance, filler) FROM STDIN",
+                &messages,
+            ));
+            assert!(response.contains(&format!("COPY {n}")));
+        });
+        // The initial account probe took ~75k. Leave room for HAMT shape variation.
+        eprintln!("account rows={n} allocs={total}");
+        assert!(total < 28_000, "account batch used {total} allocations");
+    }
+    #[test]
+    fn copy_cost_fixed_cells_and_blob_avoid_temporary_vectors() {
+        use ferrosa_common::CqlValue;
+        let blob = ferrosa_common::cell_bytes::CellBytes::from(vec![33; 4096]);
+        let cells = [
+            (0, CqlValue::Int(1)),
+            (1, CqlValue::Int(2)),
+            (2, CqlValue::Blob(blob.clone())),
+        ];
+        let mut output = None;
+        let total = crate::mvcc::tests::allocation_probe::count(|| {
+            output = Some(ferrosa_row_bridge::build_row(&cells, &[], 42, None));
+        });
+        let row = output.unwrap();
+        assert_eq!(
+            row.cells[0].1.value.as_ref().unwrap().as_slice(),
+            1i32.to_be_bytes()
+        );
+        assert_eq!(total, 3, "one cell vector and two inline owners");
+        assert_eq!(
+            row.cells[2].1.value.as_ref().unwrap().as_slice().as_ptr(),
+            blob.as_slice().as_ptr()
+        );
+    }
+
+    #[test]
     fn copy_cost_allocation_profile() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -816,6 +890,14 @@ mod tests {
     async fn copy_cost_column_types_resolved_once() {
         let counts = copy_counts(&crate::query::COLUMN_RESOLUTIONS).await;
         assert_eq!(counts, [1, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn copy_cost_local_mvcc_does_not_copy_replication_partition_keys() {
+        assert_eq!(
+            copy_counts(&crate::storage_provider::PARTITION_COPIES).await,
+            [0, 0, 0]
+        );
     }
 
     async fn copy_counts(
