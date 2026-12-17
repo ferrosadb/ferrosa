@@ -1022,12 +1022,26 @@ pub(crate) async fn execute_create_table(
     if let Err(error) = env.schema.check_create_table_jsonb(&table) {
         return vec![schema_refusal(&error)];
     }
-    match executor.create_table(table).await {
-        Ok(()) => complete(),
-        // A concurrent CREATE can win between the check above and the apply.
-        Err(error) => existing_table_reply(&env.schema.snapshot(), keyspace, stmt)
-            .unwrap_or_else(|| refuse("58000", &format!("CREATE TABLE failed: {error}"))),
+    let id = table.id;
+    let Err(error) = executor.create_table(table).await else {
+        return complete();
+    };
+    let now = env.schema.snapshot();
+    let key = (keyspace.to_string(), stmt.name.table.clone());
+    // The table this statement made is there, so the CREATE took effect even
+    // though the schema-change path could not confirm it (t_3c5eef9f).
+    if now.tables.get(&key).is_some_and(|table| table.id == id) {
+        tracing::warn!(
+            keyspace,
+            table = %stmt.name.table,
+            %error,
+            "CREATE TABLE was reported as failed but this node has applied it; answering success"
+        );
+        return complete();
     }
+    // A concurrent CREATE can win between the check above and the apply.
+    existing_table_reply(&now, keyspace, stmt)
+        .unwrap_or_else(|| refuse("58000", &format!("CREATE TABLE failed: {error}")))
 }
 
 /// Execute `DROP TABLE [IF EXISTS] a [, b, ...]` (pgbench -i's drop-all step).
