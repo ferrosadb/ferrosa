@@ -378,7 +378,7 @@ latest change have not yet been measured.
   - **The reserved marker key is skipped when the transaction's row images are
     built.** The tombstone is buffered as a `Mutation` under a reserved partition
     key (`ferrosa_storage::table_tombstone::table_tombstone_key`), whose bytes are the
-    marker magic — not a value of any key column. `query::prepare_row_changes` builds
+    marker magic — not a value of any key column. `query::prepare_row_changes_from_source` builds
     MVCC row images for the transaction's DML rows, and
     `storage_provider::apply_pending_writes_with_partition_keys` (which the read
     overlay also uses) decodes each mutation's key as its column type; both now
@@ -435,6 +435,10 @@ latest change have not yet been measured.
   `CopyData`/`CopyDone` (or aborted by the client with `CopyFail`). Every row goes through
   the SAME `query::execute_insert` seam a DML `INSERT` uses — same coercion, same synthetic
   `_sys_ck_` minting — so there is **no second write path**.
+  - **Statement batching.** Rows from one decoded frame share INSERT setup up to
+    the next flush boundary. Single-row frames still use one setup each.
+    The local commit folds staged mutations in order, reads the original image
+    once per distinct key and registers all written keys in one MVCC update.
   - **Transactional.** Inside a `BEGIN` the rows BUFFER into the transaction's write-set
     (the seam `INSERT` and `TRUNCATE` share), become visible at `COMMIT` and are discarded
     by `ROLLBACK` — the old `25001` refusal is gone. Autocommit instead stages the rows and
@@ -589,7 +593,7 @@ Adjacent crates, adjudicated the same way (not changed here — see the notes):
 | `FERROSA_CQL_MAX_BATCH_STATEMENTS` (500) | statements in one BATCH | REFUSES the whole batch (`CqlError::Invalid`) | **ILLEGITIMATE — removal REFUSED, evidence** | `ferrosa-cql/src/router.rs::route_batch` refuses `> max`; `route_logged_batch` builds a resident `Vec<Mutation>` sized by the statement count and calls `write_batch(Vec<..>)`, so removing the cap lets ONE request build an unbounded resident `Vec`. Blocked on a streaming atomic batch apply. |
 
 Two deliberate remaining materializations (named, NOT claimed fixed): the MVCC
-history `Vec<RowChange>` in `prepare_row_changes`, and the cluster branch's
+history `Vec<RowChange>` in `prepare_row_changes_from_source`, and the cluster branch's
 `prepare_accord_writes` Accord-apply payload. Bounding either needs an on-disk
 version store / a streaming Accord apply. See `specs/roadmap.md` and
 `ferrosa-storage` FMEA ST-WS-02.

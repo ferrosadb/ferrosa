@@ -4757,7 +4757,8 @@ pub(crate) mod txn_atomicity_tests {
             .collect();
         assert_eq!(mutations.len(), 2);
 
-        let changes = query::prepare_row_changes(&ctx.engine, &ctx.schema, &mutations).unwrap();
+        let changes =
+            query::prepare_row_changes_from_source(&ctx.engine, &ctx.schema, &mutations).unwrap();
         let metadata = crate::row_change_codec::encode_partition(&changes).unwrap();
         let txn_id =
             ferrosa_common::accord::TxnId::new(1, ferrosa_common::accord::Timestamp::synthetic(21));
@@ -4860,7 +4861,8 @@ pub(crate) mod txn_atomicity_tests {
         assert_eq!(mutations.len(), 8);
 
         // Old path: whole-table row images, then grouped by partition bytes.
-        let changes = query::prepare_row_changes(&ctx.engine, &ctx.schema, &mutations).unwrap();
+        let changes =
+            query::prepare_row_changes_from_source(&ctx.engine, &ctx.schema, &mutations).unwrap();
         let mut by_partition: std::collections::HashMap<Vec<u8>, Vec<crate::mvcc::RowChange>> =
             std::collections::HashMap::new();
         for change in changes {

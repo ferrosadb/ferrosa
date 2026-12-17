@@ -232,6 +232,14 @@ on subsequent snapshot validation with SQLSTATE `40001`. Tuning guidance and
 query-materialization caveats are in the public
 [`PROFILE.md`](../../PROFILE.md).
 
+Local COPY batches reuse multi-row INSERT validation within each decoded frame.
+Autocommit splits at the remaining flush capacity. Inside a transaction the same
+size bounds statement construction and only COMMIT applies the staged writes.
+Local image preparation borrows one mutation at a time and retains the first
+before-image (including absence) and final value per table and key. The resulting
+MVCC history still scales with distinct keys. A single read-set update registers
+all written keys and retries the whole set on a publication race.
+
 MVCC publishes persistent `imbl` HAMT roots through `arc-swap`. Active snapshots
 own structurally shared roots and immutable `Arc` row payloads. Dropping the last
 lease or expiring a snapshot removes its registry root; neither path sweeps

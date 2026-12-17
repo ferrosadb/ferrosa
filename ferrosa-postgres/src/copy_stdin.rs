@@ -361,14 +361,14 @@ async fn stage_rows(
             ctx,
             stmt,
             columns,
-            Some(session.txn_writes_mut()),
+            session.txn_writes_mut(),
             rows,
             inserted,
             false,
         )
         .await
     } else {
-        insert_rows(ctx, stmt, columns, Some(buffer), rows, inserted, true).await
+        insert_rows(ctx, stmt, columns, buffer, rows, inserted, true).await
     }
 }
 
@@ -468,9 +468,8 @@ fn plan_copy(
 
 /// Insert every decoded row through the shared DML seam, staging them in `buffer`.
 ///
-/// `buffer` is `Some` either way: the session's transaction write-set when a block is open, or the
-/// caller's autocommit staging buffer otherwise — the seam decides what "buffer" means from the
-/// `Some` alone, so both modes take the identical path. `flush_locally` is true only in
+/// The buffer is the session's transaction write-set when a block is open, or the
+/// caller's autocommit staging buffer otherwise. `flush_locally` is true only in
 /// autocommit, where the staged writes are applied every [`FLUSH_EVERY`] rows; inside a transaction
 /// there is nothing to flush (the write-set's own cap bounds the rows), and flushing would commit
 /// a still-open transaction.
@@ -481,56 +480,45 @@ async fn insert_rows(
     ctx: &QueryContext,
     stmt: &CopyFromStdinStmt,
     columns: &[String],
-    mut buffer: Option<&mut TxnWriteSet>,
+    buffer: &mut TxnWriteSet,
     rows: Vec<CopyRow>,
     inserted: &mut u64,
     flush_locally: bool,
 ) -> Result<(), BackendMessage> {
-    // Built ONCE and reused. An `InsertStmt` owns its column list, so constructing one per row
-    // would clone the table name and the entire column list once for every row of the payload —
-    // a million times for a million-row COPY. Only the values differ between rows, so the row
-    // vector is reused in place.
+    // A decoded frame can straddle a flush. Share SQL setup within each
+    // piece, keeping one statement bounded even in an explicit transaction.
+    let mut rows = rows.into_iter().peekable();
     let mut ins = InsertStmt {
         table: stmt.table.clone(),
         columns: columns.to_vec(),
-        rows: vec![Vec::new()],
+        rows: Vec::new(),
         on_conflict: None,
         returning: None,
     };
-
-    for row in rows {
-        if row.len() != columns.len() {
+    while let Some(first) = rows.peek() {
+        if first.len() != columns.len() {
             return Err(bad_payload(&format!(
                 "COPY row has {} fields but {} columns are expected",
-                row.len(),
+                first.len(),
                 columns.len()
             )));
         }
-        ins.rows[0] = row
-            .into_iter()
-            .map(|field| {
-                ScalarValue::Literal(match field {
-                    None => Value::Null,
-                    // A payload field is TEXT whatever the column's type: the format has no types,
-                    // and it is `resolve_dml_value` that decides what the text means for the column
-                    // it lands in. Coercing here would be a second, divergent notion of the types.
-                    //
-                    // `from_utf8` MOVES the field's own allocation into the String instead of
-                    // copying it (`from_utf8_lossy(..).into_owned()` always allocated a second
-                    // buffer). A COPY payload is valid UTF-8 in the overwhelming majority of
-                    // cases, so this is a move; invalid UTF-8 still degrades to a lossy String
-                    // exactly as before, so no input changes meaning.
-                    Some(bytes) => Value::Text(match String::from_utf8(bytes) {
-                        Ok(text) => text.into(),
-                        Err(not_utf8) => String::from_utf8_lossy(not_utf8.as_bytes())
-                            .into_owned()
-                            .into(),
-                    }),
-                })
-            })
-            .collect();
+        let limit = if flush_locally {
+            FLUSH_EVERY - buffer.len()
+        } else {
+            FLUSH_EVERY
+        };
+        // Leave a malformed row for the next iteration so an earlier
+        // constraint failure still wins in input order.
+        ins.rows.clear();
+        while ins.rows.len() < limit {
+            let Some(row) = rows.next_if(|row| row.len() == columns.len()) else {
+                break;
+            };
+            ins.rows.push(copy_values(row));
+        }
         let msgs = query::execute_insert(
-            dml_context(ctx, buffer.as_deref_mut()),
+            dml_context(ctx, Some(buffer)),
             &ins,
             &[],
             ReturningOpts {
@@ -545,16 +533,37 @@ async fn insert_rows(
         {
             return Err(err);
         }
-        *inserted += 1;
-        if flush_locally {
-            if let Some(staged) = buffer.as_deref_mut() {
-                if staged.len() >= FLUSH_EVERY {
-                    flush(ctx, staged).await?;
-                }
-            }
+        *inserted += ins.rows.len() as u64;
+        if flush_locally && buffer.len() >= FLUSH_EVERY {
+            flush(ctx, buffer).await?;
         }
     }
     Ok(())
+}
+
+fn copy_values(row: CopyRow) -> Vec<ScalarValue> {
+    row.into_iter()
+        .map(|field| {
+            ScalarValue::Literal(match field {
+                None => Value::Null,
+                // A payload field is TEXT whatever the column's type: the format has no types,
+                // and it is `resolve_dml_value` that decides what the text means for the column
+                // it lands in. Coercing here would be a second, divergent notion of the types.
+                //
+                // `from_utf8` MOVES the field's own allocation into the String instead of
+                // copying it (`from_utf8_lossy(..).into_owned()` always allocated a second
+                // buffer). A COPY payload is valid UTF-8 in the overwhelming majority of
+                // cases, so this is a move; invalid UTF-8 still degrades to a lossy String
+                // exactly as before, so no input changes meaning.
+                Some(bytes) => Value::Text(match String::from_utf8(bytes) {
+                    Ok(text) => text.into(),
+                    Err(not_utf8) => String::from_utf8_lossy(not_utf8.as_bytes())
+                        .into_owned()
+                        .into(),
+                }),
+            })
+        })
+        .collect()
 }
 
 /// Commit the buffered write set, using the same parameters the autocommit path uses so a COPY
@@ -773,6 +782,73 @@ mod tests {
         for key in ["a", "b", "c"] {
             assert_eq!(row_count(&ctx, key).await, 1, "row {key} must be persisted");
         }
+    }
+
+    async fn copy_counts(
+        measure: &'static std::thread::LocalKey<std::cell::Cell<usize>>,
+    ) -> Vec<usize> {
+        let (_dir, ctx) = make_ctx().await;
+        let mut counts = Vec::new();
+        for n in [1, 16, 64] {
+            let payload = (0..n).map(|i| format!("k{n}_{i}\n")).collect::<String>();
+            measure.set(0);
+            let (_, text) = run_copy(
+                &ctx,
+                "COPY kv (k) FROM STDIN",
+                &[copy_data(payload.as_bytes()), frame(b'c', &[])],
+            )
+            .await;
+            counts.push(measure.get());
+            assert!(text.contains(&format!("COPY {n}")), "{text:?}");
+            for i in 0..n {
+                assert_eq!(row_count(&ctx, &format!("k{n}_{i}")).await, 1);
+            }
+        }
+        counts
+    }
+
+    #[tokio::test]
+    async fn copy_cost_one_insert_per_decoded_batch() {
+        use crate::query::INSERT_SETUPS;
+        assert_eq!(copy_counts(&INSERT_SETUPS).await, [1, 1, 1]);
+        let (_dir, ctx) = make_ctx().await;
+        let payload = (1..=FLUSH_EVERY)
+            .map(|i| format!("k{i}\n"))
+            .collect::<String>();
+        INSERT_SETUPS.set(0);
+        let (_, text) = run_copy(
+            &ctx,
+            "COPY kv (k) FROM STDIN",
+            &[
+                copy_data(b"k0\n"),
+                copy_data(payload.as_bytes()),
+                frame(b'c', &[]),
+            ],
+        )
+        .await;
+        assert!(
+            text.contains(&format!("COPY {}", FLUSH_EVERY + 1)),
+            "{text:?}"
+        );
+        assert_eq!(INSERT_SETUPS.get(), 3);
+        for i in [0, FLUSH_EVERY - 1, FLUSH_EVERY] {
+            assert_eq!(row_count(&ctx, &format!("k{i}")).await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_cost_one_before_image_per_fresh_key() {
+        assert_eq!(
+            copy_counts(&crate::storage_provider::IMAGE_PROBES).await,
+            [1, 16, 64]
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_cost_constant_snapshot_publications() {
+        let counts = copy_counts(&crate::mvcc::PUBLICATIONS).await;
+        assert!(counts[0] > 0);
+        assert_eq!(counts, [counts[0]; 3]);
     }
 
     #[tokio::test]

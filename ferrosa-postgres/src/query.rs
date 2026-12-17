@@ -1977,6 +1977,9 @@ fn encode_scalar_into(
 }
 
 #[cfg(test)]
+thread_local! { pub(crate) static INSERT_SETUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
 mod direct_row_tests {
     use super::*;
 
@@ -2647,15 +2650,8 @@ pub(crate) fn commit_mutations<S: crate::txn_write_set::PgWriteSource>(
         if bound_relations.insert((&change.table, change.table_id)) {
             mvcc.bind_relation(snapshot, &change.table, change.table_id)?;
         }
-        mvcc.record_point_read(
-            snapshot,
-            crate::mvcc::RowKey {
-                table: change.table.clone(),
-                table_id: change.table_id,
-                key: change.key.clone(),
-            },
-        );
     }
+    mvcc.record_written_keys(snapshot, &changes);
     mvcc.commit(snapshot, read_tables, changes, || {
         // The durable apply reads the write-set as a STREAM: a staged, spilled
         // write-set is decoded one mutation at a time, so the apply never
@@ -2666,12 +2662,17 @@ pub(crate) fn commit_mutations<S: crate::txn_write_set::PgWriteSource>(
     })
 }
 
-/// Build the MVCC row images for a write-set read from a [`WriteSetSource`].
-///
-/// This build materializes the mutation set for [`prepare_row_changes`], which
-/// resolves before-images for touched rows. The materialized set is dropped
-/// before durable apply streams the source again. Bounding row-image preparation
-/// and total retained MVCC state remains a follow-up for FMEA PG-12/#2.
+/// Per-table state for local MVCC. Only the first and final images per key
+/// survive the visit, even when the source replays a spilled transaction.
+struct LocalImages {
+    codec: TableCodec,
+    before: std::collections::HashMap<Vec<SqlValue>, Option<Row>>,
+    after: std::collections::HashMap<Vec<SqlValue>, Option<Row>>,
+    partitions: std::collections::HashMap<Vec<SqlValue>, Vec<u8>>,
+}
+
+/// Fold borrowed mutations in append order. Durable apply replays the source
+/// separately. MVCC still retains images proportional to distinct keys.
 pub(crate) fn prepare_row_changes_from_source<S: crate::txn_write_set::PgWriteSource>(
     engine: &StorageEngine,
     schema: &Schema,
@@ -2679,95 +2680,33 @@ pub(crate) fn prepare_row_changes_from_source<S: crate::txn_write_set::PgWriteSo
 ) -> Result<Vec<RowChange>, MvccCommitError> {
     let _lifecycle = schema.lifecycle_read();
     source.validate_incarnations(schema)?;
-    let mut mutations: Vec<Mutation> = Vec::with_capacity(source.mutation_count());
+    let mut tables = std::collections::HashMap::new();
+    let mut names = TableKeyCache { current: None };
     source
         .for_each_mutation(&mut |mutation| {
-            mutations.push(mutation.clone());
-            Ok(())
-        })
-        .map_err(MvccCommitError::Storage)?;
-    prepare_row_changes(engine, schema, &mutations)
-}
-
-/// Build MVCC row images before a distributed commit applies the mutations.
-pub(crate) fn prepare_row_changes(
-    engine: &StorageEngine,
-    schema: &Schema,
-    mutations: &[Mutation],
-) -> Result<Vec<RowChange>, MvccCommitError> {
-    if mutations.is_empty() {
-        return Ok(Vec::new());
-    }
-    (|| {
-        let mut table_rows: std::collections::HashMap<
-            (String, String),
-            std::collections::HashMap<Vec<SqlValue>, Option<Row>>,
-        > = std::collections::HashMap::new();
-        let mut before_rows: std::collections::HashMap<
-            (String, String),
-            std::collections::HashMap<Vec<SqlValue>, Option<Row>>,
-        > = std::collections::HashMap::new();
-        let mut partition_keys: std::collections::HashMap<Vec<SqlValue>, Vec<u8>> =
-            std::collections::HashMap::new();
-        let mut touched_tables = std::collections::HashSet::new();
-        // One decode projection per table, not one per row: `read_row_image` used
-        // to rebuild the declared names, parsed types and key indices on every
-        // call, which a 1.1M-row commit paid 1.1M times.
-        let mut codecs: std::collections::HashMap<(String, String), TableCodec> =
-            std::collections::HashMap::new();
-        for mutation in mutations {
-            let table = (mutation.keyspace.clone(), mutation.table.clone());
-            touched_tables.insert(table.clone());
-            if !codecs.contains_key(&table) {
-                codecs.insert(
-                    table.clone(),
-                    TableCodec::build(&mutation.keyspace, &mutation.table, schema)
+            let name = names.key_for(&mutation.keyspace, &mutation.table);
+            let images = match tables.entry(name) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(LocalImages {
+                    codec: TableCodec::build(&mutation.keyspace, &mutation.table, schema)
                         .map_err(ferrosa_common::Error::InvalidData)?,
-                );
-            }
-            let codec = codecs
-                .get(&table)
-                .expect("codec was just inserted for this table");
-            for row in &mutation.rows {
-                let before = crate::storage_provider::read_row_image(
-                    engine,
-                    codec,
-                    mutation,
-                    &row.clustering,
-                )
-                .map_err(|error| {
-                    ferrosa_common::Error::InvalidData(format!("read before image failed: {error}"))
-                })?;
-                if let Some((key, image)) = before {
-                    partition_keys.insert(key.clone(), mutation.key.key.as_bytes().to_vec());
-                    table_rows
-                        .entry(table.clone())
-                        .or_default()
-                        .insert(key.clone(), Some(image.clone()));
-                    before_rows
-                        .entry(table.clone())
-                        .or_default()
-                        .insert(key, Some(image));
-                }
-            }
-        }
-        for (keyspace, table) in touched_tables {
-            let codec = codecs
-                .get(&(keyspace.clone(), table.clone()))
-                .expect("a touched table always has a codec");
-            let overlay = table_rows
-                .entry((keyspace.clone(), table.clone()))
-                .or_default();
+                    before: Default::default(),
+                    after: Default::default(),
+                    partitions: Default::default(),
+                }),
+            };
             crate::storage_provider::apply_pending_writes_with_partition_keys(
                 engine,
-                codec,
-                &keyspace,
-                &table,
-                overlay,
-                mutations.iter(),
+                &images.codec,
+                &mutation.keyspace,
+                &mutation.table,
+                &mut images.after,
+                std::iter::once(mutation),
                 crate::storage_provider::ApplyOutputs {
-                    partition_keys: Some(&mut partition_keys),
-                    before_images: None,
+                    partition_keys: Some(&mut images.partitions),
+                    // The overlay captures absence too, so a repeated key always
+                    // builds on its own last write and preserves its original image.
+                    before_images: Some(&mut images.before),
                     before_cache: None,
                 },
             )
@@ -2775,31 +2714,29 @@ pub(crate) fn prepare_row_changes(
                 ferrosa_common::Error::InvalidData(format!(
                     "build transaction row image failed: {error}"
                 ))
-            })?;
+            })
+        })
+        .map_err(MvccCommitError::Storage)?;
+
+    let mut changes = Vec::new();
+    for ((keyspace, table), mut images) in tables {
+        changes.reserve(images.after.len());
+        for (key, after) in images.after {
+            changes.push(RowChange {
+                table: format!("{keyspace}.{table}"),
+                table_id: images.codec.table_id,
+                partition_key: images.partitions.remove(&key).ok_or_else(|| {
+                    MvccCommitError::Storage(ferrosa_common::Error::InvalidData(
+                        "could not map PostgreSQL row version to its partition".to_string(),
+                    ))
+                })?,
+                before: images.before.remove(&key).flatten(),
+                key,
+                after,
+            });
         }
-        let mut changes = Vec::new();
-        for ((keyspace, table), after_rows) in table_rows {
-            let before = before_rows
-                .remove(&(keyspace.clone(), table.clone()))
-                .unwrap_or_default();
-            for (key, after) in after_rows {
-                changes.push(RowChange {
-                    table: format!("{keyspace}.{table}"),
-                    table_id: codecs[&(keyspace.clone(), table.clone())].table_id,
-                    partition_key: partition_keys.get(&key).cloned().ok_or_else(|| {
-                        ferrosa_common::Error::InvalidData(
-                            "could not map PostgreSQL row version to its partition".to_string(),
-                        )
-                    })?,
-                    before: before.get(&key).cloned().unwrap_or(None),
-                    key,
-                    after,
-                });
-            }
-        }
-        Ok(changes)
-    })()
-    .map_err(MvccCommitError::Storage)
+    }
+    Ok(changes)
 }
 
 /// Table identity used to key the per-table codec/overlay caches of
@@ -2842,7 +2779,7 @@ impl TableKeyCache {
 /// copies). The sink is where backpressure lives: an `Err` aborts the build and propagates
 /// unchanged, never a silent drop.
 ///
-/// The former shape called [`prepare_row_changes`], which built whole-table images
+/// The former shape called [`prepare_row_changes_from_source`], which built whole-table images
 /// (`table_rows`, a duplicated `before_rows`, a global `partition_keys`) and returned them
 /// as a `Vec<RowChange>` — one entry per row, each carrying its before *and* after image —
 /// which the caller then re-grouped into a `changes_by_partition` map. For the
@@ -2858,7 +2795,7 @@ impl TableKeyCache {
 /// + the overlay), never O(rows x copies).
 ///
 /// The emitted `TransactionWrite` order matches the input mutation order, and the
-/// per-partition metadata is identical to `prepare_row_changes`-then-group for a write-set
+/// per-partition metadata is identical to `prepare_row_changes_from_source`-then-group for a write-set
 /// whose SQL keys are distinct — the transactional `COPY` case, and every case except a
 /// transaction that writes one key twice, where this streams each intermediate row image
 /// rather than only the final one (a duplicate-key write-set is last-write-wins at the MVCC
@@ -3656,6 +3593,8 @@ pub(crate) async fn execute_insert(
         result_formats,
     } = returning_opts;
 
+    #[cfg(test)]
+    INSERT_SETUPS.set(INSERT_SETUPS.get() + 1);
     let ks = ins.table.schema.as_deref().unwrap_or(default_schema);
     let snap = schema.snapshot();
     let meta = match snap.tables.get(&(ks.to_string(), ins.table.table.clone())) {
@@ -10162,6 +10101,55 @@ mod txn_buffer_tests {
             );
         }
 
+        engine.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn copy_cost_image_builder_releases_each_source_row_before_the_next() {
+        use ferrosa_common::Result as StorageResult;
+        struct Replay;
+        impl crate::txn_write_set::PgWriteSource for Replay {}
+        impl ferrosa_storage::write_set_stage::WriteSetSource for Replay {
+            fn mutation_count(&self) -> usize {
+                2
+            }
+            fn for_each_mutation(
+                &self,
+                visit: &mut dyn FnMut(&Mutation) -> StorageResult<()>,
+            ) -> StorageResult<()> {
+                for value in ["first", "last"] {
+                    let key = ferrosa_row_bridge::build_decorated_key(
+                        &[CqlValue::Text("same".into())],
+                        &[],
+                    )
+                    .unwrap();
+                    let row = Arc::new(ferrosa_row_bridge::build_row(
+                        &[(0, CqlValue::Text(value.into()))],
+                        &[],
+                        1,
+                        None,
+                    ));
+                    let mutation = Mutation::new("public".into(), "kv".into(), key, vec![row], 1);
+                    visit(&mutation)?;
+                    assert_eq!(
+                        Arc::strong_count(&mutation.rows[0]),
+                        1,
+                        "image builder retained the source row"
+                    );
+                }
+                Ok(())
+            }
+        }
+        let (_dir, engine, schema) = new_engine_and_schema().await;
+        crate::storage_provider::IMAGE_PROBES.set(0);
+        let changes = prepare_row_changes_from_source(&engine, &schema, &Replay).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].before, None);
+        assert_eq!(
+            changes[0].after.as_ref().unwrap().0,
+            vec![SqlValue::Text("same".into()), SqlValue::Text("last".into())]
+        );
+        assert_eq!(crate::storage_provider::IMAGE_PROBES.get(), 1);
         engine.shutdown().unwrap();
     }
 

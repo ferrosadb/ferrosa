@@ -691,6 +691,9 @@ fn validate_decoded_row(row: &[Option<CqlValue>]) -> Result<(), String> {
 }
 
 #[cfg(test)]
+thread_local! { pub(crate) static IMAGE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
 mod validation_tests {
     use super::*;
 
@@ -1268,7 +1271,7 @@ pub(crate) fn staged_overlay(
 ///
 /// `writes` is an iterator of `&Mutation` (not `&[PgWrite]`) so a caller that
 /// already owns the mutations — the transactional-`COPY` commit's
-/// `prepare_row_changes` — does not have to CLONE the whole write-set into a
+/// `prepare_row_changes_from_source` — does not have to CLONE the whole write-set into a
 /// throwaway `Vec<PgWrite>` first. That clone was a full extra copy of every
 /// buffered row (a megabyte-per-thousand-rows of pure waste on the commit's
 /// peak), since this function makes a single pass.
@@ -1431,6 +1434,8 @@ pub(crate) fn read_row_image(
     mutation: &ferrosa_storage::Mutation,
     clustering: &[u8],
 ) -> Result<Option<(Vec<Value>, Row)>, String> {
+    #[cfg(test)]
+    IMAGE_PROBES.set(IMAGE_PROBES.get() + 1);
     let table_id = TableId::new(&mutation.keyspace, &mutation.table);
     let looked_up = engine
         .read_clustering_row(&table_id, &mutation.key, clustering)
@@ -2773,7 +2778,7 @@ mod tests {
     /// and shipped WITHOUT the differential guard it owed. This is that guard.
     ///
     /// The SAME request set is driven through BOTH reads:
-    ///   * the PER-ROW path — `query::prepare_row_changes`, which calls
+    ///   * the PER-ROW path — `query::prepare_row_changes_from_source`, which calls
     ///     `read_row_image` once per row; and
     ///   * the BATCHED path — `query::prepare_accord_writes`, which resolves a whole
     ///     4096-row window of before-images against ONE store view.
@@ -2833,7 +2838,7 @@ mod tests {
         );
 
         // Per-row oracle.
-        let changes = crate::query::prepare_row_changes(&engine, &schema, &mutations)
+        let changes = crate::query::prepare_row_changes_from_source(&engine, &schema, &mutations)
             .expect("the per-row path must build row versions");
         let mut by_partition: HashMap<Vec<u8>, Vec<crate::mvcc::RowChange>> = HashMap::new();
         for change in changes {

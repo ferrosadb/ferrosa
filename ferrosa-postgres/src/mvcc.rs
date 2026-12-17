@@ -375,6 +375,8 @@ fn update<R>(state: &ArcSwap<State>, f: impl Fn(&mut State) -> R) -> R {
         }
         let previous = state.compare_and_swap(&old, Arc::new(next));
         if Arc::ptr_eq(&old, &previous) {
+            #[cfg(test)]
+            PUBLICATIONS.set(PUBLICATIONS.get() + 1);
             return result;
         }
         #[cfg(test)]
@@ -812,6 +814,25 @@ impl MvccManager {
         update(&self.state, |state| {
             if let Some(active) = state.active_snapshots.get_mut(&snapshot.id) {
                 active.reads.insert(row.clone());
+            }
+        });
+    }
+
+    /// Publish the write set's point reads together. A failed CAS must replay
+    /// every key against the current snapshot, preserving concurrent reads.
+    pub(crate) fn record_written_keys(&self, snapshot: &MvccSnapshot, changes: &[RowChange]) {
+        if changes.is_empty() {
+            return;
+        }
+        update(&self.state, |state| {
+            if let Some(active) = state.active_snapshots.get_mut(&snapshot.id) {
+                for change in changes {
+                    active.reads.insert(RowKey {
+                        table: change.table.clone(),
+                        table_id: change.table_id,
+                        key: change.key.clone(),
+                    });
+                }
             }
         });
     }
@@ -1508,6 +1529,9 @@ pub(crate) enum MvccCommitError {
     /// outrunning the device was never told to slow down.
     Storage(ferrosa_common::Error),
 }
+
+#[cfg(test)]
+thread_local! { pub(crate) static PUBLICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 #[cfg(test)]
 mod tests {
