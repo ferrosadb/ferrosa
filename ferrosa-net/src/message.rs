@@ -383,6 +383,9 @@ pub enum Message {
     /// [`crate::handshake::CAP_ACCORD_CAPNP`] but not
     /// [`crate::handshake::CAP_ACCORD_APPLY_REGION`] is served the inline frame.
     AccordApplyV2Region(Bytes),
+    /// A PreAccept, Accept or Commit that carries a write deadline, or, as a
+    /// reply, the refusal of a replica whose clock has reached it.
+    AccordDeadline(Bytes),
 
     // Bootstrap coordination
     /// Sent by a non-leader node to the leader after bootstrap streaming completes.
@@ -519,6 +522,7 @@ impl Message {
             Self::AccordApplyV2(_) => MsgType::AccordApplyV2,
             Self::AccordApplyV2Capnp(_) => MsgType::AccordApplyV2Capnp,
             Self::AccordApplyV2Region(_) => MsgType::AccordApplyV2Region,
+            Self::AccordDeadline(_) => MsgType::AccordDeadline,
             Self::BootstrapComplete { .. } => MsgType::BootstrapComplete,
             Self::BootstrapCompleteAck => MsgType::BootstrapCompleteAck,
             Self::ClusterMembershipForward(_) => MsgType::ClusterMembershipForward,
@@ -734,6 +738,7 @@ impl Message {
             | Self::AccordApplyV2(b)
             | Self::AccordApplyV2Capnp(b)
             | Self::AccordApplyV2Region(b)
+            | Self::AccordDeadline(b)
             | Self::ClusterMembershipForward(b)
             | Self::ClusterMembershipForwardAck(b) => buf.put_slice(b),
             Self::BootstrapComplete { node_id } => buf.put_slice(node_id.as_bytes()),
@@ -1067,6 +1072,7 @@ impl Message {
             MsgType::AccordApplyV2Region => {
                 Self::AccordApplyV2Region(body.split_to(body.remaining()))
             }
+            MsgType::AccordDeadline => Self::AccordDeadline(body.split_to(body.remaining())),
             MsgType::BootstrapComplete => {
                 let mut id_bytes = [0u8; 16];
                 if body.remaining() >= 16 {

@@ -4,7 +4,7 @@
 //! All types in this module are `pub(crate)` — they are an internal
 //! serialisation contract and must not leak through the crate's public API.
 
-use ferrosa_common::accord::{BallotNumber, Timestamp, TxnId};
+use ferrosa_common::accord::{BallotNumber, Timestamp, TxnId, WriteDeadline};
 
 // ---------------------------------------------------------------------------
 // Coordinator → Replica
@@ -52,6 +52,30 @@ pub(crate) struct RecoverPayload {
     pub(crate) txn_id: TxnId,
     pub(crate) t0: Timestamp,
     pub(crate) ballot: BallotNumber,
+}
+
+/// One voting step of a conditional write with a deadline.
+///
+/// Its own message type, sent only to peers that advertised
+/// [`CAP_ACCORD_DEADLINE`](ferrosa_net::handshake::CAP_ACCORD_DEADLINE): a field
+/// appended to the payloads above would be ignored by an older replica, which
+/// would then vote without honouring the deadline.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DeadlinePayload {
+    pub(crate) deadline: WriteDeadline,
+    /// Partition key bytes, so a Commit can register the conflict itself.
+    pub(crate) key: Vec<u8>,
+    pub(crate) step: DeadlineStep,
+}
+
+/// The step a [`DeadlinePayload`] asks a replica to vote on. A granted vote is
+/// answered with the same message as the step without a deadline; a refusal is
+/// answered with `AccordDeadline`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum DeadlineStep {
+    PreAccept(PreAcceptPayload),
+    Accept(AcceptPayload),
+    Commit(CommitPayload),
 }
 
 // ---------------------------------------------------------------------------

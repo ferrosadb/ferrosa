@@ -188,6 +188,7 @@ async fn start_test_node(host_id: uuid::Uuid) -> TestNode {
     registry.register(MsgType::AccordCommit, accord_handler.clone());
     registry.register(MsgType::AccordRead, accord_handler.clone());
     registry.register(MsgType::AccordApply, accord_handler.clone());
+    registry.register(MsgType::AccordDeadline, accord_handler.clone());
     registry.register(MsgType::AccordRecover, accord_handler);
 
     let net_cfg = NetConfig {
@@ -688,6 +689,10 @@ impl BatchAtomicityResult {
             Err(AccordDriverError::Network(_)) => Self::NetworkError,
             Err(AccordDriverError::Codec(_)) => Self::CodecError,
             Err(AccordDriverError::SnapshotStale) => Self::SnapshotStale,
+            Err(
+                e @ (AccordDriverError::DeadlineExceeded
+                | AccordDriverError::DeadlineUnsupported { .. }),
+            ) => unreachable!("no batch here carries a deadline: {e}"),
         }
     }
 

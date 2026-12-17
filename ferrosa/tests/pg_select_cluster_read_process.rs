@@ -72,6 +72,7 @@ use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, Config, NoTls};
 
 mod common;
+use common::ddl::create_confirmed;
 use common::ports::PortAllocator;
 
 /// The table the red drives. The PG front end's default schema is `public`, so an
@@ -530,26 +531,20 @@ async fn pg_select_consults_the_cluster_or_fails_loud() {
     // Create the table through the replicated DDL path, retrying while the default
     // `public` keyspace finishes being created.
     let client0 = pg_connect(nodes[0].ports.pg).await;
-    {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            match client0
-                .batch_execute(&format!("CREATE TABLE {TABLE} (a int PRIMARY KEY, b text)"))
-                .await
-            {
-                Ok(()) => break,
-                Err(e) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "CREATE TABLE {TABLE} never succeeded: {}{}",
-                        describe(&e),
-                        dump_all_logs(&nodes, 40)
-                    );
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            }
-        }
-    }
+    let create = format!("CREATE TABLE {TABLE} (a int PRIMARY KEY, b text)");
+    create_confirmed(Duration::from_secs(120), || async {
+        client0
+            .batch_execute(&create)
+            .await
+            .map_err(|e| describe(&e))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "CREATE TABLE {TABLE} failed: {e}{}",
+            dump_all_logs(&nodes, 40)
+        )
+    });
 
     // One multi-row INSERT, retried while Accord membership settles.
     let values = SEEDED

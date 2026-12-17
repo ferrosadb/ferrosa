@@ -71,11 +71,13 @@ pub enum RouteDecision {
 /// consistency: that field is optional in the protocol, so keying on it makes
 /// correctness depend on a driver sending something the server does not
 /// require.
-fn statement_is_lwt(stmt: &Statement) -> bool {
+pub(crate) fn statement_is_lwt(stmt: &Statement) -> bool {
     match stmt {
         Statement::Insert(s) => s.if_not_exists,
         Statement::Update(s) => s.if_exists || !s.if_conditions.is_empty(),
         Statement::Delete(s) => s.if_exists || !s.if_conditions.is_empty(),
+        // One conditional member makes the whole batch conditional.
+        Statement::Batch(b) => b.statements.iter().any(statement_is_lwt),
         _ => false,
     }
 }
@@ -310,6 +312,9 @@ pub fn eval_lwt_check(
 // LWT result set encoding
 // ---------------------------------------------------------------------------
 
+/// The column a statement with `USING DEADLINE` gets after `[applied]`.
+pub const DEADLINE_EXCEEDED_COLUMN: &str = "[deadline_exceeded]";
+
 /// Encode an LWT result set with the `[applied]` column.
 ///
 /// When `applied` is true, returns a single row: `[[applied]=true]`.
@@ -319,14 +324,23 @@ pub fn eval_lwt_check(
 /// `condition_columns` lists the column names (and types) that should appear
 /// in the result set alongside `[applied]`, in order. These are the columns
 /// referenced in the IF conditions or all columns for IF NOT EXISTS.
+///
+/// `with_deadline` is set for a statement that carries `USING DEADLINE`: a
+/// `[deadline_exceeded]=false` column then follows `[applied]`. The missed case
+/// has its own frame (`router::deadline::encode_missed_deadline`).
 pub fn encode_lwt_result(
     lwt: &LwtResult,
     keyspace: &str,
     table: &str,
     condition_columns: &[(String, CqlType)],
+    with_deadline: bool,
 ) -> BytesMut {
     let mut col_names = vec!["[applied]".to_string()];
     let mut col_types = vec![CqlType::Boolean];
+    if with_deadline {
+        col_names.push(DEADLINE_EXCEEDED_COLUMN.to_string());
+        col_types.push(CqlType::Boolean);
+    }
 
     if !lwt.applied {
         for (name, cql_type) in condition_columns {
@@ -336,6 +350,9 @@ pub fn encode_lwt_result(
     }
 
     let mut row_values: Vec<Option<CqlValue>> = vec![Some(CqlValue::Boolean(lwt.applied))];
+    if with_deadline {
+        row_values.push(Some(CqlValue::Boolean(false)));
+    }
 
     if !lwt.applied {
         for (name, _) in condition_columns {
@@ -497,6 +514,7 @@ mod tests {
                 value: Term::StringLiteral("pending".into()),
             }],
             using_timestamp: None,
+            using_deadline: None,
             using_ttl: None,
         });
 
@@ -525,6 +543,7 @@ mod tests {
             if_exists: true,
             if_conditions: vec![],
             using_timestamp: None,
+            using_deadline: None,
         });
 
         assert_eq!(
@@ -555,6 +574,7 @@ mod tests {
             if_exists: false,
             if_conditions: vec![],
             using_timestamp: None,
+            using_deadline: None,
             using_ttl: None,
         });
 
@@ -632,6 +652,7 @@ mod tests {
             values: vec![Term::IntegerLiteral(1)],
             if_not_exists: false,
             using_timestamp: None,
+            using_deadline: None,
             using_ttl: None,
         });
         let update = Statement::Update(UpdateStatement {
@@ -650,6 +671,7 @@ mod tests {
             if_exists: false,
             if_conditions: vec![],
             using_timestamp: None,
+            using_deadline: None,
             using_ttl: None,
         });
         let delete = Statement::Delete(DeleteStatement {
@@ -665,6 +687,7 @@ mod tests {
             if_exists: false,
             if_conditions: vec![],
             using_timestamp: None,
+            using_deadline: None,
         });
 
         assert_eq!(
@@ -742,6 +765,7 @@ mod tests {
             values: vec![Term::IntegerLiteral(1)],
             if_not_exists: false,
             using_timestamp: None,
+            using_deadline: None,
             using_ttl: None,
         });
         let select = Statement::Select(SelectStatement {
@@ -873,6 +897,7 @@ mod tests {
                     values: vec![Term::IntegerLiteral(1)],
                     if_not_exists: true,
                     using_timestamp: None,
+                    using_deadline: None,
                     using_ttl: None,
                 }),
                 Statement::Update(UpdateStatement {
@@ -891,10 +916,12 @@ mod tests {
                     if_exists: false,
                     if_conditions: vec![],
                     using_timestamp: None,
+                    using_deadline: None,
                     using_ttl: None,
                 }),
             ],
             using_timestamp: None,
+            using_deadline: None,
         });
 
         assert_eq!(
@@ -947,7 +974,7 @@ mod tests {
             applied: true,
             current_values: HashMap::new(),
         };
-        let buf = encode_lwt_result(&applied, "ks", "t", &[]);
+        let buf = encode_lwt_result(&applied, "ks", "t", &[], false);
         // Verify it starts with the Rows kind (0x0002).
         assert_eq!(
             &buf[0..4],
@@ -963,7 +990,7 @@ mod tests {
             current_values: current,
         };
         let condition_cols = vec![("v".to_string(), CqlType::Int)];
-        let buf = encode_lwt_result(&not_applied, "ks", "t", &condition_cols);
+        let buf = encode_lwt_result(&not_applied, "ks", "t", &condition_cols, false);
         assert_eq!(
             &buf[0..4],
             &[0x00, 0x00, 0x00, 0x02],
@@ -1163,6 +1190,7 @@ mod tests {
                 values: vec![Term::IntegerLiteral(1), Term::IntegerLiteral(100)],
                 if_not_exists: true,
                 using_timestamp: None,
+                using_deadline: None,
                 using_ttl: None,
             }),
             Statement::Update(UpdateStatement {
@@ -1185,6 +1213,7 @@ mod tests {
                     value: Term::IntegerLiteral(50),
                 }],
                 using_timestamp: None,
+                using_deadline: None,
                 using_ttl: None,
             }),
         ];
@@ -1466,6 +1495,7 @@ mod tests {
             values: vec![Term::IntegerLiteral(1)],
             if_not_exists: true,
             using_timestamp: None,
+            using_deadline: None,
             using_ttl: None,
         })
     }
@@ -1491,6 +1521,7 @@ mod tests {
                 value: Term::IntegerLiteral(expected),
             }],
             using_timestamp: None,
+            using_deadline: None,
             using_ttl: None,
         })
     }
@@ -1514,6 +1545,7 @@ mod tests {
             values: vec![Term::IntegerLiteral(1)],
             if_not_exists: false,
             using_timestamp: None,
+            using_deadline: None,
             using_ttl: None,
         });
         assert_eq!(classify_lwt(&plain), None);

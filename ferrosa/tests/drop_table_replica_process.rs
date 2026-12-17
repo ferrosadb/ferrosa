@@ -41,6 +41,7 @@ use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, Config, NoTls};
 
 mod common;
+use common::ddl::create_confirmed;
 use common::ports::{log_shows_port_collision, PortAllocator};
 
 /// The dropped table. The PG front end's default schema is `public`.
@@ -1072,28 +1073,20 @@ async fn a_refused_drop_on_a_real_node_process_fails_loud_and_never_resurrects()
     // Create the table through the SAME replicated DDL path CQL uses, via PG.
     // Retry while the default `public` keyspace is being created at boot.
     let client = pg_connect(nodes[leader].ports.pg).await;
-    {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            match client
-                .batch_execute(&format!(
-                    "CREATE TABLE {TABLE} (id int PRIMARY KEY, v text)"
-                ))
-                .await
-            {
-                Ok(()) => break,
-                Err(e) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "CREATE TABLE {TABLE} never succeeded: {}{}",
-                        describe(&e),
-                        dump_all_logs(&nodes, 40)
-                    );
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            }
-        }
-    }
+    let create = format!("CREATE TABLE {TABLE} (id int PRIMARY KEY, v text)");
+    create_confirmed(Duration::from_secs(120), || async {
+        client
+            .batch_execute(&create)
+            .await
+            .map_err(|e| describe(&e))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "CREATE TABLE {TABLE} failed: {e}{}",
+            dump_all_logs(&nodes, 40)
+        )
+    });
 
     // Seed distinctive rows — one statement each, since a multi-row INSERT is
     // refused fail-loud on a cluster. The first insert doubles as the wait for

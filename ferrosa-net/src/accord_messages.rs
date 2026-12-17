@@ -70,6 +70,10 @@ mod tests {
             ),
             (MsgType::AccordRead, Message::AccordRead(payload.clone())),
             (
+                MsgType::AccordDeadline,
+                Message::AccordDeadline(payload.clone()),
+            ),
+            (
                 MsgType::AccordReadOK,
                 Message::AccordReadOK(payload.clone()),
             ),

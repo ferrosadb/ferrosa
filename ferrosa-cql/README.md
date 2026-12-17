@@ -353,12 +353,23 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   `accord_router::eval_if_conditions` the cluster path gates on, atomically
   under a per-partition lock (`local_lwt.rs`) held until the write lands; the
   reply is the standard `[applied]` row (plus current values when not applied).
-  Conditions inside `BEGIN TRANSACTION` blocks and inside any `BATCH`
-  (logged/unlogged/counter) are rejected with the typed
+  Conditions inside `BEGIN TRANSACTION` blocks are rejected with the typed
   `CqlError::ConditionalUnsupported` (code 0x2200) before anything is written.
-  That refusal is one decision, not two: `BEGIN BATCH … APPLY BATCH` and the
+  **A conditional `BATCH` is decided whole on one partition**
+  (`router/conditional_batch.rs`): one read decides every condition and one
+  mutation writes every member, as one Accord transaction in a cluster and under
+  the partition lock standalone. A batch that leaves its table or partition, uses
+  `USING TIMESTAMP` or is a `COUNTER` batch is refused.
+  **`USING DEADLINE` (`router/deadline.rs`).** A conditional statement or batch
+  applies only before the given epoch-millisecond deadline, else it answers
+  `[applied]=false, [deadline_exceeded]=true`. `route` reads the deadline before
+  any dispatch and refuses it where it cannot be honoured (unconditional
+  statement, transaction, null or unset value, a cluster with an older build);
+  the INSERT fast paths, which skip `route`, hand such a statement on. The rule
+  and its limits: `specs/reference/cql.md`, "Write deadlines".
+  A batch is one decision, not two: `BEGIN BATCH … APPLY BATCH` and the
   protocol BATCH (opcode 0x0D) both build an `ast::BatchStatement` and route it
-  through `route_batch`, so the same reply, the same M12 size cap, the same
+  through `route`, so the same reply, the same M12 size cap, the same
   per-member authorization and the same LOGGED atomicity apply to a text client
   and a driver (CQL-32, t_70b83093 — the opcode handler used to apply members one
   by one and answer void, which acked a conditional batch and broke LOGGED
@@ -827,9 +838,13 @@ The timestamp suppresses older and equal writes even after restart. Column,
 transactional and conditional slices are refused. Archive and snapshot
 restrictions apply to the local range journal.
 
-Conditional UPDATE batches require distinct full row keys in one partition
-and one table. Integer arithmetic transactions validate all reads before
-committing the write set. A failed condition or stale read aborts the set.
+A conditional batch (INSERT, UPDATE and DELETE) writes one partition of one
+table and is one decision: every condition holds and all members are written,
+or none is and the reply is `[applied] = false`. Each member names one row by
+its full primary key and writes no static column. A condition may read one on a
+standalone node only: the votes a cluster decides on carry no static values.
+Integer arithmetic transactions validate all reads before committing the write
+set. A failed condition or stale read aborts the set. They refuse a deadline.
 ScyllaDB Rust Driver 1.10 or newer receives native vector schema names during
 metadata discovery. Unknown clients and older versions retain blob metadata.
 

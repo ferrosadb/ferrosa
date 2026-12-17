@@ -395,6 +395,7 @@ mod tests {
             values: vals,
             if_not_exists: false,
             using_timestamp: None,
+            using_deadline: None,
             using_ttl: None,
         })
     }
@@ -417,6 +418,7 @@ mod tests {
             if_exists: false,
             if_conditions: vec![],
             using_timestamp: None,
+            using_deadline: None,
             using_ttl: None,
         })
     }
@@ -436,6 +438,7 @@ mod tests {
             if_exists: false,
             if_conditions: vec![],
             using_timestamp: None,
+            using_deadline: None,
         })
     }
 
@@ -558,6 +561,7 @@ mod tests {
                 ),
             ],
             using_timestamp: None,
+            using_deadline: None,
         });
 
         let keys = extract_keys(&batch, "ks");

@@ -22,8 +22,8 @@ use super::state_machine::{
 use super::wait_log::Bounded;
 use super::wire::{
     AcceptOkPayload, AcceptPayload, ApplyOkPayload, ApplyPayload, ApplyV2Payload, CommitOkPayload,
-    CommitPayload, PreAcceptOkPayload, PreAcceptPayload, PreAcceptV2Payload, ReadVoteOkPayload,
-    ReadVotePayload, RecoverPayload,
+    CommitPayload, DeadlinePayload, DeadlineStep, PreAcceptOkPayload, PreAcceptPayload,
+    PreAcceptV2Payload, ReadVoteOkPayload, ReadVotePayload, RecoverPayload,
 };
 
 /// Shared mutable access to the Accord state machine.
@@ -147,6 +147,58 @@ impl AccordHandler {
         Self {
             state,
             local_node_id,
+        }
+    }
+
+    /// Vote on one step of a write with a deadline (see
+    /// [`crate::accord::deadline`]). A granted vote is answered exactly like the
+    /// step without a deadline; a refusal is an `AccordDeadline` reply.
+    async fn vote_with_deadline(&self, payload: DeadlinePayload) -> Option<Message> {
+        let DeadlinePayload {
+            deadline,
+            key,
+            step,
+        } = payload;
+        let response = on_state_machine(&self.state, move |sm| match step {
+            DeadlineStep::PreAccept(p) => {
+                sm.handle_preaccept_with_deadline(p.txn_id, p.t0, &p.key, p.ballot, deadline)
+            }
+            DeadlineStep::Accept(p) => {
+                sm.handle_accept_with_deadline(p.txn_id, p.t0, p.t, p.deps, p.ballot, deadline)
+            }
+            DeadlineStep::Commit(p) => {
+                sm.handle_commit_with_deadline(p.txn_id, p.t0, p.t, p.deps, &key, deadline)
+            }
+        })
+        .await?;
+        match response {
+            SmResponse::DeadlineExceeded => Some(Message::AccordDeadline(Bytes::new())),
+            SmResponse::PreAcceptOK { t, deps, .. } => {
+                let ok = PreAcceptOkPayload {
+                    from: self.local_node_id,
+                    t,
+                    deps,
+                    snapshot_stale: false,
+                };
+                let bytes = bincode::serialize(&ok).ok()?;
+                Some(Message::AccordPreAcceptOK(Bytes::from(bytes)))
+            }
+            SmResponse::AcceptOK { txn_id, deps, .. } => {
+                let bytes = bincode::serialize(&AcceptOkPayload { txn_id, deps }).ok()?;
+                Some(Message::AccordAcceptOK(Bytes::from(bytes)))
+            }
+            SmResponse::CommitOK { txn_id } => {
+                let ok = CommitOkPayload {
+                    txn_id,
+                    from: self.local_node_id,
+                };
+                let bytes = bincode::serialize(&ok).ok()?;
+                Some(Message::AccordCommit(Bytes::from(bytes)))
+            }
+            // No vote: a nack, a decided transaction or a failed fsync. The
+            // empty PreAcceptOK is the protocol's "no vote" reply and no other
+            // phase accepts it as one.
+            _ => Some(Message::AccordPreAcceptOK(Bytes::new())),
         }
     }
 
@@ -745,6 +797,13 @@ impl RpcHandler for AccordHandler {
                     }
                 }
                 self.apply_writeset_and_ack(txn_id, writes).await
+            }
+
+            Message::AccordDeadline(b) => {
+                let payload: DeadlinePayload = bincode::deserialize(&b)
+                    .map_err(|e| tracing::error!("AccordDeadline: deserialize failed: {e}"))
+                    .ok()?;
+                self.vote_with_deadline(payload).await
             }
 
             Message::AccordRecover(b) => {

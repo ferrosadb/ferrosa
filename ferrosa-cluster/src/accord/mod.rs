@@ -19,6 +19,7 @@ pub mod cross_dc_adapter;
 pub mod cross_dc_dispatch;
 pub mod cross_shard;
 pub mod ddl_drain;
+pub mod deadline;
 pub mod dep_wait;
 #[cfg(test)]
 mod driver_cross_shard_e2e;
@@ -78,6 +79,7 @@ pub use cross_dc_adapter::{
 };
 pub use cross_shard::{CrossShardCoordinator, CrossShardOutcome, ShardId, ShardResult};
 pub use ddl_drain::{DdlDrainGuard, DrainError};
+pub use deadline::{DeadlineClock, DEADLINE_UNCERTAINTY_ENV, DEFAULT_DEADLINE_UNCERTAINTY};
 pub use dep_wait::{DepWaitError, DepWaitGraph};
 pub use durability::{DurabilityHealth, DurabilityService, ExclusiveSyncPoint, ShardProgress};
 pub use electorate::{Electorate, ElectorateError, JoinGate, MemberStatus, ProtocolHistory};

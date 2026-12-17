@@ -33,21 +33,21 @@ pub(crate) fn router_arm_sizes() -> Vec<(&'static str, usize)> {
     };
     sizes.push((
         "route_insert",
-        size_of_val(&route_insert(&state, &ctx, insert)),
+        size_of_val(&route_insert(&state, &ctx, insert, None)),
     ));
     let Statement::Update(update) = parse("UPDATE ks.t SET v = 2 WHERE k = 1") else {
         unreachable!()
     };
     sizes.push((
         "route_update",
-        size_of_val(&route_update(&state, &ctx, update)),
+        size_of_val(&route_update(&state, &ctx, update, None)),
     ));
     let Statement::Delete(delete) = parse("DELETE FROM ks.t WHERE k = 1") else {
         unreachable!()
     };
     sizes.push((
         "route_delete",
-        size_of_val(&route_delete(&state, &ctx, delete)),
+        size_of_val(&route_delete(&state, &ctx, delete, None)),
     ));
     let Statement::Batch(batch) =
         parse("BEGIN BATCH INSERT INTO ks.t (k, v) VALUES (1, 2); APPLY BATCH")
@@ -56,7 +56,7 @@ pub(crate) fn router_arm_sizes() -> Vec<(&'static str, usize)> {
     };
     sizes.push((
         "route_batch",
-        size_of_val(&route_batch(&state, &ctx, batch)),
+        size_of_val(&route_batch(&state, &ctx, batch, None)),
     ));
     let Statement::CreateTable(create) = parse("CREATE TABLE ks.t (k int PRIMARY KEY, v int)")
     else {

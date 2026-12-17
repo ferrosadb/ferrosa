@@ -62,6 +62,15 @@ use crate::types::{encode_value, CqlType, CqlValue};
 use crate::virtual_tables::active_queries::QueryTracker;
 use crate::virtual_tables::connections::ConnectionTracker;
 
+mod conditional_batch;
+mod deadline;
+
+use conditional_batch::ConditionalBatch;
+use deadline::{
+    deadline_passed, encode_lwt_success, encode_missed_deadline, refuse_deadline_in_transaction,
+    require_cluster_honours_deadlines, statement_deadline, unsupported_by,
+};
+
 /// Default maximum number of statements allowed in a BATCH (security
 /// mitigation M12). Operators can tune via
 /// `FERROSA_CQL_MAX_BATCH_STATEMENTS`; zero or unparseable values fall
@@ -3542,6 +3551,7 @@ fn build_transaction_write(
         ));
     }
     refuse_client_timestamp_in_transaction(stmt)?;
+    refuse_deadline_in_transaction(stmt)?;
 
     let (table_id, key, mut row, ts, list_append_cols) = match stmt {
         Statement::Insert(s) => {
@@ -3791,7 +3801,6 @@ async fn route_transaction_block(
             state,
             ctx,
             block.statements,
-            false,
             timeout_ms,
             rollback,
         ))
@@ -4508,16 +4517,51 @@ fn decode_agreed_row_to_map(
     clustering: &[u8],
     agreed_row: Option<&[u8]>,
 ) -> Result<Option<HashMap<String, Option<CqlValue>>>, CqlError> {
-    use ferrosa_storage::Mutation;
+    match decode_agreed_partition(agreed_row)? {
+        Some(mut partition) => {
+            decode_partition_row_to_map(schema, ks, table, clustering, &mut partition)
+        }
+        None => Ok(None),
+    }
+}
 
-    let bytes = match agreed_row {
-        None => return Ok(None),
-        Some(b) => b,
+/// The partition a read-vote agreed on, `None` when it has no live row.
+fn decode_agreed_partition(
+    agreed_row: Option<&[u8]>,
+) -> Result<Option<ferrosa_sstable::types::Partition>, CqlError> {
+    let Some(bytes) = agreed_row else {
+        return Ok(None);
     };
-
-    let mutation = Mutation::deserialize_from(bytes)
+    let mutation = ferrosa_storage::Mutation::deserialize_from(bytes)
         .map_err(|e| CqlError::ServerError(format!("failed to decode LWT read-vote row: {e}")))?;
+    Ok(Some(ferrosa_sstable::types::Partition {
+        key: mutation.key,
+        deletion: ferrosa_sstable::types::DeletionTime::LIVE,
+        static_row: None,
+        rows: mutation.rows,
+    }))
+}
 
+/// The values of the live row at `clustering` in `source`, by column name.
+///
+/// `source` lends its static row while that one row is decoded, so no cell is
+/// copied.
+fn decode_partition_row_to_map(
+    schema: &Schema,
+    ks: &str,
+    table: &str,
+    clustering: &[u8],
+    source: &mut ferrosa_sstable::types::Partition,
+) -> Result<Option<HashMap<String, Option<CqlValue>>>, CqlError> {
+    let rows: Vec<_> = source
+        .rows
+        .iter()
+        .filter(|row| row.clustering == clustering)
+        .map(Arc::clone)
+        .collect();
+    if rows.is_empty() {
+        return Ok(None);
+    }
     let snap = schema.snapshot();
     let table_meta = snap
         .tables
@@ -4527,31 +4571,24 @@ fn decode_agreed_row_to_map(
     let (all_col_names, all_col_types, pk_indices, ck_indices, storage_to_table) =
         table_row_layout(schema, table_meta, ks)?;
 
-    let rows: Vec<_> = mutation
-        .rows
-        .into_iter()
-        .filter(|row| row.clustering == clustering)
-        .collect();
-    if rows.is_empty() {
-        return Ok(None);
-    }
     let partition = ferrosa_sstable::types::Partition {
-        key: mutation.key.clone(),
-        deletion: ferrosa_sstable::types::DeletionTime::LIVE,
-        static_row: None,
+        key: source.key.clone(),
+        deletion: source.deletion,
+        static_row: source.static_row.take(),
         rows,
     };
 
-    let rows = bridge::partition_to_rows_with_storage_mapping(
+    let decoded = bridge::partition_to_rows_with_storage_mapping(
         &partition,
         &all_col_names,
         &all_col_types,
         &pk_indices,
         &ck_indices,
         &storage_to_table,
-    )?;
+    );
+    source.static_row = partition.static_row;
 
-    let row_values = match rows.into_iter().next() {
+    let row_values = match decoded?.into_iter().next() {
         None => return Ok(None),
         Some(r) => r,
     };
@@ -4614,26 +4651,30 @@ fn lwt_condition_columns(
     Ok(cols)
 }
 
-/// Execute a linearizable SELECT (a point read issued at SERIAL/LOCAL_SERIAL) by
-/// reading this node's Accord-applied local state at a read timestamp, after
-/// dep-waiting for conflicting committed writes to apply.
+/// Execute a point SELECT issued at SERIAL/LOCAL_SERIAL.
 ///
-/// Why a local read is the linearization point: the serving node is a replica for
-/// the key (RF includes it) and applies every transaction it coordinates to its
-/// LOCAL engine synchronously before COMMIT returns (`AccordCoordinatorDriver`
-/// Phase 5). For writes coordinated by other nodes it is a follower replica that
-/// applies via the Apply broadcast, so we first `await_conflicting_deps_applied`
-/// until every committed txn ordered before our read timestamp has landed locally,
-/// then read. That read observes exactly the committed prefix at the timestamp.
+/// **A confirmed conditional write is always seen, whichever node is asked.**
+/// It was confirmed after a quorum applied it, and this read waits for a quorum
+/// (`rf / 2 + 1`), so the two share a replica and the newest cells win. That
+/// holds when this node missed the write altogether
+/// (`tests/serial_read_lagging_replica.rs`, one data center). With several data
+/// centers LOCAL_SERIAL asks a quorum of one of them, which need not share a
+/// replica with the apply quorum.
 ///
-/// This is what the tunable-CL path cannot guarantee: cluster reads use
-/// `default_cl = ONE` and can land on a replica that has not yet applied the
-/// just-committed write, which is why single-threaded reads returned an empty list
-/// for a key with committed appends (the read-visibility bug this fixes).
+/// **A write whose result is unknown may be missed.** The wait below covers the
+/// transactions THIS node knows of. One that is committed but not yet applied on
+/// a quorum, and that this node never heard of, is neither waited for nor
+/// returned; it can appear later (t_1226d7d8). To settle an unknown result,
+/// send a conditional statement on the partition.
 ///
-/// Fail loud, never a silent stale read: a non-point-read is rejected `Invalid` (a
-/// linearizable read needs a full partition-key equality); missing Accord wiring
-/// (pre-formation/standalone) and a dep-wait timeout both return `ServerError`.
+/// The quorum comes from the client's consistency. With ONE as the consistency
+/// and SERIAL only as the serial consistency, the read waits the same way but
+/// asks one replica, and can miss a confirmed write.
+///
+/// Fail loud, never a silent stale read: a non-point-read is rejected `Invalid`
+/// (a partition-key equality is needed); missing Accord wiring and a dep-wait
+/// timeout (this node voted on a write and has not heard its outcome) both
+/// return `ServerError`.
 async fn route_accord_read(
     state: &SharedState,
     ctx: &RequestContext<'_>,
@@ -4685,9 +4726,8 @@ async fn route_accord_read(
         )
     })?;
 
-    // Linearization point: wait until every committed conflicting txn ordered
-    // before `t` for this key has applied on THIS node, so the read observes the
-    // full committed prefix. The Accord conflict key is the partition-key bytes
+    // Wait until every conflicting txn this node knows of, ordered before `t`,
+    // has applied here. The Accord conflict key is the partition-key bytes
     // (matching the write path's `TransactionWrite.key`).
     let t = clock.now();
     if !ferrosa_cluster::accord::await_conflicting_deps_applied(
@@ -4703,12 +4743,9 @@ async fn route_accord_read(
     }
 
     // Serve the read through the normal SELECT path. It reads at the client's
-    // consistency — SERIAL / LOCAL_SERIAL blocks for a quorum — and correctly
-    // reconstructs collection columns (list/set/map), which a raw single-replica
-    // engine read does not surface. The dep-wait above is what upgrades this from
-    // "quorum read" to "linearizable read": every committed write ordered before
-    // `t` is durably applied on this replica (and, being committed, on an apply
-    // quorum), so the quorum read cannot miss it.
+    // consistency — SERIAL / LOCAL_SERIAL blocks for a quorum, which is what
+    // makes a confirmed write visible — and correctly reconstructs collection
+    // columns (list/set/map), which a raw single-replica engine read does not.
     let frame = route_select(state, ctx, s.clone()).await?;
     Ok(RouteResult::Result(frame))
 }
@@ -4726,6 +4763,30 @@ fn require_local_accord_state_for_lwt(
     })
 }
 
+/// A conditional write for Accord to order and decide.
+struct AccordLwt<'a> {
+    keyspace: &'a str,
+    /// Partition-key bytes: the Accord conflict-ordering key.
+    key: Vec<u8>,
+    /// The encoded commit-log mutation each replica applies.
+    mutation: Vec<u8>,
+    read_predicate: ferrosa_cluster::accord::ReadPredicate,
+    deadline: Option<ferrosa_common::accord::WriteDeadline>,
+}
+
+/// How Accord decided a conditional write.
+enum AccordLwtOutcome {
+    Applied,
+    /// The condition failed on these agreed rows (`None`: no row). Nothing was
+    /// written.
+    ConditionNotMet(Option<Vec<u8>>),
+    /// The write missed its deadline. Nothing was written.
+    DeadlineExceeded,
+}
+
+/// Evaluates a write's conditions on the rows a quorum of replicas agreed on.
+type AccordLwtGate = Box<dyn Fn(Option<&[u8]>) -> Result<bool, CqlError> + Send + Sync>;
+
 /// Route a LWT statement through the Accord consensus protocol.
 ///
 /// Constructs an `AccordCoordinatorDriver`, runs the full PreAccept → Commit
@@ -4739,37 +4800,13 @@ async fn route_lwt_via_accord(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     stmt: &Statement,
+    deadline: Option<ferrosa_common::accord::WriteDeadline>,
     peers: Arc<ferrosa_net::peer::PeerManager>,
     clock: Arc<ferrosa_common::accord::HybridLogicalClock>,
 ) -> Result<RouteResult, CqlError> {
-    use ferrosa_cluster::accord::AccordCoordinatorDriver;
-
     // This is a wiring invariant, so check it before mutation construction,
     // schema lookup, placement, or any peer traffic.
-    let local_accord_state = require_local_accord_state_for_lwt(state)?;
-
-    // Fallback replica set: the live peer map plus this node itself. Used when
-    // the write path has no ring (standalone/pair/degraded) and as the basis for
-    // the "no peers at all" guard below. Cluster mode replaces this with the
-    // key's token-aware RF replicas (see `select_accord_replicas` after the
-    // keyspace is resolved). Ordering is deterministic: sorted by UUID.
-    let host_id = state.node_config.host_id;
-    let mut fallback_replicas: Vec<uuid::Uuid> = peers.live_peer_ids();
-    // Include local node if not already in the list.
-    if !fallback_replicas.contains(&host_id) {
-        fallback_replicas.push(host_id);
-    }
-    fallback_replicas.sort_unstable();
-
-    if fallback_replicas.is_empty() {
-        return Err(CqlError::ServerError(
-            "Accord replica set is empty — no peers connected for LWT consensus".into(),
-        ));
-    }
-
-    // Derive a stable u64 node_id from the host UUID (first 8 bytes big-endian).
-    let host_bytes = host_id.as_bytes();
-    let node_id = u64::from_be_bytes(host_bytes[..8].try_into().expect("uuid has 16 bytes"));
+    require_local_accord_state_for_lwt(state)?;
 
     // Extract the REAL partition key + serialized mutation from the statement.
     // `key` is the Accord conflict-ordering key (partition-key bytes); `mutation`
@@ -4786,6 +4823,98 @@ async fn route_lwt_via_accord(
     // (and the coordinator's own local reader) can target the read-at-`t`.
     let (ks, table) = lwt_keyspace_table(ctx, stmt)?;
 
+    // Every conditional statement reads its row of `ks.table` at `t` and the
+    // coordinator evaluates the IF clause; see `accord_read_predicate`.
+    let check = resolve_lwt_check(&state.schema, &ks, &table, stmt)?;
+    let write = AccordLwt {
+        keyspace: &ks,
+        key,
+        mutation,
+        read_predicate: accord_read_predicate(stmt, &ks, &table, &clustering),
+        deadline,
+    };
+    let driver = accord_lwt_driver(state, peers, clock, write).await?;
+    let gate = check.map(|check| -> AccordLwtGate {
+        // Owned copies: the gate is a 'static closure called inside the driver.
+        let (schema, ks, table) = (state.schema.clone(), ks.clone(), table.clone());
+        let clustering = clustering.clone();
+        Box::new(move |row| lwt_gate_verdict(&schema, &ks, &table, &check, &clustering, row))
+    });
+
+    let lwt = match run_accord_lwt(state, driver, gate).await? {
+        // The condition held, or there was none.
+        AccordLwtOutcome::Applied => {
+            let frame = encode_lwt_success(&ks, &table, deadline.is_some());
+            return Ok(RouteResult::Result(frame));
+        }
+        AccordLwtOutcome::DeadlineExceeded => {
+            return Ok(RouteResult::Result(encode_missed_deadline(&ks, &table)));
+        }
+        AccordLwtOutcome::ConditionNotMet(row) => {
+            decode_agreed_row_to_map(&state.schema, &ks, &table, &clustering, row.as_deref())?
+        }
+    };
+    // Return [applied]=false with the real current row from the F+1-agreed
+    // read-vote.
+    let row_exists = lwt.is_some();
+    let lwt = crate::accord_router::LwtResult {
+        applied: false,
+        current_values: lwt.unwrap_or_default(),
+    };
+    let conditions = statement_if_conditions(stmt);
+    let columns = lwt_condition_columns(state, &ks, &table, &lwt, conditions, row_exists)?;
+    Ok(RouteResult::Result(
+        crate::accord_router::encode_lwt_result(&lwt, &ks, &table, &columns, deadline.is_some()),
+    ))
+}
+
+/// Route a conditional batch as one Accord transaction.
+async fn route_conditional_batch_via_accord(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    batch: &BatchStatement,
+    deadline: Option<ferrosa_common::accord::WriteDeadline>,
+    peers: Arc<ferrosa_net::peer::PeerManager>,
+    clock: Arc<ferrosa_common::accord::HybridLogicalClock>,
+) -> Result<RouteResult, CqlError> {
+    require_local_accord_state_for_lwt(state)?;
+    ConditionalBatch::plan(state, ctx, batch, deadline)?
+        .apply_via_accord(state, peers, clock)
+        .await
+        .map(RouteResult::Result)
+}
+
+/// Build the coordinator for one conditional write on its key's replicas.
+async fn accord_lwt_driver(
+    state: &SharedState,
+    peers: Arc<ferrosa_net::peer::PeerManager>,
+    clock: Arc<ferrosa_common::accord::HybridLogicalClock>,
+    write: AccordLwt<'_>,
+) -> Result<ferrosa_cluster::accord::AccordCoordinatorDriver, CqlError> {
+    use ferrosa_cluster::accord::{AccordCoordinatorDriver, DeadlineClock, EngineStorageApplier};
+
+    let local_accord_state = require_local_accord_state_for_lwt(state)?;
+    if write.deadline.is_some() {
+        require_cluster_honours_deadlines(state).await?;
+    }
+
+    // Fallback replica set: the live peer map plus this node itself. Used when
+    // the write path has no ring (standalone/pair/degraded) and as the basis for
+    // the "no peers at all" guard below. Cluster mode replaces this with the
+    // key's token-aware RF replicas (see `select_accord_replicas`). Ordering is
+    // deterministic: sorted by UUID.
+    let host_id = state.node_config.host_id;
+    let mut fallback_replicas: Vec<uuid::Uuid> = peers.live_peer_ids();
+    // Include local node if not already in the list.
+    if !fallback_replicas.contains(&host_id) {
+        fallback_replicas.push(host_id);
+    }
+    fallback_replicas.sort_unstable();
+
+    // Derive a stable u64 node_id from the host UUID (first 8 bytes big-endian).
+    let host_bytes = host_id.as_bytes();
+    let node_id = u64::from_be_bytes(host_bytes[..8].try_into().expect("uuid has 16 bytes"));
+
     // Token-aware participant resolution (ADR-021): in cluster mode the write
     // path maps the key to its RF replicas from the ring (a proper subset of the
     // cluster); otherwise we keep the live-peer fallback. This makes the live
@@ -4796,118 +4925,38 @@ async fn route_lwt_via_accord(
         .schema
         .snapshot()
         .keyspaces
-        .get(&ks)
+        .get(write.keyspace)
         .map(|k| k.replication.clone());
     let replica_ids = select_accord_replicas(
         &state.write_path.load(),
         replication.as_ref(),
-        &key,
+        &write.key,
         fallback_replicas,
     )?;
-
-    // Every conditional statement reads its row of `ks.table` at `t` and the
-    // coordinator evaluates the IF clause; see `accord_read_predicate`.
-    let check = resolve_lwt_check(&state.schema, &ks, &table, stmt)?;
-    let read_predicate = accord_read_predicate(stmt, &ks, &table, &clustering);
 
     // A replica-coordinator must cast and persist its own protocol votes against
     // the SAME state machine served by its inbound handlers. A node is absent
     // from its own peer map, so continuing without this state silently counts a
     // fictitious self ack and can let concurrent IF NOT EXISTS writes both apply.
-    let mut driver = AccordCoordinatorDriver::new(
+    //
+    // The local applier makes the coordinator's OWN replica persist the mutation
+    // it coordinates (its self-send Apply RPC is unreachable).
+    let driver = AccordCoordinatorDriver::new(
         node_id,
         replica_ids,
         peers,
         false, // not leaseholder (derive from TokenRing in future)
         &clock,
-        key,
-        mutation,
+        write.key,
+        write.mutation,
     )
-    .with_read_predicate(read_predicate)
-    .with_local_accord_state(local_accord_state);
-
-    // Give the coordinator a local applier so its OWN replica persists the
-    // mutation it coordinates (its self-send Apply RPC is unreachable). Without
-    // this the coordinator node silently lacks its own LWT writes. For an LWT
-    // also wire a local reader so its read-at-`t` counts toward the F+1 row
-    // agreement and matches the replicas that applied.
-    {
-        let applier = Arc::new(ferrosa_cluster::accord::EngineStorageApplier::new(
-            state.engine.clone(),
-        ));
-        driver = driver.with_local_applier(applier);
-    }
-    if let Some(check) = check {
-        let reader = Arc::new(ferrosa_cluster::accord::EngineStorageReader::new(
-            state.engine.clone(),
-        ));
-        driver = driver.with_local_reader(reader);
-
-        // GATE THE WRITE on the IF condition. The coordinator evaluates this
-        // closure against the F+1-agreed, linearizable row-at-`t` DURING the
-        // read-vote phase and aborts (ConditionNotMet, no Apply) when it returns
-        // false — so a failing `IF col=val` never persists its mutation. The
-        // closure wraps the canonical eval_if_conditions (via
-        // eval_lwt_check), so there is no forked evaluator. It owns the typed
-        // check, and clones of the schema Arc and ks/table, because the gate is
-        // a 'static closure called inside the driver.
-        //
-        // Fail-loud: a decode failure of our own read-vote bytes is a real
-        // corruption signal. The gate cannot return an error, so it records the
-        // failure into `gate_err`; we surface it after run_transaction instead of
-        // silently treating it as "condition not met" (which would be a fake
-        // failure). A genuine decode of the agreed bytes is deterministic and
-        // identical across replicas, so the verdict is consistent.
-        let schema = state.schema.clone();
-        let gate_ks = ks.clone();
-        let gate_table = table.clone();
-        let gate_clustering = clustering.clone();
-        let gate_err: Arc<std::sync::Mutex<Option<CqlError>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let gate_err_w = gate_err.clone();
-        let gate = Box::new(move |row: Option<&[u8]>| -> bool {
-            match lwt_gate_verdict(
-                &schema,
-                &gate_ks,
-                &gate_table,
-                &check,
-                &gate_clustering,
-                row,
-            ) {
-                Ok(applied) => applied,
-                Err(e) => {
-                    *gate_err_w.lock().expect("gate_err mutex poisoned") = Some(e);
-                    // Refuse to apply on a decode error (fail closed); the real
-                    // error is surfaced below.
-                    false
-                }
-            }
-        });
-        driver = driver.with_condition_gate(gate);
-        // Stash the error cell so the post-run match can surface a decode failure
-        // rather than reporting a bogus [applied]=false.
-        return finish_lwt_via_accord(
-            state,
-            &ks,
-            &table,
-            &clustering,
-            statement_if_conditions(stmt),
-            driver,
-            Some(gate_err),
-        )
-        .await;
-    }
-
-    finish_lwt_via_accord(
-        state,
-        &ks,
-        &table,
-        &clustering,
-        statement_if_conditions(stmt),
-        driver,
-        None,
-    )
-    .await
+    .with_read_predicate(write.read_predicate)
+    .with_local_accord_state(local_accord_state)
+    .with_local_applier(Arc::new(EngineStorageApplier::new(state.engine.clone())));
+    Ok(match write.deadline {
+        Some(deadline) => driver.with_deadline(deadline, DeadlineClock::configured()),
+        None => driver,
+    })
 }
 
 /// The column conditions of a conditional UPDATE or DELETE; empty for every
@@ -4949,74 +4998,51 @@ fn select_accord_replicas(
     }
 }
 
-/// Drive the Accord transaction to completion and map its result to a CQL LWT
-/// result set.
+/// Drive a conditional write to its outcome.
 ///
-/// For the generic-`IF` path the condition has ALREADY been evaluated inside the
-/// driver (the [`AccordCoordinatorDriver::with_condition_gate`] closure), which
-/// aborts with `ConditionNotMet` before the Apply phase when the condition is
-/// false. So:
-/// - `Ok(_)` ⇒ the condition held (or there was none) and the write applied ⇒
-///   `[applied]=true`.
-/// - `ConditionNotMet { current_row }` ⇒ the condition did not hold and NOTHING
-///   was persisted ⇒ `[applied]=false` + the real current row.
+/// `gate` evaluates the condition against the F+1-agreed, linearizable rows at
+/// `t`, DURING the read-vote phase: the coordinator aborts before the Apply
+/// phase when it does not hold, so a failing condition never persists its
+/// mutation. `None` for a statement without one, which always applies.
 ///
-/// `gate_err` carries any decode failure recorded inside the generic-IF gate so
-/// it is surfaced as a server error rather than a fake `[applied]=false`.
-async fn finish_lwt_via_accord(
+/// A gate that cannot decode the agreed rows is a corruption signal. The driver
+/// only understands yes or no, so the error is kept aside, the write is refused
+/// (fail closed), and the error is what the caller gets: never a fake
+/// `[applied]=false`.
+async fn run_accord_lwt(
     state: &SharedState,
-    ks: &str,
-    table: &str,
-    clustering: &[u8],
-    conditions: &[IfCondition],
     mut driver: ferrosa_cluster::accord::AccordCoordinatorDriver,
-    gate_err: Option<Arc<std::sync::Mutex<Option<CqlError>>>>,
-) -> Result<RouteResult, CqlError> {
-    use ferrosa_cluster::accord::AccordDriverError;
+    gate: Option<AccordLwtGate>,
+) -> Result<AccordLwtOutcome, CqlError> {
+    use ferrosa_cluster::accord::{AccordDriverError, EngineStorageReader};
 
-    let outcome = driver.run_transaction().await;
-
-    // Surface any decode failure recorded by the generic-IF gate first — a
-    // corrupt read-vote row must fail loud, never masquerade as [applied]=false.
-    if let Some(cell) = &gate_err {
-        if let Some(e) = cell.lock().expect("gate_err mutex poisoned").take() {
-            return Err(e);
-        }
+    let gate_err: Arc<std::sync::Mutex<Option<CqlError>>> = Arc::default();
+    if let Some(gate) = gate {
+        let gate_err = Arc::clone(&gate_err);
+        // The local reader makes this node's own read count toward the F+1 row
+        // agreement.
+        driver = driver
+            .with_local_reader(Arc::new(EngineStorageReader::new(state.engine.clone())))
+            .with_condition_gate(Box::new(move |row| {
+                gate(row).unwrap_or_else(|e| {
+                    *gate_err.lock().expect("gate_err mutex poisoned") = Some(e);
+                    false
+                })
+            }));
     }
 
+    let outcome = driver.run_transaction().await;
+    if let Some(e) = gate_err.lock().expect("gate_err mutex poisoned").take() {
+        return Err(e);
+    }
     match outcome {
-        Ok(_) => {
-            // The write applied: the read-vote either had no predicate (INSERT IF
-            // NOT EXISTS reaching Ok means the row was absent) or the generic-IF
-            // gate passed (the condition held). Either way [applied]=true.
-            let lwt = crate::accord_router::LwtResult {
-                applied: true,
-                current_values: HashMap::new(),
-            };
-            let cond_cols = lwt_condition_columns(state, ks, table, &lwt, &[], false)?;
-            let result = crate::accord_router::encode_lwt_result(&lwt, ks, table, &cond_cols);
-            Ok(RouteResult::Result(result))
-        }
+        Ok(_) => Ok(AccordLwtOutcome::Applied),
         Err(AccordDriverError::ConditionNotMet { current_row }) => {
-            // The IF condition did NOT hold — and the mutation was NOT applied
-            // (the driver aborted before the Apply phase). Return [applied]=false
-            // with the real current row from the F+1-agreed read-vote.
-            let agreed_bytes: Option<&[u8]> = if current_row.is_empty() {
-                None
-            } else {
-                Some(current_row.as_slice())
-            };
-            let agreed =
-                decode_agreed_row_to_map(&state.schema, ks, table, clustering, agreed_bytes)?;
-            let row_exists = agreed.is_some();
-            let lwt = crate::accord_router::LwtResult {
-                applied: false,
-                current_values: agreed.unwrap_or_default(),
-            };
-            let cond_cols = lwt_condition_columns(state, ks, table, &lwt, conditions, row_exists)?;
-            let result = crate::accord_router::encode_lwt_result(&lwt, ks, table, &cond_cols);
-            Ok(RouteResult::Result(result))
+            let row = Some(current_row).filter(|row| !row.is_empty());
+            Ok(AccordLwtOutcome::ConditionNotMet(row))
         }
+        Err(AccordDriverError::DeadlineExceeded) => Ok(AccordLwtOutcome::DeadlineExceeded),
+        Err(AccordDriverError::DeadlineUnsupported { replica }) => Err(unsupported_by(replica)),
         Err(AccordDriverError::QuorumUnavailable) => Err(CqlError::ServerError(
             "Accord quorum unavailable for LWT transaction".into(),
         )),
@@ -5287,6 +5313,9 @@ pub async fn route(
     // would tell a MODIFY-only caller something about the table.
     authorize_conditional_statement(state, ctx, &stmt)?;
 
+    // Every path below gets a deadline it can honour, or the statement ends here.
+    let deadline = statement_deadline(&stmt)?;
+
     // Check if this statement requires Accord consensus (LWT).
     // Determined by serial_consistency being set in the request context.
     {
@@ -5296,24 +5325,23 @@ pub async fn route(
             _ => RoutingMode::Cluster,
         };
         if route_decision(mode, &stmt, ctx.serial_consistency) == RouteDecision::Accord {
-            // Conditional UPDATE batches have a dedicated read-set validated
-            // transaction. The single-mutation LWT route cannot apply a batch.
-            if matches!(&stmt, Statement::Batch(b) if b.statements.iter().any(|m| crate::accord_router::classify_lwt(m).is_some()))
+            // A BATCH without a condition has nothing for Accord to decide:
+            // `route_logged_batch`'s single atomic `write_batch`, below, is what
+            // gives it its contract. It gets here when a serial consistency is
+            // set, and taking only its first member would apply part of the batch
+            // and report success, so it is refused by name.
+            //
+            // This is checked BEFORE the coordinator wiring test: in pair mode
+            // the wiring is absent, and the wrong refusal ("LWT routing to Accord
+            // is not yet implemented") would tell the client to wait for a
+            // feature that is not the one it needs.
+            if matches!(stmt, Statement::Batch(_)) && !crate::accord_router::statement_is_lwt(&stmt)
             {
-                let Statement::Batch(batch) = stmt else {
-                    unreachable!()
-                };
-                return Box::pin(route_batch(state, ctx, batch))
-                    .await
-                    .map(RouteResult::Result);
-            }
-            if matches!(stmt, Statement::Batch(_)) {
                 return Err(CqlError::from(
                     crate::error::CqlErrorKind::ConditionalUnsupported {
                         scope: concat!(
-                            "a BATCH statement at SERIAL consistency (Batch CAS is not ",
-                            "implemented; issue it at a non-serial consistency level or send ",
-                            "the conditional statements individually)",
+                            "an unconditional BATCH statement at SERIAL consistency ",
+                            "(issue it at a non-serial consistency level)",
                         ),
                     },
                 ));
@@ -5332,10 +5360,22 @@ pub async fn route(
                         // and LWTs are rare and their futures are several KiB.
                         return Box::pin(route_accord_read(state, ctx, sel)).await;
                     }
+                    if let Statement::Batch(batch) = &stmt {
+                        return Box::pin(route_conditional_batch_via_accord(
+                            state,
+                            ctx,
+                            batch,
+                            deadline,
+                            peers.clone(),
+                            clock.clone(),
+                        ))
+                        .await;
+                    }
                     return Box::pin(route_lwt_via_accord(
                         state,
                         ctx,
                         &stmt,
+                        deadline,
                         peers.clone(),
                         clock.clone(),
                     ))
@@ -5359,10 +5399,18 @@ pub async fn route(
 
     let result = match stmt {
         Statement::Select(s) => route_select(state, ctx, s).await.map(RouteResult::Result),
-        Statement::Insert(i) => route_insert(state, ctx, i).await.map(RouteResult::Result),
-        Statement::Update(u) => route_update(state, ctx, u).await.map(RouteResult::Result),
-        Statement::Delete(d) => route_delete(state, ctx, d).await.map(RouteResult::Result),
-        Statement::Batch(b) => route_batch(state, ctx, b).await.map(RouteResult::Result),
+        Statement::Insert(i) => route_insert(state, ctx, i, deadline)
+            .await
+            .map(RouteResult::Result),
+        Statement::Update(u) => route_update(state, ctx, u, deadline)
+            .await
+            .map(RouteResult::Result),
+        Statement::Delete(d) => route_delete(state, ctx, d, deadline)
+            .await
+            .map(RouteResult::Result),
+        Statement::Batch(b) => route_batch(state, ctx, b, deadline)
+            .await
+            .map(RouteResult::Result),
         Statement::Use(u) => {
             validate_keyspace_exists(&state.schema, &u.keyspace)?;
             let body = result::encode_set_keyspace(&u.keyspace);
@@ -10880,7 +10928,11 @@ pub async fn route_prepared_insert_fast_taking(
     if let Some(error) = replica_write_error(state) {
         return Some(Err(error));
     }
-    if s.json_default.is_some() || s.if_not_exists || s.columns.len() != s.values.len() {
+    if s.json_default.is_some()
+        || s.if_not_exists
+        || s.using_deadline.is_some()
+        || s.columns.len() != s.values.len()
+    {
         return None;
     }
     // CL-90: the prepared fast path bypasses `route()`, so it checks the
@@ -11225,6 +11277,7 @@ async fn route_insert(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: InsertStatement,
+    deadline: Option<ferrosa_common::accord::WriteDeadline>,
 ) -> Result<BytesMut, CqlError> {
     let ks = resolve_keyspace(&s.keyspace, ctx.current_keyspace)?;
     validate_keyspace_exists(&state.schema, ks)?;
@@ -11328,18 +11381,15 @@ async fn route_insert(
             table_id: &table_id,
             key: &decorated_key,
             ck_values: &ck_values,
+            deadline,
         };
-        if let Some(existing) = read_lwt_row(state, &target).await? {
+        let existing = read_lwt_row(state, &target).await?;
+        if deadline_passed(deadline) {
+            return Ok(encode_missed_deadline(ks, &s.table));
+        }
+        if let Some(existing) = existing {
             // Row already exists — return [applied] = false with existing row data
-            return encode_lwt_applied(
-                false,
-                ks,
-                &s.table,
-                table_meta,
-                &state.schema,
-                Some(existing.as_slice()),
-                &[],
-            );
+            return encode_lwt_not_applied(state, &target, Some(existing.as_slice()), &[]);
         }
     }
 
@@ -11359,7 +11409,7 @@ async fn route_insert(
     state.table_access_tracker.record_write(ks, &s.table);
     if s.if_not_exists {
         // Insert was applied — return [applied] = true
-        encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None, &[])
+        Ok(encode_lwt_success(ks, &s.table, deadline.is_some()))
     } else {
         Ok(result::encode_void())
     }
@@ -11537,37 +11587,26 @@ fn not_applied_columns(
     Ok(shown)
 }
 
-/// Encode a lightweight-transaction `[applied]` result.
-///
-/// Cassandra semantics:
-/// - **Applied** (`applied=true`): the result is the single `[applied]=true`
-///   column. No table columns are appended — strictly-typed drivers
-///   deserialize an applied conditional as `(bool,)`.
-/// - **Not applied** (`applied=false`): `[applied]=false` plus the current
-///   values of the columns [`not_applied_columns`] picks from the conflicting
-///   row (`existing_row`), so the caller can see why the condition failed.
-fn encode_lwt_applied(
-    applied: bool,
-    keyspace: &str,
-    table: &str,
-    table_meta: &TableMetadata,
-    schema: &Schema,
+/// Encode `[applied]=false` for a standalone conditional statement, plus the
+/// current values of the columns [`not_applied_columns`] picks from the
+/// conflicting row (`existing_row`), so the caller can see why the condition
+/// failed. A write that applied answers [`encode_lwt_success`] instead, with no
+/// table columns: strictly-typed drivers deserialize it as `(bool,)`.
+fn encode_lwt_not_applied(
+    state: &SharedState,
+    target: &LwtRow<'_>,
     existing_row: Option<&[Option<CqlValue>]>,
     conditions: &[IfCondition],
 ) -> Result<BytesMut, CqlError> {
-    if applied {
-        return Ok(result::encode_rows(
-            &["[applied]".to_string()],
-            &[CqlType::Boolean],
-            keyspace,
-            table,
-            &[vec![Some(CqlValue::Boolean(true))]],
-        ));
-    }
-
+    let (keyspace, table_meta) = (target.ks, target.table_meta);
     let mut col_names = vec!["[applied]".to_string()];
     let mut col_types = vec![CqlType::Boolean];
     let mut row: Vec<Option<CqlValue>> = vec![Some(CqlValue::Boolean(false))];
+    if target.deadline.is_some() {
+        col_names.push(crate::accord_router::DEADLINE_EXCEEDED_COLUMN.to_string());
+        col_types.push(CqlType::Boolean);
+        row.push(Some(CqlValue::Boolean(false)));
+    }
 
     for i in not_applied_columns(table_meta, conditions, existing_row.is_some())? {
         let (name, cm) = table_meta
@@ -11576,7 +11615,7 @@ fn encode_lwt_applied(
             .expect("not_applied_columns returns indices into the table's columns");
         col_names.push(name.clone());
         // An unresolvable column type is an error, never silently a blob.
-        let cql_type = resolve_col_type(&cm.column_type, keyspace, schema)?;
+        let cql_type = resolve_col_type(&cm.column_type, keyspace, &state.schema)?;
         col_types.push(cql_type);
         let val = existing_row.and_then(|r| r.get(i)).and_then(|v| v.clone());
         row.push(val);
@@ -11586,7 +11625,7 @@ fn encode_lwt_applied(
         &col_names,
         &col_types,
         keyspace,
-        table,
+        &target.table_id.table,
         &[row],
     ))
 }
@@ -11598,6 +11637,7 @@ struct LwtRow<'a> {
     table_id: &'a TableId,
     key: &'a ferrosa_common::DecoratedKey,
     ck_values: &'a [CqlValue],
+    deadline: Option<ferrosa_common::accord::WriteDeadline>,
 }
 
 /// Read the single row `target` addresses, as values in table-column order.
@@ -11656,8 +11696,8 @@ async fn read_lwt_row(
 /// The caller MUST hold [`crate::local_lwt::lock_partition`] for the row's
 /// partition until its write lands, which is what makes read-evaluate-write
 /// atomic on a node without Accord. Returns `Some(frame)` (`[applied]=false`
-/// plus the current values) when the condition fails and the write must not
-/// happen; `None` when it holds. The evaluator is the same
+/// plus the current values, or the deadline flag) when the condition fails or
+/// the deadline has passed and the write must not happen; `None` when it holds. The evaluator is the same
 /// [`crate::accord_router::eval_if_conditions`] the cluster path gates on.
 async fn eval_local_condition(
     state: &SharedState,
@@ -11669,6 +11709,12 @@ async fn eval_local_condition(
         condition_column(&state.schema, target.ks, target.table_meta, name)
     })?;
     let existing = read_lwt_row(state, target).await?;
+    if deadline_passed(target.deadline) {
+        return Ok(Some(encode_missed_deadline(
+            target.ks,
+            &target.table_id.table,
+        )));
+    }
     let columns = &target.table_meta.columns;
     // Read the row in place: its cells are in `columns` order.
     let lookup = existing.as_deref().map(|row| {
@@ -11682,12 +11728,9 @@ async fn eval_local_condition(
     if crate::accord_router::if_conditions_hold(&typed, if_exists, lookup) {
         return Ok(None);
     }
-    Ok(Some(encode_lwt_applied(
-        false,
-        target.ks,
-        &target.table_id.table,
-        target.table_meta,
-        &state.schema,
+    Ok(Some(encode_lwt_not_applied(
+        state,
+        target,
         existing.as_deref(),
         conditions,
     )?))
@@ -11770,6 +11813,7 @@ async fn route_update(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: UpdateStatement,
+    deadline: Option<ferrosa_common::accord::WriteDeadline>,
 ) -> Result<BytesMut, CqlError> {
     let ks = resolve_keyspace(&s.keyspace, ctx.current_keyspace)?;
 
@@ -11855,6 +11899,7 @@ async fn route_update(
             table_id: &table_id,
             key: &decorated_key,
             ck_values: &ck_values,
+            deadline,
         };
         if let Some(not_applied) =
             eval_local_condition(state, &target, &s.if_conditions, s.if_exists).await?
@@ -12432,7 +12477,7 @@ async fn route_update(
         .await?;
     state.table_access_tracker.record_write(ks, &s.table);
     if conditional {
-        return encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None, &[]);
+        return Ok(encode_lwt_success(ks, &s.table, deadline.is_some()));
     }
     Ok(result::encode_void())
 }
@@ -12555,6 +12600,7 @@ async fn route_delete(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     s: DeleteStatement,
+    deadline: Option<ferrosa_common::accord::WriteDeadline>,
 ) -> Result<BytesMut, CqlError> {
     let ks = resolve_keyspace(&s.keyspace, ctx.current_keyspace)?;
 
@@ -12670,6 +12716,7 @@ async fn route_delete(
             table_id: &table_id,
             key: &decorated_key,
             ck_values: &ck_values,
+            deadline,
         };
         if let Some(not_applied) =
             eval_local_condition(state, &target, &s.if_conditions, s.if_exists).await?
@@ -12692,19 +12739,15 @@ async fn route_delete(
         .await?;
     state.table_access_tracker.record_write(ks, &s.table);
     if conditional {
-        return encode_lwt_applied(true, ks, &s.table, table_meta, &state.schema, None, &[]);
+        return Ok(encode_lwt_success(ks, &s.table, deadline.is_some()));
     }
     Ok(result::encode_void())
 }
 
 // ── BATCH ────────────────────────────────────────────────────────────────
 
-async fn route_batch(
-    state: &SharedState,
-    ctx: &RequestContext<'_>,
-    b: BatchStatement,
-) -> Result<BytesMut, CqlError> {
-    // Security mitigation M12: batch size limit
+/// Security mitigation M12: batch size limit.
+fn check_batch_size(b: &BatchStatement) -> Result<(), CqlError> {
     let max_batch = max_batch_statements();
     if b.statements.len() > max_batch {
         return Err(CqlError::Invalid(format!(
@@ -12713,32 +12756,16 @@ async fn route_batch(
             max_batch
         )));
     }
+    Ok(())
+}
 
-    // Authorize first (D22, fail closed): every conditional member needs
-    // SELECT+MODIFY, and Unauthorized takes precedence over any other verdict.
-    for member in &b.statements {
-        authorize_conditional_statement(state, ctx, member)?;
-    }
-
-    if b.statements
-        .iter()
-        .any(|s| crate::accord_router::classify_lwt(s).is_some())
-    {
-        if b.batch_type == BatchType::Counter || b.using_timestamp.is_some() {
-            return Err(CqlError::Invalid(
-                "conditional batches cannot use COUNTER or USING TIMESTAMP".into(),
-            ));
-        }
-        return Box::pin(atomic_decision::execute(
-            state,
-            ctx,
-            &b.statements,
-            true,
-            None,
-            false,
-        ))
-        .await;
-    }
+async fn route_batch(
+    state: &SharedState,
+    ctx: &RequestContext<'_>,
+    b: BatchStatement,
+    deadline: Option<ferrosa_common::accord::WriteDeadline>,
+) -> Result<BytesMut, CqlError> {
+    check_batch_size(&b)?;
 
     // A driver BATCH (opcode 0x0D) can carry members that each say
     // `IN TRANSACTION <id>`. A batch applies its members now, so accepting them
@@ -12753,6 +12780,17 @@ async fn route_batch(
              IN TRANSACTION on its own, then COMMIT"
                 .to_string(),
         ));
+    }
+
+    // The paths below never evaluate a condition. In a cluster a conditional
+    // batch is an Accord transaction and does not come here.
+    if b.statements
+        .iter()
+        .any(crate::accord_router::statement_is_lwt)
+    {
+        return ConditionalBatch::plan(state, ctx, &b, deadline)?
+            .apply_locally(state, ctx)
+            .await;
     }
 
     match b.batch_type {
@@ -12786,15 +12824,15 @@ async fn route_unlogged_batch(
         match stmt {
             Statement::Insert(mut s) => {
                 apply_batch_ts(&mut s.using_timestamp);
-                route_insert(state, ctx, s).await?;
+                route_insert(state, ctx, s, None).await?;
             }
             Statement::Update(mut s) => {
                 apply_batch_ts(&mut s.using_timestamp);
-                route_update(state, ctx, s).await?;
+                route_update(state, ctx, s, None).await?;
             }
             Statement::Delete(mut s) => {
                 apply_batch_ts(&mut s.using_timestamp);
-                route_delete(state, ctx, s).await?;
+                route_delete(state, ctx, s, None).await?;
             }
             _ => {
                 return Err(CqlError::Invalid(
@@ -22035,6 +22073,7 @@ mod tests {
             if_exists: false,
             if_conditions: vec![],
             using_timestamp: None,
+            using_deadline: None,
             using_ttl: None,
         });
         let bound = vec![("cur".to_string(), CqlValue::Int(100))];
@@ -22072,6 +22111,7 @@ mod tests {
                 if_exists: false,
                 if_conditions: vec![],
                 using_timestamp: None,
+                using_deadline: None,
                 using_ttl: None,
             })
         };
@@ -23427,6 +23467,7 @@ mod tests {
                     values: vec![Term::IntegerLiteral(i)],
                     if_not_exists: false,
                     using_timestamp: None,
+                    using_deadline: None,
                     using_ttl: None,
                 })
             })
@@ -23435,6 +23476,7 @@ mod tests {
             batch_type: BatchType::Unlogged,
             statements: stmts,
             using_timestamp: None,
+            using_deadline: None,
         });
         assert!(route(&state, &ctx, batch).await.is_err());
     }
@@ -36387,24 +36429,17 @@ mod tests {
         let RouteResult::Result(failed) = route(&state, &ctx, stmt).await.unwrap() else {
             panic!("expected a result set");
         };
-        let snap = state.schema.snapshot();
-        let table_meta = snap
-            .tables
-            .get(&("lwtz".to_string(), "t".to_string()))
-            .unwrap();
-        let expected_false = encode_lwt_applied(
-            false,
+        let expected_false = result::encode_rows(
+            &["[applied]".to_string(), "k".to_string(), "v".to_string()],
+            &[CqlType::Boolean, CqlType::Int, CqlType::Varchar],
             "lwtz",
             "t",
-            table_meta,
-            &state.schema,
-            Some(&[
+            &[vec![
+                Some(CqlValue::Boolean(false)),
                 Some(CqlValue::Int(1)),
                 Some(CqlValue::Text(LWT_SECRET.into())),
-            ]),
-            &[],
-        )
-        .unwrap();
+            ]],
+        );
         assert_eq!(failed, expected_false);
 
         // Applied branch: the single [applied]=true column.

@@ -1,31 +1,16 @@
 //! The BATCH opcode (0x0D) and the BATCH-level `IF`.
 //!
-//! `specs/reference/cql.md:275-282` documents Batch CAS and says a conditional
-//! statement in a BATCH is routed through Accord. It is not implemented, and the
-//! documented refusal covers only the TEXT form: `route_batch` rejects a batch
-//! carrying a condition with `ferrosa_cql::error::CqlErrorKind::ConditionalUnsupported`, but the protocol
-//! opcode path (`connection::handle_batch`) never reaches `route_batch` — it
-//! routes each member through `router::route` individually and answers void.
+//! A conditional batch is decided whole on one partition
+//! (`router::conditional_batch`); one that spans partitions or tables is refused
+//! by name and writes nothing. Both hold for the protocol opcode as for the text
+//! form: `connection::handle_batch` once routed each member on its own and
+//! answered void, so a driver BATCH whose one member was
+//! `UPDATE ... IF revision = 0` reported success, never evaluated the condition,
+//! and applied the batch's unconditional member (t_70b83093).
 //!
-//! Measured on a three-node cluster through the scylla driver (t_70b83093): a
-//! driver BATCH whose one member is `UPDATE ... IF revision = 0`, with the
-//! condition TRUE, replies void success, leaves `revision` at 0, and DOES apply
-//! the batch's unconditional member. With a stale condition it also reports
-//! success. That is a fail-silent write path: the client is told a conditional
-//! batch succeeded while its condition was never evaluated.
-//!
-//! These tests drive the real TCP server with raw CQL frames, because the defect
-//! lives in the opcode handler: an in-process `route()` test cannot see it (that
-//! path already refuses correctly).
-//!
-//! RED as written, against the current tree:
-//!   * `a_batch_opcode_whose_member_is_conditional_is_refused_by_name` — the
-//!     reply is RESULT(void), not ERROR, so the assertion fails on the reply
-//!     kind; and the unconditional member's row is present, so the "nothing was
-//!     written" assertion fails too. It fails on the BEHAVIOUR of the shipped
-//!     handler, not on a symbol this change adds.
-//!   * `a_batch_opcode_whose_later_member_fails_applies_nothing` — the first
-//!     member's row is present although the batch failed. Also behavioural.
+//! These tests drive the real TCP server with raw CQL frames, because that
+//! defect lived in the opcode handler: an in-process `route()` test could not
+//! see it.
 //!
 //! Harness level: this is the level the defect lives at (the wire, the real
 //! connection state machine). A unit test of `route_batch` passes today and
@@ -293,14 +278,11 @@ async fn seed(stream: &mut TcpStream, version: u8) {
     }
 }
 
-/// **The silent-success defect, at the wire.** A driver BATCH (opcode 0x0D) with
-/// one conditional member whose condition is TRUE and one unconditional member
-/// must be refused by name — `route_batch` already refuses the text form with
-/// `ConditionalUnsupported` — and must write neither member.
-///
-/// Today: void success, `bc.auth.revision` unchanged, and `bc.users` row written.
+/// A driver BATCH with one conditional member whose condition is TRUE and one
+/// unconditional member of ANOTHER table cannot be decided in one step, so it is
+/// refused by name and writes neither member.
 #[tokio::test]
-async fn a_batch_opcode_whose_member_is_conditional_is_refused_by_name() {
+async fn a_conditional_batch_opcode_over_two_tables_is_refused_by_name() {
     const V: u8 = 0x04;
     let mut s = handshake(V).await;
     seed(&mut s, V).await;
@@ -326,9 +308,9 @@ async fn a_batch_opcode_whose_member_is_conditional_is_refused_by_name() {
         String::from_utf8_lossy(&reply.body)
     );
     let (code, msg) = decode_error(&reply.body);
-    assert_eq!(code, 0x2200, "expected Invalid/ConditionalUnsupported");
+    assert_eq!(code, 0x2200, "expected Invalid");
     assert!(
-        msg.contains("IF conditions are not supported in a BATCH statement"),
+        msg.contains("conditional BATCH must write the same table"),
         "the refusal must name the BATCH conditional scope, got: {msg}"
     );
 
@@ -345,38 +327,60 @@ async fn a_batch_opcode_whose_member_is_conditional_is_refused_by_name() {
     );
 }
 
-/// The same for an UNLOGGED batch: the batch type does not make a condition
-/// evaluable, so the refusal is identical.
+/// A conditional batch on one partition is decided, whatever its batch type: the
+/// reply says whether it applied, and a failed condition writes no member.
 #[tokio::test]
-async fn an_unlogged_batch_opcode_whose_member_is_conditional_is_refused_by_name() {
+async fn a_conditional_batch_opcode_on_one_partition_is_decided() {
     const V: u8 = 0x04;
     let mut s = handshake(V).await;
     seed(&mut s, V).await;
 
-    let frame = encode_batch_frame(
-        V,
-        10,
-        BATCH_UNLOGGED,
-        &["INSERT INTO bc.users (k, owner) VALUES (1, 'alice') IF NOT EXISTS"],
-    );
-    send_frame(&mut s, &frame).await;
-    let reply = read_frame(&mut s).await;
-
-    assert_eq!(reply.header.opcode, Opcode::Error, "must be refused");
-    let (code, msg) = decode_error(&reply.body);
-    assert_eq!(code, 0x2200);
-    assert!(
-        msg.contains("IF conditions are not supported in a BATCH statement"),
-        "got: {msg}"
-    );
-    assert_eq!(user_rows(&mut s, V, 1).await, 0, "nothing may be written");
+    for batch_type in [BATCH_LOGGED, BATCH_UNLOGGED] {
+        for (expected, revision) in [(true, 1), (false, 1)] {
+            if expected {
+                let reset = "UPDATE bc.auth SET revision = 0 WHERE k = 1";
+                assert_eq!(
+                    query(&mut s, V, 9, reset).await.header.opcode,
+                    Opcode::Result
+                );
+            }
+            let frame = encode_batch_frame(
+                V,
+                10,
+                batch_type,
+                &["UPDATE bc.auth SET revision = 1 WHERE k = 1 IF revision = 0"],
+            );
+            send_frame(&mut s, &frame).await;
+            let reply = read_frame(&mut s).await;
+            assert_eq!(reply.header.opcode, Opcode::Result);
+            assert_eq!(first_cell_is_true(&reply.body), expected);
+            assert_eq!(read_revision(&mut s, V, 20).await, Some(revision));
+        }
+    }
 }
 
-/// **A BATCH cannot take the Accord single-statement path** (in-process, cluster
-/// mode).
+/// Whether the first cell of the first row, `[applied]`, is true.
+fn first_cell_is_true(body: &[u8]) -> bool {
+    let mut cur = body;
+    cur.advance(8); // kind, flags
+    let columns = cur.get_i32();
+    for _ in 0..2 {
+        let n = cur.get_u16() as usize;
+        cur.advance(n);
+    }
+    for _ in 0..columns {
+        let n = cur.get_u16() as usize;
+        cur.advance(n + 2);
+    }
+    assert_eq!(cur.get_i32(), 1, "one row");
+    assert_eq!(cur.get_i32(), 1, "a boolean cell");
+    cur[0] == 1
+}
+
+/// **An unconditional BATCH has nothing for Accord to decide** (in-process,
+/// cluster mode).
 ///
-/// `route_decision` sends a BATCH to Accord when serial consistency is set;
-/// conditional members at regular consistency are refused by `route_batch`.
+/// `route_decision` sends a BATCH to Accord when serial consistency is set.
 /// `route_lwt_via_accord` materializes ONE
 /// mutation — so falling through would apply a batch's first member and report
 /// success. The refusal must name the batch: in this fixture the Accord wiring is
@@ -430,7 +434,7 @@ async fn a_batch_at_serial_consistency_is_refused_by_name() {
     };
     let text = format!("{err}");
     assert!(
-        text.contains("a BATCH statement at SERIAL consistency"),
+        text.contains("an unconditional BATCH statement at SERIAL consistency"),
         "the refusal must name the batch, not the Accord wiring; got: {text}"
     );
     assert!(
@@ -442,7 +446,7 @@ async fn a_batch_at_serial_consistency_is_refused_by_name() {
         "the refusal must not carry source indentation; got: {text:?}"
     );
     assert!(
-        text.contains("Batch CAS is not implemented; issue it at a non-serial consistency level"),
+        text.contains("SERIAL consistency (issue it at a non-serial consistency level)"),
         "the refusal must read as one sentence; got: {text:?}"
     );
 }

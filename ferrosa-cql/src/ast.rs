@@ -646,6 +646,9 @@ pub struct InsertStatement {
     pub using_timestamp: Option<Term>,
     /// `USING TTL <term>` — same shape as `using_timestamp`.
     pub using_ttl: Option<Term>,
+    /// `USING DEADLINE <epoch ms>`: a conditional write applies only before it.
+    /// Never dropped: a deadline that cannot be honoured refuses the statement.
+    pub using_deadline: Option<Term>,
 }
 
 /// An assignment in an UPDATE SET clause.
@@ -723,6 +726,9 @@ pub struct UpdateStatement {
     pub using_timestamp: Option<Term>,
     /// `USING TTL <term>` — same shape as `using_timestamp`.
     pub using_ttl: Option<Term>,
+    /// `USING DEADLINE <epoch ms>`: a conditional write applies only before it.
+    /// Never dropped: a deadline that cannot be honoured refuses the statement.
+    pub using_deadline: Option<Term>,
 }
 
 /// A column target in a DELETE statement — either a whole column or a map element.
@@ -753,6 +759,9 @@ pub struct DeleteStatement {
     pub if_exists: bool,
     pub if_conditions: Vec<IfCondition>,
     pub using_timestamp: Option<Term>,
+    /// `USING DEADLINE <epoch ms>`: a conditional write applies only before it.
+    /// Never dropped: a deadline that cannot be honoured refuses the statement.
+    pub using_deadline: Option<Term>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -767,6 +776,9 @@ pub struct BatchStatement {
     pub batch_type: BatchType,
     pub statements: Vec<Statement>,
     pub using_timestamp: Option<Term>,
+    /// `USING DEADLINE <epoch ms>`: a conditional write applies only before it.
+    /// Never dropped: a deadline that cannot be honoured refuses the statement.
+    pub using_deadline: Option<Term>,
 }
 
 /// CQL type name as written in CREATE TABLE.

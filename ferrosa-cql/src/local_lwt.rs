@@ -63,6 +63,9 @@ mod tests {
 
     use crate::error::CqlError;
     use crate::router::{route, route_transactional, RequestContext, RouteResult, SharedState};
+    use ferrosa_storage::TableId;
+
+    mod deadline;
 
     fn ctx<'a>(auth: &'a AuthContext, ks: &'a Option<String>) -> RequestContext<'a> {
         RequestContext {
@@ -286,24 +289,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn logged_batch_with_condition_is_rejected_and_writes_nothing() {
+    async fn a_conditional_batch_over_two_partitions_is_rejected_and_writes_nothing() {
         let (state, _d) = setup().await;
         let err = run(
             &state,
             "BEGIN BATCH \
              INSERT INTO lwt_ks.t (k, v, n) VALUES (2, 'b', 1); \
-             UPDATE lwt_ks.t SET v = 'x' WHERE k = 1 IF v = 'WRONG'; \
+             UPDATE lwt_ks.t SET v = 'x' WHERE k = 1 IF v = 'orig'; \
              APPLY BATCH",
         )
         .await
-        .expect_err("conditional batch must be rejected");
-        assert!(
-            matches!(
-                err.kind(),
-                crate::error::CqlErrorKind::ConditionalUnsupported { .. }
-            ),
-            "got {err:?}"
-        );
+        .expect_err("a batch over two partitions must be rejected");
+        assert!(format!("{err}").contains("same partition"), "got {err:?}");
         assert_eq!(current_v(&state).await.as_deref(), Some("orig"));
         let sel = decode(
             &run(&state, "SELECT v FROM lwt_ks.t WHERE k = 2")
@@ -313,22 +310,23 @@ mod tests {
         assert_eq!(sel.rows, 0, "no statement of a rejected batch may apply");
     }
 
+    /// The batch type does not decide whether a condition is honoured.
     #[tokio::test]
-    async fn unlogged_batch_with_condition_is_rejected() {
+    async fn an_unlogged_batch_evaluates_its_condition() {
         let (state, _d) = setup().await;
-        let err = run(
-            &state,
-            "BEGIN UNLOGGED BATCH \
-             DELETE FROM lwt_ks.t WHERE k = 1 IF EXISTS; \
-             APPLY BATCH",
-        )
-        .await
-        .expect_err("conditional batch must be rejected");
-        assert!(matches!(
-            err.kind(),
-            crate::error::CqlErrorKind::ConditionalUnsupported { .. }
-        ));
+        let batch = |expect: &str| {
+            format!(
+                "BEGIN UNLOGGED BATCH \
+                 DELETE FROM lwt_ks.t WHERE k = 1 IF v = '{expect}'; \
+                 APPLY BATCH"
+            )
+        };
+        let stale = run(&state, &batch("WRONG")).await.expect("route");
+        assert!(!applied(&decode(&stale)));
         assert_eq!(current_v(&state).await.as_deref(), Some("orig"));
+        let holds = run(&state, &batch("orig")).await.expect("route");
+        assert!(applied(&decode(&holds)));
+        assert_eq!(current_v(&state).await, None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

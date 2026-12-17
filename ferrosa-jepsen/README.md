@@ -272,6 +272,15 @@ FERROSA_TEST_CONTAINERS=1 cargo test -p ferrosa-jepsen \
   --features live-infra-tests --test docker_mini_jepsen -- --nocapture
 ```
 
+### Write-deadline probe
+
+`examples/lwt_deadline_probe.rs` checks `USING DEADLINE` through the Rust driver
+against a running cluster: every reply of 720 racing conditional batches is
+compared with the rows all three nodes hold. `scripts/lwt-deadline-cluster.sh`
+starts the cluster, stalls a write past its deadline, and removes everything.
+The seeded protocol schedules (skewed clocks, loss, duplication, a dead
+coordinator) are in `ferrosa-cluster/src/accord/deadline_tests.rs`.
+
 ## Dependencies
 
 **Calls** (ferrosa crates this depends on):

@@ -587,8 +587,9 @@ the pin on the ledger's red count. Without this the batch ledger could cite a re
 theorem and nothing would fail.
 -/
 
-#check Ferrosa.Cql.Batch.the_contract_refuses_a_conditional_batch_by_name
-#check Ferrosa.Cql.Batch.a_conditional_batch_is_never_acked
+#check Ferrosa.Cql.Batch.the_contract_refuses_a_wide_conditional_batch_by_name
+#check Ferrosa.Cql.Batch.a_conditional_batch_is_never_acked_blind
+#check Ferrosa.Cql.Batch.an_applied_conditional_batch_had_every_condition_hold
 #check Ferrosa.Cql.Batch.a_logged_batch_answers_the_failure_iff_a_member_was_rejected
 #check Ferrosa.Cql.Batch.one_batch_one_verdict
 #check Ferrosa.Cql.Batch.old_opcode_acks_a_conditional_batch
