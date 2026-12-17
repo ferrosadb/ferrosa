@@ -10,6 +10,10 @@
 /// The fraction of `path`'s pages that are in the OS page cache, measured with
 /// `mincore` over a read-only mapping. Mapping a file does not read it, so the
 /// measurement does not change what it measures.
+// This file is `include!`d into `#[cfg(test)] mod tests`, which
+// `scripts/ci-gates/guard-unsafe.py` cannot follow. The redundant attribute
+// lets it see that these `unsafe` calls are test-only.
+#[cfg(test)]
 fn page_cache_resident_fraction(path: &std::path::Path) -> f64 {
     let file = std::fs::File::open(path).unwrap();
     let len = file.metadata().unwrap().len() as usize;
