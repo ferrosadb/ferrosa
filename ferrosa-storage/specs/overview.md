@@ -868,7 +868,7 @@ throughput, p99, backlog and memory effects require matched load validation.
 
 ### Shared OS read cache
 
-`FERROSA_STORAGE_PAGE_CACHE` defaults to `1`: checksum-verified foreground SSTable pages remain eligible for reuse in the OS page cache. Compaction inputs independently default to bounded direct scans (`O_DIRECT` on Linux, `F_NOCACHE` on macOS), including when foreground caching is enabled. `FERROSA_COMPACTION_DIRECT_READ=0` explicitly selects buffered compaction inputs; otherwise the broader `FERROSA_DIRECT_IO` setting applies, with the specific setting taking precedence. Unsupported direct I/O falls back with a warning and a counter. Setting `FERROSA_STORAGE_PAGE_CACHE=0` restores post-verification DONTNEED hints without changing compaction input selection. After publishing a compacted view, removed input readers leave the reader pool; their native chunks retire when the last reader closes, while borrowed immutable buffers remain valid and charged until released. New reads populate chunks belonging to the replacement SSTables. Checksum verification, corruption refusal, WAL sync and atomic publication are unchanged. Output verification still includes buffered reads; this policy does not eliminate all background page-cache traffic.
+`FERROSA_STORAGE_PAGE_CACHE` defaults to `1`: checksum-verified foreground SSTable pages remain eligible for reuse in the OS page cache. Compaction inputs independently default to bounded direct scans (`O_DIRECT` on Linux, `F_NOCACHE` on macOS), including when foreground caching is enabled. `FERROSA_COMPACTION_DIRECT_READ=0` explicitly selects buffered compaction inputs; otherwise the broader `FERROSA_DIRECT_IO` setting applies, with the specific setting taking precedence. Unsupported direct I/O falls back with a warning and a counter. Setting `FERROSA_STORAGE_PAGE_CACHE=0` restores post-verification DONTNEED hints without changing compaction input selection. After publishing a compacted view, removed input readers leave the reader pool; their native chunks retire when the last reader closes, while borrowed immutable buffers remain valid and charged until released. New reads populate chunks belonging to the replacement SSTables. Checksum verification, corruption refusal, WAL sync and atomic publication are unchanged. Output verification still includes buffered reads; this policy does not eliminate all background page-cache traffic. New SSTables follow the same split (ST-116): a flush writes through the page cache and the resident chunk cache (`OutputCache::WriteThrough`), so reads of just-written data and the write verify are served from memory; a compaction output is written with `OutputCache::Bypass` and enters neither cache.
 
 The cache is demand-filled and reclaimable by the kernel under host/cgroup memory pressure. It adds no private full-file cache, eager host-sized allocation, or foreground lock. This switch does not reserve headroom or enforce an exact cache byte capacity. `MemAvailable` includes reclaimable cache; it is not a target allocation. Streaming/bulk workloads can opt out when measured cache pollution outweighs reuse.
 
@@ -940,14 +940,20 @@ fetches are added to `ferrosa_storage_compaction_scan_fetch_bytes_total`, and
 a cold already-open input is fetched about once per byte through the
 read-ahead window (FMEA ST-119).
 
-## Pre-publication index lock (2026-12-14)
+## Which caches a new generation goes through (2026-12-16)
 
-`TableStore::seed_new_reader` runs for flush and compaction outputs before
-the view install. Behind the warm switches it first calls
-`SSTableReader::lock_index_ahead` (ferrosa-sstable): a demand-paged
-`Partitions.db`/`Rows.db` is `mlock`ed whole from free index budget, nothing
-evicted, so the generation's first resident-only reads pass the mapped-index
-gate. Then it warms the data chunks, then seeds the reader pool.
+A flush is inbound client data, likely to be read back: it is written through
+the page cache, and each data chunk is admitted to the resident chunk cache as
+the writer produces it (`OutputCache::WriteThrough`, chosen in
+`TableStore::options_for` unless `FERROSA_SSTABLE_WARM` or the table's switch is
+off). Admission evicts by LRU like a read's, so nothing assumes the data fits.
+`FileFlushTarget::promote_staged` hands the chunks to the published reader
+after verification, so verification reads the file. A compaction output is
+cleanup: written around the page cache (`OutputCache::Bypass`), admitted to no
+cache, and read cold until reads load it. `seed_reader` installs both. The
+earlier pre-publication warm (read the whole file back) and index lock-ahead
+(lock the whole index from free budget) are removed: both assumed a whole file
+fits.
 
 ### Vector metric registration
 
