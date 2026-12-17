@@ -68,13 +68,14 @@ impl GatedUploads {
             .expect("the store outlives its waiters");
     }
 
-    async fn pass(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+    /// Wait at the gate of `location`. Returns whether the upload may go on.
+    async fn pass(&self, location: &object_store::path::Path) -> bool {
         let Some((generation, _)) = location
             .filename()
             .filter(|name| name.ends_with(".db"))
             .and_then(|name| name.split_once('-'))
         else {
-            return Ok(());
+            return true;
         };
         let gate_of = |g: &UploadGates| g.by_generation.get(generation).copied().unwrap_or(g.others);
         if gate_of(&self.gates.borrow()) == UploadGate::Held {
@@ -85,13 +86,14 @@ impl GatedUploads {
             .wait_for(|g| gate_of(g) != UploadGate::Held)
             .await
             .expect("the store outlives its uploads");
-        if gate_of(&open) == UploadGate::Refused {
-            // Not transient, so the uploader does not try again.
-            return Err(object_store::Error::NotSupported {
-                source: "the test refused this upload".into(),
-            });
-        }
-        Ok(())
+        gate_of(&open) != UploadGate::Refused
+    }
+}
+
+/// Not transient, so the uploader does not try again.
+fn refused() -> object_store::Error {
+    object_store::Error::NotSupported {
+        source: "the test refused this upload".into(),
     }
 }
 
@@ -109,7 +111,9 @@ impl object_store::ObjectStore for GatedUploads {
         payload: object_store::PutPayload,
         opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        self.pass(location).await?;
+        if !self.pass(location).await {
+            return Err(refused());
+        }
         self.inner.put_opts(location, payload, opts).await
     }
     async fn put_multipart_opts(
@@ -117,7 +121,9 @@ impl object_store::ObjectStore for GatedUploads {
         location: &object_store::path::Path,
         opts: object_store::PutMultipartOpts,
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.pass(location).await?;
+        if !self.pass(location).await {
+            return Err(refused());
+        }
         self.inner.put_multipart_opts(location, opts).await
     }
     async fn get_opts(
