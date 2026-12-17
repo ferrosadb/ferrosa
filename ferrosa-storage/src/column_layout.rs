@@ -291,6 +291,13 @@ impl LayoutMapping {
         Ok(())
     }
 
+    /// Whether `cells` need no change: each keeps its ordinal.
+    pub fn keeps_every_ordinal(&self, cells: &[(u16, CellValue)]) -> bool {
+        cells.iter().all(|(ordinal, _)| {
+            matches!(self.target(*ordinal, UnknownColumn::Refuse), Ok(Some(to)) if to == *ordinal)
+        })
+    }
+
     /// Renumber cells that passed [`Self::check`].
     fn apply(&self, cells: &mut Vec<(u16, CellValue)>, unknown: UnknownColumn) -> usize {
         let before = cells.len();
@@ -322,7 +329,8 @@ impl LayoutMapping {
     }
 
     /// [`Self::map_cells`] of every row, returning the cells left out. On
-    /// error no row is changed. A row shared with another holder is copied.
+    /// error no row is changed. A row with a moved cell is copied if another
+    /// holder shares it; every other row stays shared.
     pub fn map_rows(
         &self,
         rows: &mut [Arc<Row>],
@@ -335,7 +343,10 @@ impl LayoutMapping {
             self.check(&row.cells, unknown)?;
         }
         let mut omitted = 0;
-        for row in rows.iter_mut().filter(|row| !row.cells.is_empty()) {
+        for row in rows
+            .iter_mut()
+            .filter(|row| !self.keeps_every_ordinal(&row.cells))
+        {
             omitted += self.apply(&mut Arc::make_mut(row).cells, unknown);
         }
         Ok(omitted)
