@@ -3,8 +3,7 @@
   "shards": 3,
   "threads": 4,
   "exclude": [
-    "ferrosa-jepsen",
-    "ferrosa-loadgen"
+    "ferrosa-jepsen"
   ],
   "measured": {
     "junit": [
@@ -35,9 +34,13 @@
   "tests": {
     "accord_apply_decode_residency": 3,
     "accord_apply_decode_streaming_budget": 2,
+    "accord_apply_order": 1,
+    "accord_deps_release": 3,
+    "accord_deps_wire_compat": 1,
     "accord_legacy_ns_compat": 2,
     "accord_lwt_concurrent": 2,
     "accord_nemesis": 3,
+    "accord_stall_memory": 3,
     "accord_vote_commit_barrier": 3,
     "adjacency_deploy_heal": 2,
     "adjacency_replication": 2,
@@ -54,6 +57,7 @@
     "baseline": 2,
     "batch_conditional_wire": 1,
     "batch_primitive": 2,
+    "binary_smoke": 2,
     "bolt_divergences": 3,
     "bolt_transaction_state": 2,
     "bolt_write_gaps": 2,
@@ -104,6 +108,7 @@
     "data_sink": 2,
     "data_sink_alloc": 2,
     "dc_swap_drains_accord": 1,
+    "ddl_applied_on_every_voter": 1,
     "ddl_forward_failure_reply": 2,
     "ddl_leader_wait": 3,
     "ddl_proposal_bounded": 1,
@@ -294,6 +299,7 @@
     "result_cursor_forwarding": 1,
     "result_streaming_memory_bound": 2,
     "role_replay_failure_process": 3,
+    "row_column_layout": 3,
     "row_encode": 2,
     "row_encode_alloc": 2,
     "scalar_aggregate": 1,
@@ -343,6 +349,8 @@
     "timeseries_materialization": 2,
     "tls_listener": 2,
     "trie_lookup_alloc": 2,
+    "ucs_load_s3_test": 2,
+    "ucs_load_test": 2,
     "unknown_column_type_wire": 2,
     "unset_binds_wire": 1,
     "upgrade_from_0_38_10_process": 3,
