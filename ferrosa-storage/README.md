@@ -1484,6 +1484,13 @@ rows from one list to another by name and never by position.
 - `StorageEngine::column_layout` returns a table's current layout, cached beside
   its schema. `read_with_layout` runs a read and returns the layout it ran
   under, repeating it if an ALTER lands in between.
+- A write names the columns it was planned under (`write_planned`,
+  `Mutation::planned_under`, `BatchTxn::stage_mutation`). Storage maps it by
+  name inside the memtable admission, before the commit-log append, or refuses
+  it with `ErrorKind::SchemaChanged` and stores nothing (t_54e2cb63).
+- `read_with_layout_async` does the same for a read through the cluster. A
+  caller that decodes by its own columns uses `ReadPartition::numbered_by`.
+- Observers get the layout of the row they are shown.
 - `Mutation::serialize_with_layout_into` and `deserialize_with_layout` put a
   layout after a mutation's rows. Older decoders stop at the last row.
 - A batchlog entry keeps the layout of each mutation.

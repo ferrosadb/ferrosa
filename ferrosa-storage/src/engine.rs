@@ -129,6 +129,19 @@ fn with_crash_override<R>(n: Option<usize>, f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// How often a read starts again because an `ALTER` ran during it.
+const READ_LAYOUT_ATTEMPTS: usize = 5;
+
+fn columns_kept_changing(table_id: &TableId) -> ferrosa_common::Error {
+    ferrosa_common::ErrorKind::SchemaChanged {
+        table: table_id.to_string(),
+        detail: format!(
+            "the columns changed in each of {READ_LAYOUT_ATTEMPTS} attempts to read it"
+        ),
+    }
+    .into()
+}
+
 fn effective_compaction_input_bounds(
     min_threshold: usize,
     max_threshold: usize,
@@ -315,29 +328,35 @@ fn deletion_at(timestamp: i64) -> ferrosa_sstable::types::DeletionTime {
 /// [`Self::abort`] (or `Drop`) discards them with no I/O.
 pub struct BatchTxn<'e> {
     engine: &'e StorageEngine,
-    ops: Vec<BatchOp>,
+    mutations: Vec<Mutation>,
 }
 
 impl<'e> BatchTxn<'e> {
     /// Append an op to the pending set (no durable write yet).
     pub fn stage(&mut self, op: BatchOp) {
-        self.ops.push(op);
+        self.mutations.push(op.into_mutation());
+    }
+
+    /// [`Self::stage`] for a mutation, which says which columns its cells are
+    /// numbered by; a [`BatchOp`] uses the table's columns at commit.
+    pub fn stage_mutation(&mut self, mutation: Mutation) {
+        self.mutations.push(mutation);
     }
 
     /// Number of staged ops.
     pub fn len(&self) -> usize {
-        self.ops.len()
+        self.mutations.len()
     }
 
     /// `true` when no ops are staged.
     pub fn is_empty(&self) -> bool {
-        self.ops.is_empty()
+        self.mutations.is_empty()
     }
 
     /// Apply all staged ops atomically (delegates to
     /// [`StorageEngine::apply_batch`]). Fail-loud on engine error.
     pub fn commit(self) -> ferrosa_common::Result<()> {
-        self.engine.apply_batch(self.ops)
+        self.engine.apply_batch_mutations(self.mutations)
     }
 
     /// Discard all staged ops; no I/O. Equivalent to dropping the handle.
@@ -10712,17 +10731,47 @@ impl StorageEngine {
         table_id: &TableId,
         mut read: impl FnMut() -> ferrosa_common::Result<T>,
     ) -> ferrosa_common::Result<(T, Arc<crate::column_layout::ColumnLayout>)> {
-        const ATTEMPTS: usize = 5;
-        for _ in 0..ATTEMPTS {
-            let before = self.column_layout(table_id)?;
+        for _ in 0..READ_LAYOUT_ATTEMPTS {
+            let before = self.require_table(table_id)?.store.serving_schema();
             let value = read()?;
-            if self.column_layout(table_id)? == before {
-                return Ok((value, before));
+            if let Some(layout) = self.layout_since(table_id, &before)? {
+                return Ok((value, layout));
             }
         }
-        Err(ferrosa_common::Error::InvalidData(format!(
-            "{table_id}: the columns changed during each of {ATTEMPTS} attempts to read it"
-        )))
+        Err(columns_kept_changing(table_id))
+    }
+
+    /// [`Self::read_with_layout`] for a read through the cluster: this node
+    /// asks its replicas to answer in the columns it has when the read starts.
+    pub async fn read_with_layout_async<T, E, F>(
+        &self,
+        table_id: &TableId,
+        mut read: impl FnMut() -> F,
+    ) -> Result<(T, Arc<crate::column_layout::ColumnLayout>), E>
+    where
+        E: From<ferrosa_common::Error>,
+        F: std::future::Future<Output = Result<T, E>>,
+    {
+        for _ in 0..READ_LAYOUT_ATTEMPTS {
+            let before = self.require_table(table_id)?.store.serving_schema();
+            let value = read().await?;
+            if let Some(layout) = self.layout_since(table_id, &before)? {
+                return Ok((value, layout));
+            }
+        }
+        Err(columns_kept_changing(table_id).into())
+    }
+
+    /// The table's columns, if `before` is still its schema. Compared by
+    /// identity: an ADD and a DROP of one column leave equal columns behind.
+    fn layout_since(
+        &self,
+        table_id: &TableId,
+        before: &Arc<TableSchema>,
+    ) -> ferrosa_common::Result<Option<Arc<crate::column_layout::ColumnLayout>>> {
+        let table = self.require_table(table_id)?;
+        let layout = table.store.column_layout()?;
+        Ok(Arc::ptr_eq(&table.store.serving_schema(), before).then_some(layout))
     }
 
     /// The clustering order of `table_id`'s rows (t_8f93be9a): how storage
@@ -11020,7 +11069,7 @@ impl StorageEngine {
             // so nothing needs the local `key` afterwards. The row is shared: the
             // memtable stores it and the observers read the same allocation.
             let row = Arc::new(row);
-            let mutation = Mutation::new(
+            let mut mutation = Mutation::new(
                 table_id.keyspace.clone(),
                 table_id.table.clone(),
                 key,
@@ -11039,6 +11088,7 @@ impl StorageEngine {
                     ))
                 })?;
                 let memtable = state.store.admit()?;
+                mutation.layout = Some(state.store.admitted_layout(&memtable)?);
                 let cl_pos = self.commit_log.append(&mutation)?;
                 state.store.write_to(&memtable, &mutation.key, row)?;
                 drop(memtable);
@@ -11311,7 +11361,7 @@ impl StorageEngine {
     pub fn begin_batch(&self) -> BatchTxn<'_> {
         BatchTxn {
             engine: self,
-            ops: Vec::new(),
+            mutations: Vec::new(),
         }
     }
 

@@ -570,7 +570,7 @@ pub trait StorageReader: Send + Sync + 'static {
     /// execution timestamp `t`.
     ///
     /// Returns the serialized single-partition [`Mutation`] bytes (decodable by
-    /// the coordinator), or `Ok(None)` if no live row exists at `t`.
+    /// the coordinator), followed by the columns its cells are numbered by, or `Ok(None)` if no live row exists at `t`.
     fn read_row_at(
         &self,
         keyspace: &str,
@@ -676,7 +676,7 @@ impl StorageReader for EngineStorageReader {
         key: &[u8],
         t: Timestamp,
     ) -> Result<Option<Vec<u8>>, RowReadError> {
-        self.read_rows_at(keyspace, table, key, None, None, t)
+        self.read_rows_at(keyspace, table, key, None, Numbering::Named, t)
     }
 
     fn read_clustering_row_at(
@@ -687,7 +687,7 @@ impl StorageReader for EngineStorageReader {
         clustering: &[u8],
         t: Timestamp,
     ) -> Result<Option<Vec<u8>>, RowReadError> {
-        self.read_rows_at(keyspace, table, key, Some(clustering), None, t)
+        self.read_rows_at(keyspace, table, key, Some(clustering), Numbering::Named, t)
     }
 
     fn column_layout(
@@ -714,17 +714,28 @@ impl StorageReader for EngineStorageReader {
             read.table,
             key,
             read.clustering,
-            read.layout,
+            read.layout.map_or(Numbering::Own, Numbering::AskedFor),
             t,
         )
     }
 }
 
+/// Which columns number the cells of an encoded read.
+#[derive(Clone, Copy)]
+enum Numbering<'a> {
+    /// This node's, and the bytes name them. For a caller on this node.
+    Named,
+    /// This node's, unnamed: a voter asked by a coordinator that predates
+    /// layouts and compares the votes of all replicas byte for byte.
+    Own,
+    /// The coordinator's, which it sent.
+    AskedFor(&'a ColumnLayout),
+}
+
 impl EngineStorageReader {
     /// The live rows of the partition as of `t`, optionally only the row at
     /// `clustering`, encoded as a single-partition [`Mutation`] with its cells
-    /// numbered by `layout`, or by this node's columns. A column `layout` lacks
-    /// is left out before the rows are judged live, as on a replica that has
+    /// numbered as `numbering` says. A column the asked-for layout lacks is left out before the rows are judged live, as on a replica that has
     /// not applied its `ALTER` yet, so the two still answer alike.
     fn read_rows_at(
         &self,
@@ -732,7 +743,7 @@ impl EngineStorageReader {
         table: &str,
         key: &[u8],
         clustering: Option<&[u8]>,
-        layout: Option<&ColumnLayout>,
+        numbering: Numbering<'_>,
         t: Timestamp,
     ) -> Result<Option<Vec<u8>>, RowReadError> {
         use ferrosa_common::{DecoratedKey, PartitionKey};
@@ -745,9 +756,18 @@ impl EngineStorageReader {
             reason: format!("engine read for {keyspace}.{table} failed: {e}"),
         };
         let read = || self.engine.read(&table_id, &decorated);
-        let partition = match layout {
-            None => read().map_err(|e| failed(e.to_string()))?,
-            Some(wanted) => {
+        let mut named = None;
+        let partition = match numbering {
+            Numbering::Own => read().map_err(|e| failed(e.to_string()))?,
+            Numbering::Named => {
+                let (partition, own) = self
+                    .engine
+                    .read_with_layout(&table_id, read)
+                    .map_err(|e| failed(e.to_string()))?;
+                named = Some(own);
+                partition
+            }
+            Numbering::AskedFor(wanted) => {
                 let (mut partition, own) = self
                     .engine
                     .read_with_layout(&table_id, read)
@@ -763,7 +783,15 @@ impl EngineStorageReader {
         };
 
         Ok(partition.and_then(|partition| {
-            encode_partition_at(keyspace, table, decorated, partition, clustering, t)
+            encode_partition_at(
+                keyspace,
+                table,
+                decorated,
+                partition,
+                clustering,
+                named.as_deref(),
+                t,
+            )
         }))
     }
 }
@@ -772,12 +800,15 @@ impl EngineStorageReader {
 /// `clustering`, encoded as a single-partition [`Mutation`]; `None` when no
 /// row was live at `t`. Shared by the local reader and the replica reader a
 /// non-replica coordinator uses (CL-92(b)), so both answer in one encoding.
+/// `columns`, when given, follow the row and name what its cells are numbered
+/// by ([`Mutation::deserialize_planned`]).
 pub fn encode_partition_at(
     keyspace: &str,
     table: &str,
     decorated: ferrosa_common::DecoratedKey,
     partition: ferrosa_sstable::types::Partition,
     clustering: Option<&[u8]>,
+    columns: Option<&ColumnLayout>,
     t: Timestamp,
 ) -> Option<Vec<u8>> {
     // Keep only cells written at or before the agreed `t` — the row state
@@ -838,6 +869,9 @@ pub fn encode_partition_at(
     };
     let mut buf = vec![0u8; mutation.serialized_size()];
     mutation.serialize_into(&mut buf);
+    if let Some(columns) = columns {
+        buf.extend_from_slice(columns.encoded());
+    }
     Some(buf)
 }
 

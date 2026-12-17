@@ -375,10 +375,7 @@ async fn run_update(
             })),
         )
             .into_response(),
-        Err(crate::error::SparqlError::Parse(msg)) | Err(crate::error::SparqlError::Plan(msg)) => {
-            error_response(StatusCode::BAD_REQUEST, &msg)
-        }
-        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => sparql_error_response(e),
     }
 }
 
@@ -497,11 +494,15 @@ async fn first_item_ok<T: Send + 'static>(
     Ok(items.boxed())
 }
 
-/// A parse or plan error is the client's (400); anything else the server's.
+/// A parse or plan error is the client's (400), one an `ALTER` caused is
+/// retryable (503), and anything else is the server's.
 fn sparql_error_response(e: crate::error::SparqlError) -> Response {
     match e {
         crate::error::SparqlError::Parse(msg) | crate::error::SparqlError::Plan(msg) => {
             error_response(StatusCode::BAD_REQUEST, &msg)
+        }
+        e @ crate::error::SparqlError::SchemaChanged(_) => {
+            error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string())
         }
         e => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }

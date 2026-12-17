@@ -41,7 +41,7 @@ use ferrosa_schema::{
     UserTypeMetadata, VirtualColumnUpdate, VirtualTableUpdate,
 };
 use ferrosa_session::SessionCore;
-use ferrosa_storage::column_layout::{ColumnLayout, PlannedRow};
+use ferrosa_storage::column_layout::{ColumnLayout, PlannedRow, ReadPartition, UnknownColumn};
 use ferrosa_storage::StorageEngine;
 use ferrosa_storage::TableId;
 use ferrosa_storage::FILTER_PREDICATE_OPTION_KEY;
@@ -4100,6 +4100,18 @@ fn table_row_layout(
     ))
 }
 
+/// The rows of an encoded read with their cells numbered by `table_meta`'s
+/// columns. Storage answered in its own, which can be one `ALTER` away. A cell
+/// of a column `table_meta` no longer has is left out.
+fn rows_in_table_columns(
+    read: &ferrosa_storage::Mutation,
+    table_meta: &TableMetadata,
+) -> Result<Vec<Arc<ferrosa_sstable::types::Row>>, CqlError> {
+    let columns = ColumnLayout::for_table(table_meta)?;
+    let rows = read.rows_numbered_by(&columns, UnknownColumn::Omit)?;
+    Ok(rows.into_owned())
+}
+
 /// Decode one committed read (a serialized single-partition mutation) into
 /// one JSON object per stored row, with its table's schema.
 fn decode_commit_read_json(
@@ -4108,7 +4120,7 @@ fn decode_commit_read_json(
     table: &str,
     bytes: &[u8],
 ) -> Result<Vec<String>, CqlError> {
-    let mutation = ferrosa_storage::Mutation::deserialize_from(bytes).map_err(|e| {
+    let mutation = ferrosa_storage::Mutation::deserialize_planned(bytes).map_err(|e| {
         CqlError::ServerError(format!(
             "failed to decode a committed read row of {ks}.{table}: {e}"
         ))
@@ -4123,7 +4135,7 @@ fn decode_commit_read_json(
         key: mutation.key.clone(),
         deletion: ferrosa_sstable::types::DeletionTime::LIVE,
         static_row: None,
-        rows: mutation.rows,
+        rows: rows_in_table_columns(&mutation, table_meta)?,
     };
     let rows = bridge::partition_to_rows_with_storage_mapping(
         &partition,
@@ -4510,7 +4522,7 @@ fn decode_agreed_row_to_map(
         Some(b) => b,
     };
 
-    let mutation = Mutation::deserialize_from(bytes)
+    let mutation = Mutation::deserialize_planned(bytes)
         .map_err(|e| CqlError::ServerError(format!("failed to decode LWT read-vote row: {e}")))?;
 
     let snap = schema.snapshot();
@@ -4522,8 +4534,7 @@ fn decode_agreed_row_to_map(
     let (all_col_names, all_col_types, pk_indices, ck_indices, storage_to_table) =
         table_row_layout(schema, table_meta, ks)?;
 
-    let rows: Vec<_> = mutation
-        .rows
+    let rows: Vec<_> = rows_in_table_columns(&mutation, table_meta)?
         .into_iter()
         .filter(|row| row.clustering == clustering)
         .collect();
@@ -11599,6 +11610,32 @@ struct LwtRow<'a> {
     ck_values: &'a [CqlValue],
 }
 
+/// Read a partition whose values are to be decoded by `meta`, from a write
+/// path that computes the next value from them. Storage answers in its own
+/// columns, which can be one `ALTER` away from `meta`'s.
+async fn read_in_table_columns(
+    state: &SharedState,
+    table_id: &TableId,
+    key: &ferrosa_common::DecoratedKey,
+    meta: &TableMetadata,
+) -> Result<Option<ferrosa_sstable::types::Partition>, CqlError> {
+    let wanted = ColumnLayout::for_table(meta)?;
+    let write_path = state.write_path.load_full();
+    let (partition, columns) = state
+        .engine
+        .read_with_layout_async(table_id, || async {
+            write_path
+                .read(table_id, key)
+                .await
+                .map_err(|e| CqlError::ServerError(format!("{e}")))
+        })
+        .await?;
+    partition
+        .map(|partition| ReadPartition { partition, columns }.numbered_by(&wanted))
+        .transpose()
+        .map_err(CqlError::from)
+}
+
 /// Read the single row `target` addresses, as values in table-column order.
 ///
 /// Reads the target partition through the write path and picks the one row
@@ -11608,12 +11645,7 @@ async fn read_lwt_row(
     target: &LwtRow<'_>,
 ) -> Result<Option<Vec<Option<CqlValue>>>, CqlError> {
     let meta = target.table_meta;
-    let Some(partition) = state
-        .write_path
-        .load()
-        .read(target.table_id, target.key)
-        .await
-        .map_err(|e| CqlError::ServerError(format!("{e}")))?
+    let Some(partition) = read_in_table_columns(state, target.table_id, target.key, meta).await?
     else {
         return Ok(None);
     };
@@ -11878,12 +11910,7 @@ async fn route_update(
         _ => false,
     });
     let partition = if needs_paths || needs_read {
-        state
-            .write_path
-            .load()
-            .read(&table_id, &decorated_key)
-            .await
-            .map_err(|e| CqlError::ServerError(format!("{e}")))?
+        read_in_table_columns(state, &table_id, &decorated_key, table_meta).await?
     } else {
         None
     };

@@ -1466,3 +1466,8 @@ SQL scans. Multi-list training, probes and replicated index DDL are unsupported.
 A staged write's frame ends with the column layout its rows were built under,
 so a replica whose `ALTER TABLE` state differs stores each value under the right
 column or refuses it. See `ferrosa-cluster/specs/row-column-layout.md`.
+
+A statement on one node is protected the same way: a write planned before an
+ALTER is stored by column name, or refused so that the client can retry it
+(SQLSTATE 40001, not retried automatically). A read that decides a write, such as `SET c = c + 1`, is matched to the statement's
+columns by name.

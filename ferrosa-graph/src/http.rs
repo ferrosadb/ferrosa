@@ -175,6 +175,14 @@ pub struct ErrorResponse {
 
 /// Convert a `GraphError` to an HTTP response with sanitized error messages (T8).
 fn error_to_response(err: &GraphError) -> Response {
+    if let Some(error) = err.schema_changed() {
+        // Retryable. The message names the table and column, nothing internal.
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse { error }),
+        )
+            .into_response();
+    }
     let (status, message) = match err {
         GraphError::Parse(e) => (
             StatusCode::BAD_REQUEST,
@@ -1491,6 +1499,16 @@ mod tests {
         )));
         let resp = error_to_response(&err);
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn a_statement_an_alter_refused_is_reported_as_retryable() {
+        let refused = ferrosa_common::Error::from(ferrosa_common::ErrorKind::SchemaChanged {
+            table: "ks.person".to_string(),
+            detail: "column \"a\" is not in the receiving schema".to_string(),
+        });
+        let resp = error_to_response(&GraphError::Storage(refused));
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

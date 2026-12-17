@@ -38,14 +38,19 @@ impl Fixture {
 
     async fn statement(&self, cql: &str) -> Result<(), CqlError> {
         let ctx = test_ctx(&self.auth, &self.ks);
-        route(&self.state, &ctx, crate::parser::parse(cql).unwrap())
-            .await
-            .map(drop)
+        let stmt = crate::parser::parse(cql).unwrap();
+        let now = std::time::Instant::now();
+        // As a connection does: transaction control first.
+        match route_transactional(&self.state, &ctx, &stmt, &mut None, now).await {
+            Some(result) => result,
+            None => route(&self.state, &ctx, stmt).await,
+        }
+        .map(drop)
     }
 
-    /// Step 1 of `route_alter_table`.
+    /// Step 1 of `route_alter_table` for an `ADD`.
     fn alter_registry(&self, name: &str, column_type: &str) {
-        let updates = TableUpdates {
+        self.update_registry(TableUpdates {
             params: None,
             add_columns: vec![ColumnMetadata {
                 name: name.into(),
@@ -58,7 +63,20 @@ impl Fixture {
             }],
             drop_columns: vec![],
             extensions: None,
-        };
+        });
+    }
+
+    /// Step 1 of `route_alter_table` for a `DROP`.
+    fn drop_from_registry(&self, name: &str) {
+        self.update_registry(TableUpdates {
+            params: None,
+            add_columns: vec![],
+            drop_columns: vec![name.into()],
+            extensions: None,
+        });
+    }
+
+    fn update_registry(&self, updates: TableUpdates) {
         self.state
             .schema
             .alter_table("ks", "t", updates, &self.auth)
@@ -201,6 +219,136 @@ async fn a_new_first_column_is_refused_until_the_memtable_swap() {
 #[tokio::test]
 async fn a_new_last_column_is_refused_until_the_memtable_swap() {
     refused_until_the_memtable_swap("z").await;
+}
+
+/// `IF b = ...` between the registry change and the memtable swap. Read by
+/// position, `b` is `c`'s value and the condition holds.
+#[tokio::test]
+async fn a_condition_before_the_memtable_swap_reads_its_own_column() {
+    let f = Fixture::new("CREATE TABLE ks.t (k int PRIMARY KEY, b text, c text)").await;
+    f.run("INSERT INTO ks.t (k, b, c) VALUES (1, 'locked', 'free')")
+        .await
+        .unwrap();
+    f.alter_registry("a", "text");
+    f.run("UPDATE ks.t SET c = 'stolen' WHERE k = 1 IF b = 'free'")
+        .await
+        .unwrap();
+    f.alter_engine().unwrap();
+    f.state.engine.flush(&table_id()).unwrap();
+    assert_eq!(
+        f.row().await,
+        expect(&[("b", text("locked")), ("c", text("free"))])
+    );
+}
+
+/// The same for a `DROP`: without `a`, position 0 is `b`, where storage still
+/// has `a`.
+#[tokio::test]
+async fn a_condition_before_a_drop_reaches_storage_reads_its_own_column() {
+    let f = Fixture::new("CREATE TABLE ks.t (k int PRIMARY KEY, a text, b text, c text)").await;
+    f.run("INSERT INTO ks.t (k, a, b, c) VALUES (1, 'free', 'locked', 'kept')")
+        .await
+        .unwrap();
+    f.drop_from_registry("a");
+    f.run("UPDATE ks.t SET c = 'stolen' WHERE k = 1 IF b = 'free'")
+        .await
+        .unwrap();
+    f.alter_engine().unwrap();
+    f.state.engine.flush(&table_id()).unwrap();
+    assert_eq!(
+        f.row().await,
+        expect(&[("b", text("locked")), ("c", text("kept"))])
+    );
+}
+
+/// `c = c + 1` between the registry change and the memtable swap.
+#[tokio::test]
+async fn a_counter_update_before_the_memtable_swap_adds_to_its_own_value() {
+    let f = Fixture::new("CREATE TABLE ks.t (k int PRIMARY KEY, b counter, c counter)").await;
+    f.run("UPDATE ks.t SET b = b + 100, c = c + 7 WHERE k = 1")
+        .await
+        .unwrap();
+    f.alter_registry("a", "counter");
+    f.run("UPDATE ks.t SET b = b + 1, c = c + 1 WHERE k = 1")
+        .await
+        .unwrap();
+    f.alter_engine().unwrap();
+    f.state.engine.flush(&table_id()).unwrap();
+    assert_eq!(
+        f.row().await,
+        expect(&[("b", CqlValue::Counter(101)), ("c", CqlValue::Counter(8))])
+    );
+}
+
+/// An atomic UPDATE block takes `c` from a SELECT, which decodes by position,
+/// and writes the sum back. It is refused until storage has the new columns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_atomic_update_block_is_refused_until_the_memtable_swap() {
+    let f = Fixture::new("CREATE TABLE ks.t (k int PRIMARY KEY, b int, c int)").await;
+    f.run("INSERT INTO ks.t (k, b, c) VALUES (1, 100, 7)")
+        .await
+        .unwrap();
+    f.alter_registry("a", "int");
+    let block = "BEGIN TRANSACTION UPDATE ks.t SET c = c + 1 WHERE k = 1; COMMIT TRANSACTION";
+    let refused = f.statement(block).await.expect_err("storage lacks a");
+    assert_eq!(refused.error_code(), 0x1001, "{refused}");
+
+    f.alter_engine().unwrap();
+    f.statement(block).await.expect("the retry fits");
+    f.state.engine.flush(&table_id()).unwrap();
+    assert_eq!(
+        f.row().await,
+        expect(&[("b", CqlValue::Int(100)), ("c", CqlValue::Int(8))])
+    );
+}
+
+/// What the Accord paths decode: an encoded read of storage's columns, under
+/// a registry one `ALTER` ahead of them.
+fn decoded_accord_read(f: &Fixture) -> (HashMap<String, Option<CqlValue>>, Vec<String>) {
+    use ferrosa_cluster::accord::apply::{EngineStorageReader, StorageReader};
+    let reader = EngineStorageReader::new(Arc::clone(&f.state.engine));
+    let key = crate::bridge::build_decorated_key(&[CqlValue::Int(1)], &[]).unwrap();
+    let later = ferrosa_common::accord::Timestamp {
+        time: u64::MAX / 2,
+        ..Default::default()
+    };
+    let bytes = reader
+        .read_row_at("ks", "t", key.key.as_bytes(), later)
+        .unwrap()
+        .expect("the row exists");
+    let schema = &f.state.schema;
+    (
+        decode_agreed_row_to_map(schema, "ks", "t", &[], Some(&bytes))
+            .unwrap()
+            .expect("the row exists"),
+        decode_commit_read_json(schema, "ks", "t", &bytes).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn an_accord_read_before_the_memtable_swap_keeps_its_columns() {
+    let f = Fixture::new("CREATE TABLE ks.t (k int PRIMARY KEY, b text, c text)").await;
+    f.run("INSERT INTO ks.t (k, b, c) VALUES (1, 'for-b', 'for-c')")
+        .await
+        .unwrap();
+    f.alter_registry("a", "text");
+    let (row, json) = decoded_accord_read(&f);
+    assert_eq!(row["a"], None);
+    assert_eq!(row["b"], Some(text("for-b")));
+    assert_eq!(row["c"], Some(text("for-c")));
+    assert_eq!(json, [r#"{"k": 1, "b": "for-b", "c": "for-c", "a": null}"#]);
+}
+
+#[tokio::test]
+async fn an_accord_read_before_a_drop_reaches_storage_keeps_its_columns() {
+    let f = Fixture::new("CREATE TABLE ks.t (k int PRIMARY KEY, a text, b text)").await;
+    f.run("INSERT INTO ks.t (k, a, b) VALUES (1, 'for-a', 'for-b')")
+        .await
+        .unwrap();
+    f.drop_from_registry("a");
+    let (row, json) = decoded_accord_read(&f);
+    assert_eq!(row["b"], Some(text("for-b")));
+    assert_eq!(json, [r#"{"k": 1, "b": "for-b"}"#]);
 }
 
 /// `c = c + 1` while the old memtable is being written out.

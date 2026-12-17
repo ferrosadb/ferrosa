@@ -1215,6 +1215,10 @@ fn json_to_pack_value(v: serde_json::Value) -> PackValue {
 
 /// Map a `GraphError` to a Neo4j-style error code string.
 fn error_code(err: &GraphError) -> &'static str {
+    if err.schema_changed().is_some() {
+        // Drivers retry the transient class by themselves.
+        return "Neo.TransientError.Transaction.Outdated";
+    }
     match err {
         GraphError::Parse(_) => "Neo.ClientError.Statement.SyntaxError",
         GraphError::Validation(_) => "Neo.ClientError.Statement.SemanticError",
@@ -1231,6 +1235,18 @@ fn error_code(err: &GraphError) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_statement_an_alter_refused_has_a_code_drivers_retry() {
+        let refused = ferrosa_common::Error::from(ferrosa_common::ErrorKind::SchemaChanged {
+            table: "ks.person".to_string(),
+            detail: "an ALTER".to_string(),
+        });
+        assert_eq!(
+            error_code(&GraphError::Storage(refused)),
+            "Neo.TransientError.Transaction.Outdated"
+        );
+    }
+
     #[test]
     fn projected_path_uses_unbound_relationships_and_signed_indices() {
         let value = serde_json::json!({"__ferrosa_value":"path","nodes":[{"_id":"a","__ferrosa_labels":["P"]},{"_id":"b","__ferrosa_labels":["P"]}],

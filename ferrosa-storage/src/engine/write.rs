@@ -489,6 +489,10 @@ impl StorageEngine {
         // `row` keeps its own numbers: a refusal below hands it back to be
         // written again.
         let stored = state.store.renumber(&memtable, &row, planned)?;
+        let observed_columns = self
+            .has_observers_for_table(table_id)
+            .then(|| state.store.admitted_layout(&memtable))
+            .transpose()?;
 
         // 1. Append to commit log for durability.
         let phase_start = Instant::now();
@@ -538,19 +542,18 @@ impl StorageEngine {
             crate::metrics::WritePhase::CommitLogAppend,
             phase_start.elapsed(),
         );
-        let observer_mutation = if self.has_observers_for_table(table_id) {
-            // The observer shares the row the memtable stores (one `Arc`,
-            // no copy of its cells).
-            Some(Mutation::new(
+        // The observer shares the row the memtable stores (one `Arc`, no copy
+        // of its cells).
+        let observer_mutation = observed_columns.map(|columns| {
+            Mutation::new(
                 table_id.keyspace.clone(),
                 table_id.table.clone(),
                 key.clone(),
                 vec![Arc::clone(&stored)],
                 timestamp,
-            ))
-        } else {
-            None
-        };
+            )
+            .planned_under(&columns)
+        });
 
         // Past the last refusal that hands it back. The memtable merges into a
         // row it alone holds without copying the cells.
@@ -729,7 +732,18 @@ impl StorageEngine {
         if ops.is_empty() {
             return Ok(());
         }
-        let mutations: Vec<Mutation> = ops.into_iter().map(BatchOp::into_mutation).collect();
+        self.apply_batch_mutations(ops.into_iter().map(BatchOp::into_mutation).collect())
+    }
+
+    /// [`Self::apply_batch`] for mutations, which keep the columns they were
+    /// planned under.
+    pub(super) fn apply_batch_mutations(
+        &self,
+        mutations: Vec<Mutation>,
+    ) -> ferrosa_common::Result<()> {
+        if mutations.is_empty() {
+            return Ok(());
+        }
         let record = crate::commitlog::transaction_record::encode(
             &mutations,
             self.commit_log.max_entry_size(),
@@ -760,7 +774,9 @@ pub(super) fn renumbered<'m>(
         return Ok(Cow::Borrowed(mutation));
     };
     let mapping = crate::store::admission::mapping_between(planned, own);
-    if mapping.is_identity() {
+    // A tombstone names no columns, and an ALTER may have moved none of these.
+    let rows = &mutation.rows;
+    if rows.iter().all(|r| mapping.keeps_every_ordinal(&r.cells)) {
         return Ok(Cow::Borrowed(mutation));
     }
     let mut mutation = mutation.clone();

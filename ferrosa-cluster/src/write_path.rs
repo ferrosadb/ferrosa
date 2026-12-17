@@ -332,13 +332,6 @@ fn bounded_partition_stream(
     Box::pin(stream)
 }
 
-/// Carry a coordinator error across the storage-typed `WritePath` boundary.
-///
-/// Read/write timeouts and unavailability stay typed: flattened into a message
-/// they reached CQL clients as ServerError ("storage error: invalid data:
-/// cluster: read timeout ..."), so neither drivers' retry policies nor
-/// ferrosa-memory's transient-error classifier recognised them (outage
-/// 2026-10-10, t_43f70b3a). Everything else keeps its message form.
 /// A failed pair batch. A refused schema keeps its kind, so the client is told
 /// to retry.
 fn pair_error_to_common(err: ClusterError) -> ferrosa_common::Error {
@@ -355,6 +348,13 @@ fn pair_error_to_common(err: ClusterError) -> ferrosa_common::Error {
     }
 }
 
+/// Carry a coordinator error across the storage-typed `WritePath` boundary.
+///
+/// Read/write timeouts and unavailability stay typed: flattened into a message
+/// they reached CQL clients as ServerError ("storage error: invalid data:
+/// cluster: read timeout ..."), so neither drivers' retry policies nor
+/// ferrosa-memory's transient-error classifier recognised them (outage
+/// 2026-10-10, t_43f70b3a). Everything else keeps its message form.
 fn cluster_error_to_common(err: ClusterError) -> ferrosa_common::Error {
     match err.into_kind() {
         crate::error::ClusterErrorKind::ReadTimeout {
@@ -1839,14 +1839,23 @@ impl crate::accord::ReplicaRowReader for WritePathReplicaRowReader {
         })?;
         let table_id = TableId::new(&read.keyspace, &read.table);
         let key = DecoratedKey::new(ferrosa_common::PartitionKey::new(read.key.clone()));
-        let partition = self
-            .write_path
-            .load()
-            .pk_read(&table_id, &key, ConsistencyLevel::Quorum, &strategy)
+        let write_path = self.write_path.load_full();
+        let engine =
+            write_path
+                .local_engine()
+                .ok_or_else(|| crate::accord::apply::RowReadError {
+                    reason: format!("QUORUM read of {table_id} failed: this node has no storage"),
+                })?;
+        let (partition, columns) = engine
+            .read_with_layout_async(&table_id, || {
+                write_path.pk_read(&table_id, &key, ConsistencyLevel::Quorum, &strategy)
+            })
             .await
-            .map_err(|error| crate::accord::apply::RowReadError {
-                reason: format!("QUORUM read of {table_id} failed: {error}"),
-            })?;
+            .map_err(
+                |error: ferrosa_common::Error| crate::accord::apply::RowReadError {
+                    reason: format!("QUORUM read of {table_id} failed: {error}"),
+                },
+            )?;
         Ok(partition.and_then(|partition| {
             crate::accord::apply::encode_partition_at(
                 &read.keyspace,
@@ -1854,6 +1863,7 @@ impl crate::accord::ReplicaRowReader for WritePathReplicaRowReader {
                 key,
                 partition,
                 None,
+                Some(&columns),
                 at,
             )
         }))

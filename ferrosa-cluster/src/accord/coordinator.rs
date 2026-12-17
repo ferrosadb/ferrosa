@@ -2673,7 +2673,13 @@ impl AccordCoordinatorDriver {
                 // abort (fail loud) rather than have the coordinator guess.
                 let agreed = agreed_row(&read_rows, sq);
                 let agreed_row_bytes = match agreed {
-                    Some(row) => {
+                    Some(mut row) => {
+                        // The replicas answered in these columns. The gate's
+                        // schema can be one ALTER away from them, so it decodes
+                        // by name.
+                        if let (false, Some(layout)) = (row.is_empty(), &layout) {
+                            row.extend_from_slice(layout.encoded());
+                        }
                         self.last_read_row = if row.is_empty() {
                             None
                         } else {
@@ -7889,6 +7895,85 @@ mod tests {
             "the only replica holds the row, so the condition holds: {result:?}"
         );
         assert_eq!(driver.last_read_row(), Some(&b"row-with-phase-offered"[..]));
+    }
+
+    /// Knows this node's columns and holds no row.
+    struct ColumnsOnlyReader(Arc<ferrosa_storage::column_layout::ColumnLayout>);
+
+    impl crate::accord::apply::StorageReader for ColumnsOnlyReader {
+        fn read_row_at(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+            _key: &[u8],
+            _t: Timestamp,
+        ) -> Result<Option<Vec<u8>>, crate::accord::apply::RowReadError> {
+            Ok(None)
+        }
+
+        fn column_layout(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+        ) -> Result<
+            Option<Arc<ferrosa_storage::column_layout::ColumnLayout>>,
+            crate::accord::apply::RowReadError,
+        > {
+            Ok(Some(Arc::clone(&self.0)))
+        }
+    }
+
+    /// The gate decodes the agreed row with the schema registry, which an
+    /// ALTER changes before storage. So the row comes with the columns the
+    /// replicas were asked to answer in.
+    #[tokio::test]
+    async fn the_agreed_row_names_the_columns_it_was_voted_in() {
+        let coordinator_host = uuid::Uuid::from_u128((0x3333_u128 << 64) | 0x3333);
+        let replica = uuid::Uuid::from_u128((0x1111_u128 << 64) | 0x1111);
+        let coordinator_node = node_id_of(coordinator_host);
+        let clock = HybridLogicalClock::new(coordinator_node, 0);
+        let columns = Arc::new(crate::partition_state_fixture::layout());
+
+        let partition = crate::partition_state_fixture::source_partition();
+        let row = crate::accord::apply::encode_partition_at(
+            "ks",
+            "t",
+            partition.key.clone(),
+            partition,
+            None,
+            None,
+            Timestamp {
+                time: u64::MAX / 2,
+                ..clock.now()
+            },
+        )
+        .expect("the partition has a live row");
+
+        let (seen, at_gate) = std::sync::mpsc::channel();
+        let mut driver = AccordCoordinatorDriver::new_multi_with_transport(
+            coordinator_node,
+            vec![replica],
+            Arc::new(RowHoldingReplicaTransport { row }),
+            false,
+            &clock,
+            vec![(b"k".to_vec(), b"m".to_vec())],
+        )
+        .with_local_reader(Arc::new(ColumnsOnlyReader(Arc::clone(&columns))))
+        .with_local_applier(Arc::new(crate::accord::apply::NoopStorageApplier::new()))
+        .with_read_predicate(crate::accord::wire::ReadPredicate::ReadRow {
+            keyspace: "ks".into(),
+            table: "t".into(),
+        })
+        .with_condition_gate(Box::new(move |row| {
+            seen.send(row.map(<[u8]>::to_vec)).expect("the test waits");
+            true
+        }));
+
+        driver.run_transaction().await.expect("the gate holds");
+        let at_gate = at_gate.recv().unwrap().expect("the row exists");
+        let voted = ferrosa_storage::Mutation::deserialize_planned(&at_gate).unwrap();
+        assert_eq!(voted.layout, Some(columns));
+        assert_eq!(driver.last_read_row(), Some(&at_gate[..]));
     }
 
     /// The same for `INSERT IF NOT EXISTS`: a non-replica coordinator's local
