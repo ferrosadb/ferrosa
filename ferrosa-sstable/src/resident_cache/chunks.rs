@@ -557,6 +557,7 @@ impl CacheHandle {
         speculative.extend_from_slice(&gaps);
         chunks.extend(gaps);
         chunks.sort_unstable();
+        self.complete_resident(&mut lead, &mut chunks, &speculative, chunk);
         let contiguous = MergeLimits {
             max_gap_chunks: 0,
             ..limits
@@ -571,6 +572,44 @@ impl CacheHandle {
         mine.unwrap_or_else(|| Err(abandoned(chunk)))
     }
 
+    /// A follower can miss, be descheduled until another flight has
+    /// published and retired, then join this gather. Speculative claims
+    /// have the same race. Check after acquiring ownership and before
+    /// planning spans. The leader already checked its own chunk.
+    fn complete_resident(
+        &self,
+        lead: &mut Lead<'_, Option<ReadBuffer>>,
+        chunks: &mut Vec<usize>,
+        speculative: &[usize],
+        mine: usize,
+    ) {
+        chunks.retain(|&chunk| {
+            if chunk == mine {
+                return true;
+            }
+            let hit = if speculative.contains(&chunk) {
+                // A speculative probe must not mark unread bytes as used.
+                self.owner
+                    .directory
+                    .with(chunk, |entry| {
+                        entry
+                            .bytes
+                            .load()
+                            .as_ref()
+                            .map(|bytes| bytes.as_ref().clone())
+                    })
+                    .flatten()
+            } else {
+                self.lookup(chunk)
+            };
+            if let Some(hit) = hit {
+                lead.complete(chunk, Ok(Some(hit)));
+                return false;
+            }
+            true
+        });
+    }
+
     /// Load every chunk `lead` still owns (others' gathered misses).
     fn finish_owned(
         &self,
@@ -580,8 +619,14 @@ impl CacheHandle {
         limits: MergeLimits,
         result: Result<Option<ReadBuffer>>,
     ) -> Result<Option<ReadBuffer>> {
-        let rest: Vec<usize> = lead.close_gather();
-        for run in plan_runs(&rest, limits) {
+        let mut rest = lead.close_gather();
+        self.complete_resident(lead, &mut rest, &[], mine);
+        // Never span a resident gap or the leader's already completed chunk.
+        let contiguous = MergeLimits {
+            max_gap_chunks: 0,
+            ..limits
+        };
+        for run in plan_runs(&rest, contiguous) {
             let _ = self.load_run(lead, run, source, &[], mine);
         }
         result

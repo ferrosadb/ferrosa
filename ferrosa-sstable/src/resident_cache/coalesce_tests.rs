@@ -662,3 +662,37 @@ mod prop {
         }
     }
 }
+
+#[test]
+fn a_late_gather_follower_reuses_a_chunk_published_after_its_miss() {
+    let cache = ResidentCache::new(TEST_CACHE_BYTES).unwrap();
+    let reader = cache.handle();
+    let source = TestSource::new(48);
+    let config = merging(0, 4, 1);
+    let limits = config.limits(CHUNK);
+    // Pause a caller between its initial miss and joining a group.
+    assert!(reader.get(45).is_none());
+    reader.load_from(45, &source, config).unwrap().unwrap();
+    let Join::Lead(lead) = reader.owner.flights.join(44, limits, true) else {
+        panic!()
+    };
+    let Join::Follow(waiter) = reader.owner.flights.join(45, limits, true) else {
+        panic!()
+    };
+    reader
+        .lead(44, lead, &source, config, limits)
+        .unwrap()
+        .unwrap();
+    let hit = reader.follow(&waiter).unwrap().unwrap().unwrap();
+    assert_eq!(hit.as_ref(), expected(45));
+    assert_eq!(
+        source
+            .extents
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, n)| *n)
+            .sum::<usize>(),
+        2 * CHUNK
+    );
+}

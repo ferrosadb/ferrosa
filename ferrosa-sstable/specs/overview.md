@@ -199,7 +199,9 @@ skips the opt-in) keeps working.
    read-ahead (`read_ahead_chunks`) read one span and decode and publish each
    chunk on its own; both are off by default (see the README for the
    measurement). Waiters per load are capped (`read_coalesce_max_waiters`);
-   overflow reads uncached and is counted.
+   overflow reads uncached and is counted. Leaders recheck gathered and
+   speculative chunks after claiming them, then read only contiguous
+   missing ranges, including when the leader itself hit the cache.
 8. **A flush writes through; compaction writes cold (ST-28).**
    `WriteOptions::output_cache`: `WriteThrough` admits each data chunk to the
    resident cache from the writer's bytes as it is produced (speculative,

@@ -301,7 +301,9 @@ on the same chunk wait for the leader's load and get its bytes, or its error,
 never empty data. A leader that unwinds abandons its flight, and one follower
 takes over. The table mutex covers only the map; a flight's mutex and condvar
 exist only once a follower arrives, so an uncontended miss allocates nothing
-extra. No lock is held across the device read.
+extra. No lock is held across the device read. Grouped loads recheck
+the cache after taking ownership. Followers whose chunks arrived during
+the handoff reuse those bytes, and reads split at resident gaps.
 
 Optional, configured once per process (TOML `[storage]`, bridged to env):
 
