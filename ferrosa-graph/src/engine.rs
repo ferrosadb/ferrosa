@@ -2295,9 +2295,22 @@ impl GraphEngine {
                 edge_types::specialize(&snapshot, keyspace, &mut statement);
                 None
             }
-            Statement::Match { pattern, .. }
-                if !matches!(pattern.as_slice(), [Pattern::Node { .. }]) =>
-            {
+            Statement::Match {
+                pattern,
+                where_clause,
+                return_clause,
+            } if !matches!(pattern.as_slice(), [Pattern::Node { .. }]) => {
+                let snapshot = self.schema.snapshot();
+                if let [Pattern::Path(parts)] = pattern.as_slice() {
+                    if let Some(paths) = edge_types::shared_label_hops(&snapshot, keyspace, parts) {
+                        let arms = edge_types::binding_queries(parts, paths, where_clause);
+                        let plans = arms
+                            .into_iter()
+                            .map(|arm| validate(&snapshot, auth, keyspace, arm))
+                            .collect::<Result<Vec<_>>>()?;
+                        return self.project_label_arms(plans, return_clause, request).await;
+                    }
+                }
                 Some(pattern)
             }
             Statement::Set { pattern, .. }
@@ -2381,7 +2394,6 @@ impl GraphEngine {
         stmt: &Statement,
         request: QueryRequest<'_>,
     ) -> Result<Option<(Vec<String>, RowStream<'static>, QueryStats)>> {
-        use futures::TryStreamExt as _;
         let Statement::Match {
             pattern,
             where_clause,
@@ -2425,26 +2437,33 @@ impl GraphEngine {
             let logical = validate(snap, request.auth, request.keyspace, arm)?;
             plans.push(logical);
         }
+        self.project_label_arms(plans, return_clause, request)
+            .await
+            .map(Some)
+    }
+
+    async fn project_label_arms(
+        &self,
+        plans: Vec<crate::planner::logical::LogicalPlan>,
+        return_clause: &ReturnClause,
+        request: QueryRequest<'_>,
+    ) -> Result<(Vec<String>, RowStream<'static>, QueryStats)> {
         let mut result = TrailingReturn::new(return_clause, &self.config)?;
         let mut stats = QueryStats::default();
         for logical in plans {
             if request.bolt_indexes {
                 self.ensure_bolt_indexes(&logical).await?;
             }
-            let (_, mut rows, part) =
+            let (columns, rows, part) =
                 execute_streaming_owned(plan(logical)?, self.owned_exec_ctx(request.keyspace))
                     .await?;
             stats.vertices_read += part.vertices_read;
             stats.execution_ms += part.execution_ms;
-            while let Some(mut row) = rows.try_next().await? {
-                let vertex = row.pop().ok_or_else(|| {
-                    GraphError::Internal("missing vertex in label-set scan".into())
-                })?;
-                result.feed(&HashMap::from([(var.clone(), vertex)]))?;
-            }
+            stats.edges_read += part.edges_read;
+            result.feed_rows(&HashMap::new(), &columns, rows).await?;
         }
         let (columns, rows) = result.finish(&self.config)?;
-        Ok(Some((columns, rows, stats)))
+        Ok((columns, rows, stats))
     }
 
     /// Collect the engine's execution handles as owned values.

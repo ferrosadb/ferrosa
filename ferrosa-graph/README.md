@@ -697,7 +697,10 @@ Aggregate WITH clauses group before filtering. ORDER BY and LIMIT apply to group
 
 Select an existing keyspace as the Bolt database. A node created with multiple
 labels, such as `(p:Message:Post)`, has one backing row. A simple node match on
-either label includes it. A match on both labels requires both. For example,
+either label includes it. A match on both labels requires both.
+A directed read such as `MATCH (m:Message)-[:HAS_CREATOR]->(p:Person) RETURN p.id`
+can traverse inferred creator relationships for both posts and comments.
+Ordering and limits apply across all matching tables. For example,
 after creating two people, the following batch returns one row containing
 `loaded = 1` only if it creates one relationship.
 

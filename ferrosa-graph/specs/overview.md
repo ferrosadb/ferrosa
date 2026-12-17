@@ -300,8 +300,11 @@ Implicit vertex tables store one canonical label set per table. Subset node
 reads validate all matching tables before execution and apply one final
 projection across the combined rows. A property-bound MATCH before CREATE
 can select a unique backing table from several candidates. Ambiguous matches
-across tables fail. General paths spanning several candidate tables are
-still unsupported.
+across tables fail. A directed one-hop read with both endpoint labels and
+a named binding can span multiple inferred edge tables. The planner validates
+each physical endpoint pair and the executor combines the bindings before
+aggregation, ordering and pagination. Traversals that require changing label
+sets across multiple hops remain unsupported.
 
 For an inferred, directed single hop with concrete endpoint labels, the first
 pair uses the ordinary edge table. A different ordered pair uses a distinct

@@ -1306,3 +1306,32 @@ async fn ldbc_place_binds_the_actual_endpoint_before_writing() {
         vec![vec![PackValue::Int(2)]]
     );
 }
+
+#[tokio::test]
+async fn shared_vertex_label_traverses_all_concrete_creator_edges() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Message:Comment {id:1})",
+        "CREATE (n:Message:Post {id:2})",
+        "CREATE (n:Person {id:3, name:'Anne'})",
+        "CREATE (n:Person {id:4, name:'Ben'})",
+        "MATCH (a:Comment {id:1}), (b:Person {id:4}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Post {id:2}), (b:Person {id:3}) CREATE (a)-[:HAS_CREATOR]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q = "MATCH (m:Message {id:2})-[:HAS_CREATOR]->(p:Person) RETURN p.id, p.name";
+    assert_eq!(
+        f.query(&mut c, q).await,
+        vec![vec![PackValue::Int(3), PackValue::String("Anne".into())]]
+    );
+    let q = "MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message) RETURN p.id, m.id ORDER BY p.id";
+    assert_eq!(
+        f.query(&mut c, q).await,
+        vec![
+            vec![PackValue::Int(3), PackValue::Int(2)],
+            vec![PackValue::Int(4), PackValue::Int(1)]
+        ]
+    );
+}
