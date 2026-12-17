@@ -22,7 +22,6 @@ pub mod cache;
 pub mod commitlog;
 pub mod compaction;
 pub mod count;
-pub mod data_store;
 pub mod engine;
 pub(crate) mod evicted_read;
 pub mod evicted_reconcile;
@@ -103,7 +102,6 @@ pub use commitlog::{
 pub use compaction::{
     CompactionConfig, CompactionExecutor, CompactionStrategy, SizeTieredStrategy,
 };
-pub use data_store::{DataStore, LocalDataStore};
 pub use engine::{
     BatchOp, BatchTxn, IncrementalCompactionSchedule, IndexReloadOutcome, InlineRead, InlineWrite,
     InlineWriteRefusal, PendingObserverDispatch, PersistedIndexRow, PointRead, StorageEngine,

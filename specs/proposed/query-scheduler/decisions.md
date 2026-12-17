@@ -130,12 +130,12 @@ aggregate shape are all known *before* any storage call.
 
 The scheduler hooks the **streaming** read seams (`WritePath::range_read_stream_*`,
 `ferrosa-cluster/src/coordinator/range_read_stream.rs`, `TableStore::range_iter` /
-`range_iter_projected`, `store.rs:2703/2810`), not only `DataStore::read_range`
-(which materializes). The unbounded `spawn_blocking` scan producers
+`range_iter_projected`, `store.rs:2703/2810`), not only the materializing
+`StorageEngine::read_range`. The unbounded `spawn_blocking` scan producers
 (`store.rs:2747…`) are replaced by a **bounded, scheduler-owned executor pool**.
 
-- **Rationale:** the recon shows streaming scans bypass `DataStore`; hooking only
-  the materializing trait would miss the actual scan path and the actual
+- **Rationale:** the recon shows streaming scans bypass that read; hooking only
+  it would miss the actual scan path and the actual
   starvation vector.
 
 ## DR-10 — New `ferrosa-sched` crate for the scheduler core (LOCKED, baked)

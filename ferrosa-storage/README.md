@@ -27,8 +27,8 @@ local NVMe, and are then asynchronously uploaded to S3 (the durable store).
 Local disk is a write-behind cache; S3 is authoritative.
 
 Every query front-end (CQL, Postgres, SPARQL, Graph) and the cluster layer reach
-data through this crate, almost always via the `Arc<dyn DataStore>` indirection
-(`LocalDataStore` in standalone/pair mode; a cluster-routing impl otherwise).
+data through `StorageEngine`, directly on a single node or behind
+`ferrosa-cluster`'s `WritePath`, which routes to the replicas of a cluster.
 
 ## Count allocation
 
@@ -1610,7 +1610,6 @@ oversized Ok, pinned so it cannot grow). `MutationError::Truncated` boxes its
 | Maintenance | `flush`, `flush_if_needed`, `flush_all`, `poll_compactions`, `truncate`, `sync_sstables_to_s3` |
 | Snapshot/PITR | `create_snapshot_with_store`, `open_from_snapshot_with_store`, `open_from_snapshot` (builds the object store from `config.object_store`; the restore-on-boot entry point), `list/delete_snapshot_with_store` |
 | Restore intent | `restore::RestoreIntent` (`from_env`, `from_vars`, `point_in_time_micros`, `already_applied`, `mark_applied`), `restore::parse_rfc3339_micros`, `ENV_RESTORE_SNAPSHOT` / `ENV_RESTORE_POINT_IN_TIME` / `ENV_RESTORE_FORCE` |
-| Abstraction | `DataStore` / `LocalDataStore` (the `Arc<dyn DataStore>` boundary) |
 | Spill/sort | `ExternalSorter`, `RowOrder`, `SortedRows`, `spill_budget::process_spill_threshold_bytes`, `reserve_order_by_temp_sort_table`/`TempSortTableReservation`, `WriteSetSpill`/`reserve_write_set_stage` (write-set payload staging) |
 | Config types | `CommitLogConfig`, `SyncStrategyConfig`, `CompactionConfig`, `ObjectStoreConfig`, `Mutation`, `TableId` |
 

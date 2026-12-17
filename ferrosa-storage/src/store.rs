@@ -13512,7 +13512,7 @@ mod tests {
         schema: &TableSchema,
         partitions: &[Partition],
         truncate_data_to: Option<usize>,
-    ) -> ferrosa_sstable::reader::SSTableReader<Vec<u8>> {
+    ) -> ferrosa_sstable::reader::SSTableReader<crate::flush::SharedComponent> {
         let header = crate::flush::build_serialization_header(schema, partitions);
         let mut writer = ferrosa_sstable::writer::SSTableWriter::new(
             WriteOptions {
@@ -13529,15 +13529,10 @@ mod tests {
         if let Some(len) = truncate_data_to {
             output.data.truncate(len);
         }
-        ferrosa_sstable::reader::SSTableReader::open(ferrosa_sstable::reader::SSTableComponents {
-            data: output.data,
-            partitions: output.partitions,
-            rows: output.rows,
-            filter: output.filter,
-            compression_info: output.compression_info,
-            statistics: output.statistics,
-        })
-        .unwrap()
+        let (reader, _) = InMemoryFlushTarget::new()
+            .open_ephemeral_reader(output)
+            .unwrap();
+        reader
     }
 
     /// Build an SSTable reader whose Partitions.db smallest/largest key
@@ -14860,7 +14855,7 @@ mod tests {
         // seeds them into its own pool. With a single SSTable far below the
         // cap, the seeded reader is never evicted, so no cross-store reopen is
         // attempted.
-        let initial_sstables: Vec<Arc<SSTableReader<Vec<u8>>>> = legacy_view
+        let initial_sstables: Vec<Arc<SSTableReader<crate::flush::SharedComponent>>> = legacy_view
             .sstables
             .iter()
             .map(|desc| legacy.open_reader(desc).expect("open legacy reader"))
