@@ -456,17 +456,23 @@ impl<'input> Parser<'input> {
 
     fn parse_match(&mut self) -> ParseResult<Statement> {
         self.lexer.expect(&TokenKind::Keyword(Keyword::Match))?;
-        let mut probe = self.lexer.clone();
-        let path = if let TokenKind::Ident(name) = probe.next_token()?.kind {
-            probe.expect(&TokenKind::Eq)?;
-            Some((
-                name,
-                matches!(probe.peek()?.kind,TokenKind::Ident(w) if w.eq_ignore_ascii_case("shortestPath")),
-            ))
-        } else {
-            None
-        };
-        let mut pattern = self.parse_pattern_list()?;
+        let mut pattern = Vec::new();
+        let mut path = None;
+        loop {
+            let mut probe = self.lexer.clone();
+            if let TokenKind::Ident(name) = probe.next_token()?.kind {
+                probe.expect(&TokenKind::Eq)?;
+                let shortest = matches!(probe.peek()?.kind,TokenKind::Ident(w) if w.eq_ignore_ascii_case("shortestPath"));
+                path = Some((name, shortest));
+            }
+            pattern.push(self.parse_pattern()?);
+            if !self.lexer.eat(&TokenKind::Comma)? {
+                break;
+            }
+        }
+        if matches!(path, Some((_, true))) {
+            fold_path_endpoints(&mut pattern);
+        }
 
         // Optional WHERE.
         let where_clause = if self.lexer.eat(&TokenKind::Keyword(Keyword::Where))? {
@@ -1793,8 +1799,23 @@ impl<'input> Parser<'input> {
 
     fn parse_case(&mut self) -> ParseResult<Expr> {
         let mut args = Vec::new();
+        let selector = if matches!(self.lexer.peek()?.kind,TokenKind::Ident(w) if w.eq_ignore_ascii_case("when"))
+        {
+            None
+        } else {
+            Some(self.parse_expr()?)
+        };
         while self.eat_word("WHEN")? {
-            args.push(self.parse_expr()?);
+            let condition = self.parse_expr()?;
+            args.push(if let Some(value) = &selector {
+                Expr::Comparison {
+                    left: Box::new(value.clone()),
+                    op: CompareOp::Eq,
+                    right: Box::new(condition),
+                }
+            } else {
+                condition
+            });
             if !self.eat_word("THEN")? {
                 return Err(ParseError::new("expected THEN", self.lexer.peek()?.span));
             }
@@ -1954,7 +1975,7 @@ impl<'input> Parser<'input> {
             }
         }
         if name.eq_ignore_ascii_case("case")
-            && matches!(self.lexer.peek()?.kind,TokenKind::Ident(w) if w.eq_ignore_ascii_case("when"))
+            && matches!(self.lexer.peek()?.kind, TokenKind::Ident(_))
         {
             return self.parse_case();
         }
@@ -2453,6 +2474,66 @@ fn ensure_merge_endpoints_identified(patterns: &[Pattern], span: Span) -> ParseR
     }
 }
 
+/// Fold two prebound nodes into their named path without dropping either predicate.
+fn fold_path_endpoints(pattern: &mut Vec<Pattern>) {
+    let [first @ Pattern::Node { var: Some(a), .. }, second @ Pattern::Node { var: Some(b), .. }, Pattern::Path(parts)] =
+        pattern.as_slice()
+    else {
+        return;
+    };
+    let [Pattern::Node {
+        var: Some(x),
+        label: None,
+        props: px,
+    }, rel, Pattern::Node {
+        var: Some(y),
+        label: None,
+        props: py,
+    }] = parts.as_slice()
+    else {
+        return;
+    };
+    if !px.is_empty() || !py.is_empty() || a == b {
+        return;
+    }
+    let (src, dst) = if a == x && b == y {
+        (first, second)
+    } else if a == y && b == x {
+        (second, first)
+    } else {
+        return;
+    };
+    *pattern = vec![Pattern::Path(vec![src.clone(), rel.clone(), dst.clone()])];
+}
+
+// The BFS projects only reachable endpoints. A matched path is non-null
+// even when its length is zero. Keep the depth private to projection.
+fn project_depth(expr: &mut Expr, path: &str) -> bool {
+    match expr {
+        Expr::Function { name, args }
+            if name.eq_ignore_ascii_case("length")
+                && matches!(args.as_slice(),[Expr::Var(v)] if v==path) =>
+        {
+            *expr = Expr::Function {
+                name: " path_depth".into(),
+                args: vec![],
+            };
+            true
+        }
+        Expr::IsNull(v) | Expr::IsNotNull(v) if matches!(v.as_ref(),Expr::Var(n) if n==path) => {
+            *expr = Expr::Literal(Literal::Bool(matches!(expr, Expr::IsNotNull(_))));
+            true
+        }
+        Expr::Comparison { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
+            project_depth(left, path) | project_depth(right, path)
+        }
+        Expr::Function { args, .. } => args
+            .iter_mut()
+            .fold(false, |seen, e| project_depth(e, path) | seen),
+        _ => false,
+    }
+}
+
 /// A fixed-length named path is a projection of its alternating node and
 /// relationship bindings. Expand a bounded exact repetition before planning.
 fn project_path(
@@ -2463,12 +2544,13 @@ fn project_path(
 ) {
     if shortest {
         for item in &mut clause.items {
-            if matches!(&item.expr,Expr::Function{name:f,args} if f.eq_ignore_ascii_case("length")&&matches!(args.as_slice(),[Expr::Var(v)] if v==name))
-            {
-                item.alias.get_or_insert_with(|| format!("length({name})"));
+            let original = item.expr.clone();
+            if project_depth(&mut item.expr, name) {
+                item.alias
+                    .get_or_insert_with(|| crate::executor::expand::expr_to_column_name(&original));
                 item.expr = Expr::Function {
                     name: " shortest_length".into(),
-                    args: vec![],
+                    args: vec![item.expr.clone()],
                 };
             }
         }

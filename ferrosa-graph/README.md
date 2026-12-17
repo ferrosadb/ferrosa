@@ -115,6 +115,23 @@ use those same stored endpoint keys.
   via `graph.label` extensions (case-insensitive), validates property refs, and
   performs **per-statement authorization** (`check_permission`: `Select` for
   reads, `Modify` for writes) against the `AuthContext` (threat T3).
+- **Restart recovery** checks each local adjacency entry using its full
+  partition and clustering key. Distributed reconciliation still reads
+  every replica to preserve tombstone visibility. A node can be ready
+  before a graph keyspace finishes catch-up. During catch-up a traversal
+  can return `Neo.TransientError.General.DatabaseUnavailable`.
+- **Shared labels** on fixed-length inferred paths resolve to compatible
+  concrete edge tables at each step. The engine checks permissions on all
+  arms and waits for adjacency recovery before reading. It applies ordering
+  and limits once across the results. The configured hop fan-out budget also
+  bounds the number of physical paths.
+- **Optional paths** can start at an earlier bound vertex. A repeated target
+  must match its original binding. If no complete path matches, newly bound
+  variables are null. Disconnected optional starts are unsupported.
+- **Shortest path length** accepts two prebound endpoints and a named
+  variable-length path in one MATCH, including a CASE projection of its
+  length. The existing traversal depth bound still applies. This does not
+  implement weighted shortest paths.
 - **Physical planner** (`planner/physical.rs`) — anchor selection + `Expand` /
   `ExpandVarLength` / `Create` / `Merge` / `Subscribe` / `Union` plans.
 - **Expand executor** (`executor/expand.rs`) — anchor lookup, per-hop adjacency

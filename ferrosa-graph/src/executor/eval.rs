@@ -534,6 +534,10 @@ fn eval_arithmetic(left: &Value, op: &ArithOp, right: &Value) -> Value {
 fn eval_function(name: &str, args: &[Expr], bindings: &HashMap<String, Value>) -> Result<Value> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
+        " path_depth" => bindings
+            .get(" path_depth")
+            .cloned()
+            .ok_or_else(|| GraphError::Validation("path depth outside shortest path".into())),
         "case" if args.len() >= 3 && args.len() % 2 == 1 => {
             for [condition, value] in args.as_chunks::<2>().0 {
                 if eval_expr(condition, bindings)? == Value::Bool(true) {

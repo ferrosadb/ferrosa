@@ -2713,161 +2713,211 @@ async fn execute_optional_hops(
         .flat_map(|hop| hop.var.iter().chain(hop.rel_var.iter()))
         .cloned()
         .collect();
-    let mut current_states = states;
-    let adj_ks = adjacency_keyspace_name(keyspace);
-    let adj_table_id = TableId::new(&adj_ks, "adjacency");
-
-    for hop in optional_hops {
-        check_timeout(start, config.query_timeout)?;
-        let mut next_states = Vec::new();
-        let mut frontier = current_states.into_stream();
-        while let Some(state) = frontier.next().await {
-            let state = &state?;
-            let before_len = next_states.len();
-            let vertex_key = &state.current_key;
-            if matches!(hop.direction, Direction::In) {
-                return Err(GraphError::Validation(
-                    "incoming OPTIONAL MATCH requires a reverse adjacency index".into(),
-                ));
-            }
-            if let Some(partition) = write_path.read(&adj_table_id, vertex_key).await? {
-                stats.edges_read += partition.rows.len();
-                let edge_meta = hop
-                    .edge_table
-                    .as_ref()
-                    .and_then(|et| table_metadata_for(schema, &et.keyspace, &et.table));
-                let vertex_meta = hop
-                    .vertex_table
-                    .as_ref()
-                    .and_then(|vt| table_metadata_for(schema, &vt.keyspace, &vt.table));
-                for row in &partition.rows {
-                    if !adjacency_row_matches_direction(&row.clustering, hop.direction) {
-                        continue;
-                    }
-                    let Some(neighbor_id) = traversable_neighbor_id(
-                        row,
-                        hop.edge_label.as_deref(),
-                        expected_adjacency_direction(hop.direction),
-                    ) else {
-                        continue;
-                    };
-                    let edge_match = if !hop.prop_filters.is_empty() || hop.rel_var.is_some() {
-                        if let (Some(et), Some(meta)) =
-                            (hop.edge_table.as_ref(), edge_meta.as_ref())
-                        {
-                            let edge_tid = TableId::new(&et.keyspace, &et.table);
-                            find_edge_match(
-                                write_path,
-                                &edge_tid,
-                                meta,
-                                &state.bindings,
-                                &hop.prop_filters,
-                                vertex_key.key.as_bytes(),
-                                &neighbor_id,
-                                schema,
-                            )
-                            .await?
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if !hop.prop_filters.is_empty()
-                        && !edge_row_passes_filters(edge_match.as_ref(), &hop.prop_filters)
-                    {
-                        continue;
-                    }
-                    let mut target_bindings = HashMap::new();
-                    if let Some(var_name) = &hop.var {
-                        if let Some(value) = state.bindings.get(var_name) {
-                            target_bindings.insert(var_name.clone(), value.clone());
-                        }
-                    }
-                    if let Some(edge_match) = edge_match.as_ref() {
-                        target_bindings.insert("_edge".to_string(), edge_match.json.clone());
-                    }
-                    let neighbor_json = if let (Some(vertex_tid), Some(meta)) = (
-                        hop.vertex_table
-                            .as_ref()
-                            .map(|vt| TableId::new(&vt.keyspace, &vt.table)),
-                        vertex_meta.as_ref(),
-                    ) {
-                        find_vertex_match(
-                            write_path,
-                            &vertex_tid,
-                            meta,
-                            &target_bindings,
-                            &neighbor_id,
-                            hop.target_props
-                                .iter()
-                                .filter(|(name, _)| name != "__where__")
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .as_slice(),
-                            hop.var.as_deref().unwrap_or("_optional_hop"),
-                            schema,
-                        )
-                        .await?
-                        .map(|matched| matched.json)
-                    } else {
-                        None
-                    };
-                    if hop.vertex_table.is_some() && neighbor_json.is_none() {
-                        continue;
-                    }
-                    let mut bindings = state.bindings.clone();
-                    if let Some(var_name) = &hop.var {
-                        bindings.insert(
-                            var_name.clone(),
-                            neighbor_json.unwrap_or_else(|| {
-                                serde_json::Value::String(hex::encode(&neighbor_id))
-                            }),
-                        );
-                    }
-                    let neighbor_key =
-                        DecoratedKey::new(ferrosa_common::PartitionKey::new(neighbor_id.clone()));
-                    if let Some(rel_var) = &hop.rel_var {
-                        let edge_json = edge_binding_json(
-                            row,
-                            edge_match.as_ref(),
-                            hop.edge_label.as_deref(),
-                            vertex_key,
-                            &neighbor_id,
-                        );
-                        bindings.insert(rel_var.clone(), edge_json);
-                    }
-                    push_state_with_fan_out_limit(
-                        &mut next_states,
-                        ExpandState {
-                            current_key: neighbor_key,
-                            bindings,
-                        },
-                        config.max_fan_out_per_hop,
-                    )?;
-                }
-            }
-            if next_states.len() == before_len {
-                let mut bindings = state.bindings.clone();
-                for var in &optional_vars {
-                    bindings
-                        .entry(var.clone())
-                        .or_insert(serde_json::Value::Null);
-                }
-                push_state_with_fan_out_limit(
+    let mut result = Vec::new();
+    let adj_table_id = TableId::new(adjacency_keyspace_name(keyspace), "adjacency");
+    let mut outer = states.into_stream();
+    while let Some(original) = outer.next().await {
+        let mut original = original?;
+        // Borrow the driving row on the first hop. Keep it for the null
+        // extension only if no complete optional path survives.
+        let mut current = None;
+        for hop in optional_hops {
+            check_timeout(start, config.query_timeout)?;
+            let mut next_states = Vec::new();
+            for state in current
+                .as_deref()
+                .unwrap_or(std::slice::from_ref(&original))
+            {
+                expand_optional_state(
+                    write_path,
+                    schema,
+                    config,
+                    &adj_table_id,
+                    hop,
+                    state,
                     &mut next_states,
-                    ExpandState {
-                        current_key: state.current_key.clone(),
-                        bindings,
-                    },
-                    config.max_fan_out_per_hop,
-                )?;
+                    stats,
+                )
+                .await?;
             }
+            stats.vertices_read += next_states.len();
+            current = Some(next_states);
         }
-        stats.vertices_read += next_states.len();
-        current_states = Frontier::Resident(next_states);
+        let matches = current.unwrap_or_default();
+        if matches.is_empty() {
+            for var in &optional_vars {
+                original
+                    .bindings
+                    .entry(var.clone())
+                    .or_insert(serde_json::Value::Null);
+            }
+            push_state_with_fan_out_limit(&mut result, original, config.max_fan_out_per_hop)?;
+        }
+
+        for state in matches {
+            push_state_with_fan_out_limit(&mut result, state, config.max_fan_out_per_hop)?;
+        }
     }
-    Ok(current_states)
+    Ok(Frontier::Resident(result))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn expand_optional_state(
+    write_path: &dyn GraphWrite,
+    schema: Option<&Schema>,
+    config: &GraphEngineConfig,
+    adj_table_id: &TableId,
+    hop: &Hop,
+    state: &ExpandState,
+    next_states: &mut Vec<ExpandState>,
+    stats: &mut QueryStats,
+) -> Result<()> {
+    let source;
+    let vertex_key = if let Some(var) = &hop.source_var {
+        let node = state.bindings.get(var).ok_or_else(|| {
+            GraphError::Validation(format!("unbound OPTIONAL MATCH source {var}"))
+        })?;
+        if node.is_null() {
+            return Ok(());
+        }
+        let key = node
+            .get("__ferrosa_key")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| hex::decode(id).ok())
+            .ok_or_else(|| {
+                GraphError::Validation(format!("missing OPTIONAL MATCH key for {var}"))
+            })?;
+        source = DecoratedKey::new(PartitionKey::new(key));
+        &source
+    } else {
+        &state.current_key
+    };
+    if matches!(hop.direction, Direction::In) {
+        return Err(GraphError::Validation(
+            "incoming OPTIONAL MATCH requires a reverse adjacency index".into(),
+        ));
+    }
+    if let Some(partition) = write_path.read(adj_table_id, vertex_key).await? {
+        stats.edges_read += partition.rows.len();
+        let edge_meta = hop
+            .edge_table
+            .as_ref()
+            .and_then(|et| table_metadata_for(schema, &et.keyspace, &et.table));
+        let vertex_meta = hop
+            .vertex_table
+            .as_ref()
+            .and_then(|vt| table_metadata_for(schema, &vt.keyspace, &vt.table));
+        for row in &partition.rows {
+            if !adjacency_row_matches_direction(&row.clustering, hop.direction) {
+                continue;
+            }
+            let Some(neighbor_id) = traversable_neighbor_id(
+                row,
+                hop.edge_label.as_deref(),
+                expected_adjacency_direction(hop.direction),
+            ) else {
+                continue;
+            };
+            let edge_match = if !hop.prop_filters.is_empty() || hop.rel_var.is_some() {
+                if let (Some(et), Some(meta)) = (hop.edge_table.as_ref(), edge_meta.as_ref()) {
+                    let edge_tid = TableId::new(&et.keyspace, &et.table);
+                    find_edge_match(
+                        write_path,
+                        &edge_tid,
+                        meta,
+                        &state.bindings,
+                        &hop.prop_filters,
+                        vertex_key.key.as_bytes(),
+                        &neighbor_id,
+                        schema,
+                    )
+                    .await?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if !hop.prop_filters.is_empty()
+                && !edge_row_passes_filters(edge_match.as_ref(), &hop.prop_filters)
+            {
+                continue;
+            }
+            let mut target_bindings = HashMap::new();
+            if let Some(var_name) = &hop.var {
+                if let Some(value) = state.bindings.get(var_name) {
+                    target_bindings.insert(var_name.clone(), value.clone());
+                }
+            }
+            if let Some(edge_match) = edge_match.as_ref() {
+                target_bindings.insert("_edge".to_string(), edge_match.json.clone());
+            }
+            let neighbor_json = if let (Some(vertex_tid), Some(meta)) = (
+                hop.vertex_table
+                    .as_ref()
+                    .map(|vt| TableId::new(&vt.keyspace, &vt.table)),
+                vertex_meta.as_ref(),
+            ) {
+                find_vertex_match(
+                    write_path,
+                    &vertex_tid,
+                    meta,
+                    &target_bindings,
+                    &neighbor_id,
+                    hop.target_props
+                        .iter()
+                        .filter(|(name, _)| name != "__where__")
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .as_slice(),
+                    hop.var.as_deref().unwrap_or("_optional_hop"),
+                    schema,
+                )
+                .await?
+                .map(|matched| matched.json)
+            } else {
+                None
+            };
+            if hop.vertex_table.is_some() && neighbor_json.is_none() {
+                continue;
+            }
+            if let Some(bound) = hop.var.as_ref().and_then(|v| state.bindings.get(v)) {
+                if neighbor_json.as_ref() != Some(bound) {
+                    continue;
+                }
+            }
+            let mut bindings = state.bindings.clone();
+            if let Some(var_name) = &hop.var {
+                bindings.insert(
+                    var_name.clone(),
+                    neighbor_json
+                        .unwrap_or_else(|| serde_json::Value::String(hex::encode(&neighbor_id))),
+                );
+            }
+            let neighbor_key =
+                DecoratedKey::new(ferrosa_common::PartitionKey::new(neighbor_id.clone()));
+            if let Some(rel_var) = &hop.rel_var {
+                let edge_json = edge_binding_json(
+                    row,
+                    edge_match.as_ref(),
+                    hop.edge_label.as_deref(),
+                    vertex_key,
+                    &neighbor_id,
+                );
+                bindings.insert(rel_var.clone(), edge_json);
+            }
+            push_state_with_fan_out_limit(
+                next_states,
+                ExpandState {
+                    current_key: neighbor_key,
+                    bindings,
+                },
+                config.max_fan_out_per_hop,
+            )?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Add one result state while enforcing the fan-out limit before growing the

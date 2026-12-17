@@ -31,12 +31,23 @@ pub(super) fn specialize(snap: &SchemaSnapshot, ks: &str, statement: &mut Statem
     };
     for path in paths {
         let Pattern::Path(parts) = path else { continue };
+        specialize_path(snap, ks, parts, bindings);
+    }
+}
+
+pub(super) fn specialize_path(
+    snap: &SchemaSnapshot,
+    ks: &str,
+    parts: &mut [Pattern],
+    bindings: &[Pattern],
+) {
+    for i in (0..parts.len().saturating_sub(2)).step_by(2) {
         let [left, Pattern::Rel {
             rel_type: Some(kind),
             direction,
             length_range: None,
             ..
-        }, right] = parts.as_mut_slice()
+        }, right] = &mut parts[i..i + 3]
         else {
             continue;
         };
@@ -74,37 +85,102 @@ pub(super) fn specialize(snap: &SchemaSnapshot, ks: &str, statement: &mut Statem
 }
 
 /// Enumerate actual edge tables rather than multiplying all possible label sets.
-/// Only one directed hop can be resolved this way. Variable-length paths need
-/// a choice of physical type at each step.
+/// Follow concrete endpoints through fixed hops. A shared intermediate
+/// vertex must resolve to the same table on both sides of the join.
 pub(super) fn shared_label_hops(
     snap: &SchemaSnapshot,
     ks: &str,
     parts: &[Pattern],
-) -> Option<Vec<Pattern>> {
-    let [Pattern::Node { label: Some(a), .. }, Pattern::Rel {
-        rel_type: Some(kind),
-        direction,
-        length_range: None,
-        ..
-    }, Pattern::Node { label: Some(b), .. }] = parts
-    else {
-        return None;
-    };
-    if kind.contains('|') || matches!(direction, Direction::Both) {
-        return None;
-    }
+    max_arms: usize,
+) -> crate::error::Result<Option<Vec<Pattern>>> {
     if !parts.iter().any(|p| {
         matches!(
             p,
             Pattern::Node { var: Some(_), .. } | Pattern::Rel { var: Some(_), .. }
         )
     }) {
-        return None;
+        return Ok(None);
     }
-    let left = crate::planner::logical::matching_vertices(snap, ks, a);
-    let right = crate::planner::logical::matching_vertices(snap, ks, b);
-    if left.len() < 2 && right.len() < 2 {
-        return None;
+    if parts.len() < 3 || parts.len().is_multiple_of(2) {
+        return Ok(None);
+    }
+    let Some(labels) = parts
+        .iter()
+        .step_by(2)
+        .map(|node| {
+            let Pattern::Node {
+                label: Some(name), ..
+            } = node
+            else {
+                return None;
+            };
+            Some(crate::planner::logical::matching_vertices(snap, ks, name))
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    if !labels.iter().any(|sets| sets.len() > 1) {
+        return Ok(None);
+    }
+    let mut paths: Vec<Pattern> = Vec::new();
+    for (i, pair) in labels.windows(2).enumerate() {
+        let Some(steps) = concrete_steps(
+            snap,
+            ks,
+            &parts[2 * i..2 * i + 3],
+            &pair[0],
+            &pair[1],
+            max_arms,
+        )?
+        else {
+            return Ok(None);
+        };
+        if i == 0 {
+            paths = steps;
+            continue;
+        }
+        let mut extended = Vec::new();
+        for path in &paths {
+            let Pattern::Path(prefix) = path else {
+                return Ok(None);
+            };
+            for step in &steps {
+                let Pattern::Path(suffix) = step else {
+                    return Ok(None);
+                };
+                if prefix.last().and_then(|p| endpoint(p, &[])) == endpoint(&suffix[0], &[]) {
+                    check_arm_budget(extended.len(), max_arms)?;
+                    let mut joined = prefix.clone();
+                    joined.extend_from_slice(&suffix[1..]);
+                    extended.push(Pattern::Path(joined));
+                }
+            }
+        }
+        paths = extended;
+    }
+    Ok((!paths.is_empty()).then_some(paths))
+}
+
+fn concrete_steps(
+    snap: &SchemaSnapshot,
+    ks: &str,
+    parts: &[Pattern],
+    left: &[&str],
+    right: &[&str],
+    max_arms: usize,
+) -> crate::error::Result<Option<Vec<Pattern>>> {
+    let Pattern::Rel {
+        rel_type: Some(kind),
+        direction,
+        length_range: None,
+        ..
+    } = &parts[1]
+    else {
+        return Ok(None);
+    };
+    if kind.contains('|') {
+        return Ok(None);
     }
     let mut paths = Vec::new();
     for m in snap.tables.values().filter(|m| m.keyspace == ks) {
@@ -112,14 +188,27 @@ pub(super) fn shared_label_hops(
         let Some(label) = ext.get("graph.label") else {
             continue;
         };
-        if !label.split('#').next()?.eq_ignore_ascii_case(kind)
+        if !label
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .eq_ignore_ascii_case(kind)
             || !ext.get("graph.inferred_edge").is_some_and(|v| v == "true")
         {
             continue;
         }
-        let src = ext.get("graph.source_label")?;
-        let dst = ext.get("graph.target_label")?;
-        let (l, r) = if matches!(direction, Direction::Out) {
+        let Some(src) = ext.get("graph.source_label") else {
+            return Ok(None);
+        };
+        let Some(dst) = ext.get("graph.target_label") else {
+            return Ok(None);
+        };
+        // A bidirectional hop over one physical vertex type uses both
+        // adjacency directions without emitting a second identical arm.
+        if matches!(direction, Direction::Both) && src != dst {
+            return Ok(None);
+        }
+        let (l, r) = if !matches!(direction, Direction::In) {
             (src, dst)
         } else {
             (dst, src)
@@ -127,6 +216,7 @@ pub(super) fn shared_label_hops(
         if !left.contains(&l.as_str()) || !right.contains(&r.as_str()) {
             continue;
         }
+        check_arm_budget(paths.len(), max_arms)?;
         let mut concrete = parts.to_vec();
         if let [Pattern::Node { label: x, .. }, Pattern::Rel { rel_type: y, .. }, Pattern::Node { label: z, .. }] =
             concrete.as_mut_slice()
@@ -137,7 +227,16 @@ pub(super) fn shared_label_hops(
         }
         paths.push(Pattern::Path(concrete));
     }
-    (!paths.is_empty()).then_some(paths)
+    Ok((!paths.is_empty()).then_some(paths))
+}
+
+fn check_arm_budget(len: usize, limit: usize) -> crate::error::Result<()> {
+    if len >= limit {
+        return Err(crate::error::GraphError::ResourceLimit(format!(
+            "shared label expansion exceeds {limit} physical paths"
+        )));
+    }
+    Ok(())
 }
 
 /// Project the named bindings only. The caller validates every physical arm

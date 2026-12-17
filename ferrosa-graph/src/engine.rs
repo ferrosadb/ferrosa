@@ -2274,6 +2274,33 @@ impl GraphEngine {
         // Bind MATCH endpoints to their full vertex identity before edge
         // schema inference. Never choose arbitrarily between label sets.
         let matched = match &mut statement {
+            Statement::MatchWithOptional {
+                pattern,
+                optional_pattern,
+                return_clause,
+                ..
+            } => {
+                let snapshot = self.schema.snapshot();
+                for path in pattern.iter_mut() {
+                    let Pattern::Path(parts) = path else { continue };
+                    for part in parts.iter_mut() {
+                        if !self.bind_endpoint(&snapshot, request, part).await? {
+                            return Ok((
+                                build_columns(return_clause),
+                                stream_from_rows(Vec::new()),
+                                QueryStats::default(),
+                            ));
+                        }
+                    }
+                    edge_types::specialize_path(&snapshot, keyspace, parts, &[]);
+                    for other in optional_pattern.iter_mut() {
+                        if let Pattern::Path(tail) = other {
+                            edge_types::specialize_path(&snapshot, keyspace, tail, parts);
+                        }
+                    }
+                }
+                None
+            }
             Statement::MatchCreate {
                 pattern,
                 return_clause,
@@ -2302,12 +2329,18 @@ impl GraphEngine {
             } if !matches!(pattern.as_slice(), [Pattern::Node { .. }]) => {
                 let snapshot = self.schema.snapshot();
                 if let [Pattern::Path(parts)] = pattern.as_slice() {
-                    if let Some(paths) = edge_types::shared_label_hops(&snapshot, keyspace, parts) {
+                    if let Some(paths) = edge_types::shared_label_hops(
+                        &snapshot,
+                        keyspace,
+                        parts,
+                        self.config.max_fan_out_per_hop,
+                    )? {
                         let arms = edge_types::binding_queries(parts, paths, where_clause);
                         let plans = arms
                             .into_iter()
                             .map(|arm| validate(&snapshot, auth, keyspace, arm))
                             .collect::<Result<Vec<_>>>()?;
+                        self.ensure_adjacency_ready(keyspace).await?;
                         return self.project_label_arms(plans, return_clause, request).await;
                     }
                 }

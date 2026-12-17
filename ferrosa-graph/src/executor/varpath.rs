@@ -533,15 +533,20 @@ pub async fn execute_var_length_streaming(
         }
 
         if shortest {
+            bindings.insert(
+                " path_depth".into(),
+                serde_json::json!(result_depths[index]),
+            );
             let row = return_clause
                 .items
                 .iter()
-                .map(|item| {
-                    if matches!(&item.expr,Expr::Function{name,..} if name==" shortest_length") {
-                        Ok(serde_json::json!(result_depths[index]))
-                    } else {
-                        eval::eval_expr(&item.expr, &bindings)
+                .map(|item| match &item.expr {
+                    Expr::Function { name, args }
+                        if name == " shortest_length" && args.len() == 1 =>
+                    {
+                        eval::eval_expr(&args[0], &bindings)
                     }
+                    e => eval::eval_expr(e, &bindings),
                 })
                 .collect::<Result<Vec<_>>>()?;
             acc.push(row, &bindings)?;
@@ -739,6 +744,7 @@ mod tests {
 
     fn make_hop(var: &str) -> Hop {
         Hop {
+            source_var: None,
             var: Some(var.to_string()),
             rel_var: None,
             edge_label: Some("KNOWS".to_string()),

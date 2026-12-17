@@ -17,6 +17,8 @@ use crate::planner::logical::{LogicalPlan, ResolvedTable};
 /// A single hop in a graph traversal.
 #[derive(Debug, Clone)]
 pub struct Hop {
+    /// Bound source when an optional path branches off an earlier vertex.
+    pub source_var: Option<String>,
     /// Variable binding for this hop's target node (if any).
     pub var: Option<String>,
     /// Variable binding for this hop's relationship (if any).
@@ -724,6 +726,10 @@ fn plan_optional_hops(
             target_props.push(("__where__".to_string(), filter.clone()));
         }
         hops.push(Hop {
+            source_var: match elements[i - 1] {
+                Pattern::Node { var, .. } if i == 1 => var.clone(),
+                _ => None,
+            },
             var: next_var,
             rel_var: var.clone(),
             edge_label,
@@ -1369,7 +1375,8 @@ fn detect_cyclic_pattern(
     while i < elements.len() {
         match &elements[i] {
             Pattern::Node { var: Some(v), .. } => {
-                if i == 0 || i == elements.len() - 1 {
+                // Each later node is already counted as a relationship destination.
+                if i == 0 {
                     *var_counts.entry(v.clone()).or_insert(0) += 1;
                 }
                 i += 1;
@@ -1845,6 +1852,7 @@ fn plan_match(
                 // by emitting an ExpandVarLength plan instead of adding a hop.
                 if let Some((min, max_opt)) = length_range {
                     let hop = Hop {
+                        source_var: None,
                         var: next_var,
                         rel_var: var.clone(),
                         edge_label,
@@ -1873,6 +1881,7 @@ fn plan_match(
                 }
 
                 hops.push(Hop {
+                    source_var: None,
                     var: next_var,
                     rel_var: var.clone(),
                     edge_label,

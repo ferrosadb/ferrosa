@@ -1309,7 +1309,7 @@ async fn ldbc_place_binds_the_actual_endpoint_before_writing() {
 
 #[tokio::test]
 async fn shared_vertex_label_traverses_all_concrete_creator_edges() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     let mut c = f.connection();
     for q in [
         "CREATE (n:Message:Comment {id:1})",
@@ -1321,11 +1321,17 @@ async fn shared_vertex_label_traverses_all_concrete_creator_edges() {
     ] {
         f.query(&mut c, q).await;
     }
+    // Reopen just the graph engine. The first traversal must complete
+    // local adjacency catch-up even when it fans out over physical labels.
+    f.engine = Arc::new(f.seed_engine());
+    assert!(!f.engine.adjacency_heal_completed_for_test("bolt_auto"));
+    let mut c = f.connection();
     let q = "MATCH (m:Message {id:2})-[:HAS_CREATOR]->(p:Person) RETURN p.id, p.name";
     assert_eq!(
         f.query(&mut c, q).await,
         vec![vec![PackValue::Int(3), PackValue::String("Anne".into())]]
     );
+    assert!(f.engine.adjacency_heal_completed_for_test("bolt_auto"));
     let q = "MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message) RETURN p.id, m.id ORDER BY p.id";
     assert_eq!(
         f.query(&mut c, q).await,
@@ -1334,4 +1340,172 @@ async fn shared_vertex_label_traverses_all_concrete_creator_edges() {
             vec![PackValue::Int(4), PackValue::Int(1)]
         ]
     );
+}
+
+#[tokio::test]
+async fn optional_reply_binds_message_and_existing_reply_author() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Message:Comment {id:1})",
+        "CREATE (n:Message:Post {id:2})",
+        "CREATE (n:Message:Comment {id:6})",
+        "CREATE (n:Person {id:3})",
+        "CREATE (n:Person {id:4})",
+        "CREATE (n:Person {id:5})",
+        "MATCH (a:Comment {id:1}), (b:Post {id:2}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Comment {id:6}), (b:Post {id:2}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Comment {id:1}), (b:Person {id:4}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Comment {id:6}), (b:Person {id:5}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Post {id:2}), (b:Person {id:3}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Person {id:4}), (b:Person {id:3}) CREATE (a)-[:KNOWS]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q = "MATCH (m:Message {id:2})<-[:REPLY_OF]-(c:Comment)-[:HAS_CREATOR]->(p:Person)
+        OPTIONAL MATCH (m)-[:HAS_CREATOR]->(a:Person)-[r:KNOWS]-(p)
+        RETURN c.id, p.id, CASE WHEN r IS NULL THEN false ELSE true END AS knows ORDER BY c.id";
+    assert_eq!(
+        f.query(&mut c, q).await,
+        vec![
+            vec![PackValue::Int(1), PackValue::Int(4), PackValue::Bool(true)],
+            vec![PackValue::Int(6), PackValue::Int(5), PackValue::Bool(false)],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn incoming_shared_label_hops_order_across_concrete_tables() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Message:Comment {id:1, ts:10})",
+        "CREATE (n:Message:Post {id:2, ts:20})",
+        "CREATE (n:Person {id:3})",
+        "CREATE (n:Person {id:4})",
+        "MATCH (a:Comment {id:1}), (b:Person {id:4}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Post {id:2}), (b:Person {id:4}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Person {id:4}), (b:Person {id:3}) CREATE (a)-[:KNOWS]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q = "MATCH (:Person {id:3})-[:KNOWS]-(f:Person)<-[:HAS_CREATOR]-(m:Message)
+        WHERE m.ts < 30 RETURN f.id, m.id, m.ts AS ts ORDER BY ts DESC, toInteger(m.id) LIMIT 2";
+    assert_eq!(
+        f.query(&mut c, q).await,
+        vec![
+            vec![PackValue::Int(4), PackValue::Int(2), PackValue::Int(20)],
+            vec![PackValue::Int(4), PackValue::Int(1), PackValue::Int(10)],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn anonymous_shared_vertex_joins_only_compatible_reply_paths() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Message:Post {id:2})",
+        "CREATE (n:Message:Comment {id:1})",
+        "CREATE (n:Message:Comment {id:3})",
+        "CREATE (n:Person {id:4})",
+        "CREATE (n:Person {id:5})",
+        "MATCH (a:Comment {id:1}), (b:Post {id:2}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Comment {id:3}), (b:Comment {id:1}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Post {id:2}), (b:Person {id:4}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Comment {id:1}), (b:Person {id:4}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Comment {id:3}), (b:Person {id:5}) CREATE (a)-[:HAS_CREATOR]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q="MATCH (s:Person {id:4})<-[:HAS_CREATOR]-(:Message)<-[:REPLY_OF]-(c:Comment)-[:HAS_CREATOR]->(p:Person) RETURN c.id, p.id ORDER BY c.id";
+    assert_eq!(
+        f.query(&mut c, q).await,
+        vec![
+            vec![PackValue::Int(1), PackValue::Int(4)],
+            vec![PackValue::Int(3), PackValue::Int(5)],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn shortest_path_honors_both_prebound_endpoints_in_case() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Person {id:1})",
+        "CREATE (n:Person {id:2})",
+        "CREATE (n:Person {id:3})",
+        "CREATE (n:Person {id:4})",
+        "MATCH (a:Person {id:2}), (b:Person {id:1}) CREATE (a)-[:KNOWS]->(b)",
+        "MATCH (a:Person {id:2}), (b:Person {id:3}) CREATE (a)-[:KNOWS]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q = "MATCH (a:Person {id:1}), (b:Person {id:3}), path = shortestPath((a)-[:KNOWS*]-(b))
+        RETURN CASE path IS NULL WHEN true THEN -1 ELSE length(path) END AS distance";
+    assert_eq!(f.query(&mut c, q).await, vec![vec![PackValue::Int(2)]]);
+    assert!(f.query(&mut c, &q.replace("id:3", "id:4")).await.is_empty());
+}
+
+#[tokio::test]
+async fn shared_path_budget_refuses_before_running_any_arm() {
+    let mut f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Message:Comment {id:1})",
+        "CREATE (n:Message:Post {id:2})",
+        "CREATE (n:Person {id:3})",
+        "MATCH (a:Comment {id:1}), (b:Person {id:3}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Post {id:2}), (b:Person {id:3}) CREATE (a)-[:HAS_CREATOR]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    f.engine = Arc::new(GraphEngine::new_with_coordinator(
+        f.schema.clone(),
+        f.storage.clone(),
+        f.path.clone(),
+        crate::executor::expand::GraphEngineConfig {
+            max_fan_out_per_hop: 1,
+            ..Default::default()
+        },
+        std::time::Duration::ZERO,
+        f.coordinator.clone(),
+    ));
+    let result = f
+        .engine
+        .execute(
+            "MATCH (m:Message)-[:HAS_CREATOR]->(p:Person) RETURN m.id",
+            "bolt_auto",
+            &Fixture::auth(),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(GraphError::ResourceLimit(_))),
+        "{result:?}"
+    );
+    assert!(!f.engine.adjacency_heal_completed_for_test("bolt_auto"));
+}
+
+#[tokio::test]
+async fn unbound_optional_source_cannot_alias_the_last_required_vertex() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Person {id:1})",
+        "CREATE (n:Person {id:2})",
+        "MATCH (a:Person {id:1}), (b:Person {id:2}) CREATE (a)-[:KNOWS]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    // The optional path is disconnected. It has a match at (1)->(2),
+    // even though the last required vertex (2) has no outgoing edges.
+    let result=f.engine.execute("MATCH (a:Person {id:1})-[:KNOWS]->(b:Person) OPTIONAL MATCH (other:Person)-[:KNOWS]->(d:Person) RETURN d.id","bolt_auto",&Fixture::auth()).await;
+    match result {
+        Ok(r) => assert_eq!(r.rows, vec![vec![serde_json::json!(2)]]),
+        Err(GraphError::Validation(msg)) => {
+            assert!(msg.contains("unbound OPTIONAL MATCH source"), "{msg}")
+        }
+        Err(e) => panic!("{e}"),
+    }
 }
