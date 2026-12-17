@@ -305,6 +305,7 @@
     "row_column_layout": 2,
     "row_encode": 2,
     "row_encode_alloc": 2,
+    "row_identity": 3,
     "scalar_aggregate": 1,
     "scalar_expr": 2,
     "scan_cooperative_yield_guard": 3,
