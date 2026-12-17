@@ -442,7 +442,10 @@ pub(crate) async fn await_txn_applied_within(
                     sm.applied_notify(),
                 )
             });
-            (applied_pruned, live)
+            let early = sm
+                .holds_early_apply(&txn_id)
+                .then(|| (TxnPhase::PreAccepted, 0, 0, sm.applied_notify()));
+            (applied_pruned, live.or(early))
         })
         .await;
         let (applied_pruned, live) = match observed {
@@ -612,10 +615,16 @@ impl RpcHandler for AccordHandler {
                     .map_err(|e| tracing::error!("AccordCommit: deserialize failed: {e}"))
                     .ok()?;
                 let txn_id = payload.txn_id;
-                on_state_machine(&self.state, move |sm| {
-                    sm.handle_commit(payload.txn_id, payload.t0, payload.t, payload.deps)
+                let early_apply = on_state_machine(&self.state, move |sm| {
+                    sm.handle_commit(payload.txn_id, payload.t0, payload.t, payload.deps);
+                    sm.take_early_apply(&txn_id)
                 })
                 .await?;
+                // The Apply overtook this Commit. Its own handler task is waiting
+                // for `Applied` and sends the ApplyOK.
+                if let Some(writes) = early_apply {
+                    self.apply_writeset_durably(txn_id, writes).await?;
+                }
                 // Commit is fire-and-forget in Accord, but the request-response
                 // transport needs a reply, and the coordinator's commit quorum
                 // verifies it proves THIS transaction was committed. Echo the
@@ -1365,6 +1374,283 @@ mod tests {
         assert_eq!(
             state.lock().get_state(&waiting_txn).unwrap().phase,
             TxnPhase::Applied
+        );
+    }
+
+    /// Records what reached storage, in order, so a test can assert the write
+    /// itself and not only the transaction's phase.
+    #[derive(Default)]
+    struct OrderedApplier {
+        writes: parking_lot::Mutex<Vec<(TxnId, Vec<u8>, Timestamp)>>,
+    }
+
+    impl crate::accord::apply::StorageApplier for OrderedApplier {
+        fn apply(
+            &self,
+            txn_id: TxnId,
+            mutation: crate::accord::apply::ApplyMutation,
+        ) -> Result<(), crate::accord::apply::ApplyError> {
+            self.writes.lock().push((txn_id, mutation.data, mutation.t));
+            Ok(())
+        }
+    }
+
+    fn encode<T: serde::Serialize>(payload: &T) -> Bytes {
+        Bytes::from(bincode::serialize(payload).expect("serialize test payload"))
+    }
+
+    /// A replica driven only through the inbound handler, one message at a time in
+    /// the order the test chooses. The RPC server spawns a task per Accord message
+    /// and each one takes the state lock on the blocking pool, so any arrival order
+    /// is also a possible processing order.
+    struct InboundReplica {
+        state: AccordState,
+        storage: std::sync::Arc<OrderedApplier>,
+    }
+
+    impl InboundReplica {
+        const KEY: &'static [u8] = b"lease-key";
+
+        fn new() -> Self {
+            let storage = std::sync::Arc::new(OrderedApplier::default());
+            let writer = std::sync::Arc::new(MockSyncWriter::new());
+            let sm = AccordStateMachine::with_applier(1, writer, storage.clone());
+            let state: AccordState = std::sync::Arc::new(parking_lot::Mutex::new(sm));
+            Self { state, storage }
+        }
+
+        /// Hand one message to the handler on its own task, as the server does. An
+        /// Apply may stay pending there, waiting to acknowledge; the task keeps
+        /// running when this returns.
+        async fn deliver(&self, msg: Message) {
+            let handler = AccordHandler::new(self.state.clone(), 1);
+            let peer: PeerId = (
+                uuid::Uuid::from_u128(2),
+                "127.0.0.1:0".parse().expect("valid socket addr"),
+            );
+            let mut task = tokio::spawn(async move { handler.handle(peer, msg).await });
+            let pause = std::time::Duration::from_millis(200);
+            if let Ok(joined) = tokio::time::timeout(pause, &mut task).await {
+                joined.expect("the handler must not panic");
+            }
+        }
+
+        async fn preaccept(&self, txn_id: TxnId, t0: u64) {
+            let payload = PreAcceptPayload {
+                txn_id,
+                t0: ts(t0),
+                key: Self::KEY.to_vec(),
+                ballot: BallotNumber(0),
+                epoch: 0,
+            };
+            self.deliver(Message::AccordPreAccept(encode(&payload)))
+                .await;
+        }
+
+        async fn accept(&self, txn_id: TxnId, t0: u64, deps: Vec<TxnId>) {
+            let payload = AcceptPayload {
+                txn_id,
+                t0: ts(t0),
+                t: ts(t0),
+                deps,
+                ballot: BallotNumber(1),
+            };
+            self.deliver(Message::AccordAccept(encode(&payload))).await;
+        }
+
+        async fn commit(&self, txn_id: TxnId, t0: u64, deps: Vec<TxnId>) {
+            let payload = CommitPayload {
+                txn_id,
+                t0: ts(t0),
+                t: ts(t0),
+                deps,
+            };
+            self.deliver(Message::AccordCommit(encode(&payload))).await;
+        }
+
+        async fn apply(&self, txn_id: TxnId, row: &[u8]) {
+            let payload = ApplyPayload {
+                txn_id,
+                result_data: row.to_vec(),
+            };
+            self.deliver(Message::AccordApply(encode(&payload))).await;
+        }
+
+        /// The normal order, for a transaction that depends on `deps`.
+        async fn in_order(&self, txn_id: TxnId, t0: u64, deps: Vec<TxnId>, row: &[u8]) {
+            self.preaccept(txn_id, t0).await;
+            self.accept(txn_id, t0, deps.clone()).await;
+            self.commit(txn_id, t0, deps).await;
+            self.apply(txn_id, row).await;
+        }
+
+        fn stored(&self) -> Vec<(TxnId, Vec<u8>)> {
+            let writes = self.storage.writes.lock();
+            writes
+                .iter()
+                .map(|(id, row, _)| (*id, row.clone()))
+                .collect()
+        }
+    }
+
+    /// Control: the same harness, the normal message order, both rows stored.
+    #[tokio::test]
+    async fn a_replica_stores_both_writes_when_messages_arrive_in_order() {
+        let replica = InboundReplica::new();
+        let first = TxnId::new(2, ts(1000));
+        let second = TxnId::new(2, ts(2000));
+
+        replica.in_order(first, 1000, vec![], b"first").await;
+        replica.in_order(second, 2000, vec![first], b"second").await;
+
+        assert_eq!(
+            replica.stored(),
+            vec![(first, b"first".to_vec()), (second, b"second".to_vec())]
+        );
+    }
+
+    /// An Apply that is processed before the Accept and Commit of its own
+    /// transaction must still end with the row stored.
+    ///
+    /// Shaped on the live stall of 2026-12-17 (t_1cd00fbb). Node 1 recorded
+    /// `Accepted` and `Committed` for the first stuck transaction, no `PreAccepted`
+    /// and no `Applied`, while its two peers recorded all four; every later
+    /// transaction on the key then waited behind it. The coordinator returns at
+    /// quorum and does not send the Apply again.
+    #[tokio::test]
+    async fn an_apply_that_overtakes_its_commit_is_stored_and_does_not_block_the_key() {
+        let replica = InboundReplica::new();
+        let first = TxnId::new(2, ts(1000));
+        let second = TxnId::new(2, ts(2000));
+
+        replica.apply(first, b"first").await;
+        replica.accept(first, 1000, vec![]).await;
+        replica.commit(first, 1000, vec![]).await;
+        replica.preaccept(first, 1000).await;
+        replica.in_order(second, 2000, vec![first], b"second").await;
+
+        assert_eq!(
+            replica.stored(),
+            vec![(first, b"first".to_vec()), (second, b"second".to_vec())],
+            "both committed rows must be stored, in order"
+        );
+    }
+
+    /// The execution timestamp is fixed by Commit. An Apply processed between this
+    /// replica's PreAccept and the Commit must not store the row at the timestamp
+    /// this replica had only proposed: its peers store it at the committed one.
+    #[tokio::test]
+    async fn an_apply_that_overtakes_its_commit_is_stored_at_the_committed_timestamp() {
+        let replica = InboundReplica::new();
+        let txn_id = TxnId::new(2, ts(1000));
+
+        replica.preaccept(txn_id, 1000).await;
+        replica.apply(txn_id, b"row").await;
+        let commit = CommitPayload {
+            txn_id,
+            t0: ts(1000),
+            t: ts(1500),
+            deps: vec![],
+        };
+        replica
+            .deliver(Message::AccordCommit(encode(&commit)))
+            .await;
+
+        assert_eq!(
+            replica.storage.writes.lock().clone(),
+            vec![(txn_id, b"row".to_vec(), ts(1500))],
+            "the row must carry the committed timestamp, as it does on every peer"
+        );
+    }
+
+    /// The Apply's own caller gets its acknowledgement once the late Commit lets the
+    /// row be stored. Refusing it would cost the coordinator a replica it has.
+    #[tokio::test]
+    async fn an_early_apply_is_acknowledged_once_its_commit_arrives() {
+        let replica = InboundReplica::new();
+        let txn_id = TxnId::new(2, ts(1000));
+        let handler = AccordHandler::new(replica.state.clone(), 1);
+        let peer: PeerId = (
+            uuid::Uuid::from_u128(2),
+            "127.0.0.1:0".parse().expect("valid socket addr"),
+        );
+        let apply = Message::AccordApply(encode(&ApplyPayload {
+            txn_id,
+            result_data: b"row".to_vec(),
+        }));
+        let mut waiting = tokio::spawn(async move { handler.handle(peer, apply).await });
+        // Long enough for the handler to look for the transaction and, if it does
+        // not wait, to refuse the Apply.
+        let pause = std::time::Duration::from_millis(200);
+        assert!(
+            tokio::time::timeout(pause, &mut waiting).await.is_err(),
+            "the Apply must wait for its Commit, not be refused"
+        );
+        assert!(replica.state.lock().holds_early_apply(&txn_id));
+
+        replica.commit(txn_id, 1000, vec![]).await;
+
+        let reply = waiting.await.expect("the handler must not panic");
+        assert!(matches!(reply, Some(Message::AccordApplyOK(_))));
+        assert_eq!(replica.stored(), vec![(txn_id, b"row".to_vec())]);
+        assert!(!replica.state.lock().holds_early_apply(&txn_id));
+    }
+
+    /// An Apply repeated after the transaction applied and was pruned has no Commit
+    /// to wait for. Keeping it would hold its rows for the life of the process.
+    #[tokio::test]
+    async fn an_apply_repeated_after_the_prune_is_not_kept() {
+        let replica = InboundReplica::new();
+        let txn_id = TxnId::new(2, ts(1000));
+        replica.in_order(txn_id, 1000, vec![], b"row").await;
+        assert!(replica.state.lock().prune_applied() > 0, "setup: pruned");
+
+        replica.apply(txn_id, b"row").await;
+
+        assert!(!replica.state.lock().holds_early_apply(&txn_id));
+        assert_eq!(replica.stored(), vec![(txn_id, b"row".to_vec())]);
+    }
+
+    /// A Commit that never arrives must be visible: the rows are kept, and the
+    /// report names the transaction that has waited longest.
+    #[tokio::test]
+    async fn an_apply_whose_commit_never_arrives_is_kept_and_reported() {
+        let replica = InboundReplica::new();
+        let oldest = TxnId::new(2, ts(1000));
+        replica.apply(oldest, b"first").await;
+        replica.apply(TxnId::new(2, ts(2000)), b"second").await;
+
+        let sm = replica.state.lock();
+        let report = sm
+            .overdue_early_applies(std::time::Duration::ZERO)
+            .expect("both write-sets are waiting");
+        assert_eq!((report.total, report.oldest), (2, oldest));
+        assert_eq!(
+            sm.overdue_early_applies(std::time::Duration::from_secs(3600)),
+            None,
+            "a wait inside the bound is not reported"
+        );
+    }
+
+    /// A no-write finalize that overtakes its own Accept and Commit decides the
+    /// transaction. The late messages must not bring it back as an unfinished one,
+    /// or every later transaction that depends on it waits forever.
+    #[tokio::test]
+    async fn a_no_write_finalize_that_overtakes_its_commit_does_not_block_the_key() {
+        let replica = InboundReplica::new();
+        let failed_if = TxnId::new(2, ts(1000));
+        let next = TxnId::new(2, ts(2000));
+
+        replica.apply(failed_if, b"").await;
+        replica.accept(failed_if, 1000, vec![]).await;
+        replica.commit(failed_if, 1000, vec![]).await;
+        replica.preaccept(failed_if, 1000).await;
+        replica.in_order(next, 2000, vec![failed_if], b"next").await;
+
+        assert_eq!(
+            replica.stored(),
+            vec![(next, b"next".to_vec())],
+            "a transaction decided as no-write must not hold up the next write"
         );
     }
 

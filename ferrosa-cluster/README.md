@@ -1270,6 +1270,11 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   minute: its size, the transaction it is queued on, that transaction's phase, and
   whether its write-set is missing, refused (with the reason) or waiting. A
   no-write finalize releases the write-set held for its transaction.
+  An Apply processed **before its own Commit** is kept until the Commit arrives
+  (FMEA CL-115): inbound messages run as separate tasks, so they can be processed
+  out of order, and only the Commit fixes the execution timestamp and the
+  dependencies. One that waits past the same bound is reported at ERROR once a
+  minute with the transaction that has waited longest.
   An Apply delivered again while the first copy is being released does not park
   the transaction a second time (CL-113).
   The wait is **bounded and operator-tunable**: `FERROSA_ACCORD_TXN_TIMEOUT_SECS`

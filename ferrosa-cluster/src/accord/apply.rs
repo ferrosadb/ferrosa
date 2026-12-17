@@ -1856,6 +1856,11 @@ impl DepWaitApplier {
         self.stalled(self.stall_bound)
     }
 
+    /// How long a write-set may wait before it is reported as stalled.
+    pub fn stall_bound(&self) -> Duration {
+        self.stall_bound
+    }
+
     /// Number of write-sets currently parked (test-only).
     #[cfg(test)]
     pub fn parked_count_for_test(&self) -> usize {
