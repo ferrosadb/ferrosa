@@ -59,6 +59,7 @@ fn bench(c: &mut Criterion) {
             bloom_fp_chance: 0.01,
             verify_output: true,
             format: Default::default(),
+            output_cache: ferrosa_sstable::OutputCache::Plain,
         },
         header,
     );

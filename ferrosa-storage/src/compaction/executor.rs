@@ -1533,8 +1533,13 @@ impl CompactionExecutor {
         // Compaction verifies the promoted output below with a streaming
         // readback. Keep the writer's generic verification off here so
         // finish() does not perform a second full output scan.
-        let options = crate::engine::write_options_for_schema(&task.schema, false)
-            .map_err(|e| format!("compaction: invalid write options: {e}"))?;
+        // Compaction output is the one write that bypasses the page cache, so a
+        // compaction cannot push the data reads are using out of memory.
+        let options = ferrosa_sstable::WriteOptions {
+            output_cache: ferrosa_sstable::OutputCache::Bypass,
+            ..crate::engine::write_options_for_schema(&task.schema, false)
+                .map_err(|e| format!("compaction: invalid write options: {e}"))?
+        };
         let flush_target = FileFlushTarget::new_starting_at(task.output_dir.clone())
             .map_err(|e| format!("flush target: {e}"))?;
         let staging_dir = flush_target

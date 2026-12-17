@@ -323,6 +323,7 @@ fn write_sstable(n: usize) -> (tempfile::TempDir, std::path::PathBuf, u64) {
         chunk_size: 16 * 1024,
         verify_output: false,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
     let mut writer = SSTableWriter::new_file_backed(options, header(), staging.join("Data.db"))
         .expect("new_file_backed");

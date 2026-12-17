@@ -2456,6 +2456,10 @@ impl FileFlushTarget {
             VerificationError,
         >,
     ) -> Result<SSTableReader<FileReadAt>> {
+        let mut output = output;
+        // Adopted only once the file is verified and promoted, so the
+        // verification reads the file, never the writer's copy of it.
+        let written = output.take_written_chunks();
         let required_partition_count = output.required_partition_count();
         let gen = self.next_generation();
         let paths = self.component_paths(gen);
@@ -2602,7 +2606,14 @@ impl FileFlushTarget {
                     ));
                 }
             }
-            return self.promote_staged(gen, &paths, &tmp_paths, has_compression_info, probe);
+            return self.promote_staged(
+                gen,
+                &paths,
+                &tmp_paths,
+                has_compression_info,
+                probe,
+                written,
+            );
         }
         let verified = verify(&probe).and_then(|counts| {
             if !counts.belongs_to(&probe) {
@@ -2666,11 +2677,20 @@ impl FileFlushTarget {
             );
         }
 
-        self.promote_staged(gen, &paths, &tmp_paths, has_compression_info, probe)
+        self.promote_staged(
+            gen,
+            &paths,
+            &tmp_paths,
+            has_compression_info,
+            probe,
+            written,
+        )
     }
 
     /// Rename the fsynced `.tmp` components to their live names, make the
-    /// renames durable, and hand back the reader under the live names.
+    /// renames durable, and hand back the reader under the live names. The
+    /// reader adopts the chunks the writer wrote through, if any: adopted only
+    /// here, after any verification, so verification reads the file.
     fn promote_staged(
         &self,
         gen: u64,
@@ -2678,6 +2698,7 @@ impl FileFlushTarget {
         tmp_paths: &FileComponentPaths,
         has_compression_info: bool,
         probe: SSTableReader<FileReadAt>,
+        written: Option<ferrosa_sstable::resident_cache::WrittenChunks>,
     ) -> Result<SSTableReader<FileReadAt>> {
         Self::promote_tmp_components(paths, has_compression_info)?;
 
@@ -2693,12 +2714,16 @@ impl FileFlushTarget {
             "flush: staged SSTable promoted and fsynced"
         );
 
-        probe.map_readers(|reader| {
+        let mut reader = probe.map_readers(|reader| {
             Ok(reader
                 .after_rename(&tmp_paths.data, &paths.data)
                 .after_rename(&tmp_paths.partitions, &paths.partitions)
                 .after_rename(&tmp_paths.rows, &paths.rows))
-        })
+        })?;
+        if let Some(written) = written {
+            reader.adopt_written_chunks(written);
+        }
+        Ok(reader)
     }
 
     /// Verify optional full compaction decoding inside the mandatory pre-promotion pass.

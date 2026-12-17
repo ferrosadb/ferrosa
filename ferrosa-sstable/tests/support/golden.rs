@@ -82,6 +82,7 @@ pub fn write_options(spec: &CaseSpec) -> WriteOptions {
         chunk_size: spec.chunk_size,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     }
 }
 

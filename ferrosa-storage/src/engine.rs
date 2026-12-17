@@ -12904,9 +12904,9 @@ impl StorageEngine {
         self.commit_log.inject_sync_panic();
     }
 
-    /// Turn pre-publication warming of `table_id`'s new SSTables on or off
-    /// (on by default, subject to `FERROSA_SSTABLE_WARM*`). Tests that need a
-    /// just-flushed generation to be cold turn it off.
+    /// Turn write-through of `table_id`'s flushes into the resident chunk
+    /// cache on or off (on by default, subject to `FERROSA_SSTABLE_WARM`).
+    /// Tests that need a just-flushed generation to be cold turn it off.
     ///
     /// # Errors
     /// The table is not registered.
@@ -18543,6 +18543,7 @@ mod tests {
     include!("engine_evicted_reconcile_tests.rs");
     include!("engine_outage_tests.rs");
     include!("engine_durability_tests.rs");
+    include!("engine_page_cache_tests.rs");
     include!("engine_finalize_offload_tests.rs");
     include!("rrd_segment_tests.rs");
 
