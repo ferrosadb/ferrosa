@@ -841,7 +841,8 @@ restrictions apply to the local range journal.
 A conditional batch (INSERT, UPDATE and DELETE) writes one partition of one
 table and is one decision: every condition holds and all members are written,
 or none is and the reply is `[applied] = false`. Each member names one row by
-its full primary key and writes no static column; a condition may read one.
+its full primary key and writes no static column. A condition may read one on a
+standalone node only: the votes a cluster decides on carry no static values.
 Integer arithmetic transactions validate all reads before committing the write
 set. A failed condition or stale read aborts the set. They refuse a deadline.
 ScyllaDB Rust Driver 1.10 or newer receives native vector schema names during

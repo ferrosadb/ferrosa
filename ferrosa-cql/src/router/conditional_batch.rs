@@ -136,6 +136,29 @@ impl ConditionalBatch {
         Ok(encode_lwt_success(ks, table, self.deadline.is_some()))
     }
 
+    /// Refuse a condition on a static column: a replica's vote carries the
+    /// partition's rows without its static row, so the column would read as null
+    /// and `IF s = null` would write.
+    pub(super) fn refuse_unvoted_columns(&self, schema: &Schema) -> Result<(), CqlError> {
+        let snap = schema.snapshot();
+        let table = snap
+            .tables
+            .get(&(self.table_id.keyspace.clone(), self.table_id.table.clone()))
+            .ok_or_else(|| CqlError::Invalid(format!("table {:?} not found", self.table_id)))?;
+        let is_static = |name: &str| {
+            let column = table.columns.get(name);
+            column.is_some_and(|column| column.kind == ColumnKind::Static)
+        };
+        let mut clauses = self.conditions.iter().flat_map(|member| &member.conditions);
+        match clauses.find(|clause| is_static(&clause.column)) {
+            Some(clause) => Err(CqlError::Invalid(format!(
+                "a conditional BATCH on a cluster cannot test the static column {}",
+                clause.column
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Decide and write the batch as one Accord transaction.
     pub(super) async fn apply_via_accord(
         self,
@@ -143,6 +166,7 @@ impl ConditionalBatch {
         peers: Arc<ferrosa_net::peer::PeerManager>,
         clock: Arc<ferrosa_common::accord::HybridLogicalClock>,
     ) -> Result<BytesMut, CqlError> {
+        self.refuse_unvoted_columns(&state.schema)?;
         let mut mutation = vec![0u8; self.mutation.serialized_size()];
         self.mutation.serialize_into(&mut mutation);
         let write = AccordLwt {
