@@ -17,7 +17,6 @@
 #![allow(clippy::result_large_err)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
 use ferrosa_cluster::accord::apply::{ApplyError, ApplyErrorInfo, ApplyMutation, StorageApplier};
@@ -42,18 +41,37 @@ fn index(id: &TxnId) -> usize {
     ((id.0.time - 1_000) / STEP) as usize
 }
 
+/// Which transactions storage refuses.
+#[derive(Debug, Clone, Copy, Default)]
+enum Refuses {
+    #[default]
+    Nothing,
+    Only(usize),
+    Everything,
+}
+
+impl Refuses {
+    fn refuses(self, i: usize) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Only(only) => only == i,
+            Self::Everything => true,
+        }
+    }
+}
+
 /// Records what reaches storage, or refuses it. As the `StorageApplier` contract
 /// asks, a write-set it already holds is a no-op, counted in `repeats`.
 #[derive(Default)]
 struct Storage {
-    refusing: AtomicBool,
+    refuses: parking_lot::Mutex<Refuses>,
     written: parking_lot::Mutex<Vec<usize>>,
     repeats: parking_lot::Mutex<Vec<usize>>,
 }
 
 impl StorageApplier for Storage {
     fn apply(&self, txn_id: TxnId, _mutation: ApplyMutation) -> Result<(), ApplyError> {
-        if self.refusing.load(SeqCst) {
+        if self.refuses.lock().refuses(index(&txn_id)) {
             return Err(ApplyError::from(ApplyErrorInfo {
                 txn_id,
                 reason: "injected storage refusal".into(),
@@ -85,8 +103,8 @@ enum Step {
     EndWithoutWrite(usize),
     /// Maintenance forgets everything that has applied.
     Prune,
-    /// Storage starts refusing, or stops.
-    Refuse(bool),
+    /// What storage refuses from now on.
+    Refuse(Refuses),
     /// Maintenance offers refused write-sets to storage again.
     Retry,
 }
@@ -110,7 +128,7 @@ impl Model {
         !self.ended.contains(&dep) && self.at.get(&dep).is_none_or(|t| *t < self.at[&i])
     }
 
-    fn settle(&mut self, refusing: bool) {
+    fn settle(&mut self, refuses: Refuses) {
         loop {
             let ready = self.arrived.iter().copied().find(|i| {
                 !self.ended.contains(i)
@@ -118,7 +136,7 @@ impl Model {
                     && !self.deps[*i].iter().any(|dep| self.waits_for(*i, *dep))
             });
             let Some(i) = ready else { break };
-            if refusing {
+            if refuses.refuses(i) {
                 self.refused.insert(i);
             } else {
                 self.ended.insert(i);
@@ -209,7 +227,7 @@ impl Replica {
             Step::Prune => {
                 self.sm.prune_applied();
             }
-            Step::Refuse(on) => self.storage.refusing.store(on, SeqCst),
+            Step::Refuse(what) => *self.storage.refuses.lock() = what,
             Step::Retry => {
                 self.model.refused.clear();
                 if let Some(work) = self.sm.begin_apply_retry() {
@@ -218,7 +236,8 @@ impl Replica {
                 }
             }
         }
-        self.model.settle(self.storage.refusing.load(SeqCst));
+        let refuses = *self.storage.refuses.lock();
+        self.model.settle(refuses);
         self.check(step, before, ended_before);
     }
 
@@ -259,7 +278,7 @@ impl Replica {
 
     /// Everything arrives in the end, so everything must end.
     fn finish(&mut self) {
-        self.step(Step::Refuse(false));
+        self.step(Step::Refuse(Refuses::Nothing));
         self.step(Step::Retry);
         for i in 0..self.model.deps.len() {
             self.step(Step::Commit { i, later: 0 });
@@ -325,13 +344,14 @@ fn a_refused_transaction_holds_the_ones_behind_it_until_the_retry() {
     let mut replica = chain();
     replica.step(Step::Apply(D));
     replica.step(Step::Apply(C));
-    replica.step(Step::Apply(A));
-    replica.step(Step::Refuse(true));
     replica.step(Step::Apply(B));
-    assert_eq!(replica.written(), [A]);
-    replica.step(Step::Refuse(false));
+    replica.step(Step::Refuse(Refuses::Only(B)));
+    // `A` ends without a write, so the cascade offers storage `B` first.
+    replica.step(Step::EndWithoutWrite(A));
+    assert_eq!(replica.written(), [0usize; 0]);
+    replica.step(Step::Refuse(Refuses::Nothing));
     replica.step(Step::Retry);
-    assert_eq!(replica.written(), [A, B, C, D]);
+    assert_eq!(replica.written(), [B, C, D]);
     replica.finish();
 }
 
@@ -415,7 +435,7 @@ fn step(n: usize) -> impl proptest::strategy::Strategy<Value = Step> {
         3 => (0..n, 0..n, later()).prop_map(|(i, k, l)| Step::ApplyAcrossCommit(i, k, l)),
         1 => (0..n).prop_map(Step::EndWithoutWrite),
         1 => Just(Step::Prune),
-        1 => any::<bool>().prop_map(Step::Refuse),
+        1 => prop_oneof![Just(Refuses::Nothing), Just(Refuses::Everything)].prop_map(Step::Refuse),
         1 => Just(Step::Retry),
     ]
 }
