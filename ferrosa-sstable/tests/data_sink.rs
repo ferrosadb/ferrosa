@@ -303,6 +303,7 @@ fn data_sink_u1_data_length_at_chunk_boundaries_compressed() {
             chunk_size: chunk,
             verify_output: true,
             format: Default::default(),
+            output_cache: ferrosa_sstable::OutputCache::Plain,
         };
         let header = single_value_schema().header();
         let partition = one_big_value_partition(b"k", value_len, 0xAB);
@@ -333,6 +334,7 @@ fn data_sink_u1_data_length_at_chunk_boundaries_uncompressed() {
             chunk_size: chunk,
             verify_output: true,
             format: Default::default(),
+            output_cache: ferrosa_sstable::OutputCache::Plain,
         };
         let header = single_value_schema().header();
         let partition = one_big_value_partition(b"k", value_len, 0xCD);
@@ -365,6 +367,7 @@ fn data_sink_u2_chunk_count_at_batch_boundaries() {
             chunk_size: chunk,
             verify_output: true,
             format: Default::default(),
+            output_cache: ferrosa_sstable::OutputCache::Plain,
         };
         let (_dir, written) =
             one_partition_with_exact_data_length(&options, b"k", n_chunks, chunk, 0x11);
@@ -393,6 +396,7 @@ fn data_sink_u3_wide_row_spans_many_chunks() {
         chunk_size: chunk,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
     let header = single_value_schema().header();
     let partition = one_big_value_partition(b"wide", value_len, 0x77);
@@ -424,6 +428,7 @@ fn data_sink_u4_u5_many_small_writes_cross_chunk_boundaries() {
         chunk_size: chunk,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
     let header = clustered_schema().header();
     let partition = many_rows_partition(b"straddle", 50, 40, true);
@@ -467,6 +472,7 @@ fn data_sink_u6_payload_straddles_pump_segment_boundary() {
         chunk_size: 65536,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
     let header = single_value_schema().header();
     // Comfortably more than one default 1 MiB segment.
@@ -502,6 +508,7 @@ fn data_sink_u7_data_db_length_swept_across_block_and_segment() {
                 chunk_size: 65536,
                 verify_output: true,
                 format: Default::default(),
+                output_cache: ferrosa_sstable::OutputCache::Plain,
             };
             let header = single_value_schema().header();
             let partition = one_big_value_partition(b"k", value_len, 0x33);
@@ -535,6 +542,7 @@ fn data_sink_u8_incompressible_input_chunk_may_exceed_chunk_size() {
         chunk_size: chunk,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
     let header = single_value_schema().header();
     // Deterministic pseudo-random (xorshift), matching compression.rs's own
@@ -593,6 +601,7 @@ fn data_sink_u9_all_zero_input_many_tiny_chunks_in_one_block() {
         chunk_size: chunk,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
     let (_dir, written) =
         one_partition_with_exact_data_length(&options, b"zeros", n_chunks, chunk, 0);
@@ -622,6 +631,7 @@ fn data_sink_u10_empty_table_compressed() {
         chunk_size: 4096,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
     let header = single_value_schema().header();
     let (_dir, written) = write_file_backed(options, header, &[]);
@@ -641,6 +651,7 @@ fn data_sink_u10_empty_table_uncompressed() {
         chunk_size: 4096,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
     let header = single_value_schema().header();
     let (_dir, written) = write_file_backed(options, header, &[]);
@@ -666,6 +677,7 @@ fn data_sink_u11_row_index_positions_correct_across_chunks() {
         chunk_size: chunk,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
     let header = clustered_schema().header();
     // 60 rows: above ROW_INDEX_MIN_ROWS (32), so Rows.db carries a real
@@ -707,6 +719,7 @@ fn data_sink_u12_compression_info_round_trips_from_a_real_writer_run() {
         chunk_size: chunk,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
     let header = single_value_schema().header();
     let partition = one_big_value_partition(b"k", chunk * 7 + 3, 0x9); // 8 chunks
@@ -739,6 +752,7 @@ fn data_sink_header_patch_matches_compression_info_write_at_chunk_count_boundari
             chunk_size: chunk,
             verify_output: true,
             format: Default::default(),
+            output_cache: ferrosa_sstable::OutputCache::Plain,
         };
         let (_dir, written) = if n_chunks == 0 {
             write_file_backed(options, single_value_schema().header(), &[])

@@ -328,32 +328,47 @@ New counters: `device_reads`, `coalesced_waits`, `merged_reads`,
 `reader::tests::merged_chunk_reads_decode_each_chunk_exactly_and_isolate_a_corrupt_one`.
 Bench: `benches/chunk_cache.rs` (`concurrent_misses`, allocations per op).
 
-#### Warming new SSTables (t_2aa63e9e step 4)
+#### Which caches a new SSTable goes through
 
-`SSTableReader::warm_resident_cache(&WarmConfig)` loads a new file's data
-chunks into the resident cache before it serves reads. Flush and compaction
-write with `O_DIRECT`, so a new file is in no cache and, without warming,
-every first read of it misses to the device. Warming reads 1 MiB runs through
-the flight table (a concurrent read of the same chunk waits for it, never
-reads twice), publishes them speculative, caps its rate, and pauses whenever a
-foreground miss is loading anywhere in the process.
+`WriteOptions::output_cache` (`OutputCache`) says, per write, which caches the
+new file's bytes go through:
+
+| `OutputCache` | Used by | OS page cache | Resident chunk cache |
+|---|---|---|---|
+| `Plain` (default) | tools, tests | through it | nothing admitted |
+| `WriteThrough` | flush (inbound client data) | through it | every data chunk admitted as the writer produces it |
+| `Bypass` | compaction (cleanup) | around it (`O_DIRECT` / `F_NOCACHE`) | nothing admitted |
+
+Write-through admits each chunk's decoded bytes from the writer's own buffers:
+the compressor's input for a compressed file, a one-chunk staging buffer cut
+at `CRC.db` boundaries for an uncompressed one. Nothing is read back. An
+admission evicts by the cache's sampled LRU like any read's, so nothing assumes
+a file, or the data set, fits in memory
+(`written_chunks_beyond_the_budget_evict_and_stay_within_it`). Admitted chunks
+are speculative until a read takes them, so `unused_dropped_bytes` shows what
+no read ever used. The chunks travel in `SSTableOutputFiles` as
+`WrittenChunks`; the publisher hands them to the reader of the published file
+(`SSTableReader::adopt_written_chunks`) after any verification, so the
+verification reads the file, not the writer's copy. A refused publication drops
+them, which evicts them. `fnf` files are not written through. Counters:
+`ferrosa_sstable_data_cache_written_chunks_total` and `_written_bytes_total`.
+`SSTableReader::data_chunks_loaded_from_file()` counts the chunks a reader
+loaded from `Data.db` rather than had written through. Tests:
+`write_through_admits_every_{compressed,crc_checked}_chunk`.
+
+Compaction output starts cold in both caches: reads load the chunks they need.
+Compaction itself still reuses chunks its inputs have resident
+(`peek_for_compaction`, no promotion) and reads the rest around the page cache.
 
 | Key (TOML `[storage]`) | Env | Meaning | Default |
 |---|---|---|---|
-| `sstable_warm_enabled` | `FERROSA_SSTABLE_WARM` | warm new flushed/compacted SSTables before publication | `true` |
-| `sstable_warm_rate_mb_s` | `FERROSA_SSTABLE_WARM_RATE_MB_S` | decoded MB/s cap, `1..=100000` | `400` |
-| `sstable_warm_max_bytes` | `FERROSA_SSTABLE_WARM_MAX_BYTES` | larger SSTables are not warmed (counted) | `4294967296` |
-| `sstable_warm_max_millis` | `FERROSA_SSTABLE_WARM_MAX_MILLIS` | longest one warm may delay publication, `1..=600000` | `10000` |
+| `sstable_warm_enabled` | `FERROSA_SSTABLE_WARM` | flushes write through the resident chunk cache | `true` |
 
-A file larger than the cache's free room is skipped, so warming never evicts.
-Counters: `warmed_chunks_total`, `warm_skipped_total`, `warm_incomplete_total`
-(`ferrosa_sstable_data_cache_*`). Why warming and not read-ahead: on the
-Linux lab host (NVMe, page cache bypassed, 14 × 128 MiB files, uniform 16 KiB
-reads at 20k/s), point reads left the set 92.6% resident after 15 s with miss
-p99 418 µs; read-ahead of 1–15 chunks raised miss p99 to 1.3–2.5 ms and read
-0.4–2.1 GiB that was never used; background warming at 200 MB/s reached 100%
-in 9.4 s with miss p99 466 µs. Harness: `examples/read_ahead_eval.rs`. Tests:
-`coalesce_tests::warming_*`.
+The pre-publication warm that read each new file back whole is gone: in the lab
+it loaded 6.40 GB to keep 1.35 GB, and it read every compaction output into
+memory. Its settings (`sstable_warm_rate_mb_s`, `sstable_warm_max_bytes`,
+`sstable_warm_max_millis` and their `FERROSA_SSTABLE_WARM_*` variables) have no
+effect; a set one is named in a startup WARN.
 
 Explicit legacy `FERROSA_SSTABLE_CHUNK_CACHE_ENTRIES` or
 `FERROSA_SSTABLE_CHUNK_CACHE_BYTES` retain the per-reader direct-mapped policy
@@ -410,7 +425,7 @@ local evidence does not establish an end-to-end throughput improvement.
 |--------|----------------|
 | `checksum` | `DigestCrc32` / `ChunkCrc` (writer-side streaming checksums), `ChunkCrcTable` (reader-side CRC.db parse + verify state) — `Digest.crc32` and `CRC.db` formats |
 | `io` | Shared immutable small-index buffers, demand-paged larger indexes and bounded positional fallback; defaults/byte reservations are described below. Operation-scoped descriptors retain direct I/O ownership; `read_exact_slice` borrows buffered/mapped bytes. |
-| `direct` | `DirectWriter` — page-cache-bypassing sequential writer (O_DIRECT/`F_NOCACHE`) for immutable Data.db output. On by default; `FERROSA_SSTABLE_DIRECT_IO=0` (or the master `FERROSA_DIRECT_IO=0`, which the specific switch overrides) selects the buffered writer, read at run time. A file system that rejects O_DIRECT falls back to buffered, WARN-logged and counted; byte-identical to the buffered path (see `data_db_writer_direct_matches_buffered_bytes_and_offsets`). **T-032: `DirectWriter` is now a thin wrapper over `pump::AlignedPump` at `depth = 0`.** Its public API (`create`/`mode`/`position`/`write_all`/`finish`) and on-disk behavior are unchanged — same tests pass unchanged — but the block it aligns to now comes from the real T-031 `dio_align` probe instead of a hardcoded `MIN_BLOCK` (4096), so Linux hosts whose true device alignment exceeds 4096 now write to it correctly instead of silently over-aligning |
+| `direct` | `DirectWriter` — page-cache-bypassing sequential writer (O_DIRECT/`F_NOCACHE`) for immutable component output. Used only when the write asks for it with `OutputCache::Bypass` (compaction output); every other write goes through the page cache. Allowed by default; `FERROSA_SSTABLE_DIRECT_IO=0` (or the master `FERROSA_DIRECT_IO=0`, which the specific switch overrides) selects the buffered writer, read at run time. A file system that rejects O_DIRECT falls back to buffered, WARN-logged and counted; byte-identical to the buffered path (see `data_db_writer_direct_matches_buffered_bytes_and_offsets`). **T-032: `DirectWriter` is now a thin wrapper over `pump::AlignedPump` at `depth = 0`.** Its public API (`create`/`mode`/`position`/`write_all`/`finish`) and on-disk behavior are unchanged — same tests pass unchanged — but the block it aligns to now comes from the real T-031 `dio_align` probe instead of a hardcoded `MIN_BLOCK` (4096), so Linux hosts whose true device alignment exceeds 4096 now write to it correctly instead of silently over-aligning |
 | `direct` (read side) | `DirectReadFile` — cache-bypassing positional reader (O_DIRECT / `F_NOCACHE`, aligned bounce buffer, any offset/length). Fallback to buffered reads + `POSIX_FADV_DONTNEED` is WARN-logged and counted in `direct_read_fallbacks_total` |
 | `dio_align` | `resolve_block`/`probe`/`block_for` — probes the true O_DIRECT alignment for a file via a raw `SYS_statx` syscall with `STATX_DIOALIGN` (D4), floor `MIN_BLOCK` (4096), ceiling `MAX_BLOCK` (64 KiB). Works on **gnu and musl** (the shipped `make build-musl` binary included): rather than call `libc::statx` — which `libc` 0.2.186 only compiles for `target_env = "gnu"` (the `stx_dio_*` fields, the FFI decl, and `STATX_DIOALIGN` are gated on a build-script-detected `musl_v1_2_3` cfg the crate doesn't control) — `probe` defines its own `#[repr(C)]` `KernelStatx` mirroring the stable kernel UAPI struct (compile-time size/offset asserts) and calls it through `libc::syscall(libc::SYS_statx, …)`, using only `libc::syscall`/`SYS_statx`/`AT_EMPTY_PATH`, which compile unconditionally on every Linux target. An `Unsupported` probe (old kernel, `ENOSYS`, or a filesystem reporting nothing usable) counts in `dio_align_probe_fallbacks_total` (rendered by `direct::render_prometheus`) and falls back to `MIN_BLOCK`; a probed value above `MAX_BLOCK` is `block_for`'s `Err(TooLarge)`, meaning the caller must not open that file with O_DIRECT at all. Logged once per device (`st_dev`) at INFO, bounded to 64 devices. **T-032 consumes this**: `pump::FileSink::create` calls `block_for` and, on `TooLarge`, falls back to buffered I/O (loud + counted in `direct_write_fallbacks_total`, the same counter `direct::open_bypassing`'s own O_DIRECT-rejection fallback uses) |
 | `pump` | `PumpConfig` is read when each writer opens. Segment size defaults to 1 MiB and queue depth to 3 (0 is synchronous). Their default maximums are 16 MiB and depth 16; operators can raise them with `FERROSA_SSTABLE_MAX_WRITE_SEGMENT_BYTES` and `FERROSA_SSTABLE_MAX_WRITE_QUEUE_DEPTH`. Invalid settings log ERROR once per process and use defaults; segment size rounds up to a block multiple with a WARN. An async pump holds approximately `(depth + 1) * rounded segment bytes` of aligned buffers per component writer and allocates reusable iovec metadata once per pump. Larger batches split at the OS `pwritev` vector limit. `DirectWriter` uses the configured segment size at depth zero. `SegmentSink` is the seam every SSTable component write uses; `FileSink` is the production implementation. For depth ≥1, `AlignedPump::open_with_depth` starts a dedicated OS flusher thread and coalesces queued segments into `pwritev` calls. On backpressure, a nonblocking select runs first; a genuine wait uses `select!`'s deadline-based `default(duration)` arm for a one-time 10s stall watchdog. Once it fires, the pump blocks on data or abort without periodic wakeups. A stall logs WARN and increments `write_pump_stalls_total`, then logs once on recovery. Flusher errors and panics reach the producer; `finish` and `Drop` join the flusher. Thread-spawn failure falls back to synchronous mode and increments `write_pump_sync_fallbacks_total`. `write_pump_inflight_segments` counts segments sent to a flusher and not yet written back, summed over open pumps (at most `depth + 1` per pump); each sent segment carries an RAII token that releases it exactly once, and a release below zero holds the gauge at 0 and logs ERROR once instead of wrapping (FMEA ST-19). The pump still uses its local `AbortSignal`/`NeverAbort` shim; it does not yet consume `ferrosa_common::CancelToken` on this branch (T-021). `AlignedPump`, `SegmentSink` and `FileSink` are wired into file-backed writer, flush and compaction output (T-038–T-045). |
@@ -733,7 +748,7 @@ lengths, inconsistent chunk counts, and offset lists that are not zero-based
 and strictly increasing. One extra offset is accepted: Cassandra's compaction
 writer ends with an empty chunk (no payload, CRC32 of nothing) that its own
 reader never addresses. The offset is kept as the end of the last data chunk,
-and `CompressionInfo::data_chunk_count()` (used for cache warming and
+and `CompressionInfo::data_chunk_count()` (used for write-through and
 residency) excludes it. It validates the encoded option/offset extents before
 walking them or allocating the offset vector. The `fuzz/` package keeps
 `sstable_offsets` and `checksum_parsing` targets seeded from the checked-in
@@ -997,19 +1012,14 @@ the refused pages' history on the refusal path only (the gate stays loads):
 | `lock_disabled` | page locking is off |
 
 After #743 the remaining ~2% of `index_mapped` hand-offs had no lock refusal
-behind them. The cause is new generations: flush and compaction outputs are
-seeded into the reader pool before publication, so their first reads find the
-reader resident and the index unlocked. `SSTableReader::lock_index_ahead` locks
-a demand-paged `Partitions.db`/`Rows.db` whole before publication. It is called
-from the storage crate's pre-publication warm, behind the same switches
-(`FERROSA_SSTABLE_WARM`, the per-table warm switch, and
-`FERROSA_SSTABLE_INDEX_MMAP_LOCK_RESIDENT`). It reserves only free index budget:
-when the budget is short it locks nothing and evicts nothing, and the first
-reads lock their own pages on a blocking thread as before. The pages' access
-bits stay clear, so pages no read uses are the first eviction victims. Outcomes
-are counted in `ferrosa_sstable_index_lock_ahead_total{outcome}` (`locked`,
-`disabled`, `budget`, `memlock_limit`, `permission`, `other`); an `mlock`
-failure is also a `page_lock_refused` with its usual edge WARN.
+behind them: they were the first reads of new generations, whose index no read
+had locked yet. An earlier fix locked each new generation's whole index ahead
+of publication from free budget. It is removed: it assumed a new index fits,
+and filled the budget with whole files whether or not reads used them. A new
+generation's index pages now lock as reads touch them, and cold pages are
+evicted for room (`cold_mapping` counts the first refusal of a generation no
+read has used). Locking a flush's index pages as they are written, with the
+same eviction, is the open alternative.
 
 The `memlock_limit` and `permission` refusals are tested against the real
 kernel: `index_residency::memlock_tests` re-runs the test binary as a child
@@ -1056,8 +1066,9 @@ What it shares with BTI, so a table can be swapped between the two:
   frame body (`fnf::pack`). The header names the codec; a frame that does not
   shrink is stored as written. There is no `CompressionInfo.db`.
 - **Caching.** A decoded slot is cached as a decompressed BTI chunk is: in the
-  process-wide resident cache, warmed before the file serves reads, so a warm
-  point read completes on the storage engine's inline path.
+  process-wide resident cache, so a cached point read completes on the
+  storage engine's inline path. `fnf` files are not written through: a new
+  one's slots load on first read.
 - **Every read path.** Point reads, partition iteration, scans, the
   compaction scan, digest and integrity verification.
 

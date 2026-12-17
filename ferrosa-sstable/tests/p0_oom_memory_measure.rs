@@ -126,6 +126,7 @@ fn build_and_open(n: usize, rows: usize) -> (tempfile::TempDir, SSTableReader<Fi
         chunk_size: 16 * 1024,
         verify_output: false,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
     let mut writer = SSTableWriter::new_file_backed(options, header(), staging.join("Data.raw"))
         .expect("new_file_backed");
@@ -254,6 +255,7 @@ fn writer_finish_verify_clone_is_measurable() {
             chunk_size: 16 * 1024,
             verify_output: verify,
             format: Default::default(),
+            output_cache: ferrosa_sstable::OutputCache::Plain,
         };
         let mut writer = SSTableWriter::new(options, header());
         let mut parts: Vec<Partition> = (0..N).map(|i| partition(i, ROWS)).collect();
