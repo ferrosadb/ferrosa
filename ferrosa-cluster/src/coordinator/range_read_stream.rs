@@ -1732,6 +1732,9 @@ struct WindowedReplicaForwarder {
     /// than a global index or range request.
     keyed_partition: Option<Vec<u8>>,
     window_chunks: u32,
+    /// The columns `wanted` and the replica's rows are numbered by. Taken once,
+    /// so every window of the stream uses the same numbers.
+    layout: Arc<ferrosa_storage::column_layout::ColumnLayout>,
     /// Set true ONLY when this replica's logical stream ends for a reason that
     /// makes a silent `remote_tx` close SAFE for the merge to read as "this
     /// source is done": either the producer signalled genuine exhaustion
@@ -1778,8 +1781,8 @@ impl WindowedReplicaForwarder {
             after_clustering: start_clustering,
             max_chunks: self.window_chunks,
         };
-        bincode::serialize(&payload)
-            .map(|body| Message::IndexReadInPartitionStreamRequest(Bytes::from(body)))
+        crate::row_layout::encode_with_layout(&payload, &self.layout)
+            .map(Message::IndexReadInPartitionStreamRequest)
             .map_err(|e| ClusterError::Internal(format!("keyed index stream: encode request: {e}")))
     }
 
@@ -1800,11 +1803,9 @@ impl WindowedReplicaForwarder {
             start_clustering,
             max_chunks: self.window_chunks,
         };
-        bincode::serialize(&req_payload)
-            .map(Bytes::from)
-            .map_err(|e| {
-                ClusterError::Internal(format!("streaming range read: encode request: {e}"))
-            })
+        crate::row_layout::encode_with_layout(&req_payload, &self.layout).map_err(|e| {
+            ClusterError::Internal(format!("streaming range read: encode request: {e}"))
+        })
     }
 
     /// Drive the logical stream across window continuations. `request_id` /
@@ -1979,6 +1980,7 @@ impl ClusterCoordinator {
             index_key: index.map(|(_, key)| key.to_vec()),
             keyed_partition: None,
             window_chunks,
+            layout: self.storage.column_layout(table_id)?,
             clean_end: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         self.launch_windowed_forwarder(
@@ -2021,6 +2023,7 @@ impl ClusterCoordinator {
             index_key: Some(index_key.to_vec()),
             keyed_partition: Some(partition_key.to_vec()),
             window_chunks: STREAM_WINDOW_CHUNKS,
+            layout: self.storage.column_layout(table_id)?,
             clean_end: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         self.launch_windowed_forwarder(forwarder, None, None).await

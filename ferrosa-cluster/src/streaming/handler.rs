@@ -88,37 +88,48 @@ impl RpcHandler for StreamHandler {
                     .map_err(|e| tracing::error!("StreamChunk: deserialize failed: {e}"))
                     .ok()?;
                 let session_id = payload.session_id;
-                if let Some(mut session) = self.sessions.get_mut(&session_id) {
-                    if let Err(e) = session.apply_chunk(payload) {
+                // The borrow of the session ends with this statement: removing a
+                // session still borrowed from the map waits on itself.
+                let applied = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .map(|mut session| session.apply_chunk(payload));
+                match applied {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
                         tracing::error!(session_id, "StreamChunk: apply failed: {e}");
                         self.sessions.remove(&session_id);
                     }
-                } else {
-                    tracing::warn!(
+                    None => tracing::warn!(
                         session_id,
                         "StreamChunk: no session found (missed StreamStart?)"
-                    );
+                    ),
                 }
                 Some(Message::StreamChunk(ack()))
             }
             Message::StreamEnd(b) => {
-                let payload: StreamEndPayload = match bincode::deserialize(&b) {
-                    Ok(payload) => payload,
-                    Err(e) => {
-                        tracing::error!("StreamEnd: deserialize failed: {e}");
-                        return Some(stream_end_reply(
-                            0,
-                            StreamEndOutcome::Rejected {
-                                reason: format!("StreamEnd payload did not decode: {e}"),
-                            },
-                        ));
-                    }
-                };
+                let (payload, layout) =
+                    match crate::row_layout::decode_with_layout::<StreamEndPayload>(&b) {
+                        Ok(decoded) => decoded,
+                        Err(e) => {
+                            tracing::error!("StreamEnd: deserialize failed: {e}");
+                            return Some(stream_end_reply(
+                                0,
+                                StreamEndOutcome::Rejected {
+                                    reason: format!("StreamEnd payload did not decode: {e}"),
+                                },
+                            ));
+                        }
+                    };
                 let session_id = payload.session_id;
                 // The reply carries the verdict (P0-2): a sender that changes
                 // membership must learn whether the data landed, not merely
                 // that the message arrived.
-                let outcome = if let Some((_, session)) = self.sessions.remove(&session_id) {
+                let outcome = if let Some((_, mut session)) = self.sessions.remove(&session_id) {
+                    if let (Some(table), Some(layout)) = (session.table.as_ref(), &layout) {
+                        crate::row_layout::await_columns(&self.storage, table, layout).await;
+                    }
+                    session.sender_layout = layout;
                     match session.finish(payload, &self.storage) {
                         Ok(result) => {
                             tracing::info!(
@@ -200,16 +211,22 @@ impl RpcHandler for SstableStreamHandler {
                     })
                     .ok()?;
                 let session_id = payload.session_id;
-                if let Some(mut session) = self.sessions.get_mut(&session_id) {
-                    if let Err(e) = session.apply_chunk(payload) {
+                // The borrow of the session ends with this statement: removing a
+                // session still borrowed from the map waits on itself.
+                let applied = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .map(|mut session| session.apply_chunk(payload));
+                match applied {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
                         tracing::error!(session_id, "SstableStreamChunk: apply failed: {e}");
                         self.sessions.remove(&session_id);
                     }
-                } else {
-                    tracing::warn!(
+                    None => tracing::warn!(
                         session_id,
                         "SstableStreamChunk: no session found (missed Start?)"
-                    );
+                    ),
                 }
                 Some(Message::SstableStreamChunk(ack()))
             }
@@ -319,6 +336,97 @@ mod tests {
             panic!("expected a StreamEnd reply, got {reply:?}");
         };
         bincode::deserialize(bytes).expect("StreamEnd reply must carry a StreamEndAck verdict")
+    }
+
+    /// Run `test` on its own thread and runtime, and fail if it hangs: a
+    /// handler that blocks on its own session map never returns to the runtime.
+    fn must_finish(test: impl std::future::Future<Output = ()> + Send + 'static) {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(test);
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the handler must answer a chunk it cannot stage");
+    }
+
+    /// A chunk that cannot be staged (a full disk) ends its session. Removing
+    /// the session while still borrowing it from the map blocked the runtime
+    /// thread for good.
+    #[test]
+    fn a_row_chunk_that_cannot_be_staged_ends_the_session() {
+        must_finish(async {
+            let dir = tempfile::tempdir().unwrap();
+            let handler = StreamHandler::new(test_storage(dir.path()));
+            let session_id = crate::streaming::new_session_id();
+            let mut session = StreamReceiver::begin(StreamStartPayload {
+                session_id,
+                source_node: 1,
+                token_range_start: i64::MIN,
+                token_range_end: i64::MAX,
+                estimated_bytes: 0,
+            });
+            session.staging_error = Some("no space left on device".into());
+            handler.sessions.insert(session_id, session);
+
+            let chunk = StreamChunkPayload {
+                session_id,
+                mutations: vec![],
+            };
+            let chunk = Bytes::from(bincode::serialize(&chunk).unwrap());
+            handler
+                .handle(peer(), Message::StreamChunk(chunk))
+                .await
+                .expect("StreamChunk reply");
+            assert!(handler.sessions.is_empty());
+        });
+    }
+
+    #[test]
+    fn an_sstable_chunk_that_cannot_be_staged_ends_the_session() {
+        must_finish(async {
+            let dir = tempfile::tempdir().unwrap();
+            // A file where the staging directory's parent should be.
+            std::fs::write(dir.path().join("sstables"), b"").unwrap();
+            let handler = SstableStreamHandler::new(dir.path().to_path_buf());
+            let session_id = crate::streaming::new_session_id();
+            let start = SstableStreamStartPayload {
+                session_id,
+                source_node: 1,
+                keyspace: "ks".into(),
+                table: "t".into(),
+                sstable_id: "1".into(),
+                components: vec![crate::streaming::sstable_transfer::SSTableComponent {
+                    name: "Data.db".into(),
+                    size: 1,
+                }],
+                total_bytes: 1,
+            };
+            let start = Bytes::from(bincode::serialize(&start).unwrap());
+            handler
+                .handle(peer(), Message::SstableStreamStart(start))
+                .await
+                .expect("SstableStreamStart reply");
+            assert_eq!(handler.sessions.len(), 1);
+
+            let chunk = SstableStreamChunkPayload {
+                session_id,
+                component: "Data.db".into(),
+                offset: 0,
+                data: vec![1],
+            };
+            let chunk = Bytes::from(bincode::serialize(&chunk).unwrap());
+            handler
+                .handle(peer(), Message::SstableStreamChunk(chunk))
+                .await
+                .expect("SstableStreamChunk reply");
+            assert!(handler.sessions.is_empty());
+        });
     }
 
     /// Two sources stream to one receiver at once: both `StreamStart`s arrive

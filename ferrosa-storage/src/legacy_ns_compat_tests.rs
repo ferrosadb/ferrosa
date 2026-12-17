@@ -557,6 +557,7 @@ fn rows_stamped_in_microseconds_by_532_are_unchanged() {
 fn pitr_includes_a_legacy_mutation_written_before_the_target() {
     let t0 = wall_now_us();
     let legacy = crate::Mutation {
+        layout: None,
         mutation_id: [7u8; 16],
         keyspace: KS.to_string(),
         table: TABLE.to_string(),

@@ -711,6 +711,11 @@ pub struct FerrosStateMachine {
     /// The group's committed log, read only by startup recovery to order a
     /// persisted snapshot against table replacements committed after it.
     committed_log: Option<super::log_store::CommittedLogReader>,
+    /// Schemas this node's engine already had when it started; set once, by
+    /// startup recovery.
+    schema_floors: Arc<super::schema_floor::SchemaFloors>,
+    /// The log entry a staged copy is applying.
+    applying: Option<u64>,
     #[cfg(test)]
     projection_syncs: Arc<std::sync::atomic::AtomicU64>,
     last_applied: Option<LogId<u64>>,
@@ -846,6 +851,8 @@ impl FerrosStateMachine {
             _physical_owner: None,
             apply_failure: self.apply_failure.clone(),
             committed_log: None,
+            schema_floors: Arc::clone(&self.schema_floors),
+            applying: None,
             #[cfg(test)]
             projection_syncs: Arc::clone(&self.projection_syncs),
         }
@@ -1018,6 +1025,8 @@ impl FerrosStateMachine {
             unconsumed_input: None,
             apply_failure: None,
             committed_log: None,
+            schema_floors: Arc::default(),
+            applying: None,
             #[cfg(test)]
             projection_syncs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
@@ -1219,6 +1228,8 @@ impl FerrosStateMachine {
             unconsumed_input: None,
             apply_failure: None,
             committed_log: None,
+            schema_floors: Arc::default(),
+            applying: None,
             #[cfg(test)]
             projection_syncs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
@@ -1547,6 +1558,47 @@ impl FerrosStateMachine {
         Ok(conflicts)
     }
 
+    /// The newer schema this node's engine has for `table`, when the applied
+    /// log has not caught up with it.
+    fn schema_already_held(&self, table: &TableMetadata) -> Option<&TableMetadata> {
+        self.schema_floors
+            .ahead_of(
+                self.last_applied.map(|id| id.index),
+                &table.keyspace,
+                &table.name,
+            )
+            .filter(|ahead| ahead.id == table.id)
+    }
+
+    /// Find the schemas this node must not go back behind while it replays its
+    /// log after `start`, where the tables were `tables`, and give them to the
+    /// schema registry, whose own file can lag the engine's.
+    fn hold_schemas_already_applied(
+        &mut self,
+        start: u64,
+        tables: BTreeMap<(String, String), TableMetadata>,
+    ) -> Result<(), ferrosa_schema::SchemaError> {
+        let (Some(engine), Some(log)) = (&self.engine, &self.committed_log) else {
+            return Ok(());
+        };
+        let floors = super::schema_floor::SchemaFloors::find(engine, log, start, tables);
+        if let Some(schema) = &self.schema {
+            let registered = schema.snapshot();
+            for table in floors.tables() {
+                let name = (table.keyspace.clone(), table.name.clone());
+                if registered
+                    .tables
+                    .get(&name)
+                    .is_some_and(|t| t.id == table.id)
+                {
+                    schema.replace_table_internal(table.clone())?;
+                }
+            }
+        }
+        self.schema_floors = Arc::new(floors);
+        Ok(())
+    }
+
     fn sync_schema_and_engine_from_state(
         &self,
         context: &'static str,
@@ -1592,7 +1644,7 @@ impl FerrosStateMachine {
                     .state
                     .tables
                     .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .map(|(k, v)| (k.clone(), self.schema_already_held(v).unwrap_or(v).clone()))
                     .collect(),
                 roles: self
                     .state
@@ -1651,6 +1703,9 @@ impl FerrosStateMachine {
         // too so both paths land a schema the same way.
         if let Some(engine) = &self.engine {
             for table in self.state.tables.values() {
+                if self.schema_already_held(table).is_some() {
+                    continue;
+                }
                 let schema = table.to_storage_schema();
                 let table_id = TableId::new(&schema.keyspace, &schema.table);
                 if engine.table_schema(&table_id).is_some() {
@@ -2040,12 +2095,12 @@ impl FerrosStateMachine {
                     }
                 }
             }
-            let Some(path) = self.snapshot_path.clone() else {
+            let Some(path) = self.snapshot_path.clone().filter(|path| path.exists()) else {
+                // Replay starts from the first entry of the log.
+                self.hold_schemas_already_applied(0, BTreeMap::new())
+                    .map_err(|e| StorageIOError::read_state_machine(to_any_error(e)))?;
                 return Ok(false);
             };
-            if !path.exists() {
-                return Ok(false);
-            }
 
             let PersistedSnapshot { meta, bytes } = read_persisted_snapshot(&path)
                 .map_err(|e| StorageIOError::read_state_machine(to_any_error(e)))?;
@@ -2053,6 +2108,12 @@ impl FerrosStateMachine {
                 Ok(ordered) => ordered,
                 Err(refusal) => return self.refuse_or_quarantine_unordered(refusal),
             };
+            let tables = decode_snapshot(&bytes)
+                .map_err(|e| StorageIOError::read_state_machine(to_any_error(e)))?
+                .state
+                .tables;
+            self.hold_schemas_already_applied(meta.last_log_id.map_or(0, |id| id.index), tables)
+                .map_err(|e| StorageIOError::read_state_machine(to_any_error(e)))?;
             self.apply_snapshot_data_from(&meta, &bytes, SnapshotSource::Persisted)
                 .map_err(|error| *error)?;
             self.publish_snapshot(meta, bytes);
@@ -2327,7 +2388,13 @@ impl FerrosStateMachine {
                 // schema drift. Both `create_table_internal` and
                 // `register_table` are idempotent.
                 if let Some(schema) = &self.schema {
-                    if let Err(e) = schema.create_table_internal(*table.clone()) {
+                    let already = self.applying.and_then(|index| {
+                        self.schema_floors
+                            .ahead_of(Some(index), &table.keyspace, &table.name)
+                            .filter(|ahead| ahead.id == table.id)
+                    });
+                    let published = already.unwrap_or(&table).clone();
+                    if let Err(e) = schema.create_table_internal(published) {
                         tracing::error!(%e, keyspace = %table.keyspace, table = %table.name, "Raft apply: create_table_internal failed — shared schema diverged");
                         apply_errors.push(ApplyError::Other(format!(
                             "create_table_internal({}.{}) failed: {e}",
@@ -2415,26 +2482,20 @@ impl FerrosStateMachine {
                         .tables
                         .get_mut(&(keyspace.clone(), table.clone()));
                     if let Some(tbl) = tbl {
-                        if let Some(params) = &updates.params {
-                            tbl.params = params.clone();
-                        }
-                        for col in &updates.add_columns {
-                            tbl.columns.insert(col.name.clone(), col.clone());
-                        }
-                        for col_name in &updates.drop_columns {
-                            tbl.columns.shift_remove(col_name);
-                        }
-                        if let Some(extensions) = &updates.extensions {
-                            for (k, v) in extensions {
-                                tbl.extensions.insert(k.clone(), v.clone());
-                            }
-                        }
+                        super::schema_floor::alter(tbl, &updates);
                         Some(tbl.to_storage_schema())
                     } else {
                         None
                     }
                 };
-                if let Some(schema) = &self.schema {
+                // A replayed ALTER the engine is already past must not take the
+                // live schema back; the entry at the floor lands it in full.
+                let live = self.applying.is_none_or(|index| {
+                    self.schema_floors
+                        .ahead_of(Some(index), &keyspace, &table)
+                        .is_none()
+                });
+                if let Some(schema) = self.schema.as_ref().filter(|_| live) {
                     // The registry's internal ALTER is an idempotent no-op for
                     // a missing table. That is not success when committed Raft
                     // metadata still requires this table to exist locally.
@@ -2462,7 +2523,9 @@ impl FerrosStateMachine {
                 // whose regular_columns.len() is too small, and the writer's
                 // out-of-range-col_idx assertion would fire
                 // (bug-sstable-writer-produces-zero-byte-rows-db.md).
-                if let (Some(engine), Some(new_schema)) = (&self.engine, new_storage_schema) {
+                if let (Some(engine), Some(new_schema)) =
+                    (self.engine.as_ref().filter(|_| live), new_storage_schema)
+                {
                     let tid = TableId::new(&keyspace, &table);
                     if engine.table_schema(&tid).is_none() {
                         // Refusal, not a storage failure: this node's engine has
@@ -3454,7 +3517,7 @@ impl RaftStateMachine<FerrosRaftConfig> for FerrosStateMachine {
                             | RaftOp::DropKeyspace(_)
                             | RaftOp::AccordApply { .. }
                     );
-                    let mut commands = vec![cmd];
+                    let mut commands = vec![(entry.log_id.index, cmd)];
                     let mut last_log_id = entry.log_id;
                     while groupable
                         && matches!(
@@ -3467,7 +3530,7 @@ impl RaftStateMachine<FerrosRaftConfig> for FerrosStateMachine {
                             break;
                         };
                         if let EntryPayload::Normal(command) = next.payload {
-                            commands.push(command);
+                            commands.push((next.log_id.index, command));
                             last_log_id = next.log_id;
                         }
                     }
@@ -3486,7 +3549,8 @@ impl RaftStateMachine<FerrosRaftConfig> for FerrosStateMachine {
                             let transition = || {
                                 let mut responses = Vec::with_capacity(commands.len());
                                 let mut dirty = false;
-                                for command in commands {
+                                for (index, command) in commands {
+                                    staged.applying = Some(index);
                                     let (response, system_writes) =
                                         staged.apply_command(command)?;
                                     dirty |= staged.flush_pending_system_writes(system_writes)?;
@@ -3579,6 +3643,8 @@ impl RaftStateMachine<FerrosRaftConfig> for FerrosStateMachine {
             _physical_owner: None,
             apply_failure: self.apply_failure.clone(),
             committed_log: None,
+            schema_floors: Arc::clone(&self.schema_floors),
+            applying: None,
             #[cfg(test)]
             projection_syncs: Arc::clone(&self.projection_syncs),
         }
@@ -10785,6 +10851,143 @@ pub(crate) mod tests {
                 "marker {marker:?}: the row acknowledged into the new incarnation survives"
             );
         }
+    }
+
+    fn column_names(schema: &ferrosa_common::schema::TableSchema) -> Vec<String> {
+        schema
+            .regular_columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
+    fn add_column(index: u64, name: &str) -> Entry<FerrosRaftConfig> {
+        let column = ColumnMetadata {
+            name: name.into(),
+            kind: ColumnKind::Regular,
+            position: 0,
+            column_type: "text".into(),
+            clustering_order: ClusteringOrder::None,
+            mask: None,
+            char_width: None,
+        };
+        make_entry(
+            1,
+            index,
+            RaftOp::AlterTable {
+                keyspace: "floor_ks".into(),
+                table: "kv".into(),
+                updates: Box::new(ferrosa_schema::TableUpdates {
+                    params: None,
+                    add_columns: vec![column],
+                    drop_columns: vec![],
+                    extensions: None,
+                }),
+            },
+        )
+    }
+
+    /// CREATE, then three ALTERs (entries 3, 4, 5), each moving later columns.
+    fn altered_table_log(table: &TableMetadata) -> Vec<Entry<FerrosRaftConfig>> {
+        vec![
+            make_entry(1, 1, RaftOp::CreateKeyspace(simple_keyspace("floor_ks"))),
+            make_entry(1, 2, RaftOp::CreateTable(Box::new(table.clone()))),
+            add_column(3, "a3"),
+            add_column(4, "a2"),
+            add_column(5, "a1"),
+        ]
+    }
+
+    /// A node that applied entries `..=applied` of [`altered_table_log`], with
+    /// a snapshot at `snapshot` if any, restarts. At no point of its recovery
+    /// and replay may the engine or the registry have fewer columns than the
+    /// engine had on disk.
+    async fn restart_never_moves_the_schema_back(snapshot: Option<usize>, applied: usize) {
+        use openraft::storage::RaftLogStorage;
+        let dir = tempfile::tempdir().unwrap();
+        let raft_dir = dir.path().join("raft");
+        std::fs::create_dir_all(&raft_dir).unwrap();
+        let path = raft_dir.join("state-machine.snapshot.bin");
+        let engine = test_engine(&dir.path().join("engine"));
+        engine.register_system_tables().unwrap();
+        let entries = altered_table_log(&simple_table("floor_ks", "kv"));
+        let mut live = FerrosStateMachine::with_side_effects_and_snapshot_path(
+            Arc::new(test_schema_instance()),
+            Arc::clone(&engine),
+            path.clone(),
+        );
+        let cut = snapshot.unwrap_or(0);
+        if cut > 0 {
+            live.apply(entries[..cut].to_vec()).await.unwrap();
+            live.build_snapshot().await.unwrap();
+        }
+        live.apply(entries[cut..applied].to_vec()).await.unwrap();
+        drop(live);
+        let mut log = super::super::log_store::SledLogStore::new(&raft_dir).unwrap();
+        log.append_recovery_fixture(entries.clone()).await.unwrap();
+        log.save_committed(entries.last().map(|entry| entry.log_id))
+            .await
+            .unwrap();
+
+        let id = TableId::new("floor_ks", "kv");
+        let on_disk = column_names(&engine.table_schema(&id).unwrap());
+        let registry = Arc::new(test_schema_instance());
+        let mut restarted = FerrosStateMachine::with_side_effects_and_snapshot_path(
+            Arc::clone(&registry),
+            Arc::clone(&engine),
+            path,
+        );
+        restarted.set_committed_log(log.committed_reader());
+        assert_eq!(
+            restarted.recover_from_persisted_snapshot().unwrap(),
+            snapshot.is_some()
+        );
+        let check = |at: &str, index: usize| {
+            let expected = if index <= applied {
+                on_disk.clone()
+            } else {
+                (1..=index - 2)
+                    .map(|n| format!("a{}", 4 - n))
+                    .rev()
+                    .chain(["value".into()])
+                    .collect()
+            };
+            let served = column_names(&engine.table_schema(&id).unwrap());
+            assert_eq!(served, expected, "engine, {at}, entry {index}");
+            let registered = registry.snapshot();
+            if let Some(table) = registered.tables.get(&("floor_ks".into(), "kv".into())) {
+                let registered = column_names(&table.to_storage_schema());
+                assert_eq!(registered, expected, "registry, {at}, entry {index}");
+            }
+        };
+        check("after recovery", cut);
+        for (at, entry) in entries.iter().enumerate().skip(cut) {
+            restarted.apply(vec![entry.clone()]).await.unwrap();
+            check("after replay", at + 1);
+        }
+        assert_eq!(
+            column_names(&engine.table_schema(&id).unwrap()),
+            ["a1", "a2", "a3", "value"]
+        );
+    }
+
+    /// t_91e466cd, run 1-1: the snapshot's older schema replaced the engine's
+    /// while the node was already serving, and replay walked it forward again.
+    #[tokio::test]
+    async fn a_lagging_snapshot_does_not_move_the_schema_back() {
+        restart_never_moves_the_schema_back(Some(3), 5).await;
+    }
+
+    #[tokio::test]
+    async fn replay_without_a_snapshot_does_not_move_the_schema_back() {
+        restart_never_moves_the_schema_back(None, 5).await;
+    }
+
+    /// Entry 5 was logged but not applied before the stop: the engine holds
+    /// entry 4's schema, and replay still lands entry 5.
+    #[tokio::test]
+    async fn replay_still_applies_the_alter_the_engine_had_not_seen() {
+        restart_never_moves_the_schema_back(Some(2), 4).await;
     }
 
     /// t_264c39f1: when the committed log stops BEFORE the CREATE that minted

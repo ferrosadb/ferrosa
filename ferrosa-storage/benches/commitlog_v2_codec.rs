@@ -40,6 +40,7 @@ fn lab_mutation(n: u32) -> Mutation {
         .map(|i| b'a' + ((u32::from(i) + n) % 26) as u8)
         .collect();
     Mutation {
+        layout: None,
         mutation_id: *uuid_like(n),
         keyspace: "baselines".into(),
         table: "keyvalue".into(),

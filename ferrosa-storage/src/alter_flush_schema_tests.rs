@@ -421,8 +421,18 @@ fn replayed_mixed_rows_with_shifted_ordinals_refuse_rather_than_misattribute() {
         );
         assert_eq!(
             read_cells(&engine, &tid, "k1"),
-            vec![(0, b"m0".to_vec()), (1, b"n0".to_vec())],
-            "the refused rows must stay readable in the memtable, unaltered"
+            vec![(1, b"m0".to_vec()), (2, b"n0".to_vec())],
+            "the refused rows must stay readable, m and n under their own columns \
+             (the ALTER published a, m, n)"
+        );
+        assert_eq!(
+            read_cells(&engine, &tid, "k2"),
+            vec![
+                (0, b"a1".to_vec()),
+                (1, b"m1".to_vec()),
+                (2, b"n1".to_vec())
+            ],
+            "a row already numbered by the new columns is not renumbered again"
         );
     }
 

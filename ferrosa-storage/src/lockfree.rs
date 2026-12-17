@@ -134,27 +134,48 @@ pub(crate) struct WriteGate {
 const SEALED: u64 = 1 << 63;
 
 /// One writer's admission through a [`WriteGate`]; leaving drops it.
+#[cfg(test)]
 #[must_use = "the writer is admitted only while the ticket is held"]
 pub(crate) struct GateTicket<'a>(&'a WriteGate);
 
+#[cfg(test)]
 impl Drop for GateTicket<'_> {
     fn drop(&mut self) {
-        self.0
-            .state
-            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        self.0.leave();
     }
 }
 
 impl WriteGate {
     /// Admit a writer, or `None` once the gate is sealed.
+    #[cfg(test)]
     pub(crate) fn try_enter(&self) -> Option<GateTicket<'_>> {
+        self.enter().then(|| GateTicket(self))
+    }
+
+    /// Admit a writer, or `false` once the gate is sealed. An admitted writer
+    /// must call [`Self::leave`] exactly once, so wrap this in a type whose
+    /// `Drop` does it.
+    #[must_use = "an admitted writer must leave"]
+    pub(crate) fn enter(&self) -> bool {
         let before = self.state.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if before & SEALED != 0 {
-            self.state
-                .fetch_sub(1, std::sync::atomic::Ordering::Release);
-            return None;
+        let admitted = before & SEALED == 0;
+        if !admitted {
+            self.leave();
         }
-        Some(GateTicket(self))
+        admitted
+    }
+
+    /// Count a writer inside a gate that is already sealed: what a flush sees
+    /// when an earlier one gave up waiting for it.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self) {
+        self.state.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// End an admission [`Self::enter`] gave.
+    pub(crate) fn leave(&self) {
+        self.state
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn is_sealed(&self) -> bool {
@@ -191,7 +212,8 @@ impl WriteGate {
                     "{inside} writers were still inside a sealed memtable after {deadline:?}"
                 )));
             }
-            // A writer inside is mid-put on an in-memory memtable: spin
+            // A writer inside is appending to the commit log, which can wait
+            // for an fsync, or putting into the in-memory memtable: spin
             // briefly, then back off so a descheduled writer gets a core.
             if pause < std::time::Duration::from_micros(64) {
                 std::hint::spin_loop();

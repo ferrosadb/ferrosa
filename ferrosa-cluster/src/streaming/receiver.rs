@@ -65,6 +65,7 @@ pub(crate) fn resolve_stream_resident_buffer(raw: Option<&str>) -> usize {
 
 use ferrosa_common::key::DecoratedKey;
 use ferrosa_common::PartitionKey;
+use ferrosa_storage::column_layout::{ColumnLayout, LayoutMapping, UnknownColumn};
 use ferrosa_storage::engine::StorageEngine;
 use ferrosa_storage::TableId;
 
@@ -101,6 +102,13 @@ pub struct StreamSession {
     pub(crate) checksum: crc32fast::Hasher,
     pub(crate) received_mutations: u64,
     pub(crate) received_bytes: u64,
+    /// The table of the first mutation.
+    pub(crate) table: Option<TableId>,
+    /// Whether a later mutation named another table.
+    pub(crate) several_tables: bool,
+    /// The columns the sender numbered its cells by; `None` from an older
+    /// build, whose cells can only be stored by position.
+    pub(crate) sender_layout: Option<ColumnLayout>,
     /// Resident staging buffer: encoded `(len, mutation)` records held in memory
     /// before they SPILL to `staging_file`. Sized by `resident_buffer_bytes`.
     pub(crate) spill_buf: Vec<u8>,
@@ -131,6 +139,13 @@ impl StreamSession {
         }
 
         for mutation in &chunk.mutations {
+            match &self.table {
+                None => self.table = Some(TableId::new(&mutation.keyspace, &mutation.table)),
+                Some(first) => {
+                    self.several_tables |=
+                        first.keyspace != mutation.keyspace || first.table != mutation.table;
+                }
+            }
             let encoded = bincode::serialize(mutation).map_err(|e| {
                 ClusterError::Internal(format!("stream: failed to serialize mutation: {e}"))
             })?;
@@ -189,6 +204,32 @@ impl StreamSession {
         Ok(())
     }
 
+    /// From the sender's columns to this node's, and this node's. The latter go
+    /// with every row to storage: an `ALTER` can land while the session is
+    /// being applied.
+    fn column_mapping(&self, storage: &StorageEngine) -> Result<SessionColumns> {
+        let Some(table) = &self.table else {
+            return Ok(SessionColumns {
+                mapping: LayoutMapping::identity(),
+                own: None,
+            });
+        };
+        if self.sender_layout.is_some() && self.several_tables {
+            return Err(ClusterError::Internal(
+                "stream: one column layout was sent for rows of several tables".into(),
+            ));
+        }
+        let own = storage
+            .column_layout(table)
+            .map_err(|e| ClusterError::Internal(format!("stream: the columns of {table}: {e}")))?;
+        // Without a sender layout the session may hold rows of several tables,
+        // and `own` describes only the first.
+        Ok(SessionColumns {
+            mapping: crate::row_layout::mapping(self.sender_layout.as_ref(), Some(&own)),
+            own: (!self.several_tables).then_some(own),
+        })
+    }
+
     /// Validate `StreamEnd` and apply all accumulated mutations to `storage`.
     ///
     /// On checksum failure the mutations are discarded and an error is returned.
@@ -225,6 +266,8 @@ impl StreamSession {
                 computed_checksum, end.checksum
             )));
         }
+
+        let columns = self.column_mapping(storage)?;
 
         // Spill anything still resident before sealing the staging file, so the
         // replay below sees every accepted mutation.
@@ -288,17 +331,7 @@ impl StreamSession {
             // The whole partition: deletion, static row and rows, the rows
             // pulled one at a time from the decoded payload. Writing `rows`
             // alone resurrected what the source had deleted (P0-3).
-            let written = storage
-                .apply_partition_parts(
-                    &table_id,
-                    &key,
-                    streamed.deletion,
-                    streamed.static_row,
-                    streamed.rows,
-                )
-                .map_err(|e| {
-                    ClusterError::Internal(format!("stream: storage write failed: {e}"))
-                })?;
+            let written = store_partition(storage, &table_id, &key, streamed, &columns)?;
             // A payload that carried nothing writes nothing; count it so the
             // session log shows it rather than reporting it as applied data.
             if written == 0 {
@@ -319,6 +352,49 @@ impl StreamSession {
             applied,
         })
     }
+}
+
+/// How a session's cells are numbered by its sender and by this node.
+struct SessionColumns {
+    mapping: LayoutMapping,
+    /// `None` when the session does not name one table.
+    own: Option<std::sync::Arc<ColumnLayout>>,
+}
+
+/// Write one streamed partition, its cells renumbered by `columns`. Refused,
+/// with nothing written, when a cell has no place in this node's columns.
+fn store_partition(
+    storage: &StorageEngine,
+    table_id: &TableId,
+    key: &DecoratedKey,
+    streamed: super::StreamedPartition,
+    columns: &SessionColumns,
+) -> Result<usize> {
+    let SessionColumns { mapping, own } = columns;
+    let super::StreamedPartition {
+        deletion,
+        mut static_row,
+        rows,
+    } = streamed;
+    let written = if mapping.is_identity() {
+        storage.apply_partition_parts(table_id, key, deletion, static_row, rows, own.as_ref())
+    } else {
+        let refused = |e| {
+            crate::row_layout::note_refused();
+            ClusterError::Internal(format!("stream: refusing a partition of {table_id}: {e}"))
+        };
+        if let Some(row) = &mut static_row {
+            mapping
+                .map_cells(&mut row.cells, UnknownColumn::Refuse)
+                .map_err(refused)?;
+        }
+        let mut rows: Vec<_> = rows.collect();
+        mapping
+            .map_rows(&mut rows, UnknownColumn::Refuse)
+            .map_err(refused)?;
+        storage.apply_partition_parts(table_id, key, deletion, static_row, rows, own.as_ref())
+    };
+    written.map_err(|e| ClusterError::Internal(format!("stream: storage write failed: {e}")))
 }
 
 /// Decode a streamed partition (legacy `Vec<RowWire>` or the versioned
@@ -391,6 +467,9 @@ impl StreamReceiver {
             staging_path,
             staging_file,
             staging_error,
+            table: None,
+            several_tables: false,
+            sender_layout: None,
             received_mutations: 0,
             received_bytes: 0,
             spill_buf: Vec::new(),
@@ -931,6 +1010,44 @@ mod tests {
             )
             .unwrap();
         assert!(stored.is_none(), "nothing may be stored: {stored:?}");
+    }
+
+    /// One layout cannot number the rows of two tables, so nothing is stored.
+    #[test]
+    fn one_layout_sent_for_two_tables_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(dir.path());
+        register_table(&storage, "ks", "tbl");
+        register_table(&storage, "ks", "other");
+        let mut second = make_mutation(2);
+        second.table = "other".to_string();
+        let mutations = vec![make_mutation(1), second];
+        let checksum = compute_checksum(&mutations);
+        let session_id = 9141;
+        let mut session = StreamReceiver::begin(StreamStartPayload {
+            session_id,
+            source_node: 14,
+            token_range_start: i64::MIN,
+            token_range_end: i64::MAX,
+            estimated_bytes: 0,
+        });
+        session
+            .apply_chunk(StreamChunkPayload {
+                session_id,
+                mutations,
+            })
+            .unwrap();
+        let table = TableId::new("ks", "tbl");
+        session.sender_layout = Some((*storage.column_layout(&table).unwrap()).clone());
+        let end = StreamEndPayload {
+            session_id,
+            total_mutations: 2,
+            checksum,
+        };
+        let refused = session.finish(end, &storage).expect_err("two tables");
+        assert!(refused.to_string().contains("several tables"), "{refused}");
+        let key = DecoratedKey::new(PartitionKey::new(make_mutation(1).key));
+        assert!(storage.read(&table, &key).unwrap().is_none());
     }
 
     /// Bootstrap/decommission/rebalance streaming must deliver a non-frozen

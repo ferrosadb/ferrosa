@@ -47,6 +47,7 @@ use ferrosa_common::key::{DecoratedKey, PartitionKey};
 use ferrosa_common::schema::{ColumnDefinition, TableSchema};
 use ferrosa_common::CellValue;
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Partition, Row};
+use ferrosa_storage::column_layout::ColumnLayout;
 use ferrosa_storage::{
     CommitLogConfig, CompactionConfig, StorageEngine, StorageEngineConfig, TableId,
 };
@@ -113,6 +114,27 @@ impl PeerEventListener for NoopListener {
     fn on_peer_failed(&self, _peer_id: uuid::Uuid) {}
 }
 
+fn table_schema() -> TableSchema {
+    TableSchema {
+        keyspace: KS.to_string(),
+        table: TBL.to_string(),
+        key_type: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+        clustering_columns: vec![],
+        static_columns: vec![],
+        regular_columns: vec![
+            ColumnDefinition {
+                name: "v0".to_string(),
+                type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+            },
+            ColumnDefinition {
+                name: "v1".to_string(),
+                type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+            },
+        ],
+        extensions: Default::default(),
+    }
+}
+
 fn engine(dir: &std::path::Path) -> Arc<StorageEngine> {
     let config = StorageEngineConfig {
         commit_log: CommitLogConfig {
@@ -138,25 +160,7 @@ fn engine(dir: &std::path::Path) -> Arc<StorageEngine> {
         cache_hot_window_secs: 900,
     };
     let engine = Arc::new(StorageEngine::new(config, None).unwrap());
-    let schema = TableSchema {
-        keyspace: KS.to_string(),
-        table: TBL.to_string(),
-        key_type: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
-        clustering_columns: vec![],
-        static_columns: vec![],
-        regular_columns: vec![
-            ColumnDefinition {
-                name: "v0".to_string(),
-                type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
-            },
-            ColumnDefinition {
-                name: "v1".to_string(),
-                type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
-            },
-        ],
-        extensions: Default::default(),
-    };
-    engine.register_table(schema).unwrap();
+    engine.register_table(table_schema()).unwrap();
     let wide_schema = TableSchema {
         keyspace: KS.to_string(),
         table: TBL_WIDE.to_string(),
@@ -218,6 +222,8 @@ struct ParkingReader {
     prefix: usize,
     live: Arc<AtomicUsize>,
     park: Arc<Notify>,
+    /// The columns of the rows it emits.
+    layout: Arc<ColumnLayout>,
 }
 
 struct LiveGuard(Arc<AtomicUsize>);
@@ -228,6 +234,10 @@ impl Drop for LiveGuard {
 }
 
 impl StreamRangeReader for ParkingReader {
+    fn column_layout(&self, _table_id: &TableId) -> ferrosa_common::Result<Arc<ColumnLayout>> {
+        Ok(self.layout.clone())
+    }
+
     fn range_iter<'a>(
         &'a self,
         _table_id: &TableId,
@@ -305,7 +315,12 @@ async fn spawn_replica(
         Arc::new(NoopListener),
     ));
     let sink_factory = Arc::new(PeerManagerSinkFactory::new(back.clone()));
-    let reader = Arc::new(ParkingReader { prefix, live, park });
+    let reader = Arc::new(ParkingReader {
+        prefix,
+        live,
+        park,
+        layout: Arc::new(ColumnLayout::from_schema(&table_schema()).unwrap()),
+    });
     // chunk_size = 1 so each emitted prefix partition flushes as its own chunk
     // immediately — the coordinator's merge sees remote data before the reader
     // parks (the handler otherwise buffers up to chunk_size partitions).

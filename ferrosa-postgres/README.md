@@ -1460,3 +1460,9 @@ use a single stable flushed generation and score its full-precision postings.
 The executor orders the selected rows again using the original SQL expression.
 Filters, joins, overlays, historical images and incomplete coverage use ordinary
 SQL scans. Multi-list training, probes and replicated index DDL are unsupported.
+
+## Write frames name their columns (t_91e466cd)
+
+A staged write's frame ends with the column layout its rows were built under,
+so a replica whose `ALTER TABLE` state differs stores each value under the right
+column or refuses it. See `ferrosa-cluster/specs/row-column-layout.md`.

@@ -101,20 +101,23 @@ fn setup() -> (Arc<Schema>, Arc<StorageEngine>, TempDir) {
         cache_hot_window_secs: 900,
     };
     let storage = Arc::new(StorageEngine::new(config, None).unwrap());
-    let schema = Arc::new(
-        Schema::new(SchemaConfig {
-            hasher: PasswordHasher::Bcrypt { cost: 4 },
-            password_policy: PasswordPolicy::permissive(),
-            auth_method: AuthMethod::Password,
-            rate_limit: RateLimitConfig::default(),
-            audit_sink: Box::new(TestAuditSink::new()),
-            secrets: Box::new(EnvSecretsProvider),
-            mode: DeploymentMode::Development,
-        })
-        .unwrap(),
-    );
-    ferrosa_schema::auth::bootstrap::seed_default_roles(&schema).unwrap();
+    let schema = Arc::new(new_schema());
     (schema, storage, dir)
+}
+
+fn new_schema() -> Schema {
+    let schema = Schema::new(SchemaConfig {
+        hasher: PasswordHasher::Bcrypt { cost: 4 },
+        password_policy: PasswordPolicy::permissive(),
+        auth_method: AuthMethod::Password,
+        rate_limit: RateLimitConfig::default(),
+        audit_sink: Box::new(TestAuditSink::new()),
+        secrets: Box::new(EnvSecretsProvider),
+        mode: DeploymentMode::Development,
+    })
+    .unwrap();
+    ferrosa_schema::auth::bootstrap::seed_default_roles(&schema).unwrap();
+    schema
 }
 
 fn superuser_auth() -> AuthContext {
@@ -3433,7 +3436,6 @@ async fn merge_triggers_adjacency_index_entry() {
 /// on the public MERGE HTTP path so that regressions in the executor are caught.
 #[tokio::test]
 async fn merge_triggers_adjacency_index_entry_hop_returns_rows() {
-    use ferrosa_common::schema::TableSchema;
     use ferrosa_graph::adjacency::observer::AdjacencyIndexObserver;
     use ferrosa_graph::adjacency::{adjacency_keyspace_name, adjacency_table_metadata};
 
@@ -3467,15 +3469,7 @@ async fn merge_triggers_adjacency_index_entry_hop_returns_rows() {
     // Register the adjacency table with the storage engine so derived mutations
     // have a memtable to land in.
     storage
-        .register_table(TableSchema {
-            keyspace: adj_ks_name.clone(),
-            table: "adjacency".to_string(),
-            key_type: "org.apache.cassandra.db.marshal.BytesType".to_string(),
-            clustering_columns: vec![],
-            static_columns: vec![],
-            regular_columns: vec![],
-            extensions: HashMap::new(),
-        })
+        .register_table(adjacency_table_metadata("social").to_storage_schema())
         .unwrap();
 
     // Wire the async observer drain task.  This spawns a tokio task that dequeues
@@ -3999,17 +3993,12 @@ fn create_memory_graph_schema(schema: &Schema) {
 }
 
 fn register_memory_tables_with_storage(storage: &StorageEngine) {
-    for (keyspace, table) in [("memory", "entity_v"), ("memory", "typed_edge_e")] {
-        let schema = TableSchema {
-            keyspace: keyspace.to_string(),
-            table: table.to_string(),
-            key_type: "org.apache.cassandra.db.marshal.BytesType".to_string(),
-            clustering_columns: vec![],
-            static_columns: vec![],
-            regular_columns: vec![],
-            extensions: HashMap::new(),
-        };
-        storage.register_table(schema).unwrap();
+    let schema = new_schema();
+    create_memory_graph_schema(&schema);
+    let snapshot = schema.snapshot();
+    for name in ["entity_v", "typed_edge_e"] {
+        let table = &snapshot.tables[&("memory".to_string(), name.to_string())];
+        storage.register_table(table.to_storage_schema()).unwrap();
     }
 }
 
@@ -4375,21 +4364,12 @@ fn create_agent_memory_real_graph_schema(schema: &Schema) {
 }
 
 fn register_agent_memory_real_tables_with_storage(storage: &StorageEngine) {
-    for (keyspace, table) in [
-        ("agent_memory", "entity_store"),
-        ("agent_memory", "typed_edges"),
-        ("agent_memory", "co_occurs_with"),
-    ] {
-        let schema = TableSchema {
-            keyspace: keyspace.to_string(),
-            table: table.to_string(),
-            key_type: "org.apache.cassandra.db.marshal.BytesType".to_string(),
-            clustering_columns: vec![],
-            static_columns: vec![],
-            regular_columns: vec![],
-            extensions: HashMap::new(),
-        };
-        storage.register_table(schema).unwrap();
+    let schema = new_schema();
+    create_agent_memory_real_graph_schema(&schema);
+    let snapshot = schema.snapshot();
+    for name in ["entity_store", "typed_edges", "co_occurs_with"] {
+        let table = &snapshot.tables[&("agent_memory".to_string(), name.to_string())];
+        storage.register_table(table.to_storage_schema()).unwrap();
     }
 }
 

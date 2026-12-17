@@ -35,7 +35,6 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use ferrosa_cluster::write_path::WritePath;
-use ferrosa_common::schema::TableSchema;
 use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
 use ferrosa_graph::engine::GraphEngine;
 use ferrosa_graph::executor::expand::GraphEngineConfig;
@@ -205,18 +204,21 @@ fn create_agent_memory_schema(schema: &Schema, replication_factor: usize) {
 }
 
 fn register_storage_tables(storage: &StorageEngine) {
+    let schema = Schema::new(SchemaConfig {
+        hasher: PasswordHasher::Bcrypt { cost: 4 },
+        password_policy: PasswordPolicy::permissive(),
+        auth_method: AuthMethod::Password,
+        rate_limit: RateLimitConfig::default(),
+        audit_sink: Box::new(TestAuditSink::new()),
+        secrets: Box::new(EnvSecretsProvider),
+        mode: DeploymentMode::Development,
+    })
+    .unwrap();
+    create_agent_memory_schema(&schema, 1);
+    let snapshot = schema.snapshot();
     for name in ["entity_store", "typed_edges"] {
-        storage
-            .register_table(TableSchema {
-                keyspace: KEYSPACE.to_string(),
-                table: name.to_string(),
-                key_type: "org.apache.cassandra.db.marshal.BytesType".to_string(),
-                clustering_columns: vec![],
-                static_columns: vec![],
-                regular_columns: vec![],
-                extensions: HashMap::new(),
-            })
-            .unwrap();
+        let table = &snapshot.tables[&(KEYSPACE.to_string(), name.to_string())];
+        storage.register_table(table.to_storage_schema()).unwrap();
     }
 }
 
@@ -759,10 +761,12 @@ mod old_build {
     }
 
     async fn write(wp: &WritePath, tid: &TableId, key: &DecoratedKey, row: Row, ts: i64) -> bool {
+        let table = ferrosa_graph::adjacency::schema::adjacency_table_metadata(&tid.keyspace);
+        let columns = ferrosa_storage::column_layout::ColumnLayout::for_table(&table).unwrap();
         wp.write(
             tid,
             key,
-            Arc::new(row),
+            ferrosa_storage::column_layout::PlannedRow::new(Arc::new(row), columns),
             ts,
             ferrosa_cluster::consistency::ConsistencyLevel::One,
             &ferrosa_cluster::ring::strategy::ReplicationStrategy::Simple {

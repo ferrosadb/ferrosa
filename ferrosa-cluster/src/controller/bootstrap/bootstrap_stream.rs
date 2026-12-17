@@ -8,7 +8,9 @@
 //! `BootstrapComplete` RPC acks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
+use ferrosa_storage::column_layout::ColumnLayout;
 use ferrosa_storage::engine::StorageEngine;
 use ferrosa_storage::TableId;
 
@@ -16,13 +18,22 @@ use crate::streaming::StreamedMutation;
 
 use super::phase::{BootstrapError, BootstrapPhase};
 
+/// What [`stream_row_fallback_into`] read.
+pub struct RowFallback {
+    /// The encoded partitions, by the node that owns them.
+    pub by_node: HashMap<u64, Vec<StreamedMutation>>,
+    /// The columns their cells are numbered by.
+    pub layout: Arc<ColumnLayout>,
+}
+
 /// Stream every partition of `table_id`, one at a time, into per-owner batches.
 ///
 /// The row fallback is NOT bounded by a partition count: the capped `read_range`
 /// this replaces silently dropped the tail of a table larger than the limit (no
 /// error, no truncated flag). The walk covers the merged memtable + SSTable view,
 /// so every partition is streamed while at most one is resident. Owner resolution
-/// is injected so the batching is testable without a live ring.
+/// is injected so the batching is testable without a live ring. An ALTER during
+/// the walk starts it again, so one layout describes every partition.
 pub fn stream_row_fallback_into(
     engine: &StorageEngine,
     table_id: &TableId,
@@ -30,9 +41,10 @@ pub fn stream_row_fallback_into(
     table: &str,
     local_node_id: u64,
     owner_of: impl Fn(i64) -> u64,
-) -> Result<HashMap<u64, Vec<StreamedMutation>>, String> {
-    let mut by_node: HashMap<u64, Vec<StreamedMutation>> = HashMap::new();
-    engine
+) -> Result<RowFallback, String> {
+    let walk = || {
+        let mut by_node: HashMap<u64, Vec<StreamedMutation>> = HashMap::new();
+        engine
         .walk_token_range(table_id, i64::MIN, i64::MAX, |partition| {
             let owner = owner_of(partition.key.token.0);
             if owner != local_node_id {
@@ -49,8 +61,13 @@ pub fn stream_row_fallback_into(
             }
             Ok(())
         })
+        ?;
+        Ok(by_node)
+    };
+    let (by_node, layout) = engine
+        .read_with_layout(table_id, walk)
         .map_err(|e| e.to_string())?;
-    Ok(by_node)
+    Ok(RowFallback { by_node, layout })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,8 +246,6 @@ mod tests {
         assert!(retry.requires_retry());
     }
 
-    use std::sync::Arc;
-
     fn stream_test_storage(dir: &std::path::Path) -> Arc<StorageEngine> {
         use ferrosa_storage::{CommitLogConfig, CompactionConfig, StorageEngineConfig};
         let config = StorageEngineConfig {
@@ -305,13 +320,14 @@ mod tests {
                     DeletionTime::LIVE,
                     None,
                     std::iter::once(std::sync::Arc::new(row)),
+                    None,
                 )
                 .unwrap();
         }
 
         // Node 1 owns every partition; this node is 0, so all are streamed.
-        let by_node = stream_row_fallback_into(&storage, &tid, "ks", "tbl", 0, |_| 1).unwrap();
-        let streamed: usize = by_node.values().map(|v| v.len()).sum();
+        let read = stream_row_fallback_into(&storage, &tid, "ks", "tbl", 0, |_| 1).unwrap();
+        let streamed: usize = read.by_node.values().map(|v| v.len()).sum();
         assert_eq!(
             streamed, total,
             "every partition must be streamed; the former 1_000-row cap dropped the tail"

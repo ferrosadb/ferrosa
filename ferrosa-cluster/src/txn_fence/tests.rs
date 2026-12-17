@@ -305,7 +305,10 @@ async fn repair_to_every_replica_copies_a_lone_write_to_all_replicas() {
         .map(|_| Arc::new(InMemoryRepairStore::new()))
         .collect();
     // Only replica 3 (the LAST one, never the session's first side) holds it.
-    stores[2].apply_partitions(&t, vec![lone]).await.unwrap();
+    stores[2]
+        .apply_partitions(&t, None, vec![lone])
+        .await
+        .unwrap();
     let map: HashMap<u64, Arc<dyn RepairStore>> = (1..=3u64)
         .map(|id| {
             (
@@ -323,10 +326,11 @@ async fn repair_to_every_replica_copies_a_lone_write_to_all_replicas() {
         .await
         .expect("repairs");
     for (i, store) in stores.iter().enumerate() {
-        let (held, _) = store
+        let held = store
             .read_range_chunked(&t, i64::MIN, i64::MAX, None, 100)
             .await
-            .unwrap();
+            .unwrap()
+            .partitions;
         assert_eq!(held.len(), 1, "replica {} holds the write", i + 1);
     }
 }

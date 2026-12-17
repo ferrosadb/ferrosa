@@ -34,6 +34,7 @@ pub(crate) fn lab_value() -> Vec<u8> {
 /// One lab KeyValue write as the write path builds it.
 pub(crate) fn lab_keyvalue_mutation() -> Mutation {
     Mutation {
+        layout: None,
         mutation_id: LAB_ID,
         keyspace: "baselines".to_string(),
         table: "keyvalue".to_string(),

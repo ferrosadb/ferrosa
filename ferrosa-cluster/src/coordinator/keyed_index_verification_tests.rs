@@ -197,7 +197,7 @@ impl RpcHandler for IndexedReplica {
             Message::RepairWrite(body) => {
                 let mutation = crate::pair::coordinator::decode_mutation(&body).unwrap();
                 self.storage
-                    .apply_partition_rows(&table(), &mutation.key, mutation.rows)
+                    .apply_partition_rows(&table(), &mutation.key, mutation.rows, None)
                     .unwrap();
                 self.storage.force_commit_log_sync().unwrap();
                 Some(Message::MutationAck(Bytes::new()))
@@ -361,7 +361,11 @@ impl History {
             .coordinate_write_with(
                 &table(),
                 &key(),
-                Arc::new(row_for(&self.clustering, b"Y", 20)),
+                crate::row_layout::planned_now(
+                    &self.writer.storage,
+                    &table(),
+                    Arc::new(row_for(&self.clustering, b"Y", 20)),
+                ),
                 20,
                 ConsistencyLevel::Quorum,
                 3,

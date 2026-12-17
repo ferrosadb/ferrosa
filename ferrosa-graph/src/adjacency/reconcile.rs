@@ -18,9 +18,13 @@ use ferrosa_cluster::write_path::WritePath;
 use ferrosa_common::key::{DecoratedKey, PartitionKey};
 use ferrosa_schema::Schema;
 use ferrosa_sstable::types::DeletionTime;
+use ferrosa_storage::column_layout::PlannedRow;
 use ferrosa_storage::{Mutation, TableId};
 
-use crate::adjacency::observer::{derive_adjacency_mutations, derive_adjacency_row_mutations};
+use crate::adjacency::observer::{
+    adjacency_columns, derive_adjacency_mutations, derive_adjacency_row_mutations,
+    planned_adjacency_row,
+};
 use crate::adjacency::schema::{adjacency_keyspace_name, row_is_deleted, DIRECTION_OUT};
 use crate::executor::expand::extract_neighbor_id;
 
@@ -635,9 +639,14 @@ async fn complete_shared_entry_support(
             let Some(written_at) = edge_written_at(row) else {
                 continue;
             };
-            for derived in
-                derive_adjacency_row_mutations(schema, edge_tid, &partition.key, row, written_at)
-            {
+            for derived in derive_adjacency_row_mutations(
+                schema,
+                edge_tid,
+                &partition.key,
+                row,
+                None,
+                written_at,
+            ) {
                 for row in derived.rows {
                     let Some(entry) = expected
                         .get_mut(&(derived.key.key.as_bytes().to_vec(), row.clustering.clone()))
@@ -1048,7 +1057,8 @@ async fn reconcile_entry(
         entry.vertex_key.clone(),
         vec![Arc::new(row)],
         at,
-    );
+    )
+    .planned_under(&adjacency_columns());
     match write_mutation(write_path, index, repair).await {
         Ok(()) => EntryResult::Written(outcome),
         Err(e) => {
@@ -1105,7 +1115,7 @@ async fn write_mutation(
             .write(
                 &table_id,
                 &mutation.key,
-                row,
+                planned_adjacency_row(row),
                 mutation.timestamp,
                 INDEX_CONSISTENCY,
                 &index.strategy,
@@ -1139,7 +1149,7 @@ async fn write_tombstone(
         .write(
             &index.table_id,
             vertex_key,
-            Arc::new(tombstone_row),
+            PlannedRow::without_cells(tombstone_row),
             now_us,
             INDEX_CONSISTENCY,
             &index.strategy,
