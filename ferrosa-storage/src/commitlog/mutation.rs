@@ -912,9 +912,11 @@ impl Mutation {
     /// This mutation's rows with their cells numbered by `columns`, for a
     /// reader that decodes by position. Rows are copied only when the numbers
     /// differ; a mutation that names no columns is returned as it is.
+    /// `unknown` says what to do with a cell whose column `columns` lacks.
     pub fn rows_numbered_by(
         &self,
         columns: &Arc<ColumnLayout>,
+        unknown: crate::column_layout::UnknownColumn,
     ) -> ferrosa_common::Result<std::borrow::Cow<'_, [Arc<Row>]>> {
         use std::borrow::Cow;
         let Some(own) = &self.layout else {
@@ -926,11 +928,9 @@ impl Mutation {
         }
         // Shares the rows; `map_rows` copies only those with a moved cell.
         let mut rows: Vec<Arc<Row>> = self.rows.iter().map(Arc::clone).collect();
-        mapping
-            .map_rows(&mut rows, crate::column_layout::UnknownColumn::Refuse)
-            .map_err(|e| {
-                crate::store::admission::schema_changed(&self.keyspace, &self.table, &e)
-            })?;
+        mapping.map_rows(&mut rows, unknown).map_err(|e| {
+            crate::store::admission::schema_changed(&self.keyspace, &self.table, &e)
+        })?;
         Ok(Cow::Owned(rows))
     }
 
@@ -2220,7 +2220,10 @@ mod tests {
         .planned_under(&Arc::new(layout_of(&["a", "c"])));
 
         let rows = mutation
-            .rows_numbered_by(&Arc::new(layout_of(&["a", "b", "c"])))
+            .rows_numbered_by(
+                &Arc::new(layout_of(&["a", "b", "c"])),
+                crate::column_layout::UnknownColumn::Refuse,
+            )
             .unwrap();
 
         let ordinals: Vec<u16> = rows.iter().map(|row| row.cells[0].0).collect();

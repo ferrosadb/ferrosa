@@ -21,7 +21,11 @@ ordering — the top FMEA risk for the SQL front-end — so it lives here once.
   Cassandra's signed leading-ones vint encoding and reject trailing bytes.
 - **CQL type-name parser** — `parse_cql_type` / `parse_cql_type_in_keyspace`.
 - **Write-direction row assembly** — `build_decorated_key` (single + composite
-  partition keys), `build_row`, `build_delete_row`, `encode_clustering`. A
+  partition keys), `build_row`, `build_delete_row`, `encode_clustering`. The
+  row builders take a `RowKey`: `RowKey::partition()` or `RowKey::row(names,
+  values)`, which refuses by column name a key that storage would read as the
+  partition (an empty lone clustering value, a null, a missing column) or that
+  does not fit its length prefix (t_2f8f982c). A
   single fixed-width key column is encoded on the stack, so the key is its one
   allocation; `build_decorated_key_owned` takes the values by value and moves a
   single blob column's buffer into the key (no copy after the frame decode,

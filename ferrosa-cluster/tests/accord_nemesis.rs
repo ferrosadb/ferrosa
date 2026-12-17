@@ -145,7 +145,7 @@ fn stored_v(engine: &Arc<ferrosa_storage::StorageEngine>, key: &[u8]) -> Option<
 /// The `INSERT ... IF NOT EXISTS` gate the CQL layer supplies: apply iff the
 /// F+1-agreed row at `t` is absent.
 fn if_not_exists_gate() -> ferrosa_cluster::accord::ConditionGate {
-    Box::new(|row: Option<&[u8]>| !matches!(row, Some(bytes) if !bytes.is_empty()))
+    Box::new(|row, _| !matches!(row, Some(bytes) if !bytes.is_empty()))
 }
 
 fn uuid_to_node_id(id: uuid::Uuid) -> u64 {

@@ -13,6 +13,8 @@ pub mod consensus_health;
 pub mod consistency;
 pub mod controller;
 pub mod coordinator;
+#[cfg(test)]
+mod ddl_layout_tests;
 pub mod ddl_path;
 pub mod error;
 mod hex;

@@ -157,7 +157,7 @@ pub(super) fn members<'a>(
             &state.schema,
         )?;
         validate_assignments(u, meta, batch)?;
-        let row_key = bridge::build_row(&[], &ck, 0, None).clustering;
+        let row_key = row_key(meta, &ck)?.into_clustering();
         if !targets.insert((
             read.keyspace.clone(),
             read.table.clone(),
@@ -235,7 +235,22 @@ pub(super) async fn stage(
         let conditions = crate::lwt_condition::resolve_conditions(&update.if_conditions, |name| {
             condition_column(&state.schema, ks, meta, name)
         })?;
-        let raw = route_select_raw(state, &read_ctx, &select).await?;
+        let table_id = TableId::new(ks, &read.table);
+        let (raw, stored) = state
+            .engine
+            .read_with_layout_async(&table_id, || route_select_raw(state, &read_ctx, &select))
+            .await?;
+        // The SELECT decodes storage by `meta`'s column positions, and the
+        // value it returns is what this block writes back.
+        if stored != ColumnLayout::for_table(meta)? {
+            return Err(
+                ferrosa_common::Error::from(ferrosa_common::ErrorKind::SchemaChanged {
+                    table: table_id.to_string(),
+                    detail: "storage has not taken the last ALTER yet".into(),
+                })
+                .into(),
+            );
+        }
         if raw.rows.len() > 1
             || raw.paging_state.is_some()
             || !raw.column_names.iter().eq(meta.columns.keys())

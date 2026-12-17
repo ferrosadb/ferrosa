@@ -515,6 +515,15 @@ impl AccordCoordinator {
 // AccordCoordinatorDriver — network-aware wrapper for AccordCoordinator
 // ===========================================================================
 
+/// The row a refused condition was decided on.
+#[derive(Debug)]
+pub struct CurrentRow {
+    /// The serialized row; empty when the row is absent.
+    pub row: Vec<u8>,
+    /// The columns `row` is numbered by, when the read-vote named them.
+    pub columns: Option<Arc<ferrosa_storage::column_layout::ColumnLayout>>,
+}
+
 /// Error from `AccordCoordinatorDriver::run_transaction`.
 #[derive(Debug)]
 pub enum AccordDriverError {
@@ -529,8 +538,8 @@ pub enum AccordDriverError {
     /// The LWT response to the client must carry `[applied]=false` plus
     /// the current row value(s) returned by the read-vote phase (Gap 4).
     ConditionNotMet {
-        /// Serialized current row from the first dissenting replica.
-        current_row: Vec<u8>,
+        /// The row the condition was decided on.
+        current: Box<CurrentRow>,
     },
     /// A PostgreSQL transaction's Accord replicas have observed a newer
     /// conflicting marker timestamp than its captured MVCC snapshot.
@@ -593,9 +602,16 @@ impl std::error::Error for AccordDriverError {}
 
 /// Generic-`IF` condition gate: given the F+1-agreed row bytes at `t`
 /// (`None` if the row was absent), returns `true` iff the IF predicate holds
-/// (the write should apply). Injected by the CQL router; see
+/// (the write should apply). The second argument is the columns the row is
+/// numbered by: the gate's schema can be one `ALTER` away from them, so it
+/// decodes by name. They are passed beside the row because appending them
+/// would copy it. Injected by the CQL router; see
 /// [`AccordCoordinatorDriver::with_condition_gate`].
-pub type ConditionGate = Box<dyn Fn(Option<&[u8]>) -> bool + Send + Sync>;
+pub type ConditionGate = Box<
+    dyn Fn(Option<&[u8]>, Option<&Arc<ferrosa_storage::column_layout::ColumnLayout>>) -> bool
+        + Send
+        + Sync,
+>;
 
 /// What the Apply fan-out observed — the evidence the abandon decision turns on.
 ///
@@ -2701,7 +2717,7 @@ impl AccordCoordinatorDriver {
                 // row bytes, so the gate's verdict is identical everywhere.
                 if let Some(gate) = &self.condition_gate {
                     let current = (!agreed_row.is_empty()).then_some(agreed_row.as_slice());
-                    if !gate(current) {
+                    if !gate(current, layout.as_ref()) {
                         tracing::debug!(
                             txn_id = ?txn_id,
                             "accord: generic IF condition not met — [applied]=false, no Apply"
@@ -2711,7 +2727,10 @@ impl AccordCoordinatorDriver {
                         // would stall later reads' dep-wait on this key.
                         self.finalize_no_write().await;
                         return Err(AccordDriverError::ConditionNotMet {
-                            current_row: agreed_row,
+                            current: Box::new(CurrentRow {
+                                row: agreed_row,
+                                columns: layout,
+                            }),
                         });
                     }
                 }
@@ -2734,7 +2753,10 @@ impl AccordCoordinatorDriver {
                         // would stall later reads' dep-wait on this key.
                         self.finalize_no_write().await;
                         return Err(AccordDriverError::ConditionNotMet {
-                            current_row: dissenting_row,
+                            current: Box::new(CurrentRow {
+                                row: dissenting_row,
+                                columns: None,
+                            }),
                         });
                     }
                     ExistenceVoteDecision::QuorumUnavailable => {
@@ -7831,7 +7853,7 @@ mod tests {
             keyspace: "ks".into(),
             table: "t".into(),
         })
-        .with_condition_gate(Box::new(|row| row.is_some_and(|r| !r.is_empty())));
+        .with_condition_gate(Box::new(|row, _| row.is_some_and(|r| !r.is_empty())));
 
         let result = driver.run_transaction().await;
         assert!(
@@ -7839,6 +7861,83 @@ mod tests {
             "the only replica holds the row, so the condition holds: {result:?}"
         );
         assert_eq!(driver.last_read_row(), Some(&b"row-with-phase-offered"[..]));
+    }
+
+    /// Knows this node's columns and holds no row.
+    struct ColumnsOnlyReader(Arc<ferrosa_storage::column_layout::ColumnLayout>);
+
+    impl crate::accord::apply::StorageReader for ColumnsOnlyReader {
+        fn read_row_at(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+            _key: &[u8],
+            _t: Timestamp,
+        ) -> Result<Option<Vec<u8>>, crate::accord::apply::RowReadError> {
+            Ok(None)
+        }
+
+        fn column_layout(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+        ) -> Result<
+            Option<Arc<ferrosa_storage::column_layout::ColumnLayout>>,
+            crate::accord::apply::RowReadError,
+        > {
+            Ok(Some(Arc::clone(&self.0)))
+        }
+    }
+
+    /// The gate decodes the agreed row with the schema registry, which an
+    /// ALTER changes before storage. So the row comes with the columns the
+    /// replicas were asked to answer in.
+    #[tokio::test]
+    async fn the_agreed_row_names_the_columns_it_was_voted_in() {
+        let coordinator_host = uuid::Uuid::from_u128((0x3333_u128 << 64) | 0x3333);
+        let replica = uuid::Uuid::from_u128((0x1111_u128 << 64) | 0x1111);
+        let coordinator_node = node_id_of(coordinator_host);
+        let clock = HybridLogicalClock::new(coordinator_node, 0);
+        let columns = Arc::new(crate::partition_state_fixture::layout());
+
+        let partition = crate::partition_state_fixture::source_partition();
+        let row = crate::accord::apply::encode_partition_at(
+            "ks",
+            "t",
+            partition.key.clone(),
+            partition,
+            None,
+            None,
+            Timestamp {
+                time: u64::MAX / 2,
+                ..clock.now()
+            },
+        )
+        .expect("the partition has a live row");
+
+        let (seen, at_gate) = std::sync::mpsc::channel();
+        let mut driver = AccordCoordinatorDriver::new_multi_with_transport(
+            coordinator_node,
+            vec![replica],
+            Arc::new(RowHoldingReplicaTransport { row }),
+            false,
+            &clock,
+            vec![(b"k".to_vec(), b"m".to_vec())],
+        )
+        .with_local_reader(Arc::new(ColumnsOnlyReader(Arc::clone(&columns))))
+        .with_local_applier(Arc::new(crate::accord::apply::NoopStorageApplier::new()))
+        .with_read_predicate(crate::accord::wire::ReadPredicate::ReadRow {
+            keyspace: "ks".into(),
+            table: "t".into(),
+        })
+        .with_condition_gate(Box::new(move |row, columns| {
+            assert!(row.is_some(), "the row exists");
+            seen.send(columns.cloned()).expect("the test waits");
+            true
+        }));
+
+        driver.run_transaction().await.expect("the gate holds");
+        assert_eq!(at_gate.recv().unwrap(), Some(columns));
     }
 
     /// The same for `INSERT IF NOT EXISTS`: a non-replica coordinator's local

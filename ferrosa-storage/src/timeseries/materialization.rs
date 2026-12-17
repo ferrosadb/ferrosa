@@ -6,12 +6,14 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ferrosa_common::key::{DecoratedKey, PartitionKey};
 use ferrosa_common::CellValue;
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 
+use crate::column_layout::ColumnLayout;
 use crate::commitlog::config::TableId;
 use crate::commitlog::mutation::Mutation;
 
@@ -57,7 +59,12 @@ pub struct MaterializationTarget {
     pub interval: Duration,
     pub source_columns: Vec<String>,
     pub functions: Vec<ConsolidationFn>,
+    /// For each result, its position in `target_columns`.
     pub target_result_column_indices: Vec<u16>,
+    /// The rollup's output columns by name, not the target table's own
+    /// layout: that one changes with every ALTER of the target, and is not
+    /// known yet when the source is registered first.
+    pub target_columns: Arc<ColumnLayout>,
     pub target_timestamp_unit: TimeSeriesTimestampUnit,
 }
 
@@ -187,7 +194,7 @@ impl MaterializedRollup {
             .collect();
 
         Mutation {
-            layout: None,
+            layout: Some(Arc::clone(&self.target.target_columns)),
             mutation_id: materialization_mutation_id(
                 &self.target.target_table,
                 &self.partition_key,
@@ -338,6 +345,7 @@ mod tests {
             source_columns: vec!["value".to_string()],
             functions: vec![ConsolidationFn::Avg],
             target_result_column_indices: vec![0],
+            target_columns: ColumnLayout::of_no_columns(),
             target_timestamp_unit: TimeSeriesTimestampUnit::Micros,
         };
         let request = MaterializationRequest {
@@ -365,6 +373,7 @@ mod tests {
             source_columns: vec!["value".to_string()],
             functions: vec![ConsolidationFn::Min, ConsolidationFn::Avg],
             target_result_column_indices: vec![3, 1],
+            target_columns: ColumnLayout::of_no_columns(),
             target_timestamp_unit: TimeSeriesTimestampUnit::Micros,
         };
         let rollup = MaterializedRollup {

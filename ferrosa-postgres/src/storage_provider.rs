@@ -106,7 +106,7 @@ use std::sync::{Arc, Mutex};
 use ferrosa_common::{CqlType, CqlValue};
 use ferrosa_schema::{ColumnKind, Schema, TableMetadata};
 use ferrosa_sql::{Column, RelSchema, Row, TableProvider, Value};
-use ferrosa_storage::column_layout::ColumnLayout;
+use ferrosa_storage::column_layout::{ColumnLayout, ReadPartition, UnknownColumn};
 use ferrosa_storage::{StorageEngine, TableId};
 use futures::{FutureExt, StreamExt};
 use tokio::runtime::Handle;
@@ -1349,7 +1349,7 @@ where
         let pk_parts = ferrosa_row_bridge::decode_pk(&mutation.key, codec.pk.len());
         // The statement may have numbered its cells before an ALTER.
         let rows = mutation
-            .rows_numbered_by(&codec.columns)
+            .rows_numbered_by(&codec.columns, UnknownColumn::Refuse)
             .map_err(|error| error.to_string())?;
         for mutation_row in rows.iter() {
             let ck_parts =
@@ -1440,13 +1440,16 @@ pub(crate) fn read_row_image(
     clustering: &[u8],
 ) -> Result<Option<(Vec<Value>, Row)>, String> {
     let table_id = TableId::new(&mutation.keyspace, &mutation.table);
-    let looked_up = engine
-        .read_clustering_row(&table_id, &mutation.key, clustering)
+    let (looked_up, columns) = engine
+        .read_with_layout(&table_id, || {
+            engine.read_clustering_row(&table_id, &mutation.key, clustering)
+        })
         .map_err(|error| error.to_string())?;
     let Some(partition) = looked_up else {
         return Ok(None);
     };
-    partition_row_image(codec, &mutation.keyspace, &mutation.table, &partition)
+    let found = ReadPartition { partition, columns };
+    partition_row_image(codec, &mutation.keyspace, &mutation.table, found)
 }
 
 /// Decode one storage [`Partition`](ferrosa_sstable::types::Partition) into a SQL
@@ -1459,10 +1462,14 @@ pub(crate) fn partition_row_image(
     codec: &TableCodec,
     keyspace: &str,
     table: &str,
-    partition: &ferrosa_sstable::types::Partition,
+    found: ReadPartition,
 ) -> Result<Option<(Vec<Value>, Row)>, String> {
+    // Storage and the registry take an ALTER one after the other.
+    let partition = found
+        .numbered_by(&codec.columns)
+        .map_err(|error| error.to_string())?;
     let rows = ferrosa_row_bridge::partition_to_rows_with_clustering(
-        partition,
+        &partition,
         &codec.names,
         &codec.types,
         &codec.pk,
@@ -1550,13 +1557,17 @@ where
         return Ok(cache);
     }
     let table_id = TableId::new(keyspace, table);
-    let images = engine
-        .read_clustering_rows_batch(&table_id, &requests)
+    let (images, columns) = engine
+        .read_with_layout(&table_id, || {
+            engine.read_clustering_rows_batch(&table_id, &requests)
+        })
         .map_err(|error| error.to_string())?;
     for (key, partition) in keys.into_iter().zip(images) {
         let image = match partition {
             Some(partition) => {
-                partition_row_image(codec, keyspace, table, &partition)?.map(|(_, row)| row)
+                let columns = Arc::clone(&columns);
+                let found = ReadPartition { partition, columns };
+                partition_row_image(codec, keyspace, table, found)?.map(|(_, row)| row)
             }
             None => None,
         };

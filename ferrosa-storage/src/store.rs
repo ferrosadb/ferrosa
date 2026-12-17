@@ -4946,6 +4946,11 @@ impl<F: FlushTarget> TableStore<F> {
         self.layout_of(self.view.load().schema())
     }
 
+    /// The schema reads and writes use now. An `ALTER` replaces it.
+    pub(crate) fn serving_schema(&self) -> Arc<TableSchema> {
+        Arc::clone(self.view.load().schema())
+    }
+
     /// The columns of `schema`, one of this table's versions.
     fn layout_of(
         &self,

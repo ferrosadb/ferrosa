@@ -114,6 +114,28 @@ impl PlannedRow {
     }
 }
 
+/// A partition read from storage and the columns its cells are numbered by.
+/// The schema registry changes before storage does, so a reader that decodes by
+/// the registry's columns asks for them by name.
+#[derive(Debug, Clone)]
+pub struct ReadPartition {
+    pub partition: Partition,
+    pub columns: Arc<ColumnLayout>,
+}
+
+impl ReadPartition {
+    /// The partition with its cells numbered by `wanted`. A cell of a column
+    /// `wanted` lacks is left out: the reader's schema has no such column.
+    pub fn numbered_by(self, wanted: &ColumnLayout) -> ferrosa_common::Result<Partition> {
+        let mut partition = self.partition;
+        self.columns
+            .mapping_to(wanted)
+            .map_partition(&mut partition, UnknownColumn::Omit)
+            .map_err(|e| ferrosa_common::Error::InvalidData(format!("a stored row: {e}")))?;
+        Ok(partition)
+    }
+}
+
 /// What to do with a cell whose column the receiving layout does not have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnknownColumn {
@@ -160,7 +182,7 @@ impl ColumnLayout {
         u16::try_from(at).ok()
     }
 
-    fn from_columns(
+    pub(crate) fn from_columns(
         statics: &[ColumnDefinition],
         regulars: &[ColumnDefinition],
     ) -> Result<Self, LayoutError> {
@@ -265,6 +287,14 @@ impl LayoutMapping {
             .all(|target| matches!(target, Target::Ordinal(_)))
     }
 
+    /// Whether every cell keeps its ordinal, as it does when an `ALTER` added
+    /// a column after it. A row without cells always does.
+    pub fn keeps_every_ordinal(&self, cells: &[(u16, CellValue)]) -> bool {
+        cells.iter().all(|(ordinal, _)| {
+            matches!(self.target(*ordinal, UnknownColumn::Refuse), Ok(Some(to)) if to == *ordinal)
+        })
+    }
+
     /// The target ordinal, or `None` for a cell to leave out.
     fn target(&self, ordinal: u16, unknown: UnknownColumn) -> Result<Option<u16>, LayoutError> {
         let Some(targets) = &self.targets else {
@@ -289,13 +319,6 @@ impl LayoutMapping {
             self.target(*ordinal, unknown)?;
         }
         Ok(())
-    }
-
-    /// Whether `cells` need no change: each keeps its ordinal.
-    pub fn keeps_every_ordinal(&self, cells: &[(u16, CellValue)]) -> bool {
-        cells.iter().all(|(ordinal, _)| {
-            matches!(self.target(*ordinal, UnknownColumn::Refuse), Ok(Some(to)) if to == *ordinal)
-        })
     }
 
     /// Renumber cells that passed [`Self::check`].

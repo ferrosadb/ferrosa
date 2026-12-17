@@ -17,13 +17,15 @@ use ferrosa_common::cell::CellValue;
 use ferrosa_common::key::{DecoratedKey, PartitionKey};
 use ferrosa_common::schema::{ColumnDefinition, TableSchema};
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use std::path::Path;
 use std::time::Duration;
 
+use ferrosa_storage::column_layout::ColumnLayout;
+use ferrosa_storage::observer::{ObserverMode, WriteObserver};
 use ferrosa_storage::{
-    BatchOp, CommitLogConfig, CompactionConfig, StorageEngine, StorageEngineConfig,
+    BatchOp, CommitLogConfig, CompactionConfig, Mutation, StorageEngine, StorageEngineConfig,
     SyncStrategyConfig, TableId,
 };
 
@@ -679,4 +681,135 @@ fn batch_txn_cdc_cursor_resumes_between_envelope_members() {
         assert_eq!(mutation.rows[0].clustering, ck(i));
     }
     assert!(resumed.next_mutation().unwrap().is_none());
+}
+
+/// `test_schema` after `ALTER TABLE ADD a`, which moves `val` to position 1.
+fn altered_schema(keyspace: &str, table: &str) -> TableSchema {
+    let mut schema = test_schema(keyspace, table);
+    let mut added = schema.regular_columns[0].clone();
+    added.name = "a".to_string();
+    schema.regular_columns.insert(0, added);
+    schema
+}
+
+/// A transaction staged before an ALTER and committed after it. Its record in
+/// the log has the old positions, so the whole batch is refused for a retry.
+#[test]
+fn a_staged_mutation_is_refused_when_an_alter_moved_its_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StorageEngine::new(test_engine_config(dir.path()), None).unwrap();
+    let table = TableId::new("ks", "t");
+    engine.register_table(test_schema("ks", "t")).unwrap();
+    let staged = |schema: &TableSchema, column: u16| {
+        let mut row = live_row(ck(1), b"v", 10);
+        row.cells[0].0 = column;
+        let columns = Arc::new(ColumnLayout::from_schema(schema).unwrap());
+        Mutation::new(
+            "ks".to_string(),
+            "t".to_string(),
+            make_key("k"),
+            vec![Arc::new(row)],
+            10,
+        )
+        .planned_under(&columns)
+    };
+
+    let mut txn = engine.begin_batch();
+    txn.stage_mutation(staged(&test_schema("ks", "t"), 0));
+    let altered = altered_schema("ks", "t");
+    engine.update_table_schema(&table, altered.clone()).unwrap();
+    let refused = txn.commit().expect_err("val moved");
+    assert!(
+        matches!(
+            refused.kind(),
+            ferrosa_common::ErrorKind::SchemaChanged { .. }
+        ),
+        "{refused}"
+    );
+    assert!(engine.read(&table, &make_key("k")).unwrap().is_none());
+
+    let mut retry = engine.begin_batch();
+    retry.stage_mutation(staged(&altered, 1));
+    retry.commit().unwrap();
+    let stored = engine.read(&table, &make_key("k")).unwrap().unwrap();
+    assert_eq!(stored.rows[0].cells[0].0, 1);
+}
+
+/// Only a moved column refuses a staged batch: a tombstone has no columns, and
+/// an ALTER that adds a column at the end moves none.
+#[test]
+fn a_staged_mutation_whose_columns_did_not_move_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StorageEngine::new(test_engine_config(dir.path()), None).unwrap();
+    let table = TableId::new("ks", "t");
+    let schema = test_schema("ks", "t");
+    engine.register_table(schema.clone()).unwrap();
+    let columns = Arc::new(ColumnLayout::from_schema(&schema).unwrap());
+    let mutation = |row: Row, columns: &Arc<ColumnLayout>| {
+        let (ks, key) = ("ks".to_string(), make_key("k"));
+        Mutation::new(ks, "t".to_string(), key, vec![Arc::new(row)], 10).planned_under(columns)
+    };
+    let mut tombstone = live_row(ck(2), b"", 10);
+    tombstone.cells.clear();
+    tombstone.deletion = DeletionTime::new(10, 0);
+
+    let mut txn = engine.begin_batch();
+    txn.stage_mutation(mutation(live_row(ck(1), b"v", 10), &columns));
+    txn.stage_mutation(mutation(tombstone, &ColumnLayout::of_no_columns()));
+    let mut altered = schema;
+    let mut added = altered.regular_columns[0].clone();
+    added.name = "z".to_string();
+    altered.regular_columns.push(added);
+    engine.update_table_schema(&table, altered).unwrap();
+    txn.commit().unwrap();
+
+    let value = read_cell(&engine, &table, &make_key("k"), &ck(1));
+    assert_eq!(value.as_deref(), Some(&b"v"[..]));
+}
+
+/// Keeps the column layout of every mutation it is shown.
+struct LayoutSpy {
+    seen: Mutex<Vec<Option<Arc<ColumnLayout>>>>,
+}
+
+impl WriteObserver for LayoutSpy {
+    fn mode(&self) -> ObserverMode {
+        ObserverMode::Sync
+    }
+
+    fn tables(&self) -> Vec<TableId> {
+        vec![TableId::new("ks", "t")]
+    }
+
+    fn on_write(&self, _table: &TableId, mutation: &Mutation) -> Vec<Mutation> {
+        self.seen.lock().unwrap().push(mutation.layout.clone());
+        Vec::new()
+    }
+}
+
+/// An observer reads a write's cells by position, so it is told which columns
+/// the stored row uses on every path that shows it one.
+#[test]
+fn an_observer_is_told_which_columns_a_write_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StorageEngine::new(test_engine_config(dir.path()), None).unwrap();
+    let table = TableId::new("ks", "t");
+    engine.register_table(test_schema("ks", "t")).unwrap();
+    let spy = Arc::new(LayoutSpy {
+        seen: Mutex::new(Vec::new()),
+    });
+    engine.register_observer(spy.clone());
+    let altered = altered_schema("ks", "t");
+    engine.update_table_schema(&table, altered.clone()).unwrap();
+
+    let row = live_row(ck(1), b"v", 10);
+    engine
+        .write(&table, &make_key("k"), Arc::new(row.clone()), 10)
+        .unwrap();
+    engine
+        .batch_write(&table, vec![(make_key("k2"), row, 11)])
+        .unwrap();
+
+    let expected = Some(Arc::new(ColumnLayout::from_schema(&altered).unwrap()));
+    assert_eq!(*spy.seen.lock().unwrap(), [expected.clone(), expected]);
 }

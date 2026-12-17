@@ -1364,7 +1364,9 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   resolves to the key it READ — `postgres_read_lookup_key` — so two readers never
   conflict while a reader still sees a writer of the key it read).
 - **Time-series** (`timeseries/`) — ring-buffer aggregation, late-data handling,
-  WASM aggregate execution, materialization queues.
+  WASM aggregate execution, materialization queues. A rollup names its output
+  columns, so it lands in them whatever an ALTER of the target did. One that
+  cannot be stored is logged and counted as a failed materialization.
 - **Virtual tables / observability** (`virtual_tables.rs`, `metrics.rs`) —
   `system_observability.storage_stats`, `system_views.secondary_indexes`.
 - **RAM budget + spill threshold** (`spill_budget.rs`) — detects the process
@@ -1518,6 +1520,13 @@ rows from one list to another by name and never by position.
 - `StorageEngine::column_layout` returns a table's current layout, cached beside
   its schema. `read_with_layout` runs a read and returns the layout it ran
   under, repeating it if an ALTER lands in between.
+- A write names the columns it was planned under (`write_planned`,
+  `Mutation::planned_under`, `BatchTxn::stage_mutation`). Storage maps it by
+  name inside the memtable admission, before the commit-log append, or refuses
+  it with `ErrorKind::SchemaChanged` and stores nothing (t_54e2cb63).
+- `read_with_layout_async` does the same for a read through the cluster. A
+  caller that decodes by its own columns uses `ReadPartition::numbered_by`.
+- Observers get the layout of the row they are shown.
 - `Mutation::serialize_with_layout_into` and `deserialize_with_layout` put a
   layout after a mutation's rows. Older decoders stop at the last row.
 - A batchlog entry keeps the layout of each mutation.

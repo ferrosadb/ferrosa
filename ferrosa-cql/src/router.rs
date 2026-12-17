@@ -41,7 +41,7 @@ use ferrosa_schema::{
     UserTypeMetadata, VirtualColumnUpdate, VirtualTableUpdate,
 };
 use ferrosa_session::SessionCore;
-use ferrosa_storage::column_layout::{ColumnLayout, PlannedRow};
+use ferrosa_storage::column_layout::{ColumnLayout, PlannedRow, ReadPartition, UnknownColumn};
 use ferrosa_storage::StorageEngine;
 use ferrosa_storage::TableId;
 use ferrosa_storage::FILTER_PREDICATE_OPTION_KEY;
@@ -3488,8 +3488,9 @@ fn lwt_gate_verdict(
     check: &crate::lwt_condition::LwtCheck,
     clustering: &[u8],
     agreed_row: Option<&[u8]>,
+    columns: Option<&Arc<ColumnLayout>>,
 ) -> Result<bool, CqlError> {
-    let agreed = decode_agreed_row_to_map(schema, ks, table, clustering, agreed_row)?;
+    let agreed = decode_agreed_row_to_map(schema, ks, table, clustering, agreed_row, columns)?;
     Ok(crate::accord_router::eval_lwt_check(check, agreed).applied)
 }
 
@@ -4100,6 +4101,18 @@ fn table_row_layout(
     ))
 }
 
+/// The rows of an encoded read with their cells numbered by `table_meta`'s
+/// columns. Storage answered in its own, which can be one `ALTER` away. A cell
+/// of a column `table_meta` no longer has is left out.
+fn rows_in_table_columns(
+    read: &ferrosa_storage::Mutation,
+    table_meta: &TableMetadata,
+) -> Result<Vec<Arc<ferrosa_sstable::types::Row>>, CqlError> {
+    let columns = ColumnLayout::for_table(table_meta)?;
+    let rows = read.rows_numbered_by(&columns, UnknownColumn::Omit)?;
+    Ok(rows.into_owned())
+}
+
 /// Decode one committed read (a serialized single-partition mutation) into
 /// one JSON object per stored row, with its table's schema.
 fn decode_commit_read_json(
@@ -4108,7 +4121,7 @@ fn decode_commit_read_json(
     table: &str,
     bytes: &[u8],
 ) -> Result<Vec<String>, CqlError> {
-    let mutation = ferrosa_storage::Mutation::deserialize_from(bytes).map_err(|e| {
+    let mutation = ferrosa_storage::Mutation::deserialize_planned(bytes).map_err(|e| {
         CqlError::ServerError(format!(
             "failed to decode a committed read row of {ks}.{table}: {e}"
         ))
@@ -4123,7 +4136,7 @@ fn decode_commit_read_json(
         key: mutation.key.clone(),
         deletion: ferrosa_sstable::types::DeletionTime::LIVE,
         static_row: None,
-        rows: mutation.rows,
+        rows: rows_in_table_columns(&mutation, table_meta)?,
     };
     let rows = bridge::partition_to_rows_with_storage_mapping(
         &partition,
@@ -4495,6 +4508,8 @@ fn stage_dml(
 /// The replica returns every live row of the partition; only the row at
 /// `clustering` (the statement's own row) is decoded.
 ///
+/// `columns` is what the cells are numbered by, when the bytes do not say.
+///
 /// Returns `Ok(None)` when that row is absent at `t`.
 fn decode_agreed_row_to_map(
     schema: &Schema,
@@ -4502,6 +4517,7 @@ fn decode_agreed_row_to_map(
     table: &str,
     clustering: &[u8],
     agreed_row: Option<&[u8]>,
+    columns: Option<&Arc<ColumnLayout>>,
 ) -> Result<Option<HashMap<String, Option<CqlValue>>>, CqlError> {
     use ferrosa_storage::Mutation;
 
@@ -4510,8 +4526,11 @@ fn decode_agreed_row_to_map(
         Some(b) => b,
     };
 
-    let mutation = Mutation::deserialize_from(bytes)
+    let mut mutation = Mutation::deserialize_planned(bytes)
         .map_err(|e| CqlError::ServerError(format!("failed to decode LWT read-vote row: {e}")))?;
+    if let Some(columns) = columns {
+        mutation.layout = Some(Arc::clone(columns));
+    }
 
     let snap = schema.snapshot();
     let table_meta = snap
@@ -4522,8 +4541,7 @@ fn decode_agreed_row_to_map(
     let (all_col_names, all_col_types, pk_indices, ck_indices, storage_to_table) =
         table_row_layout(schema, table_meta, ks)?;
 
-    let rows: Vec<_> = mutation
-        .rows
+    let rows: Vec<_> = rows_in_table_columns(&mutation, table_meta)?
         .into_iter()
         .filter(|row| row.clustering == clustering)
         .collect();
@@ -4860,24 +4878,27 @@ async fn route_lwt_via_accord(
         let gate_err: Arc<std::sync::Mutex<Option<CqlError>>> =
             Arc::new(std::sync::Mutex::new(None));
         let gate_err_w = gate_err.clone();
-        let gate = Box::new(move |row: Option<&[u8]>| -> bool {
-            match lwt_gate_verdict(
-                &schema,
-                &gate_ks,
-                &gate_table,
-                &check,
-                &gate_clustering,
-                row,
-            ) {
-                Ok(applied) => applied,
-                Err(e) => {
-                    *gate_err_w.lock().expect("gate_err mutex poisoned") = Some(e);
-                    // Refuse to apply on a decode error (fail closed); the real
-                    // error is surfaced below.
-                    false
+        let gate = Box::new(
+            move |row: Option<&[u8]>, columns: Option<&Arc<ColumnLayout>>| {
+                match lwt_gate_verdict(
+                    &schema,
+                    &gate_ks,
+                    &gate_table,
+                    &check,
+                    &gate_clustering,
+                    row,
+                    columns,
+                ) {
+                    Ok(applied) => applied,
+                    Err(e) => {
+                        *gate_err_w.lock().expect("gate_err mutex poisoned") = Some(e);
+                        // Refuse to apply on a decode error (fail closed); the real
+                        // error is surfaced below.
+                        false
+                    }
                 }
-            }
-        });
+            },
+        );
         driver = driver.with_condition_gate(gate);
         // Stash the error cell so the post-run match can surface a decode failure
         // rather than reporting a bogus [applied]=false.
@@ -4992,17 +5013,24 @@ async fn finish_lwt_via_accord(
             let result = crate::accord_router::encode_lwt_result(&lwt, ks, table, &cond_cols);
             Ok(RouteResult::Result(result))
         }
-        Err(AccordDriverError::ConditionNotMet { current_row }) => {
+        Err(AccordDriverError::ConditionNotMet { current }) => {
+            let ferrosa_cluster::accord::CurrentRow { row, columns } = *current;
             // The IF condition did NOT hold — and the mutation was NOT applied
             // (the driver aborted before the Apply phase). Return [applied]=false
             // with the real current row from the F+1-agreed read-vote.
-            let agreed_bytes: Option<&[u8]> = if current_row.is_empty() {
+            let agreed_bytes: Option<&[u8]> = if row.is_empty() {
                 None
             } else {
-                Some(current_row.as_slice())
+                Some(row.as_slice())
             };
-            let agreed =
-                decode_agreed_row_to_map(&state.schema, ks, table, clustering, agreed_bytes)?;
+            let agreed = decode_agreed_row_to_map(
+                &state.schema,
+                ks,
+                table,
+                clustering,
+                agreed_bytes,
+                columns.as_ref(),
+            )?;
             let row_exists = agreed.is_some();
             let lwt = crate::accord_router::LwtResult {
                 applied: false,
@@ -11037,7 +11065,12 @@ pub async fn route_prepared_insert_fast_taking(
         let ck_values: Vec<CqlValue> = ck_vals.into_iter().map(|(_, v)| v).collect();
 
         let decorated_key = bridge::build_decorated_key_owned(pk_values, &layout.pk_types)?;
-        let mut row = bridge::build_row(&regular_cells, &ck_values, timestamp, ttl);
+        let mut row = bridge::build_row(
+            &regular_cells,
+            row_key(table_meta, &ck_values)?,
+            timestamp,
+            ttl,
+        );
         if !collection_cells.is_empty() {
             row.cells.extend(collection_cells);
             row.cells.sort_by_key(|(idx, _)| *idx);
@@ -11299,7 +11332,7 @@ async fn route_insert(
     let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
     let mut row = bridge::build_row(
         &regular_cells,
-        &ck_values,
+        row_key(table_meta, &ck_values)?,
         timestamp,
         using_ttl_as_i32(&s.using_ttl)?,
     );
@@ -11599,6 +11632,32 @@ struct LwtRow<'a> {
     ck_values: &'a [CqlValue],
 }
 
+/// Read a partition whose values are to be decoded by `meta`, from a write
+/// path that computes the next value from them. Storage answers in its own
+/// columns, which can be one `ALTER` away from `meta`'s.
+async fn read_in_table_columns(
+    state: &SharedState,
+    table_id: &TableId,
+    key: &ferrosa_common::DecoratedKey,
+    meta: &TableMetadata,
+) -> Result<Option<ferrosa_sstable::types::Partition>, CqlError> {
+    let wanted = ColumnLayout::for_table(meta)?;
+    let write_path = state.write_path.load_full();
+    let (partition, columns) = state
+        .engine
+        .read_with_layout_async(table_id, || async {
+            write_path
+                .read(table_id, key)
+                .await
+                .map_err(|e| CqlError::ServerError(format!("{e}")))
+        })
+        .await?;
+    partition
+        .map(|partition| ReadPartition { partition, columns }.numbered_by(&wanted))
+        .transpose()
+        .map_err(CqlError::from)
+}
+
 /// Read the single row `target` addresses, as values in table-column order.
 ///
 /// Reads the target partition through the write path and picks the one row
@@ -11608,12 +11667,7 @@ async fn read_lwt_row(
     target: &LwtRow<'_>,
 ) -> Result<Option<Vec<Option<CqlValue>>>, CqlError> {
     let meta = target.table_meta;
-    let Some(partition) = state
-        .write_path
-        .load()
-        .read(target.table_id, target.key)
-        .await
-        .map_err(|e| CqlError::ServerError(format!("{e}")))?
+    let Some(partition) = read_in_table_columns(state, target.table_id, target.key, meta).await?
     else {
         return Ok(None);
     };
@@ -11878,12 +11932,7 @@ async fn route_update(
         _ => false,
     });
     let partition = if needs_paths || needs_read {
-        state
-            .write_path
-            .load()
-            .read(&table_id, &decorated_key)
-            .await
-            .map_err(|e| CqlError::ServerError(format!("{e}")))?
+        read_in_table_columns(state, &table_id, &decorated_key, table_meta).await?
     } else {
         None
     };
@@ -12405,7 +12454,12 @@ async fn route_update(
         regular_cells.push((col_idx, value));
     }
 
-    let mut row = bridge::build_row(&regular_cells, &ck_values, timestamp, ttl);
+    let mut row = bridge::build_row(
+        &regular_cells,
+        row_key(table_meta, &ck_values)?,
+        timestamp,
+        ttl,
+    );
     // A static mutation contains cells only. Row liveness would create a
     // fictitious clustering row and is rejected by the storage validator.
     if ck_values.is_empty() && !table_meta.clustering_key.is_empty() {
@@ -12943,7 +12997,12 @@ fn materialize_insert(
         .collect::<Result<Vec<_>, _>>()?;
 
     let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
-    let mut row = bridge::build_row(&regular_cells, &ck_values, timestamp, ttl);
+    let mut row = bridge::build_row(
+        &regular_cells,
+        row_key(table_meta, &ck_values)?,
+        timestamp,
+        ttl,
+    );
     if !collection_cells.is_empty() {
         row.cells.extend(collection_cells);
         row.cells.sort_by_key(|(idx, _)| *idx);
@@ -13142,7 +13201,12 @@ fn materialize_update(
     }
 
     let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
-    let mut row = bridge::build_row(&regular_cells, &ck_values, timestamp, ttl);
+    let mut row = bridge::build_row(
+        &regular_cells,
+        row_key(table_meta, &ck_values)?,
+        timestamp,
+        ttl,
+    );
     // A static mutation contains cells only. Row liveness would create a
     // fictitious clustering row and is rejected by the storage validator.
     if ck_values.is_empty() && !table_meta.clustering_key.is_empty() {
@@ -13232,6 +13296,7 @@ fn statement_clustering_values(
              Name each row by its full key"
         ))
     };
+    refuse_restrictions_outside_the_key(verb, where_clauses, table_meta)?;
     for wc in where_clauses {
         if let Some(columns) = wc.tuple_column_names() {
             if let Some(column) = columns.iter().find(|c| ck_names.contains(c)) {
@@ -13274,7 +13339,58 @@ fn statement_clustering_values(
             "not at all while an earlier clustering column is fixed with =",
         ));
     }
+    row_key(table_meta, &values)?;
     Ok(values)
+}
+
+/// What a statement with these clustering values writes to: the row they name,
+/// or the partition when it gives none.
+fn row_key(table_meta: &TableMetadata, ck_values: &[CqlValue]) -> Result<bridge::RowKey, CqlError> {
+    if ck_values.is_empty() {
+        return Ok(bridge::RowKey::partition());
+    }
+    let names = table_meta.clustering_key.iter().map(|(n, _)| n.as_str());
+    Ok(bridge::RowKey::row(names, ck_values)?)
+}
+
+/// An UPDATE or DELETE names what it writes by key alone. A restriction on any
+/// other column, or a second one on the same column, used to be ignored:
+/// `DELETE FROM t WHERE pk = 1 AND v = 2` deleted partition 1 (t_2f8f982c).
+fn refuse_restrictions_outside_the_key(
+    verb: &str,
+    where_clauses: &[WhereClause],
+    table_meta: &TableMetadata,
+) -> Result<(), CqlError> {
+    let in_key = |column: &String| {
+        table_meta.partition_key.contains(column)
+            || table_meta
+                .clustering_key
+                .iter()
+                .any(|(name, _)| name == column)
+    };
+    for (n, wc) in where_clauses.iter().enumerate() {
+        let columns = wc
+            .tuple_column_names()
+            .unwrap_or_else(|| std::slice::from_ref(&wc.column));
+        if let Some(column) = columns.iter().find(|column| !in_key(column)) {
+            let why = if table_meta.columns.contains_key(column.as_str()) {
+                "is not part of the primary key; use IF to make the write conditional on it"
+            } else {
+                "does not exist"
+            };
+            return Err(CqlError::Invalid(format!(
+                "{verb} restricts column '{column}' in WHERE, but that column {why}"
+            )));
+        }
+        let repeated = |earlier: &WhereClause| earlier.op == wc.op && earlier.column == wc.column;
+        if where_clauses[..n].iter().any(repeated) {
+            return Err(CqlError::Invalid(format!(
+                "{verb} restricts column '{}' more than once in WHERE",
+                wc.column
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Materialize a DELETE statement into its key, row, and table ID without
@@ -13369,6 +13485,7 @@ fn build_delete_mutation(
     ck_values: &[CqlValue],
     timestamp: i64,
 ) -> Result<ferrosa_sstable::types::Row, CqlError> {
+    let key = row_key(table_meta, ck_values)?;
     let mut whole_columns: Vec<u16> = Vec::with_capacity(targets.len());
     let mut element_cells: Vec<(u16, ferrosa_common::CellValue)> = Vec::new();
     for target in targets {
@@ -13385,18 +13502,14 @@ fn build_delete_mutation(
         }
     }
     if element_cells.is_empty() {
-        return Ok(bridge::build_delete_row(
-            &whole_columns,
-            ck_values,
-            timestamp,
-        ));
+        return Ok(bridge::build_delete_row(&whole_columns, key, timestamp));
     }
     // An element-only delete must not become the row tombstone that
     // `build_delete_row(&[])` means, so start from an empty live row.
     let mut row = if whole_columns.is_empty() {
-        bridge::build_row(&[], ck_values, timestamp, None)
+        bridge::build_row(&[], key, timestamp, None)
     } else {
-        bridge::build_delete_row(&whole_columns, ck_values, timestamp)
+        bridge::build_delete_row(&whole_columns, key, timestamp)
     };
     row.deletion = ferrosa_sstable::types::DeletionTime::LIVE;
     row.primary_key_liveness = ferrosa_sstable::types::LivenessInfo::NONE;
@@ -41295,6 +41408,7 @@ mod tests {
             &check,
             &write.clustering,
             row.as_deref(),
+            None,
         )
     }
 

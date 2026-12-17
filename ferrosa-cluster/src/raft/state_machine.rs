@@ -7280,7 +7280,7 @@ pub(crate) mod tests {
 
     // -- System table writer integration tests --
 
-    fn test_schema_instance() -> ferrosa_schema::Schema {
+    pub(crate) fn test_schema_instance() -> ferrosa_schema::Schema {
         use ferrosa_schema::{
             AuthMethod, LogAuditSink, PasswordHasher, PasswordPolicy, RateLimitConfig, SchemaConfig,
         };

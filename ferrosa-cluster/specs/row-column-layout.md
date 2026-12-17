@@ -110,17 +110,72 @@ table id must match.
 Why the last match and not the first: ADD, DROP, ADD again gives the same
 columns twice, and stopping at the first would go back through the DROP.
 
+## One node: a statement planned before an ALTER
+
+Task t_54e2cb63. This needs no second node. An ALTER changes the schema
+registry first and storage second, on every DDL path (direct, pair, Raft). A
+statement planned in between, or planned before and admitted after, held
+positions of another schema, and storage took them as its own.
+
+Writes. Each write carries the layout it was planned under: `PlannedRow` for a
+single row, `Mutation::layout` for a batch, an Accord write-set, a hint or a
+rollup. Storage enters the memtable first, which fixes the columns until the
+row is in, then maps the cells by name and only then appends to the commit log.
+The log entry and the memtable row therefore use the same numbers. A cell whose
+column is missing, or has another type, refuses the write with
+`ErrorKind::SchemaChanged`, and nothing is stored. An atomic batch is checked
+whole before its first append. A batch that is logged as one record is refused
+if any cell would move, because the record was encoded from the rows as planned.
+
+Reads that decide a write. A condition (`IF`), a counter, `SET c = c + 1`, a
+Postgres arithmetic UPDATE and an atomic UPDATE block read a row first. That
+read is bracketed by the engine's schema identity, labelled with the engine's
+layout, and renumbered by name to the statement's own columns. A column the
+statement does not know is left out. If the schema changes during every attempt,
+the statement is refused the same way. Accord votes carry the layout of the
+row they voted on.
+
+What a client sees for a refusal: CQL 0x1001 (overloaded, which drivers retry),
+Postgres SQLSTATE 40001, Bolt `Neo.TransientError.Transaction.Outdated`, and
+503 from graph HTTP and SPARQL.
+
+## Rollups
+
+A time-series source kept the positions of its target table's columns from the
+moment it was registered. Two cases stored a result under the wrong column, and
+neither was a short window:
+
+- An ALTER of the target moved its columns, and the source kept the old
+  positions until it was registered again.
+- A source registered before its target did not know the positions and used the
+  order of the configured functions, while the table sorts its columns by name.
+  It also took its own time unit for the target's, which is wrong by 1000 when
+  one clusters by `timestamp` and the other by `bigint`. A node registers its
+  tables in no fixed order when it starts, so any restart could cause this.
+
+A third had nothing to do with ALTER: a source column without a value in the
+window was skipped, and the results of the next column moved into its place.
+
+A rollup now names its output columns, so storage maps them like any other
+write. A target that lacks one refuses the row, which is logged and counted as a
+failed materialization. On the source side, the aggregator reads each write by
+name, and a window read across an ALTER is refused.
+
 ## Not covered
 
-- t_237efb08: a local writer that built its row before an ALTER and is admitted
-  after it. The same window exists between mapping a received row and admitting
-  it.
 - Either side on an old build: positions, as before (see Mixed versions).
-- `RaftOp::AlterTable` changes the registry, then the engine. A statement
-  planned between the two builds rows from the newer list and labels them with
-  the older.
+- A plain SELECT (CQL, Postgres, graph) that runs between the registry change
+  and the storage change still decodes by the registry's positions. It can
+  return a value under the wrong column, and stores nothing. A graph
+  `SET n.x = n.x + 1` uses such a read, so it can still store a wrong result.
+- The commit log stores no layout. A node that stops inside an ALTER, after the
+  schema on disk changed and before the old memtable was flushed, replays those
+  rows by position (t_237efb08).
 - A pair-mode commit-log entry written before an ALTER and replayed to the peer
-  after it. The log stores no layout, so it goes out unlabelled and is counted.
+  after it goes out unlabelled, for the same reason, and is counted.
+- A replica that loses the race after its check counts as a missing
+  acknowledgement, so the client may see a write timeout instead of the
+  retryable error.
 - Restart: a node stopped between two ALTERs of an ADD, DROP, ADD again
   sequence holds the first result, and is taken to hold the last. Replay then
   skips the DROP's change to the live schema, which the last ADD undoes anyway.
