@@ -94,7 +94,7 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   Both backings store a memtable-internal `MemPartition` per key
   (`memtable/mem_partition.rs`) and write through its one `upsert`, so they
   cannot diverge on merge rules; the point reads (`partition_deletion`,
-  `get_row`, `read_slice`) run on it under the partition's (skiplist) or
+  `get_row`, `read_slice`, `read_range`) run on it under the partition's (skiplist) or
   shard's (sharded) read lock. A `MemPartition` holds its clustered rows two
   ways. Up to `[storage] memtable_small_partition_rows` rows (default 128,
   `0..=4096`, `FERROSA_MEMTABLE_SMALL_PARTITION_ROWS`; t_c79b0200) they are the
@@ -109,7 +109,9 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   sorted `Vec`). It never converts back: a memtable partition never loses a
   row. Point reads seek in the trie; scans of a trie partition take an O(1)
   clone under the lock and build their `Partition` after releasing it, which
-  is O(rows) (FMEA ST-143). A proptest runs both representations against the
+  is O(rows) (FMEA ST-143). `read_range` returns the rows between two clustering
+  positions, from either end, in O(log rows + rows returned) (FMEA ST-150);
+  store reads do not call it yet (t_321e923b). A proptest runs both representations against the
   sorted-`Vec` merge across the threshold; the model proof is
   `specs/lean4/Ferrosa/Storage/MemtableRowTrie.lean`.
   `benches/memtable_wide_partition.rs` times append, overwrite and

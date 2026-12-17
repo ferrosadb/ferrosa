@@ -367,6 +367,19 @@ impl Memtable for SkipListMemtable {
             .transpose()
     }
 
+    fn read_range(
+        &self,
+        key: &DecoratedKey,
+        range: &ferrosa_common::RowRange,
+        direction: ferrosa_sstable::reader::RowDirection,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<Option<ferrosa_sstable::reader::RangeSlice>> {
+        self.read_partition(key, |partition| {
+            partition.read_range(range, direction, limit)
+        })?
+        .transpose()
+    }
+
     fn snapshot(&self) -> Vec<Partition> {
         // SkipMap iterates in key order (DecoratedKey: token then key bytes).
         self.map

@@ -296,6 +296,19 @@ impl Memtable for ShardedBTreeMemtable {
             .transpose()
     }
 
+    fn read_range(
+        &self,
+        key: &DecoratedKey,
+        range: &ferrosa_common::RowRange,
+        direction: ferrosa_sstable::reader::RowDirection,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<Option<ferrosa_sstable::reader::RangeSlice>> {
+        self.read_partition(key, |partition| {
+            partition.read_range(range, direction, limit)
+        })?
+        .transpose()
+    }
+
     fn snapshot(&self) -> Vec<Partition> {
         // Collect partitions from each shard in parallel using scoped threads.
         // Each shard's BTreeMap is already sorted by DecoratedKey (token order),
