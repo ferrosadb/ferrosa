@@ -66,6 +66,11 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   write errors and observer panics retain their existing error handling.
   `tests/observer_payload_alloc.rs` measures allocation requests at the real
   write entry point and checks payload sharing plus stored/queued values.
+- **Pages of a clustering range** (`range_page.rs`) — `merge_range_page` merges
+  what several sources each read of a range up to a row limit. The page ends
+  where the first source that hit its limit stopped, since that source has not
+  said what it holds after it, and `RangePage::rest` is the range left to read.
+  Store and replica reads do not use it yet (t_321e923b, t_9f9249c0).
 - **Memtable** — sharded write buffer behind the `Memtable` trait. Default build
   uses `SkipListMemtable` (crossbeam skiplist, feature `skiplist-memtable`);
   `ShardedBTreeMemtable` (64 `parking_lot::RwLock` shards) is the alternative.

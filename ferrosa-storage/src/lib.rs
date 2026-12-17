@@ -53,6 +53,7 @@ pub mod pin_config;
 pub mod quantized_range_cache;
 pub mod quarantine;
 pub mod range_merger;
+pub mod range_page;
 #[cfg(test)]
 mod read_span_level_tests;
 pub mod reader_pool;
