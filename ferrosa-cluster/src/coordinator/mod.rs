@@ -1293,42 +1293,8 @@ mod tests {
 
     #[tokio::test]
     async fn coordinator_write_read_creates_spans() {
-        use std::sync::atomic::AtomicU64;
-
-        struct SpanCollector {
-            names: Arc<std::sync::Mutex<Vec<String>>>,
-            next_id: AtomicU64,
-        }
-
-        impl tracing::Subscriber for SpanCollector {
-            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-                true
-            }
-            fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                self.names
-                    .lock()
-                    .unwrap()
-                    .push(span.metadata().name().to_string());
-                let id = self
-                    .next_id
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    + 1;
-                tracing::span::Id::from_u64(id)
-            }
-            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-            fn event(&self, _: &tracing::Event<'_>) {}
-            fn enter(&self, _: &tracing::span::Id) {}
-            fn exit(&self, _: &tracing::span::Id) {}
-        }
-
-        let shared_names: Arc<std::sync::Mutex<Vec<String>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
-
-        let _guard = tracing::subscriber::set_default(SpanCollector {
-            names: Arc::clone(&shared_names),
-            next_id: AtomicU64::new(0),
-        });
+        let spans = crate::test_tracing::SpanNames::default();
+        let _guard = crate::test_tracing::set_default(spans.clone());
 
         let dir = tempfile::tempdir().unwrap();
         let storage = test_storage(dir.path());
@@ -1367,16 +1333,16 @@ mod tests {
             .unwrap();
         coordinator.coordinate_read(&table_id, &key).await.unwrap();
 
-        let recorded = shared_names.lock().unwrap();
+        let recorded = spans.recorded();
         assert!(
             recorded.iter().any(|n| n == "cluster.write"),
             "expected 'cluster.write' span, got: {:?}",
-            *recorded
+            recorded
         );
         assert!(
             recorded.iter().any(|n| n == "cluster.read"),
             "expected 'cluster.read' span, got: {:?}",
-            *recorded
+            recorded
         );
     }
 

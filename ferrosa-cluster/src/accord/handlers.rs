@@ -1202,7 +1202,7 @@ mod tests {
         }
 
         let log = CapturedEvents::default();
-        let guard = tracing::subscriber::set_default(log.clone());
+        let guard = crate::test_tracing::set_default(log.clone());
         for _ in 0..3 {
             let bound = std::time::Duration::from_millis(20);
             assert!(
