@@ -16,7 +16,9 @@ use ferrosa_common::accord::{Timestamp, TxnId, TxnPhase};
 use ferrosa_net::message::Message;
 use ferrosa_net::rpc::handler::{PeerId, RpcHandler};
 
-use super::state_machine::{execute_apply_durability, AccordStateMachine, ApplyStep, SmResponse};
+use super::state_machine::{
+    execute_apply_durability, execute_apply_retry, AccordStateMachine, ApplyStep, SmResponse,
+};
 use super::wait_log::Bounded;
 use super::wire::{
     AcceptOkPayload, AcceptPayload, ApplyOkPayload, ApplyPayload, ApplyV2Payload, CommitOkPayload,
@@ -251,6 +253,16 @@ where
     }
 }
 
+/// Offer every committed write-set storage refused to it again, off the state lock
+/// for the durable part. Returns how many transactions it brought to `Applied`.
+pub(crate) async fn retry_refused_applies(state: &AccordState) -> Option<usize> {
+    let Some(work) = on_state_machine(state, |sm| sm.begin_apply_retry()).await? else {
+        return Some(0);
+    };
+    let outcome = run_blocking(move || execute_apply_retry(work)).await?;
+    on_state_machine(state, move |sm| sm.finish_apply_retry(outcome)).await
+}
+
 /// Block until every conflicting transaction ordered before `t` (`t0 < t`) has
 /// reached `Applied` on the replica behind `state`.
 ///
@@ -283,8 +295,8 @@ where
 /// Every reset requires a completed resolution or a forward phase advance. The
 /// dependency set can only be added to by a transaction with an even-earlier
 /// `t0`, and every dependency is either `Committed` (its execution timestamp is
-/// locked in the commit log, so the engine's idempotent Apply retry drives it to
-/// `Applied`) or is finalized out of the set by the protocol; the set therefore
+/// locked in the commit log, and once its write-set is here the engine keeps it
+/// until it is `Applied`; a write-set that never arrives is CL-109's residual) or is finalized out of the set by the protocol; the set therefore
 /// drains. A wait that is *not* draining has, by construction, no reset source,
 /// so the backstop fires within `timeout`. The only way to wait indefinitely is
 /// for the engine to keep resolving unrelated work forever while never resolving

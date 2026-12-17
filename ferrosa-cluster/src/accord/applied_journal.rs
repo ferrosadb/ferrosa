@@ -36,7 +36,7 @@ pub(crate) enum AppliedAck {
     /// `Applied`; the apply ack gate reads that phase, so this is the acknowledgement.
     Ack,
     /// Nothing durable records the apply. Leave the transaction undecided so the
-    /// per-transaction Apply retry re-drives it, and withhold the ack.
+    /// coordinator's finalize retry re-drives it, and withhold the ack.
     Withhold,
 }
 

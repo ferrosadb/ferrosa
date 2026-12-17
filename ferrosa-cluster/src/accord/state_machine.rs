@@ -39,7 +39,7 @@ use tokio::sync::Notify;
 
 use crate::accord::applied_journal::{record_applied_marker, AppliedAck};
 use crate::accord::apply::{
-    DepWaitApplier, MutationView, NoopStorageApplier, StorageApplier, StorageReader,
+    DepWaitApplier, MutationView, NoopStorageApplier, StalledApplies, StorageApplier, StorageReader,
 };
 use crate::accord::finalized::{DecidedBy, FinalizedTxns};
 use crate::accord::wait_log::{PendingConflict, PendingConflicts, TxnPhaseName, WaitLogThrottles};
@@ -217,8 +217,8 @@ pub struct ApplyDurableOutcome {
     /// the primary first, then each cascade-woken waiter. Empty when the write-set
     /// parked behind an unapplied dependency.
     applied: Vec<(TxnId, Vec<u8>)>,
-    /// False when the storage write failed. The txn then stays `Committed` (fail
-    /// loud; the per-txn Apply retry re-drives it, idempotently).
+    /// False when the storage write failed. The txn then stays `Committed` and the
+    /// engine keeps its write-set for [`AccordStateMachine::begin_apply_retry`].
     storage_ok: bool,
 }
 
@@ -269,6 +269,29 @@ pub fn execute_apply_durability(work: ApplyDurableWork) -> ApplyDurableOutcome {
     }
 }
 
+/// The durable half of a retry of refused write-sets, run without the state lock
+/// like [`ApplyDurableWork`] (see [`AccordStateMachine::begin_apply_retry`]).
+pub struct ApplyRetryWork {
+    gate: Arc<parking_lot::Mutex<()>>,
+    engine: Arc<DepWaitApplier>,
+    txns: Vec<TxnId>,
+}
+
+/// What [`AccordStateMachine::finish_apply_retry`] needs back.
+pub struct ApplyRetryOutcome {
+    reserved: Vec<TxnId>,
+    applied: Vec<(TxnId, Vec<u8>)>,
+}
+
+/// Offer refused write-sets to storage again, WITHOUT the state-machine lock.
+pub fn execute_apply_retry(work: ApplyRetryWork) -> ApplyRetryOutcome {
+    let _gate = work.gate.lock();
+    ApplyRetryOutcome {
+        applied: work.engine.retry_refused(&work.txns),
+        reserved: work.txns,
+    }
+}
+
 /// The in-memory decision the apply path makes before any durable work.
 ///
 /// Shared by the synchronous borrowed entry point
@@ -311,22 +334,28 @@ impl AccordStateMachine {
         self.apply_engine.applied_count_for_test()
     }
 
-    /// Reclaim parked write-sets whose dependency never arrived within the
-    /// configured bound, returning each with its unresolved dependency set so the
-    /// caller can surface it (fail loud, never a silent drop). See
-    /// [`crate::accord::apply::DepWaitApplier::reclaim_stale`].
-    pub fn reclaim_stale_parked_applies(
+    /// Describe the committed write-sets that have waited here at least `max_age`,
+    /// with the protocol phase of the transaction they are queued on. See
+    /// [`crate::accord::apply::DepWaitApplier::stalled`].
+    pub fn stalled_applies(
         &self,
         max_age: std::time::Duration,
-    ) -> Vec<crate::accord::apply::ReclaimedPark> {
-        self.apply_engine.reclaim_stale(max_age)
+    ) -> Option<(StalledApplies, TxnPhaseName)> {
+        self.with_root_phase(self.apply_engine.stalled(max_age)?)
     }
 
-    /// Reclaim stale parked write-sets using the dep-wait engine's configured
-    /// bound ([`crate::accord::apply::PARKED_APPLY_RECLAIM_ENV`]). See
-    /// [`Self::reclaim_stale_parked_applies`].
-    pub fn reclaim_stale_parked_applies_default(&self) -> Vec<crate::accord::apply::ReclaimedPark> {
-        self.apply_engine.reclaim_stale_default()
+    /// [`Self::stalled_applies`] with the configured bound
+    /// ([`crate::accord::apply::PARKED_APPLY_RECLAIM_ENV`]).
+    pub fn stalled_applies_default(&self) -> Option<(StalledApplies, TxnPhaseName)> {
+        self.with_root_phase(self.apply_engine.stalled_default()?)
+    }
+
+    fn with_root_phase(&self, stalled: StalledApplies) -> Option<(StalledApplies, TxnPhaseName)> {
+        let phase = self
+            .txn_states
+            .get(&stalled.root)
+            .map_or(TxnPhaseName::Absent, |state| state.phase.into());
+        Some((stalled, phase))
     }
 
     /// Create a new state machine for the given node.
@@ -1320,7 +1349,7 @@ impl AccordStateMachine {
                     Err(e) => {
                         // Storage apply failed: do NOT advance to Applied — fail
                         // loud, never fake success. The coordinator gets no implicit
-                        // ack and the Apply can be retried.
+                        // ack; the engine kept the write-set for the next retry.
                         tracing::error!(%e, "accord: storage applier failed — not advancing to Applied");
                         return SmResponse::None;
                     }
@@ -1405,6 +1434,35 @@ impl AccordStateMachine {
             self.release_parked_from_deps_ordered_after(txn_id);
         }
         SmResponse::None
+    }
+
+    /// Reserve every transaction whose write-set storage refused, and hand back the
+    /// retry to run outside the state lock. `None` when there is nothing to retry.
+    ///
+    /// The coordinator does not send an Apply again once it has its quorum, so this
+    /// is what brings the replica up to date after a transient storage failure. The
+    /// reservation keeps a repeated Apply off the same transaction, as it does for
+    /// [`Self::begin_apply_owned`].
+    pub fn begin_apply_retry(&mut self) -> Option<ApplyRetryWork> {
+        let mut txns = self.apply_engine.refused_txns();
+        txns.retain(|txn_id| self.applying.insert(*txn_id));
+        (!txns.is_empty()).then(|| ApplyRetryWork {
+            gate: Arc::clone(&self.apply_gate),
+            engine: Arc::clone(&self.apply_engine),
+            txns,
+        })
+    }
+
+    /// Release the reservations and mark what the retry persisted `Applied`.
+    /// Returns how many transactions that was.
+    pub fn finish_apply_retry(&mut self, outcome: ApplyRetryOutcome) -> usize {
+        for txn_id in &outcome.reserved {
+            self.applying.remove(txn_id);
+        }
+        let distinct: HashSet<TxnId> = outcome.applied.iter().map(|(id, _)| *id).collect();
+        // Storage accepted every one of them, so their rows are durable.
+        self.bookkeep_applied_dedup(outcome.applied, true);
+        distinct.len()
     }
 
     /// Re-check, under the state lock, the dependencies a lock-free apply parked
@@ -1540,7 +1598,7 @@ impl AccordStateMachine {
         let ack = record_applied_marker(&*self.sync_writer, txn_id, rows_durable);
         if ack == AppliedAck::Withhold {
             // Nothing durable records the apply: leave the txn undecided so the
-            // per-txn Apply retry re-drives it.
+            // finalize retry re-drives it.
             return AppliedAck::Withhold;
         }
 
@@ -2943,6 +3001,141 @@ mod tests {
                 (waiting, b"write".to_vec(), ts(1002))
             ]
         );
+    }
+
+    /// Commit `id` at its own `t0` behind `deps`, on the one contended key.
+    fn commit_on_key(sm: &mut AccordStateMachine, id: TxnId, deps: Vec<TxnId>) {
+        sm.handle_preaccept(id, id.0, b"key", BallotNumber(0), 0);
+        sm.handle_commit(id, id.0, id.0, deps);
+    }
+
+    /// t_243e5110: a replica stopped applying for good on one key after another,
+    /// each time behind a transaction that was `Committed`, had no unapplied
+    /// dependency left, and held no write-set. Maintenance dropped every write-set
+    /// parked longer than the bound, although the transaction was committed and
+    /// its dependency was merely slow. Nothing sends that Apply again once the
+    /// coordinator has its quorum, so the replica lost the row, and every later
+    /// transaction on the key parked behind the one that could never apply.
+    #[test]
+    fn a_committed_write_parked_past_the_bound_still_applies_when_its_dependency_does() {
+        let capturing = Arc::new(CapturingApplier::new());
+        let mut sm =
+            AccordStateMachine::with_applier(1, Arc::new(MockSyncWriter::new()), capturing.clone());
+        let (slow, parked, later) = (txn(2, 1000), txn(2, 2000), txn(2, 3000));
+        commit_on_key(&mut sm, slow, vec![]);
+        commit_on_key(&mut sm, parked, vec![slow]);
+        sm.handle_apply_writeset(parked, vec![b"parked".to_vec()]);
+        assert_eq!(
+            sm.get_state(&parked).unwrap().phase,
+            TxnPhase::Committed,
+            "setup: it parks behind the slow dependency"
+        );
+
+        // The maintenance pass finds the park older than the bound.
+        let (stalled, root_phase) = sm
+            .stalled_applies(std::time::Duration::ZERO)
+            .expect("the park is past the bound");
+        assert_eq!((stalled.oldest, stalled.root), (parked, slow));
+        assert_eq!(root_phase, TxnPhaseName::Committed);
+        sm.handle_apply_writeset(slow, vec![b"slow".to_vec()]);
+        commit_on_key(&mut sm, later, vec![slow, parked]);
+        sm.handle_apply_writeset(later, vec![b"later".to_vec()]);
+
+        assert_eq!(
+            capturing.captured(),
+            [
+                (slow, b"slow".to_vec(), slow.0),
+                (parked, b"parked".to_vec(), parked.0),
+                (later, b"later".to_vec(), later.0),
+            ],
+            "a committed write must outlast the bound, and the key must stay usable"
+        );
+        assert_eq!(sm.get_state(&later).unwrap().phase, TxnPhase::Applied);
+    }
+
+    /// Refuses the next `refusals` write-sets, then captures.
+    #[derive(Default)]
+    struct RefusingApplier {
+        refusals: std::sync::atomic::AtomicUsize,
+        captured: Mutex<Vec<(TxnId, Vec<u8>)>>,
+    }
+
+    impl RefusingApplier {
+        fn refuse_next(&self) {
+            self.refusals.store(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl StorageApplier for RefusingApplier {
+        fn apply(&self, txn_id: TxnId, mutation: ApplyMutation) -> Result<(), ApplyError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self
+                .refusals
+                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(ApplyError::from(crate::accord::apply::ApplyErrorInfo {
+                    txn_id,
+                    reason: "injected storage refusal".into(),
+                }));
+            }
+            self.captured.lock().push((txn_id, mutation.data));
+            Ok(())
+        }
+    }
+
+    /// The retry the maintenance loop runs.
+    fn maintenance_retry(sm: &mut AccordStateMachine) {
+        let work = sm.begin_apply_retry().expect("a refused write-set is held");
+        let outcome = execute_apply_retry(work);
+        sm.finish_apply_retry(outcome);
+        assert!(sm.begin_apply_retry().is_none(), "nothing is left to retry");
+    }
+
+    /// One refused storage write must not cost the replica the committed row: the
+    /// coordinator does not send the Apply again once it has its quorum.
+    #[test]
+    fn a_committed_write_storage_refused_is_applied_by_the_next_maintenance_pass() {
+        let applier = Arc::new(RefusingApplier::default());
+        let mut sm =
+            AccordStateMachine::with_applier(1, Arc::new(MockSyncWriter::new()), applier.clone());
+        let (first, second) = (txn(2, 1000), txn(2, 2000));
+        commit_on_key(&mut sm, first, vec![]);
+        commit_on_key(&mut sm, second, vec![first]);
+        applier.refuse_next();
+        sm.handle_apply_writeset(first, vec![b"first".to_vec()]);
+        sm.handle_apply_writeset(second, vec![b"second".to_vec()]);
+        assert!(applier.captured.lock().is_empty(), "setup: refused");
+
+        maintenance_retry(&mut sm);
+
+        assert_eq!(
+            *applier.captured.lock(),
+            [(first, b"first".to_vec()), (second, b"second".to_vec())]
+        );
+        assert_eq!(sm.get_state(&second).unwrap().phase, TxnPhase::Applied);
+    }
+
+    /// The same refusal on the cascade, where the write-set had already been taken
+    /// out of the parked set.
+    #[test]
+    fn a_committed_write_refused_in_the_cascade_is_applied_by_the_next_maintenance_pass() {
+        let applier = Arc::new(RefusingApplier::default());
+        let mut sm =
+            AccordStateMachine::with_applier(1, Arc::new(MockSyncWriter::new()), applier.clone());
+        let (first, second) = (txn(2, 1000), txn(2, 2000));
+        commit_on_key(&mut sm, first, vec![]);
+        commit_on_key(&mut sm, second, vec![first]);
+        sm.handle_apply_writeset(second, vec![b"second".to_vec()]);
+        // `first` finalizes without a write, so the refusal lands on `second`.
+        applier.refuse_next();
+        sm.handle_apply_writeset(first, vec![Vec::new()]);
+        assert!(applier.captured.lock().is_empty(), "setup: refused");
+
+        maintenance_retry(&mut sm);
+
+        assert_eq!(*applier.captured.lock(), [(second, b"second".to_vec())]);
+        assert_eq!(sm.get_state(&second).unwrap().phase, TxnPhase::Applied);
     }
 
     /// Only a COMMITTED `t` is final. A dependency that is merely PreAccepted

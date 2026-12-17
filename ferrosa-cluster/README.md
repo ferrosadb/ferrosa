@@ -1259,16 +1259,16 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   this, two transactions whose PreAccepts crossed each waited on the other until
   the dependency wait failed both, with every replica live (FMEA CL-28). A
   dependency cycle among parked transactions is refused loudly, never dropped.
-  A parked write-set that is never resolved is **reclaimed by time**, so it
-  cannot retain its payloads forever: the graph bounds its own
-  `applied`/`aborted` bookkeeping, and `DepWaitApplier::reclaim_stale` is the
-  payload-side counterpart — a park whose dependency never arrives (an abandoned
-  dependency, a lost apply, a dead coordinator) is released after
+  A committed write-set is **kept until it applies** (FMEA CL-109). The
+  coordinator returns at quorum and does not send an Apply again, so this replica
+  holds the only copy that can still reach its storage. One that storage refuses
+  (disk reserve, memtable backpressure, a failed fsync) is kept too, and the
+  maintenance loop offers it again every second, off the state lock. After
   `FERROSA_ACCORD_PARKED_APPLY_RECLAIM_SECS` (default 60 s, strictly above the
-  apply bound), and every release is **reported at ERROR** with the unresolved
-  dependency set — never a silent drop. The reclaimed transaction's graph waits
-  are cleared, so a dependency that resolves *later* can never wake it into a
-  false `Applied` with nothing left to persist.
+  apply bound) `DepWaitApplier::stalled` reports the backlog at ERROR once a
+  minute: its size, the transaction it is queued on, that transaction's phase, and
+  whether its write-set is missing, refused (with the reason) or waiting. A
+  no-write finalize releases the write-set held for its transaction.
   The wait is **bounded and operator-tunable**: `FERROSA_ACCORD_TXN_TIMEOUT_SECS`
   (config `[accord] txn_timeout_secs`), defaulting to
   `epoch_drain::DEFAULT_TXN_TIMEOUT` (10 s, single-sourced so the drain that must
@@ -1416,10 +1416,8 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   payloads reach the staging floor is held as a `ParkedWriteSet::Staged`
   (`Arc<WriteSetSpill>` + per-entry indices) rather than resident bytes, so the
   park keeps a pointer plus indices, not the payload; `parked_residency()` reports
-  the resident-vs-staged split. An unresolvable park (a dependency that never
-  arrives) is reclaimed by time (`FERROSA_ACCORD_PARKED_APPLY_RECLAIM_SECS`) and
-  every release is reported at ERROR — never a silent drop — with its graph waits
-  cleared so a late dependency cannot wake it into a false `Applied`. **The
+  the resident-vs-staged split. A park is never dropped by age (CL-109); it ends
+  when its transaction applies or is finalized without a write. **The
   dep-wait graph's own `applied`/`aborted` sets are forgotten the same way:**
   `prune_applied` passes the ids it just removed to `DepWaitGraph::forget`, which
   drops those records by exact id — its age-based `prune(max_age)` is test-only, so

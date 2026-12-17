@@ -34,37 +34,34 @@ use parking_lot::Mutex;
 use crate::accord::dep_wait::{DepWaitGraph, SlowSearchEdge, SlowSearchReporter};
 
 // ---------------------------------------------------------------------------
-// Parked-apply reclamation tunables
+// Stalled-apply reporting tunables
 // ---------------------------------------------------------------------------
 
-/// Default time a parked write-set may wait for an unresolved dependency before
-/// the dep-wait engine reclaims it.
+/// Default time a committed write-set may wait on this replica before
+/// maintenance reports it as stalled.
 ///
-/// A park whose dependency NEVER arrives — an abandoned dependency, a lost
-/// Apply, a dead coordinator — would otherwise retain its whole write-set in
-/// RAM forever (the graph prunes its own bookkeeping; the payloads had no
-/// counterpart). Must stay **strictly greater** than the coordinator's
-/// dependency-wait bound ([`crate::accord::state_machine::DEFAULT_TXN_TIMEOUT`],
-/// 10 s) so a park that is about to resolve is never reclaimed out from under
-/// it. 60 s is six times that bound, matching the decided-txn retention horizon
-/// the state machine already uses.
+/// The bound decides when to REPORT, never when to drop. It used to drop: the
+/// write-set was released and its transaction left `Committed`, on the belief
+/// that the coordinator would abandon the transaction. The coordinator returns
+/// at quorum and does not send the Apply again, so the replica lost a committed
+/// row and every later transaction on the key waited behind it (t_243e5110).
+/// Must stay **strictly greater** than the coordinator's dependency-wait bound
+/// ([`crate::accord::state_machine::DEFAULT_TXN_TIMEOUT`], 10 s) so an ordinary
+/// wait is not reported.
 ///
-/// Externalized tunable; override with
-/// [`PARKED_APPLY_RECLAIM_ENV`]. This is a TIME bound on residency, never a hard
-/// cap on how much may be parked: a park is reclaimed only once its dependency
-/// has provably had far longer than the protocol allows it to arrive.
+/// Override with [`PARKED_APPLY_RECLAIM_ENV`].
 pub const DEFAULT_PARKED_APPLY_RECLAIM_SECS: u64 = 60;
 
 /// Environment override for [`DEFAULT_PARKED_APPLY_RECLAIM_SECS`], in seconds.
+/// The name predates the change from dropping to reporting and is kept so
+/// existing configurations still work.
 pub const PARKED_APPLY_RECLAIM_ENV: &str = "FERROSA_ACCORD_PARKED_APPLY_RECLAIM_SECS";
 
-/// Resolve the parked-apply reclamation bound from a raw env string.
+/// Resolve the stalled-apply reporting bound from a raw env string.
 ///
 /// A missing, empty, zero or malformed value falls back to the default (and
 /// never panics at runtime). Zero is refused rather than clamped, matching the
-/// sibling Accord bounds: a zero reclaim bound would release every park the
-/// instant it parked, i.e. drop parked write-sets before their dependencies
-/// could resolve.
+/// sibling Accord bounds: it would report every park the instant it parked.
 pub fn resolve_parked_apply_reclaim(raw: Option<&str>) -> Duration {
     let secs = raw
         .map(str::trim)
@@ -75,26 +72,41 @@ pub fn resolve_parked_apply_reclaim(raw: Option<&str>) -> Duration {
     Duration::from_secs(secs)
 }
 
-/// A parked write-set that was reclaimed because its dependency did not arrive
-/// within the configured bound.
-///
-/// Reclamation is a **fail-loud** fact, never a silent drop: the write-set was
-/// NEVER applied (its dependencies were unresolved, so applying it would violate
-/// ordering), and the caller is expected to surface this — the same rule the
-/// coordinator's own dependency-wait abandon follows. `unresolved_deps` names
-/// the dependency set that never arrived so the event is actionable.
+/// What this replica holds for the transaction a stalled backlog is queued on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReclaimedPark {
-    /// The transaction whose parked write-set was released.
-    pub txn_id: TxnId,
-    /// The dependencies that never reached `Applied` on this replica.
-    pub unresolved_deps: Vec<TxnId>,
+pub enum RootWriteSet {
+    /// No write-set: its Apply never arrived here, or it is not decided yet.
+    Missing,
+    /// Storage refused the write-set, for this reason; it is retried.
+    Refused(String),
+    /// Held and waiting on a dependency.
+    Waiting,
 }
 
-/// Time a parked write-set has been waiting, plus its (re-constructible) data.
+/// Committed write-sets that have waited on this replica past the bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StalledApplies {
+    /// How many write-sets are past the bound.
+    pub total: usize,
+    /// How many of them wait for storage to accept them, not for a dependency.
+    pub refused: usize,
+    /// The one that has waited longest.
+    pub oldest: TxnId,
+    /// How long it has waited.
+    pub waited: Duration,
+    /// The transaction at the end of `oldest`'s chain of unapplied dependencies:
+    /// once it applies, the chain drains.
+    pub root: TxnId,
+    /// What this replica holds for `root`.
+    pub root_write_set: RootWriteSet,
+}
+
+/// A committed write-set this replica holds and has not applied yet.
 struct ParkedApply {
     set: ParkedWriteSet,
     parked_at: Instant,
+    /// Why storage refused it, when it waits for a retry and not a dependency.
+    refused: Option<String>,
 }
 
 /// A parked write-set's payloads, held either resident or staged on disk.
@@ -143,36 +155,67 @@ impl ParkedWriteSet {
         }
     }
 
-    /// Materialize the whole write-set as owned [`ApplyMutation`]s, reading every
-    /// staged payload back exactly once.
+    /// Run `f` over the write-set's payloads. The set stays intact, so a refused
+    /// apply can be tried again; staged payloads are borrowed from the spill's
+    /// memory map.
     ///
-    /// FAILS LOUD on a read-back that cannot be resolved: an absent or
-    /// out-of-range staged entry is an internal error, never a silent empty apply
-    /// (which would drop a committed write).
-    fn into_mutations(self, txn_id: TxnId) -> Result<Vec<ApplyMutation>, ApplyError> {
+    /// FAILS LOUD on a staged entry that cannot be read: never a silent empty
+    /// apply, which would drop a committed write.
+    fn with_views<T>(
+        &self,
+        txn_id: TxnId,
+        f: impl FnOnce(&[MutationView<'_>]) -> Result<T, ApplyError>,
+    ) -> Result<T, ApplyError> {
         match self {
-            Self::Resident(mutations) => Ok(mutations),
-            Self::Staged { spill, entries } => entries
-                .into_iter()
-                .map(|entry| {
-                    let data = spill.mutation(entry.index).map_err(|err| {
-                        ApplyError::from(crate::accord::apply::ApplyErrorInfo {
-                            txn_id,
-                            reason: format!(
-                                "parked write-set read-back failed for staged entry {}: {err}",
-                                entry.index
-                            ),
+            Self::Resident(mutations) => f(&borrow_mutations(mutations)),
+            Self::Staged { spill, entries } => {
+                let views = entries
+                    .iter()
+                    .map(|entry| {
+                        let data = spill.entry(entry.index).map_err(|err| {
+                            ApplyError::from(ApplyErrorInfo {
+                                txn_id,
+                                reason: format!(
+                                    "parked write-set read-back failed for staged entry {}: {err}",
+                                    entry.index
+                                ),
+                            })
+                        })?;
+                        Ok(MutationView {
+                            data,
+                            t: entry.t,
+                            deps: &entry.deps,
                         })
-                    })?;
-                    Ok(ApplyMutation {
-                        data,
-                        t: entry.t,
-                        deps: entry.deps,
                     })
-                })
-                .collect(),
+                    .collect::<Result<Vec<_>, ApplyError>>()?;
+                f(&views)
+            }
         }
     }
+}
+
+/// Borrowed views over owned mutations.
+fn borrow_mutations(mutations: &[ApplyMutation]) -> Vec<MutationView<'_>> {
+    mutations
+        .iter()
+        .map(|m| MutationView {
+            data: &m.data,
+            t: m.t,
+            deps: &m.deps,
+        })
+        .collect()
+}
+
+/// Owned copies of borrowed mutations, for a write-set that must outlive its call.
+fn own_mutations(mutations: &[MutationView<'_>]) -> Vec<ApplyMutation> {
+    mutations
+        .iter()
+        .map(|m| ApplyMutation {
+            data: m.data.to_vec(),
+            t: m.t,
+            deps: m.deps.to_vec(),
+        })
+        .collect()
 }
 
 /// Build the parked representation for `mutations`: staged on disk when the
@@ -1550,17 +1593,20 @@ pub struct DepWaitApplier {
     /// the multi-key drop (writes 2..N of a parked txn silently lost because only
     /// one was stored).
     ///
-    /// Each entry is timestamped so an unresolvable park (a dependency that never
-    /// arrives) can be reclaimed by TIME — see [`Self::reclaim_stale`]. A large
+    /// A write-set stays here until it is applied, or finalized without a write:
+    /// the transaction is committed and nothing sends its Apply again, so dropping
+    /// it would lose the row. One storage refused also waits here, for
+    /// [`Self::retry_refused`]. [`Self::stalled`] reports the ones that wait too
+    /// long. A large
     /// parked write-set is STAGED on disk (see [`ParkedWriteSet`]), so the parked
     /// cost is a pointer plus indices rather than the payload bytes; without the
     /// spill a park whose dependency never arrives retains its whole write-set in
     /// RAM forever while the graph prunes its own bookkeeping.
     pending: Mutex<HashMap<TxnId, ParkedApply>>,
-    /// How long a park may wait before [`Self::reclaim_stale`] releases it.
+    /// How long a park may wait before [`Self::stalled`] reports it.
     /// Externalized: [`PARKED_APPLY_RECLAIM_ENV`], default
     /// [`DEFAULT_PARKED_APPLY_RECLAIM_SECS`].
-    reclaim_bound: Duration,
+    stall_bound: Duration,
     /// Payload bytes at or above which a PARKED write-set is staged on disk
     /// instead of retained resident. Externalized tunable
     /// (`FERROSA_WRITE_SET_SPILL_THRESHOLD_BYTES`, default
@@ -1579,7 +1625,7 @@ impl DepWaitApplier {
             graph: Mutex::new(DepWaitGraph::new()),
             applier,
             pending: Mutex::new(HashMap::new()),
-            reclaim_bound: resolve_parked_apply_reclaim(
+            stall_bound: resolve_parked_apply_reclaim(
                 std::env::var(PARKED_APPLY_RECLAIM_ENV).ok().as_deref(),
             ),
             park_spill_floor_bytes: ferrosa_storage::write_set_stage::resolve_spill_threshold(
@@ -1635,100 +1681,156 @@ impl DepWaitApplier {
         self.graph.lock().prune(max_age)
     }
 
-    /// Park a whole write-set behind its unresolved dependencies, timestamped so
-    /// an unresolvable park can be reclaimed. A large write-set is staged on disk
-    /// so the park's resident cost is a pointer plus indices, never the payload.
-    fn park(&self, txn_id: TxnId, mutations: Vec<ApplyMutation>) -> Result<(), ApplyError> {
+    /// Hold a whole write-set until it can be applied: behind its unresolved
+    /// dependencies, or, with `refused`, until storage accepts it. A large
+    /// write-set is staged on disk so the resident cost is a pointer plus indices,
+    /// never the payload. A repeated Apply keeps the original waiting time.
+    fn park(
+        &self,
+        txn_id: TxnId,
+        mutations: Vec<ApplyMutation>,
+        refused: Option<String>,
+    ) -> Result<(), ApplyError> {
         let set = build_parked_set(txn_id, mutations, self.park_spill_floor_bytes)?;
-        self.pending.lock().insert(
+        let mut pending = self.pending.lock();
+        let parked_at = pending
+            .get(&txn_id)
+            .map_or_else(Instant::now, |held| held.parked_at);
+        pending.insert(
             txn_id,
             ParkedApply {
                 set,
-                parked_at: Instant::now(),
+                parked_at,
+                refused,
             },
         );
         Ok(())
     }
 
-    /// Reclaim every parked write-set that has waited at least `max_age` for a
-    /// dependency that never arrived.
-    ///
-    /// This is the payload-side counterpart to [`DepWaitGraph::prune`]: the graph
-    /// bounds its `applied`/`aborted` bookkeeping, and this bounds the parked
-    /// **payloads**. A park whose dependency is never applied — an abandoned
-    /// dependency, a lost Apply, a dead coordinator — would otherwise retain its
-    /// whole write-set in RAM forever.
-    ///
-    /// Reclaiming is **fail loud**, never a silent drop:
-    ///  - the write-set was never applied (its dependencies were unresolved, so
-    ///    applying it would violate Accord ordering) — the coordinator that owns
-    ///    the transaction abandons it on the same bound and tells the client to
-    ///    retry, so nothing durable is lost;
-    ///  - each reclaimed park is returned with the set of unresolved dependencies
-    ///    that never arrived, so the caller logs it at ERROR (a fact worth
-    ///    reporting, not a swallowed failure);
-    ///  - the reclaimed transaction's graph waits are cleared, so a dependency
-    ///    that resolves LATER can never wake it into a false `Applied` with
-    ///    nothing left to persist.
-    ///
-    /// `max_age` of [`Duration::ZERO`] reclaims everything (used by tests). Call
-    /// from the maintenance loop; the bound must exceed the coordinator's
-    /// dependency-wait bound so an about-to-resolve park is never reclaimed.
-    pub fn reclaim_stale(&self, max_age: Duration) -> Vec<ReclaimedPark> {
-        let now = Instant::now();
-        let stale_ids: Vec<TxnId> = self
+    /// Keep a write-set storage refused, for [`Self::retry_refused`]. The
+    /// transaction is committed and its Apply is not sent again, so this replica
+    /// holds the only copy that can still reach its storage.
+    fn hold_refused(&self, txn_id: TxnId, mutations: Vec<ApplyMutation>, error: &ApplyError) {
+        match self.park(txn_id, mutations, Some(error.reason.clone())) {
+            Ok(()) => tracing::error!(
+                %error,
+                txn = txn_id.0.time,
+                "accord apply: storage refused a committed write-set; it is kept and retried \
+                 (reported once per transaction)"
+            ),
+            Err(stage_error) => tracing::error!(
+                %error,
+                %stage_error,
+                txn = txn_id.0.time,
+                "accord apply: storage refused a committed write-set and it could not be staged \
+                 for a retry; this replica is missing the write until a repair"
+            ),
+        }
+    }
+
+    /// The transactions whose write-sets wait for storage to accept them, oldest
+    /// first.
+    pub fn refused_txns(&self) -> Vec<TxnId> {
+        let mut refused: Vec<TxnId> = self
             .pending
             .lock()
             .iter()
-            .filter(|(_, park)| now.duration_since(park.parked_at) >= max_age)
+            .filter(|(_, park)| park.refused.is_some())
             .map(|(txn_id, _)| *txn_id)
             .collect();
-        if stale_ids.is_empty() {
-            return Vec::new();
-        }
-
-        // Name each park's unresolved deps and clear its graph waits BEFORE the
-        // park is dropped, so a later resolution of an (already-arrived-late)
-        // dependency cannot wake a transaction with no write-set left to apply.
-        let mut reclaimed: Vec<ReclaimedPark> = Vec::with_capacity(stale_ids.len());
-        {
-            let mut graph = self.graph.lock();
-            for txn_id in stale_ids {
-                let mut unresolved_deps: Vec<TxnId> = graph
-                    .deps_of(&txn_id)
-                    .map(|deps| deps.iter().copied().collect())
-                    .unwrap_or_default();
-                unresolved_deps.sort();
-                graph.clear_waits(txn_id);
-                reclaimed.push(ReclaimedPark {
-                    txn_id,
-                    unresolved_deps,
-                });
-            }
-        }
-        // Release the parked bytes (and, once staged, the backing spill).
-        {
-            let mut pending = self.pending.lock();
-            for park in &reclaimed {
-                pending.remove(&park.txn_id);
-            }
-        }
-        for park in &reclaimed {
-            tracing::error!(
-                txn = park.txn_id.0.time,
-                dep_count = park.unresolved_deps.len(),
-                unresolved_deps = ?super::wait_log::Bounded(&park.unresolved_deps),
-                "accord apply: reclaiming a parked write-set whose dependency never arrived \
-                 within the bound — the write-set was NOT applied (fail loud, never a silent drop)"
-            );
-        }
-        reclaimed
+        refused.sort_unstable();
+        refused
     }
 
-    /// Reclaim stale parks using this applier's configured bound (from
+    /// Try the refused write-sets of `txns` again, in order, with everything each
+    /// one unblocks. Stops at the first one storage still refuses: the next would
+    /// most likely meet the same refusal, and the next pass starts there again.
+    ///
+    /// Returns what [`Self::notify_applied`] does.
+    pub fn retry_refused(&self, txns: &[TxnId]) -> Vec<(TxnId, Vec<u8>)> {
+        let mut applied = Vec::new();
+        for txn_id in txns {
+            // A no-write finalize may have ended it since the caller listed it.
+            let held = self
+                .pending
+                .lock()
+                .get(txn_id)
+                .is_some_and(|park| park.refused.is_some());
+            if !held {
+                continue;
+            }
+            let before = applied.len();
+            applied.extend(self.apply_unblocked(VecDeque::from([*txn_id])));
+            if applied.len() == before {
+                break;
+            }
+        }
+        applied
+    }
+
+    /// Describe the committed write-sets that have waited at least `max_age`, and
+    /// the transaction the oldest one is ultimately queued on. `None` when
+    /// nothing has waited that long.
+    ///
+    /// The root is what tells the causes of a stall apart: a root with no
+    /// write-set never received its Apply, a refused one names the storage error.
+    pub fn stalled(&self, max_age: Duration) -> Option<StalledApplies> {
+        let now = Instant::now();
+        let (total, refused, oldest, waited, parks) = {
+            let pending = self.pending.lock();
+            let mut total = 0usize;
+            let mut refused = 0usize;
+            let mut oldest: Option<(Instant, TxnId)> = None;
+            for (txn_id, park) in pending.iter() {
+                if now.duration_since(park.parked_at) < max_age {
+                    continue;
+                }
+                total += 1;
+                refused += usize::from(park.refused.is_some());
+                let candidate = (park.parked_at, *txn_id);
+                oldest = Some(oldest.map_or(candidate, |best| best.min(candidate)));
+            }
+            let (parked_at, oldest) = oldest?;
+            let waited = now.duration_since(parked_at);
+            (total, refused, oldest, waited, pending.len())
+        };
+        let root = self.root_dependency_of(oldest, parks);
+        let root_write_set = match self.pending.lock().get(&root) {
+            None => RootWriteSet::Missing,
+            Some(park) => match &park.refused {
+                Some(reason) => RootWriteSet::Refused(reason.clone()),
+                None => RootWriteSet::Waiting,
+            },
+        };
+        Some(StalledApplies {
+            total,
+            refused,
+            oldest,
+            waited,
+            root,
+            root_write_set,
+        })
+    }
+
+    /// Follow the earliest unapplied dependency from `txn_id` until one waits on
+    /// nothing. The wait graph is acyclic, so the walk ends; `max_hops` bounds it
+    /// all the same.
+    fn root_dependency_of(&self, txn_id: TxnId, max_hops: usize) -> TxnId {
+        let graph = self.graph.lock();
+        let mut root = txn_id;
+        for _ in 0..=max_hops {
+            match graph.deps_of(&root).and_then(|deps| deps.iter().min()) {
+                Some(dep) => root = *dep,
+                None => break,
+            }
+        }
+        root
+    }
+
+    /// [`Self::stalled`] with this applier's configured bound (from
     /// [`PARKED_APPLY_RECLAIM_ENV`], resolved once in [`Self::new`]).
-    pub fn reclaim_stale_default(&self) -> Vec<ReclaimedPark> {
-        self.reclaim_stale(self.reclaim_bound)
+    pub fn stalled_default(&self) -> Option<StalledApplies> {
+        self.stalled(self.stall_bound)
     }
 
     /// Number of write-sets currently parked (test-only).
@@ -1911,7 +2013,7 @@ impl DepWaitApplier {
             // Park the WHOLE write-set so the cascade replays every key's REAL
             // data when the last dependency resolves — not an empty placeholder,
             // and not just the first key.
-            if let Err(e) = self.park(txn_id, mutations) {
+            if let Err(e) = self.park(txn_id, mutations, None) {
                 // Staging the parked payloads failed: fail loud and roll back
                 // exactly the waits this call registered, so the apply can be
                 // retried rather than the write silently dropped.
@@ -1922,12 +2024,19 @@ impl DepWaitApplier {
         }
 
         // All deps satisfied — apply the whole write-set atomically now, then
-        // cascade to any waiters this resolves. Capture the per-key payloads
-        // before the mutations are moved into the applier so we can report them.
-        let datas: Vec<Vec<u8>> = mutations.iter().map(|m| m.data.clone()).collect();
-        self.applier.apply_writeset(txn_id, mutations)?;
-        let mut applied: Vec<(TxnId, Vec<u8>)> =
-            datas.into_iter().map(|data| (txn_id, data)).collect();
+        // cascade to any waiters this resolves.
+        let outcome = self
+            .applier
+            .apply_writeset_borrowed(txn_id, &borrow_mutations(&mutations));
+        if let Err(error) = outcome {
+            self.hold_refused(txn_id, mutations, &error);
+            return Err(error);
+        }
+        self.forget_held(&txn_id);
+        let mut applied: Vec<(TxnId, Vec<u8>)> = mutations
+            .into_iter()
+            .map(|mutation| (txn_id, mutation.data))
+            .collect();
         applied.extend(self.cascade(txn_id));
         Ok(applied)
     }
@@ -1959,15 +2068,7 @@ impl DepWaitApplier {
             // Park the WHOLE write-set: the parked representation must outlive this
             // call, so the borrowed payloads are materialized here (a large set spills
             // to disk in `build_parked_set`).
-            let owned: Vec<ApplyMutation> = mutations
-                .iter()
-                .map(|mutation| ApplyMutation {
-                    data: mutation.data.to_vec(),
-                    t: mutation.t,
-                    deps: mutation.deps.to_vec(),
-                })
-                .collect();
-            if let Err(e) = self.park(txn_id, owned) {
+            if let Err(e) = self.park(txn_id, own_mutations(mutations), None) {
                 self.graph.lock().unregister_waits(txn_id, &added);
                 return Err(e);
             }
@@ -1975,13 +2076,23 @@ impl DepWaitApplier {
         }
 
         // Every key of the write-set is persisted atomically, decoded in place.
-        self.applier.apply_writeset_borrowed(txn_id, mutations)?;
+        if let Err(error) = self.applier.apply_writeset_borrowed(txn_id, mutations) {
+            self.hold_refused(txn_id, own_mutations(mutations), &error);
+            return Err(error);
+        }
+        self.forget_held(&txn_id);
         let mut applied: Vec<(TxnId, Vec<u8>)> = Vec::new();
         if let Some(first) = mutations.first() {
             applied.push((txn_id, first.data.to_vec()));
         }
         applied.extend(self.cascade(txn_id));
         Ok(applied)
+    }
+
+    /// Drop the write-set held for a transaction that needs none any more: it
+    /// applied through another call, or was finalized without a write.
+    fn forget_held(&self, txn_id: &TxnId) {
+        self.pending.lock().remove(txn_id);
     }
 
     /// Mark `just_applied` as applied and apply — in dependency order — every
@@ -1991,8 +2102,9 @@ impl DepWaitApplier {
     ///
     /// Returns the `(txn_id, mutation_data)` of every waiter that was actually
     /// persisted, in apply order — so the caller can advance exactly those to
-    /// `Applied`. A waiter whose apply *fails* is left un-applied and is NOT in
-    /// the returned list (fail loud; its dependents stay parked).
+    /// `Applied`. A waiter whose apply *fails* is kept for
+    /// [`Self::retry_refused`] and is NOT in the returned list (fail loud; its
+    /// dependents stay parked).
     fn cascade(&self, just_applied: TxnId) -> Vec<(TxnId, Vec<u8>)> {
         let queue: VecDeque<TxnId> = self
             .graph
@@ -2042,29 +2154,35 @@ impl DepWaitApplier {
             // `try_apply_writeset`). If absent — e.g. a no-write finalize that
             // parked nothing — there is nothing to persist; still mark it applied
             // so its own waiters proceed.
-            if let Some(parked) = self.pending.lock().remove(&waiter) {
-                // Materialize the write-set: a staged park reads every payload
-                // back from disk exactly once here. A read-back that cannot be
-                // resolved is an internal error — fail loud and leave it
-                // un-applied rather than silently applying an empty write-set.
-                let mutations = match parked.set.into_mutations(waiter) {
-                    Ok(mutations) => mutations,
-                    Err(e) => {
-                        tracing::error!(%e, txn = waiter.0.time, "accord dep-cascade: parked write-set read-back failed — leaving it un-applied (fail loud, never a silent empty apply)");
+            let held = self.pending.lock().remove(&waiter);
+            if let Some(mut parked) = held {
+                let outcome = parked.set.with_views(waiter, |views| {
+                    self.applier.apply_writeset_borrowed(waiter, views)?;
+                    Ok(views
+                        .iter()
+                        .map(|view| (waiter, view.data.to_vec()))
+                        .collect::<Vec<_>>())
+                });
+                match outcome {
+                    // Report every key of the waiter's write-set, in order.
+                    Ok(writes) => applied.extend(writes),
+                    Err(error) => {
+                        // The write-set did not persist (atomically, so NO key
+                        // landed). Keep it for the next retry, and do not cascade
+                        // past it: its dependents must not commit on a lost write.
+                        if parked.refused.is_none() {
+                            tracing::error!(
+                                %error,
+                                txn = waiter.0.time,
+                                "accord dep-cascade: storage refused a parked write-set; it is \
+                                 kept and retried (reported once per transaction)"
+                            );
+                        }
+                        parked.refused = Some(error.reason.clone());
+                        self.pending.lock().insert(waiter, parked);
                         continue;
                     }
-                };
-                let datas: Vec<Vec<u8>> = mutations.iter().map(|m| m.data.clone()).collect();
-                if let Err(e) = self.applier.apply_writeset(waiter, mutations) {
-                    // Fail loud: the parked write-set did not persist (atomically,
-                    // so NO key landed). Do NOT mark applied or cascade past it —
-                    // its dependents stay parked rather than committing on a lost
-                    // write. The txn is re-driven by the coordinator's Apply retry.
-                    tracing::error!(%e, txn = waiter.0.time, "accord dep-cascade: applier failed for parked waiter — leaving it un-applied");
-                    continue;
                 }
-                // Report every key of the waiter's write-set, in order.
-                applied.extend(datas.into_iter().map(|data| (waiter, data)));
             }
             for woken in self.graph.lock().mark_applied(waiter) {
                 queue.push_back(woken);
@@ -2083,6 +2201,7 @@ impl DepWaitApplier {
     pub fn notify_applied(&self, txn_id: TxnId) -> Vec<(TxnId, Vec<u8>)> {
         // Mark the externally-applied dependency and apply any waiters it
         // unblocks, using their real parked mutations (see `cascade`).
+        self.forget_held(&txn_id);
         self.cascade(txn_id)
     }
 
@@ -2715,113 +2834,77 @@ mod tests {
     }
 
     // =======================================================================
-    // Parked-apply reclamation — an unresolvable park must not leak forever.
+    // Stalled applies — reported past the bound, never dropped.
     // =======================================================================
 
-    /// RED (captured before the fix): `pending` had NO prune/spill/TTL and
-    /// `reclaim_stale` did not exist, so this did not compile against the owned
-    /// shape. A park whose dependency NEVER arrives keeps its whole write-set
-    /// resident in RAM forever — while the graph prunes its own `applied`/`aborted`
-    /// bookkeeping. This pins the payload-side counterpart.
-    #[test]
-    fn an_unresolvable_park_is_reclaimed_and_surfaced_never_retained_forever() {
-        let noop = Arc::new(NoopStorageApplier::new());
-        let applier = DepWaitApplier::new(noop.clone());
-
-        let dep = txn_id(1, 500);
-        let txn = txn_id(2, 1000);
-
-        // A whole two-key write-set parked behind a dependency that never arrives.
-        let writes = vec![
-            ApplyMutation {
-                data: b"key1-write".to_vec(),
-                t: ts(1000),
-                deps: vec![dep],
-            },
-            ApplyMutation {
-                data: b"key2-write".to_vec(),
-                t: ts(1000),
-                deps: vec![dep],
-            },
-        ];
-        assert!(applier.try_apply_writeset(txn, writes).unwrap().is_empty());
-        assert_eq!(
-            applier.parked_count_for_test(),
-            1,
-            "the whole write-set parks behind the unapplied dependency"
-        );
-        assert_eq!(noop.apply_count(), 0, "nothing applies while parked");
-
-        // After the bound, the park is released — and the release is SURFACED with
-        // the dependency set that never arrived, never swallowed. (`ZERO` reclaims
-        // every park regardless of age; production uses the configured bound.)
-        let reclaimed = applier.reclaim_stale(Duration::ZERO);
-        assert_eq!(reclaimed.len(), 1, "the stale park is reclaimed");
-        assert_eq!(reclaimed[0].txn_id, txn);
-        assert_eq!(
-            reclaimed[0].unresolved_deps,
-            vec![dep],
-            "the unresolved dependency is named, not swallowed"
-        );
-        assert_eq!(
-            applier.parked_count_for_test(),
-            0,
-            "the unresolvable park is released, not retained forever"
-        );
-
-        // Reclaiming must NOT let the abandoned txn be falsely marked applied:
-        // when the (never-arriving) dependency finally resolves, nothing cascades
-        // into it with no write-set left to persist.
-        let woken = applier.notify_applied(dep);
-        assert!(
-            woken.is_empty(),
-            "a reclaimed park must never be woken with nothing to apply"
-        );
-        assert_eq!(
-            noop.apply_count(),
-            0,
-            "no write is applied for a reclaimed park"
-        );
+    fn one_write(data: &[u8], micros: u64, deps: Vec<TxnId>) -> Vec<ApplyMutation> {
+        vec![ApplyMutation {
+            data: data.to_vec(),
+            t: ts(micros),
+            deps,
+        }]
     }
 
-    /// The positive control for reclamation: a park still inside the bound is
-    /// untouched and still applies EVERY key when its dependency resolves.
+    /// A park past the bound is reported with the transaction its chain is queued
+    /// on, and still applies EVERY key when that transaction does. It used to be
+    /// dropped, which lost a committed write (t_243e5110).
     #[test]
-    fn a_park_inside_the_bound_survives_reclaim_and_still_applies_every_key() {
+    fn a_park_past_the_bound_names_its_root_and_still_applies_every_key() {
         let noop = Arc::new(NoopStorageApplier::new());
         let applier = DepWaitApplier::new(noop.clone());
+        let (root, middle, oldest) = (txn_id(1, 500), txn_id(2, 1000), txn_id(2, 2000));
 
-        let dep = txn_id(1, 500);
-        let txn = txn_id(2, 1000);
-        let writes = vec![
-            ApplyMutation {
-                data: b"key1-write".to_vec(),
-                t: ts(1000),
-                deps: vec![dep],
-            },
-            ApplyMutation {
-                data: b"key2-write".to_vec(),
-                t: ts(1000),
-                deps: vec![dep],
-            },
-        ];
-        assert!(applier.try_apply_writeset(txn, writes).unwrap().is_empty());
+        let mut writes = one_write(b"key1", 2000, vec![middle]);
+        writes.extend(one_write(b"key2", 2000, vec![middle]));
+        assert!(applier
+            .try_apply_writeset(oldest, writes)
+            .unwrap()
+            .is_empty());
+        let behind_root = one_write(b"middle", 1000, vec![root]);
+        assert!(applier
+            .try_apply_writeset(middle, behind_root)
+            .unwrap()
+            .is_empty());
 
-        // A bound far larger than the park's age reclaims nothing.
-        assert!(
-            applier.reclaim_stale(Duration::from_secs(3600)).is_empty(),
-            "a fresh park is not stale"
+        assert_eq!(
+            applier.stalled(Duration::from_secs(3600)),
+            None,
+            "a fresh park is not stalled"
         );
-        assert_eq!(applier.parked_count_for_test(), 1);
-
-        // The dependency resolves normally → BOTH keys apply, no write lost.
-        let woken = applier.notify_applied(dep);
-        let datas: Vec<Vec<u8>> = woken.into_iter().map(|(_, d)| d).collect();
-        assert_eq!(noop.apply_count(), 2);
-        assert!(
-            datas.contains(&b"key1-write".to_vec()) && datas.contains(&b"key2-write".to_vec()),
-            "a park inside the bound must still apply every key on resolve"
+        let stalled = applier.stalled(Duration::ZERO).expect("both are overdue");
+        assert_eq!((stalled.total, stalled.refused), (2, 0));
+        assert_eq!((stalled.oldest, stalled.root), (oldest, root));
+        assert_eq!(
+            stalled.root_write_set,
+            RootWriteSet::Missing,
+            "the root's own Apply never arrived"
         );
+
+        let woken = applier.notify_applied(root);
+        let ids: Vec<TxnId> = woken.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, [middle, oldest, oldest]);
+        assert_eq!(noop.apply_count(), 3);
+        assert_eq!(applier.stalled(Duration::ZERO), None);
+    }
+
+    /// A no-write finalize ends the transaction, so the write-set held for it must
+    /// go too: nothing drops held write-sets by age any more.
+    #[test]
+    fn a_no_write_finalize_releases_the_write_set_held_for_the_transaction() {
+        let noop = Arc::new(NoopStorageApplier::new());
+        let applier = DepWaitApplier::new(noop.clone());
+        let (dep, parked) = (txn_id(1, 500), txn_id(2, 1000));
+        let writes = one_write(b"w", 1000, vec![dep]);
+        assert!(applier
+            .try_apply_writeset(parked, writes)
+            .unwrap()
+            .is_empty());
+
+        applier.notify_applied(parked);
+
+        assert_eq!(applier.parked_count_for_test(), 0);
+        applier.notify_applied(dep);
+        assert_eq!(noop.apply_count(), 0, "a finalized write must not surface");
     }
 
     #[test]

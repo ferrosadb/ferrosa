@@ -230,7 +230,7 @@ reference/decision specs, and the dependency/usage review. Ordered by value.
   (`bookkeep_applied`: protocol-log marker → `Applied` flag → conflict-index GC →
   ReadVote wake) for exactly those. The storage write precedes the marker and the
   applier is idempotent on `(txn_id, t)`, so a crash between them is recovered by
-  the per-txn Apply retry — never a falsely-`Applied` txn.
+  the maintenance retry (CL-109) — never a falsely-`Applied` txn.
   **Correction (R0 journal slice, 2026-10-12):** that sentence must not be read as
   "a marker fsync failure leaves the txn Committed". The marker is the journal's
   *record*; the storage write is the durability instant, so `bookkeep_applied` now
@@ -268,10 +268,8 @@ reference/decision specs, and the dependency/usage review. Ordered by value.
   (`Arc<WriteSetSpill>` + per-entry indices), bounded by the buffer not the payload
   (`parked_write_sets_spill_so_residency_is_bounded_not_proportional_to_payload`,
   negative control `control_resident_parks_grow_with_the_payload_when_staging_is_disabled`),
-  and an unresolvable park is reclaimed by time
-  (`FERROSA_ACCORD_PARKED_APPLY_RECLAIM_SECS`, default 60 s, reported at ERROR with
-  its unresolved dependency set — no cap, no refusal, no dropped write)
-  (`an_unresolvable_park_is_reclaimed_and_surfaced_never_retained_forever`). This
+  and an unresolvable park was reclaimed by time. **Reclaiming was itself a defect
+  and is gone** (CL-109, t_243e5110): it dropped committed write-sets. This
   also supersedes 30a776eb's "owned bytes are structurally required" claim: an
   `Arc<WriteSetSpill>` is `'static`, so the blocking closure can own it and borrow
   the mapping inside
