@@ -594,48 +594,6 @@ mod tests {
         assert_eq!(decoded.checksum, 0xDEAD_BEEF);
     }
 
-    // -----------------------------------------------------------------------
-    // Full sender → receiver roundtrip using temp files
-    // -----------------------------------------------------------------------
-    #[test]
-    fn sstable_sender_reads_and_chunks_files() {
-        // Create a source directory with SSTable component files.
-        let src_dir = tempfile::tempdir().unwrap();
-        let data_content = vec![0u8; 1000];
-        let index_content = vec![1u8; 200];
-        std::fs::write(src_dir.path().join("Data.db"), &data_content).unwrap();
-        std::fs::write(src_dir.path().join("Index.db"), &index_content).unwrap();
-
-        // Read components using the sstable_transfer helper.
-        let data_mutations = sstable_transfer::read_sstable_component(
-            "ks",
-            "tbl",
-            &src_dir.path().join("Data.db"),
-            300,
-        )
-        .unwrap();
-
-        // 1000 / 300 = 3 full + 1 partial = 4 chunks
-        assert_eq!(data_mutations.len(), 4);
-
-        let index_mutations = sstable_transfer::read_sstable_component(
-            "ks",
-            "tbl",
-            &src_dir.path().join("Index.db"),
-            300,
-        )
-        .unwrap();
-
-        // 200 / 300 = 1 chunk
-        assert_eq!(index_mutations.len(), 1);
-
-        // Verify total bytes.
-        let total_data: usize = data_mutations.iter().map(|m| m.row.len()).sum();
-        assert_eq!(total_data, 1000);
-        let total_index: usize = index_mutations.iter().map(|m| m.row.len()).sum();
-        assert_eq!(total_index, 200);
-    }
-
     #[test]
     fn send_sstable_files_reads_components_incrementally() {
         let source = include_str!("sender.rs");

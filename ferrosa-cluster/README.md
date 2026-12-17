@@ -772,10 +772,10 @@ build; the codec's own cost is its delta against `none`.
   `DEFAULT_RANGE_READ_LIMIT` — the old 10_000-row *result* cap — is gone; the
   value survives as `LEGACY_RANGE_READ_REPLICA_WINDOW`, a **resource** bound on
   one legacy single-shot range RPC message, never a result bound.
-  `range_read_limited_rows` and `coordinate_range_read_stream_limited_rows`
-  honor the caller's own bound (a user `LIMIT N`) uncapped, and
-  `range_read_limited_rows_checked` now probes exactly one partition past the
-  caller's own bound instead of a hard cap; no query path selects it. The window
+  `coordinate_range_read_stream_limited_rows` honors the caller's own bound (a
+  user `LIMIT N`) uncapped. `WritePath` has no `Vec`-returning capped read: the
+  `range_read`, `range_read_limited` and `range_read_limited_rows[_checked]`
+  wrappers are gone, so a caller pulls from a stream. The window
   is never applied as a result cap on a streaming `*_stream_all_*` scan
   (spec: `../ferrosa/specs/proposed/streaming-range-reads-no-cap.md`).
   The same bounded Bulk frames now carry global secondary-index walks, in row

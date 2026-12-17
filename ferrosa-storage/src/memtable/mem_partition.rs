@@ -30,11 +30,14 @@
 //! never falls below the threshold again, and a flush retires the whole
 //! memtable rather than shrinking its partitions.
 
+use std::cmp::Ordering;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use ferrosa_common::key::DecoratedKey;
 use ferrosa_common::schema::TableSchema;
-use ferrosa_common::{ClusteringComparator, Result};
+use ferrosa_common::{ClusteringComparator, Result, RowRange};
+use ferrosa_sstable::reader::{RangeSlice, RowDirection};
 use ferrosa_sstable::types::{DeletionTime, Partition, Row};
 
 use super::row_trie::RowTrie;
@@ -293,6 +296,46 @@ impl MemPartition {
         Ok(self.with_rows(rows))
     }
 
+    /// Up to `limit` rows of `range`, from the end `direction` names, with the
+    /// partition's deletion and static row. Seeks to the first of them:
+    /// O(log rows + rows returned).
+    pub(crate) fn read_range(
+        &self,
+        range: &RowRange,
+        direction: RowDirection,
+        limit: NonZeroUsize,
+    ) -> Result<RangeSlice> {
+        let mut rows = Vec::new();
+        let mut keep = |row: &Arc<Row>| {
+            rows.push(Arc::clone(row));
+            rows.len() < limit.get()
+        };
+        match &self.body {
+            Body::Small(partition) => {
+                let side = |row: &Arc<Row>| range.locate(&self.order, &row.clustering);
+                let all = &partition.rows;
+                let from = all.partition_point(|row| side(row) == Ordering::Less);
+                let to = from + all[from..].partition_point(|row| side(row) == Ordering::Equal);
+                let inside = &all[from..to];
+                // `all` stops at the first `false`: the row that fills the limit.
+                let _filled = match direction {
+                    RowDirection::Ascending => inside.iter().all(&mut keep),
+                    RowDirection::Descending => inside.iter().rev().all(&mut keep),
+                };
+            }
+            Body::Large(large) => {
+                large
+                    .rows
+                    .visit_range(range, &self.order, direction, &mut keep)?
+            }
+        }
+        let complete = rows.len() < limit.get();
+        Ok(RangeSlice {
+            partition: self.with_rows(rows),
+            complete,
+        })
+    }
+
     /// An owned copy of the partition. Rows are shared, not copied.
     pub(crate) fn to_partition(&self) -> Partition {
         match &self.body {
@@ -383,7 +426,7 @@ mod tests {
     use crate::memtable::{partition_with_matching_clustering, slice_partition};
     use ferrosa_common::key::PartitionKey;
     use ferrosa_common::schema::ColumnDefinition;
-    use ferrosa_common::CellValue;
+    use ferrosa_common::{CellValue, RowBound};
     use ferrosa_sstable::types::LivenessInfo;
     use proptest::prelude::*;
 
@@ -637,6 +680,7 @@ mod tests {
                 );
             }
         }
+        check_ranges(shape, &trie, &reference)?;
         for limit in [0usize, 1, 50] {
             let slice = RowSlice {
                 after: None,
@@ -648,6 +692,51 @@ mod tests {
                     .map_err(|e| TestCaseError::fail(e.to_string()))?,
                 slice_partition(&reference, slice)
             );
+        }
+        Ok(())
+    }
+
+    /// Every range between a few positions, from both ends, against a filter
+    /// over the reference's rows.
+    fn check_ranges(
+        shape: Shape,
+        trie: &MemPartition,
+        reference: &Partition,
+    ) -> std::result::Result<(), TestCaseError> {
+        let mut prefixes: Vec<Vec<u8>> =
+            [-300, -50, 0, 49, 210].map(|n| clustering(shape, n)).into();
+        if matches!(shape, Shape::IntText) {
+            // The first column alone: u16 length and the int.
+            prefixes.extend([-1, 0, 2].map(|n| clustering(shape, n * 50)[..6].to_vec()));
+        }
+        let mut bounds = vec![None];
+        for prefix in prefixes {
+            bounds.push(Some(RowBound::Before(prefix.clone())));
+            bounds.push(Some(RowBound::After(prefix)));
+        }
+        for start in &bounds {
+            for end in &bounds {
+                let range = RowRange {
+                    start: start.clone(),
+                    end: end.clone(),
+                };
+                let mut inside = reference.clone();
+                inside
+                    .rows
+                    .retain(|r| range.locate(&trie.order, &r.clustering) == Ordering::Equal);
+                for direction in [RowDirection::Ascending, RowDirection::Descending] {
+                    for limit in [1usize, 5, 100_000] {
+                        let mut want = inside.clone();
+                        want.rows.truncate(limit);
+                        let got = trie
+                            .read_range(&range, direction, NonZeroUsize::new(limit).unwrap())
+                            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                        prop_assert_eq!(&got.partition, &want, "{:?} {:?}", range, direction);
+                        prop_assert_eq!(got.complete, want.rows.len() < limit);
+                    }
+                    inside.rows.reverse();
+                }
+            }
         }
         Ok(())
     }

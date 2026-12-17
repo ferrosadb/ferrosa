@@ -76,6 +76,10 @@ here — it lives in `ferrosa-cql` / `ferrosa-row-bridge`.
   table extensions), plus fail-loud helpers `fixed_width_for_marshal_type`,
   `validate_cell_bytes`, `validate_clustering_shape`, and the
   `legacy_storage_column_order_warning` detector.
+- **Row ranges** — `RowRange` is the part of a partition between two
+  `RowBound`s, each just before or just after every row that starts with a
+  clustering prefix. `=`, `<`, `<=`, `>`, `>=` and fixed leading columns all
+  become one range, in storage order.
 - **Geometry** — `Geometry` (Point + single-ring Polygon), `marshal_wkb` /
   `parse_wkb` (fail-loud on unknown byte-order, unsupported type, trailing
   bytes, antimeridian crossing).

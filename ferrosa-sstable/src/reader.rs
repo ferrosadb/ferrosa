@@ -27,7 +27,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 mod compaction_scan;
 mod fnf_source;
+mod range_read;
 pub mod verification;
+
+pub use range_read::{RangeSlice, RowDirection};
 
 const DEFAULT_DECOMPRESSED_CHUNK_CACHE_ENTRIES: usize = 128;
 const CHUNK_CACHE_ENTRY_OVERHEAD_BYTES: usize = 64;

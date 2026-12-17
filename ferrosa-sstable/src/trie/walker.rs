@@ -43,7 +43,7 @@ pub enum LookupResult {
 ///
 /// Dense nodes can be up to ~2060 bytes (LongDense with 256 children at 8
 /// bytes each + 3 header + payload), so we use a generous buffer.
-const MAX_NODE_READ_BYTES: usize = 2560;
+pub(super) const MAX_NODE_READ_BYTES: usize = 2560;
 
 /// Look up an exact key in the trie.
 ///

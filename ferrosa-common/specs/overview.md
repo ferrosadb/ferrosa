@@ -38,6 +38,7 @@ here so storage and schema share it without a cycle through `ferrosa-sstable`.
 | `accord_deps` (`src/accord_deps.rs`) | 280 | `DepSet`: a transaction's dependencies as a persistent B-tree, shared between similar lists, exact, encoded like `HashSet<TxnId>` |
 | `cancel` (`src/cancel.rs`) | ~260 | `CancelToken`/`CancelReason`/`Cancelled` (T-021): a `Relaxed`-atomic flag plus a crossbeam `closed()` channel a `select!` blocks on without polling |
 | `schema` (`src/schema.rs`) | 637 | `TableSchema`, `ColumnDefinition`, `PinConfig`; fail-loud `fixed_width_for_marshal_type` / `validate_cell_bytes` / `validate_clustering_shape`; legacy column-order detector |
+| `clustering_range` (`src/clustering_range.rs`) | ~130 | `RowBound`, `RowRange`: the rows between two clustering positions, and where a row lies relative to them |
 | `geometry` (`src/geometry.rs`) | 436 | `Geometry` (Point + single-ring Polygon), WKB `marshal_wkb` / `parse_wkb` |
 | `cql_type` (`src/cql_type.rs`) | 334 | `CqlType` (full type tree + `type_id`), `CqlValue` (runtime value, IEEE-754-total `Ord`), bigint serde |
 | `mutation_id` (`src/mutation_id.rs`) | ~350 | The engine's one mutation-id generator (decision D8): UUIDv8 = 60-bit per-process random prefix + 62-bit counter, one atomic add per id, fresh prefix at counter overflow; `compose`/`decompose`/`is_structured` and the halves the commit log's prefix dictionary stores |

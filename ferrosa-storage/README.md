@@ -27,8 +27,8 @@ local NVMe, and are then asynchronously uploaded to S3 (the durable store).
 Local disk is a write-behind cache; S3 is authoritative.
 
 Every query front-end (CQL, Postgres, SPARQL, Graph) and the cluster layer reach
-data through this crate, almost always via the `Arc<dyn DataStore>` indirection
-(`LocalDataStore` in standalone/pair mode; a cluster-routing impl otherwise).
+data through `StorageEngine`, directly on a single node or behind
+`ferrosa-cluster`'s `WritePath`, which routes to the replicas of a cluster.
 
 ## Count allocation
 
@@ -66,6 +66,17 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   write errors and observer panics retain their existing error handling.
   `tests/observer_payload_alloc.rs` measures allocation requests at the real
   write entry point and checks payload sharing plus stored/queued values.
+- **Pages of a clustering range** (`range_page.rs`) — `merge_range_page` merges
+  what several sources each read of a range up to a row limit. The page ends
+  where the first source that hit its limit stopped, since that source has not
+  said what it holds after it, and `RangePage::rest` is the range left to read.
+- **Reading part of a partition** (`store/range_read.rs`, `engine/range_read.rs`)
+  — `StorageEngine::read_partition_range` returns one such page of a clustering
+  range, in either direction, from the memtables and SSTables, with row, range,
+  partition and table deletions applied. Every page but the last holds exactly
+  the number of rows asked for, so replicas with the same rows return the same
+  page. An SSTable it cannot read fails it, as for a full read. CQL, Postgres and replica reads still use
+  `read_limited_rows`, which has neither property (t_321e923b, t_9f9249c0).
 - **Memtable** — sharded write buffer behind the `Memtable` trait. Default build
   uses `SkipListMemtable` (crossbeam skiplist, feature `skiplist-memtable`);
   `ShardedBTreeMemtable` (64 `parking_lot::RwLock` shards) is the alternative.
@@ -94,7 +105,7 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   Both backings store a memtable-internal `MemPartition` per key
   (`memtable/mem_partition.rs`) and write through its one `upsert`, so they
   cannot diverge on merge rules; the point reads (`partition_deletion`,
-  `get_row`, `read_slice`) run on it under the partition's (skiplist) or
+  `get_row`, `read_slice`, `read_range`) run on it under the partition's (skiplist) or
   shard's (sharded) read lock. A `MemPartition` holds its clustered rows two
   ways. Up to `[storage] memtable_small_partition_rows` rows (default 128,
   `0..=4096`, `FERROSA_MEMTABLE_SMALL_PARTITION_ROWS`; t_c79b0200) they are the
@@ -109,7 +120,9 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   sorted `Vec`). It never converts back: a memtable partition never loses a
   row. Point reads seek in the trie; scans of a trie partition take an O(1)
   clone under the lock and build their `Partition` after releasing it, which
-  is O(rows) (FMEA ST-143). A proptest runs both representations against the
+  is O(rows) (FMEA ST-143). `read_range` returns the rows between two clustering
+  positions, from either end, in O(log rows + rows returned) (FMEA ST-150);
+  store reads do not call it yet (t_321e923b). A proptest runs both representations against the
   sorted-`Vec` merge across the threshold; the model proof is
   `specs/lean4/Ferrosa/Storage/MemtableRowTrie.lean`.
   `benches/memtable_wide_partition.rs` times append, overwrite and
@@ -1632,7 +1645,6 @@ oversized Ok, pinned so it cannot grow). `MutationError::Truncated` boxes its
 | Maintenance | `flush`, `flush_if_needed`, `flush_all`, `poll_compactions`, `truncate`, `sync_sstables_to_s3` |
 | Snapshot/PITR | `create_snapshot_with_store`, `open_from_snapshot_with_store`, `open_from_snapshot` (builds the object store from `config.object_store`; the restore-on-boot entry point), `list/delete_snapshot_with_store` |
 | Restore intent | `restore::RestoreIntent` (`from_env`, `from_vars`, `point_in_time_micros`, `already_applied`, `mark_applied`), `restore::parse_rfc3339_micros`, `ENV_RESTORE_SNAPSHOT` / `ENV_RESTORE_POINT_IN_TIME` / `ENV_RESTORE_FORCE` |
-| Abstraction | `DataStore` / `LocalDataStore` (the `Arc<dyn DataStore>` boundary) |
 | Spill/sort | `ExternalSorter`, `RowOrder`, `SortedRows`, `spill_budget::process_spill_threshold_bytes`, `reserve_order_by_temp_sort_table`/`TempSortTableReservation`, `WriteSetSpill`/`reserve_write_set_stage` (write-set payload staging) |
 | Config types | `CommitLogConfig`, `SyncStrategyConfig`, `CompactionConfig`, `ObjectStoreConfig`, `Mutation`, `TableId` |
 
