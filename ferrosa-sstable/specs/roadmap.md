@@ -23,13 +23,19 @@ Sourced from in-code deferral notes (`data.rs`, `writer.rs`), the FMEA gaps
 
 ## Next
 
+- **Lock a flush's index pages as they are written (FMEA ST-27).** Lock-ahead
+  is removed; a flush's index could be admitted page by page with eviction, as
+  its data chunks now are, so the first reads of fresh data do not hop.
+- **Write `fnf` files through the chunk cache (FMEA ST-28).** Only BTI data
+  chunks are written through today.
+
 - **Complex-column support (FMEA ST-3).** Implement collections / UDT / tuple /
   frozen cell encode+decode in the Data.db codec, or surface unsupported complex
   columns as an explicit error to any consuming crate that needs them.
 - **Walk Cassandra's row-index trie for clustering seeks.** Point reads of
   row-indexed Cassandra partitions landed 2026-12-15 (t_de515fd2:
-  `RowIndexFormat::Cassandra`). `get_clustering_row` and
-  `get_partition_limited_rows_from` still scan a Cassandra partition from its
+  `RowIndexFormat::Cassandra`). `get_clustering_row`,
+  `get_partition_limited_rows_from` and `read_admitted_partition_range` still scan a Cassandra partition from its
   start: its trie maps block separators to blocks (payload: block offset plus
   an optional open-marker deletion flag), so seeking needs a floor lookup and
   that payload decoder, not ferrosa's exact row lookup (forge t_e6e98962).
@@ -179,14 +185,11 @@ lab run, read `ferrosa_sstable_index_page_unlocked_total{reason="budget"}`
 and `..._unlock_drain_timeouts_total` (should stay 0), and measure the
 scope-entry `SeqCst` store against the inline microbench on x86.
 
-Implemented (2026-12-14, t_bdad08a4): `index_mapped` refusals counted by cause,
-and the index of a generation this node just wrote locked ahead of publication
-from free budget (FMEA ST-27). Measured locally: 5,000 first inline reads of a
-just-flushed SSTable went from 4,887 hand-offs to 0. Next: in the next lab run,
-read `ferrosa_sstable_index_mapped_refusals_total{cause}` and
-`ferrosa_sstable_index_lock_ahead_total{outcome}`; the residual
-`index_mapped` share should fall below the old ~2%, with `budget`
-lock-aheads explaining any `cold_mapping` left.
+Implemented (2026-12-14, t_bdad08a4): `index_mapped` refusals counted by cause
+(FMEA ST-27). The lock-ahead of a new generation's whole index that shipped with
+it was removed on 2026-12-16 (ST-28): it assumed the index fits. Next: in the
+next lab run, read `ferrosa_sstable_index_mapped_refusals_total{cause}`; the
+`cold_mapping` share is the cost of locking on first read.
 
 ## Point-read optimization validation
 

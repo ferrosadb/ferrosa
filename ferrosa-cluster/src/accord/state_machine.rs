@@ -31,6 +31,7 @@ use ferrosa_common::accord::{
     AcceptedBallot, BallotNumber, HybridLogicalClock, PromisedBallot, Timestamp, TxnId, TxnPhase,
     TxnState,
 };
+use ferrosa_common::accord_deps::DepSet;
 use ferrosa_storage::accord::conflict_index::{
     ConflictIndex, InFlightWrite, TxnStatus, DEFAULT_CONFLICT_INDEX_RESERVE,
 };
@@ -39,9 +40,10 @@ use tokio::sync::Notify;
 
 use crate::accord::applied_journal::{record_applied_marker, AppliedAck};
 use crate::accord::apply::{
-    DepWaitApplier, MutationView, NoopStorageApplier, StorageApplier, StorageReader,
+    DepWaitApplier, MutationView, NoopStorageApplier, StalledApplies, StorageApplier, StorageReader,
 };
 use crate::accord::finalized::{DecidedBy, FinalizedTxns};
+use crate::accord::wait_log::{PendingConflict, PendingConflicts, TxnPhaseName, WaitLogThrottles};
 
 // ---------------------------------------------------------------------------
 // Response types
@@ -140,6 +142,14 @@ pub struct AccordStateMachine {
     /// a txn already persisting is a no-op here, and the caller's
     /// `await_txn_applied` then waits for the first one to finish.
     applying: HashSet<TxnId>,
+    /// Write-sets whose Apply was processed before their Commit.
+    ///
+    /// The RPC server runs each inbound Accord message on its own task, so an Apply
+    /// can reach this replica's state before the Accept and Commit sent ahead of it.
+    /// The coordinator returns at quorum and does not send it again, so the rows are
+    /// kept here until the Commit fixes the execution timestamp and dependencies
+    /// (see [`Self::take_early_apply`]).
+    early_applies: HashMap<TxnId, EarlyApply>,
     /// Optional storage read seam for the generic-`IF` linearizable read-at-`t`
     /// (Gap 4). `None` keeps the conflict-index existence path used by
     /// `INSERT IF NOT EXISTS`. Production wires an engine-backed reader via
@@ -156,6 +166,8 @@ pub struct AccordStateMachine {
     /// always re-checks the unapplied-conflict condition under the lock after a
     /// wake — a spurious or coalesced wake just costs one extra re-check.
     applied_notify: Arc<Notify>,
+    /// Keeps one persistent stall from logging on every read that meets it.
+    wait_log_throttles: WaitLogThrottles,
     /// Monotone count of dependency RESOLUTIONS this replica's apply path has
     /// performed: advanced once per transaction advanced to `Applied`, and once
     /// per transaction finalized without state (a dep resolved without a write).
@@ -204,7 +216,7 @@ pub struct ApplyDurableWork {
     engine: Arc<DepWaitApplier>,
     txn_id: TxnId,
     t: Timestamp,
-    deps: Vec<TxnId>,
+    deps: DepSet,
     writes: Vec<Vec<u8>>,
 }
 
@@ -214,8 +226,8 @@ pub struct ApplyDurableOutcome {
     /// the primary first, then each cascade-woken waiter. Empty when the write-set
     /// parked behind an unapplied dependency.
     applied: Vec<(TxnId, Vec<u8>)>,
-    /// False when the storage write failed. The txn then stays `Committed` (fail
-    /// loud; the per-txn Apply retry re-drives it, idempotently).
+    /// False when the storage write failed. The txn then stays `Committed` and the
+    /// engine keeps its write-set for [`AccordStateMachine::begin_apply_retry`].
     storage_ok: bool,
 }
 
@@ -253,12 +265,13 @@ pub fn execute_apply_durability(work: ApplyDurableWork) -> ApplyDurableOutcome {
         .map(|data| MutationView {
             data,
             t: work.t,
-            deps: &work.deps,
+            deps: &[],
         })
         .collect();
     let attempt = || {
         let _gate = work.gate.lock();
-        work.engine.try_apply_writeset_borrowed(work.txn_id, &views)
+        work.engine
+            .try_apply_waiting_on(work.txn_id, &work.deps, &views)
     };
     let mut outcome = attempt();
     if outcome.is_err() {
@@ -291,6 +304,47 @@ pub fn execute_apply_durability(work: ApplyDurableWork) -> ApplyDurableOutcome {
     }
 }
 
+/// The durable half of a retry of refused write-sets, run without the state lock
+/// like [`ApplyDurableWork`] (see [`AccordStateMachine::begin_apply_retry`]).
+pub struct ApplyRetryWork {
+    gate: Arc<parking_lot::Mutex<()>>,
+    engine: Arc<DepWaitApplier>,
+    txns: Vec<TxnId>,
+}
+
+/// What [`AccordStateMachine::finish_apply_retry`] needs back.
+pub struct ApplyRetryOutcome {
+    reserved: Vec<TxnId>,
+    applied: Vec<(TxnId, Vec<u8>)>,
+}
+
+/// Offer refused write-sets to storage again, WITHOUT the state-machine lock.
+pub fn execute_apply_retry(work: ApplyRetryWork) -> ApplyRetryOutcome {
+    let _gate = work.gate.lock();
+    ApplyRetryOutcome {
+        applied: work.engine.retry_refused(&work.txns),
+        reserved: work.txns,
+    }
+}
+
+/// A write-set whose Apply was processed before its Commit.
+struct EarlyApply {
+    since: std::time::Instant,
+    writes: Vec<Vec<u8>>,
+}
+
+/// Write-sets still waiting for a Commit that has not arrived (see
+/// [`AccordStateMachine::overdue_early_applies`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverdueEarlyApplies {
+    /// How many write-sets have waited at least the reporting bound.
+    pub total: usize,
+    /// The one that has waited longest.
+    pub oldest: TxnId,
+    /// How long it has waited.
+    pub waited: std::time::Duration,
+}
+
 /// The in-memory decision the apply path makes before any durable work.
 ///
 /// Shared by the synchronous borrowed entry point
@@ -306,7 +360,7 @@ enum ApplyDecision {
     /// A no-write finalize for a registered txn: marker it, then cascade.
     NoWriteFinalize,
     /// A real write-set: the agreed execution `t` and the raw dependency set.
-    Persist { t: Timestamp, deps: Vec<TxnId> },
+    Persist { t: Timestamp, deps: DepSet },
 }
 
 impl AccordStateMachine {
@@ -333,22 +387,28 @@ impl AccordStateMachine {
         self.apply_engine.applied_count_for_test()
     }
 
-    /// Reclaim parked write-sets whose dependency never arrived within the
-    /// configured bound, returning each with its unresolved dependency set so the
-    /// caller can surface it (fail loud, never a silent drop). See
-    /// [`crate::accord::apply::DepWaitApplier::reclaim_stale`].
-    pub fn reclaim_stale_parked_applies(
+    /// Describe the committed write-sets that have waited here at least `max_age`,
+    /// with the protocol phase of the transaction they are queued on. See
+    /// [`crate::accord::apply::DepWaitApplier::stalled`].
+    pub fn stalled_applies(
         &self,
         max_age: std::time::Duration,
-    ) -> Vec<crate::accord::apply::ReclaimedPark> {
-        self.apply_engine.reclaim_stale(max_age)
+    ) -> Option<(StalledApplies, TxnPhaseName)> {
+        self.with_root_phase(self.apply_engine.stalled(max_age)?)
     }
 
-    /// Reclaim stale parked write-sets using the dep-wait engine's configured
-    /// bound ([`crate::accord::apply::PARKED_APPLY_RECLAIM_ENV`]). See
-    /// [`Self::reclaim_stale_parked_applies`].
-    pub fn reclaim_stale_parked_applies_default(&self) -> Vec<crate::accord::apply::ReclaimedPark> {
-        self.apply_engine.reclaim_stale_default()
+    /// [`Self::stalled_applies`] with the configured bound
+    /// ([`crate::accord::apply::PARKED_APPLY_RECLAIM_ENV`]).
+    pub fn stalled_applies_default(&self) -> Option<(StalledApplies, TxnPhaseName)> {
+        self.with_root_phase(self.apply_engine.stalled_default()?)
+    }
+
+    fn with_root_phase(&self, stalled: StalledApplies) -> Option<(StalledApplies, TxnPhaseName)> {
+        let phase = self
+            .txn_states
+            .get(&stalled.root)
+            .map_or(TxnPhaseName::Absent, |state| state.phase.into());
+        Some((stalled, phase))
     }
 
     /// Create a new state machine for the given node.
@@ -368,8 +428,10 @@ impl AccordStateMachine {
             apply_engine: Arc::new(DepWaitApplier::new(Arc::new(NoopStorageApplier::new()))),
             apply_gate: Arc::new(parking_lot::Mutex::new(())),
             applying: HashSet::new(),
+            early_applies: HashMap::new(),
             reader: None,
             applied_notify: Arc::new(Notify::new()),
+            wait_log_throttles: WaitLogThrottles::default(),
             applied_epoch: 0,
             clock: None,
             finalized: FinalizedTxns::default(),
@@ -398,8 +460,10 @@ impl AccordStateMachine {
             apply_engine: Arc::new(DepWaitApplier::new(applier)),
             apply_gate: Arc::new(parking_lot::Mutex::new(())),
             applying: HashSet::new(),
+            early_applies: HashMap::new(),
             reader: None,
             applied_notify: Arc::new(Notify::new()),
+            wait_log_throttles: WaitLogThrottles::default(),
             applied_epoch: 0,
             clock: None,
             finalized: FinalizedTxns::default(),
@@ -431,8 +495,10 @@ impl AccordStateMachine {
             apply_engine: Arc::new(DepWaitApplier::new(applier)),
             apply_gate: Arc::new(parking_lot::Mutex::new(())),
             applying: HashSet::new(),
+            early_applies: HashMap::new(),
             reader: Some(reader),
             applied_notify: Arc::new(Notify::new()),
+            wait_log_throttles: WaitLogThrottles::default(),
             applied_epoch: 0,
             clock: None,
             finalized: FinalizedTxns::default(),
@@ -617,8 +683,8 @@ impl AccordStateMachine {
         signature
     }
 
-    /// Diagnostic detail for every conflicting transaction a read at `t` is
-    /// still waiting on: `(t0, node, phase, deps, agreed t)`.
+    /// Diagnostic summary of the conflicting transactions a read at `t` is still
+    /// waiting on: how many, in which phases, and the oldest few.
     ///
     /// Names the poison. The live symptom of the barrier stall is only the
     /// message "dependencies were not applied locally"; a dependency that is
@@ -626,28 +692,27 @@ impl AccordStateMachine {
     /// never clears, and `Committed` with an earlier `t` is the one that should
     /// have applied. Without the phase and the agreed timestamp the two are
     /// indistinguishable from the log.
-    pub fn pending_conflicts_detail(
-        &self,
-        key: &[u8],
-        t: &Timestamp,
-    ) -> Vec<(u64, u64, &'static str, usize, u64)> {
-        self.unapplied_conflicts_before(key, t)
-            .into_iter()
-            .map(|dep_id| {
-                let (phase, deps, agreed_t) = self
-                    .txn_states
-                    .get(&dep_id)
-                    .map(|state| (state.phase, state.deps.len(), state.t.time))
-                    .unwrap_or((TxnPhase::PreAccepted, 0, 0));
-                let phase = match phase {
-                    TxnPhase::PreAccepted => "PreAccepted",
-                    TxnPhase::Accepted => "Accepted",
-                    TxnPhase::Committed => "Committed",
-                    TxnPhase::Applied => "Applied",
-                };
-                (dep_id.0.time, dep_id.0.node, phase, deps, agreed_t)
-            })
-            .collect()
+    ///
+    /// Bounded: the backlog behind one stuck transaction grows without limit, so
+    /// listing it made each stalled vote log megabytes (t_243e5110).
+    pub fn pending_conflicts_detail(&self, key: &[u8], t: &Timestamp) -> PendingConflicts {
+        PendingConflicts::summarize(self.unapplied_conflicts_before(key, t).into_iter().map(
+            |dep_id| {
+                let state = self.txn_states.get(&dep_id);
+                PendingConflict {
+                    t0: dep_id.0.time,
+                    node: dep_id.0.node,
+                    phase: state.map_or(TxnPhaseName::Absent, |state| state.phase.into()),
+                    deps: state.map_or(0, |state| state.deps.len()),
+                    agreed_t: state.map_or(0, |state| state.t.time),
+                }
+            },
+        ))
+    }
+
+    /// Throttles for this replica's stalled-wait diagnostics.
+    pub(crate) fn wait_log_throttles(&self) -> &WaitLogThrottles {
+        &self.wait_log_throttles
     }
 
     /// Diagnostic detail for a transaction's resolved dependency list: for each
@@ -862,10 +927,13 @@ impl AccordStateMachine {
 
         // Query ConflictIndex for deps using t0 (not t), UNIONED across every
         // key the transaction writes — a conflict on any key is a dependency.
-        let mut deps = HashSet::new();
+        // Sorted once here, not hashed: `DepSet` is ordered.
+        let mut deps: Vec<TxnId> = Vec::new();
         for key in keys {
-            deps.extend(self.conflict_index.deps_before_t0(key, &t0));
+            deps.extend(self.conflict_index.iter_before_t0(key, t0));
         }
+        deps.sort_unstable();
+        deps.dedup();
 
         // Bump our timestamp past the max conflicting t0 on ANY key, not just
         // the representative first key.
@@ -912,11 +980,12 @@ impl AccordStateMachine {
         // Track whether THIS call created the TxnState, so a persist failure can
         // roll back cleanly (a retried/duplicate PreAccept must not be erased).
         // Create or update TxnState.
+        let stored_deps = self.shared_deps(&txn_id, deps.clone());
         let state = self
             .txn_states
             .entry(txn_id)
             .or_insert_with(|| TxnState::new(txn_id, t0));
-        state.pre_accept(t, deps.clone());
+        state.pre_accept(t, stored_deps);
 
         // Persist before reply.
         let data = format!("PreAccepted:{}:{}", txn_id.0.time, t.time);
@@ -937,12 +1006,7 @@ impl AccordStateMachine {
             return SmResponse::None;
         }
 
-        let deps_vec: Vec<TxnId> = deps.into_iter().collect();
-        SmResponse::PreAcceptOK {
-            txn_id,
-            t,
-            deps: deps_vec,
-        }
+        SmResponse::PreAcceptOK { txn_id, t, deps }
     }
 
     // -----------------------------------------------------------------------
@@ -989,8 +1053,9 @@ impl AccordStateMachine {
 
         // Dependencies observed locally during PreAccept are monotonic. A
         // delayed Accept must not erase a conflict this replica already saw.
-        let mut deps_set: HashSet<TxnId> = deps.iter().copied().collect();
-        deps_set.extend(state.deps.iter().copied());
+        let mut merged = deps;
+        merged.extend(state.deps.iter().copied());
+        let deps_set = self.shared_deps(&txn_id, merged);
         let accepted_deps: Vec<TxnId> = deps_set.iter().copied().collect();
 
         // Persist BEFORE advancing in-memory state, as Commit and Apply do. A
@@ -1068,7 +1133,7 @@ impl AccordStateMachine {
         }
 
         // Durable — now safe to advance committed state and wake dependents.
-        let deps_set: HashSet<TxnId> = deps.into_iter().collect();
+        let deps_set = self.shared_deps(&txn_id, deps);
         if let Some(state) = self.txn_states.get_mut(&txn_id) {
             state.commit(t, deps_set);
         }
@@ -1215,7 +1280,7 @@ impl AccordStateMachine {
                 } else {
                     ApplyDecision::Persist {
                         t: state.t,
-                        deps: state.deps.iter().copied().collect(),
+                        deps: state.deps.clone(),
                     }
                 }
             }
@@ -1242,12 +1307,31 @@ impl AccordStateMachine {
     /// abandonment (measured live: ~30% of explicit transactions hit that bound).
     /// The read path refuses to wait on such a dependency too
     /// (`unapplied_conflicts_before`), so the apply path is not stricter than it.
-    /// Filtering before the graph sees the set is the whole fix: no extra lock, no
-    /// clone of any state, and the existing allocation is reused.
-    fn ordered_deps(&self, deps: Vec<TxnId>, t: &Timestamp) -> Vec<TxnId> {
-        deps.into_iter()
-            .filter(|dep| self.waits_for(dep, t))
-            .collect()
+    /// Filtering before the graph sees the set is the whole fix. The result shares
+    /// its storage with the transaction's own set, and is that set when nothing
+    /// has to go.
+    fn ordered_deps(&self, deps: DepSet, t: &Timestamp) -> DepSet {
+        let mut ordered = deps.clone();
+        for dep in deps.iter().filter(|dep| !self.waits_for(dep, t)) {
+            ordered.remove(dep);
+        }
+        ordered
+    }
+
+    /// `wanted` as the set to store for `txn_id`, sharing what it has in common
+    /// with a set this replica already holds.
+    ///
+    /// Two are likely to be nearly the same: the one stored for this transaction
+    /// in an earlier phase, and that of the newest dependency, which was ordered
+    /// behind all the others. The content is `wanted` whatever it shares with.
+    fn shared_deps(&self, txn_id: &TxnId, wanted: Vec<TxnId>) -> DepSet {
+        let newest = wanted.iter().max().copied();
+        let bases = [Some(*txn_id), newest]
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.txn_states.get(&id))
+            .map(|state| &state.deps);
+        DepSet::sharing(wanted, bases)
     }
 
     /// Whether a transaction executing at `t` must wait for `dep` to apply on
@@ -1333,25 +1417,21 @@ impl AccordStateMachine {
                     .collect();
                 let views: Vec<MutationView<'_>> = writes
                     .iter()
-                    .map(|data| MutationView {
-                        data,
-                        t,
-                        deps: &deps,
-                    })
+                    .map(|data| MutationView { data, t, deps: &[] })
                     .collect();
                 let applied = {
                     // Serialize with the lock-free path: the engine's park/cascade
                     // decision is a check-then-act the state lock no longer covers.
                     let _gate = self.apply_gate.lock();
                     self.apply_engine
-                        .try_apply_writeset_borrowed(txn_id, &views)
+                        .try_apply_waiting_on(txn_id, &deps, &views)
                 };
                 let applied = match applied {
                     Ok(applied) => applied,
                     Err(e) => {
                         // Storage apply failed: do NOT advance to Applied — fail
                         // loud, never fake success. The coordinator gets no implicit
-                        // ack and the Apply can be retried.
+                        // ack; the engine kept the write-set for the next retry.
                         tracing::error!(%e, "accord: storage applier failed — not advancing to Applied");
                         return SmResponse::None;
                     }
@@ -1383,8 +1463,28 @@ impl AccordStateMachine {
     /// duplicate Apply then sees the reservation and does nothing, which preserves
     /// the "exactly one `Applied` marker per txn" contract the state lock used to
     /// give.
+    ///
+    /// A real write whose Commit has not been processed here yet is kept, not
+    /// applied: until Commit this replica knows at most a proposed timestamp and a
+    /// partial dependency set.
     pub fn begin_apply_owned(&mut self, txn_id: TxnId, writes: Vec<Vec<u8>>) -> ApplyStep {
         let no_write = writes.iter().all(|write| write.is_empty());
+        if no_write {
+            // The coordinator decided the transaction writes nothing.
+            self.early_applies.remove(&txn_id);
+        } else if self.awaits_commit(&txn_id) {
+            tracing::debug!(
+                ?txn_id,
+                "accord: Apply arrived before its Commit; keeping it"
+            );
+            self.early_applies
+                .entry(txn_id)
+                .or_insert_with(|| EarlyApply {
+                    since: std::time::Instant::now(),
+                    writes,
+                });
+            return ApplyStep::Done(SmResponse::None);
+        }
         match self.plan_apply(txn_id, no_write) {
             ApplyDecision::Done(resp) => ApplyStep::Done(resp),
             ApplyDecision::FinalizeWithoutState | ApplyDecision::NoWriteFinalize => {
@@ -1409,6 +1509,61 @@ impl AccordStateMachine {
                 }))
             }
         }
+    }
+
+    /// Whether this replica has yet to process the Commit of `txn_id`.
+    fn awaits_commit(&self, txn_id: &TxnId) -> bool {
+        match self.txn_states.get(txn_id) {
+            Some(state) => state.phase.rank() < TxnPhase::Committed.rank(),
+            None => !self.finalized.was_applied(txn_id),
+        }
+    }
+
+    /// Whether an Apply for `txn_id` is kept until its Commit.
+    pub fn holds_early_apply(&self, txn_id: &TxnId) -> bool {
+        self.early_applies.contains_key(txn_id)
+    }
+
+    /// Hand back the write-set kept for `txn_id`, once its Commit is durable here.
+    /// `None` while the Commit is still outstanding (or its log write failed), so
+    /// the rows stay kept for the next Commit delivery.
+    pub fn take_early_apply(&mut self, txn_id: &TxnId) -> Option<Vec<Vec<u8>>> {
+        if self.awaits_commit(txn_id) {
+            return None;
+        }
+        self.early_applies.remove(txn_id).map(|early| early.writes)
+    }
+
+    /// The write-sets that have waited `max_age` or longer for their Commit. They
+    /// are kept, not dropped: each is a committed write this replica cannot place
+    /// until it learns the Commit.
+    pub fn overdue_early_applies(
+        &self,
+        max_age: std::time::Duration,
+    ) -> Option<OverdueEarlyApplies> {
+        let mut overdue: Option<OverdueEarlyApplies> = None;
+        for (txn_id, early) in &self.early_applies {
+            let waited = early.since.elapsed();
+            if waited < max_age {
+                continue;
+            }
+            let report = overdue.get_or_insert(OverdueEarlyApplies {
+                total: 0,
+                oldest: *txn_id,
+                waited,
+            });
+            report.total += 1;
+            if waited > report.waited {
+                report.oldest = *txn_id;
+                report.waited = waited;
+            }
+        }
+        overdue
+    }
+
+    /// [`Self::overdue_early_applies`] with the configured stall bound.
+    pub fn overdue_early_applies_default(&self) -> Option<OverdueEarlyApplies> {
+        self.overdue_early_applies(self.apply_engine.stall_bound())
     }
 
     /// Phase 3 of the **lock-free** inbound apply: under the state lock, mark the
@@ -1436,6 +1591,35 @@ impl AccordStateMachine {
             self.release_parked_from_deps_ordered_after(txn_id);
         }
         SmResponse::None
+    }
+
+    /// Reserve every transaction whose write-set storage refused, and hand back the
+    /// retry to run outside the state lock. `None` when there is nothing to retry.
+    ///
+    /// The coordinator does not send an Apply again once it has its quorum, so this
+    /// is what brings the replica up to date after a transient storage failure. The
+    /// reservation keeps a repeated Apply off the same transaction, as it does for
+    /// [`Self::begin_apply_owned`].
+    pub fn begin_apply_retry(&mut self) -> Option<ApplyRetryWork> {
+        let mut txns = self.apply_engine.refused_txns();
+        txns.retain(|txn_id| self.applying.insert(*txn_id));
+        (!txns.is_empty()).then(|| ApplyRetryWork {
+            gate: Arc::clone(&self.apply_gate),
+            engine: Arc::clone(&self.apply_engine),
+            txns,
+        })
+    }
+
+    /// Release the reservations and mark what the retry persisted `Applied`.
+    /// Returns how many transactions that was.
+    pub fn finish_apply_retry(&mut self, outcome: ApplyRetryOutcome) -> usize {
+        for txn_id in &outcome.reserved {
+            self.applying.remove(txn_id);
+        }
+        let distinct: HashSet<TxnId> = outcome.applied.iter().map(|(id, _)| *id).collect();
+        // Storage accepted every one of them, so their rows are durable.
+        self.bookkeep_applied_dedup(outcome.applied, true);
+        distinct.len()
     }
 
     /// Re-check, under the state lock, the dependencies a lock-free apply parked
@@ -1467,6 +1651,10 @@ impl AccordStateMachine {
             .filter(|state| state.phase == TxnPhase::Committed)
             .map(|state| state.t)
         else {
+            // It applied while this duplicate Apply was outside the state lock.
+            // Left parked, its write-set would stay held and be written again.
+            let _gate = self.apply_gate.lock();
+            self.apply_engine.discard_park(waiter);
             return;
         };
         let mut released: Vec<(TxnId, Vec<u8>)> = Vec::new();
@@ -1571,7 +1759,7 @@ impl AccordStateMachine {
         let ack = record_applied_marker(&*self.sync_writer, txn_id, rows_durable);
         if ack == AppliedAck::Withhold {
             // Nothing durable records the apply: leave the txn undecided so the
-            // per-txn Apply retry re-drives it.
+            // finalize retry re-drives it.
             return AppliedAck::Withhold;
         }
 
@@ -2974,6 +3162,141 @@ mod tests {
                 (waiting, b"write".to_vec(), ts(1002))
             ]
         );
+    }
+
+    /// Commit `id` at its own `t0` behind `deps`, on the one contended key.
+    fn commit_on_key(sm: &mut AccordStateMachine, id: TxnId, deps: Vec<TxnId>) {
+        sm.handle_preaccept(id, id.0, b"key", BallotNumber(0), 0);
+        sm.handle_commit(id, id.0, id.0, deps);
+    }
+
+    /// t_243e5110: a replica stopped applying for good on one key after another,
+    /// each time behind a transaction that was `Committed`, had no unapplied
+    /// dependency left, and held no write-set. Maintenance dropped every write-set
+    /// parked longer than the bound, although the transaction was committed and
+    /// its dependency was merely slow. Nothing sends that Apply again once the
+    /// coordinator has its quorum, so the replica lost the row, and every later
+    /// transaction on the key parked behind the one that could never apply.
+    #[test]
+    fn a_committed_write_parked_past_the_bound_still_applies_when_its_dependency_does() {
+        let capturing = Arc::new(CapturingApplier::new());
+        let mut sm =
+            AccordStateMachine::with_applier(1, Arc::new(MockSyncWriter::new()), capturing.clone());
+        let (slow, parked, later) = (txn(2, 1000), txn(2, 2000), txn(2, 3000));
+        commit_on_key(&mut sm, slow, vec![]);
+        commit_on_key(&mut sm, parked, vec![slow]);
+        sm.handle_apply_writeset(parked, vec![b"parked".to_vec()]);
+        assert_eq!(
+            sm.get_state(&parked).unwrap().phase,
+            TxnPhase::Committed,
+            "setup: it parks behind the slow dependency"
+        );
+
+        // The maintenance pass finds the park older than the bound.
+        let (stalled, root_phase) = sm
+            .stalled_applies(std::time::Duration::ZERO)
+            .expect("the park is past the bound");
+        assert_eq!((stalled.oldest, stalled.root), (parked, slow));
+        assert_eq!(root_phase, TxnPhaseName::Committed);
+        sm.handle_apply_writeset(slow, vec![b"slow".to_vec()]);
+        commit_on_key(&mut sm, later, vec![slow, parked]);
+        sm.handle_apply_writeset(later, vec![b"later".to_vec()]);
+
+        assert_eq!(
+            capturing.captured(),
+            [
+                (slow, b"slow".to_vec(), slow.0),
+                (parked, b"parked".to_vec(), parked.0),
+                (later, b"later".to_vec(), later.0),
+            ],
+            "a committed write must outlast the bound, and the key must stay usable"
+        );
+        assert_eq!(sm.get_state(&later).unwrap().phase, TxnPhase::Applied);
+    }
+
+    /// Refuses the next `refusals` write-sets, then captures.
+    #[derive(Default)]
+    struct RefusingApplier {
+        refusals: std::sync::atomic::AtomicUsize,
+        captured: Mutex<Vec<(TxnId, Vec<u8>)>>,
+    }
+
+    impl RefusingApplier {
+        fn refuse_next(&self) {
+            self.refusals.store(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl StorageApplier for RefusingApplier {
+        fn apply(&self, txn_id: TxnId, mutation: ApplyMutation) -> Result<(), ApplyError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self
+                .refusals
+                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(ApplyError::from(crate::accord::apply::ApplyErrorInfo {
+                    txn_id,
+                    reason: "injected storage refusal".into(),
+                }));
+            }
+            self.captured.lock().push((txn_id, mutation.data));
+            Ok(())
+        }
+    }
+
+    /// The retry the maintenance loop runs.
+    fn maintenance_retry(sm: &mut AccordStateMachine) {
+        let work = sm.begin_apply_retry().expect("a refused write-set is held");
+        let outcome = execute_apply_retry(work);
+        sm.finish_apply_retry(outcome);
+        assert!(sm.begin_apply_retry().is_none(), "nothing is left to retry");
+    }
+
+    /// One refused storage write must not cost the replica the committed row: the
+    /// coordinator does not send the Apply again once it has its quorum.
+    #[test]
+    fn a_committed_write_storage_refused_is_applied_by_the_next_maintenance_pass() {
+        let applier = Arc::new(RefusingApplier::default());
+        let mut sm =
+            AccordStateMachine::with_applier(1, Arc::new(MockSyncWriter::new()), applier.clone());
+        let (first, second) = (txn(2, 1000), txn(2, 2000));
+        commit_on_key(&mut sm, first, vec![]);
+        commit_on_key(&mut sm, second, vec![first]);
+        applier.refuse_next();
+        sm.handle_apply_writeset(first, vec![b"first".to_vec()]);
+        sm.handle_apply_writeset(second, vec![b"second".to_vec()]);
+        assert!(applier.captured.lock().is_empty(), "setup: refused");
+
+        maintenance_retry(&mut sm);
+
+        assert_eq!(
+            *applier.captured.lock(),
+            [(first, b"first".to_vec()), (second, b"second".to_vec())]
+        );
+        assert_eq!(sm.get_state(&second).unwrap().phase, TxnPhase::Applied);
+    }
+
+    /// The same refusal on the cascade, where the write-set had already been taken
+    /// out of the parked set.
+    #[test]
+    fn a_committed_write_refused_in_the_cascade_is_applied_by_the_next_maintenance_pass() {
+        let applier = Arc::new(RefusingApplier::default());
+        let mut sm =
+            AccordStateMachine::with_applier(1, Arc::new(MockSyncWriter::new()), applier.clone());
+        let (first, second) = (txn(2, 1000), txn(2, 2000));
+        commit_on_key(&mut sm, first, vec![]);
+        commit_on_key(&mut sm, second, vec![first]);
+        sm.handle_apply_writeset(second, vec![b"second".to_vec()]);
+        // `first` finalizes without a write, so the refusal lands on `second`.
+        applier.refuse_next();
+        sm.handle_apply_writeset(first, vec![Vec::new()]);
+        assert!(applier.captured.lock().is_empty(), "setup: refused");
+
+        maintenance_retry(&mut sm);
+
+        assert_eq!(*applier.captured.lock(), [(second, b"second".to_vec())]);
+        assert_eq!(sm.get_state(&second).unwrap().phase, TxnPhase::Applied);
     }
 
     /// Only a COMMITTED `t` is final. A dependency that is merely PreAccepted

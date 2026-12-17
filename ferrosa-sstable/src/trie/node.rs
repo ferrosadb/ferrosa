@@ -412,6 +412,13 @@ impl<'a> NodeView<'a> {
                 ((target - start) as usize, 3)
             }
         };
+        self.pointer(base, index)
+    }
+
+    /// The distance at `index` of the pointers starting at `base`; `None` for an
+    /// empty slot of a dense node.
+    fn pointer(&self, base: usize, index: usize) -> Result<Option<u64>> {
+        let data = self.data;
         let width = match self.kind {
             NodeType::Single8 | NodeType::Sparse8 => 1,
             NodeType::Single16 | NodeType::Sparse16 | NodeType::Dense16 => 2,
@@ -428,6 +435,41 @@ impl<'a> NodeView<'a> {
             read_unsigned_be(data, base + index * width, width)?
         };
         Ok((!self.kind.is_dense() || pointer != 0).then_some(pointer))
+    }
+
+    /// How many children this node has room for.
+    pub(crate) fn slots(&self) -> usize {
+        match self.kind {
+            NodeType::PayloadOnly => 0,
+            kind if kind.is_sparse() => self.data[1] as usize,
+            kind if kind.is_dense() => self.data[2] as usize + 1,
+            _ => 1,
+        }
+    }
+
+    /// The transition byte and pointer distance in `slot`, in ascending byte
+    /// order; `None` for an empty slot of a dense node.
+    pub(crate) fn slot(&self, slot: usize) -> Result<Option<(u8, u64)>> {
+        let data = self.data;
+        let (byte, distance) = match self.kind {
+            NodeType::PayloadOnly => return Ok(None),
+            NodeType::SingleNopayload4 | NodeType::Single8 | NodeType::Single16 => {
+                (data[1], self.transition(data[1])?)
+            }
+            NodeType::SingleNopayload12 => (data[2], self.transition(data[2])?),
+            kind if kind.is_sparse() => (data[2 + slot], self.pointer(2 + self.slots(), slot)?),
+            _ => {
+                let Ok(offset) = u8::try_from(slot) else {
+                    return Ok(None);
+                };
+                // A span past the last byte value has no transition to name.
+                let Some(byte) = data[1].checked_add(offset) else {
+                    return Ok(None);
+                };
+                (byte, self.pointer(3, slot)?)
+            }
+        };
+        Ok(distance.map(|distance| (byte, distance)))
     }
 }
 

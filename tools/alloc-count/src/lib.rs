@@ -12,12 +12,15 @@ use std::cell::Cell;
 
 thread_local! {
     static ALLOCATED: Cell<Option<usize>> = const { Cell::new(None) };
+    static EVENTS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Forwards to [`System`] while recording the bytes requested through the current thread.
+/// Forwards to [`System`] while recording the calls and bytes requested through the current thread.
 pub struct CountingAllocator;
 
 fn record(bytes: usize) {
+    // `try_with`: an allocation while the thread's locals are torn down must not panic.
+    let _ = EVENTS.try_with(|events| events.set(events.get() + 1));
     let _ = ALLOCATED.try_with(|count| {
         if let Some(previous) = count.get() {
             count.set(Some(previous.saturating_add(bytes)));
@@ -66,4 +69,61 @@ pub fn allocated_bytes<T>(operation: impl FnOnce() -> T) -> (T, usize) {
     let bytes = ALLOCATED.with(|count| count.get().expect("guard is active"));
     drop(reset);
     (result, bytes)
+}
+
+/// Allocator calls (`alloc`, `alloc_zeroed`, `realloc`) the calling thread has made so far; the
+/// difference between two readings is the cost of the code between them.
+///
+/// Use this, not a process-wide counter, for an exact bound on work done on one thread. libtest's
+/// main thread still allocates after it has started the test's thread, and on a busy machine that
+/// lands inside the measured code. Work handed to other threads is not counted here.
+pub fn thread_allocations() -> usize {
+    EVENTS.with(Cell::get)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hint::{black_box, spin_loop};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    #[global_allocator]
+    static GLOBAL: CountingAllocator = CountingAllocator;
+
+    /// Another thread allocates while the window is open. The two threads hand over through an
+    /// atomic only, so nothing on this thread allocates inside the window.
+    #[test]
+    fn another_threads_allocations_are_not_counted() {
+        static STEP: AtomicU8 = AtomicU8::new(0);
+        let other = std::thread::spawn(|| {
+            while STEP.load(Ordering::Acquire) != 1 {
+                spin_loop();
+            }
+            black_box(Vec::<u8>::with_capacity(64));
+            STEP.store(2, Ordering::Release);
+        });
+        let before = thread_allocations();
+        STEP.store(1, Ordering::Release);
+        while STEP.load(Ordering::Acquire) != 2 {
+            spin_loop();
+        }
+        let counted = thread_allocations() - before;
+        other.join().expect("allocating thread");
+        assert_eq!(counted, 0);
+    }
+
+    /// The control: a zero elsewhere cannot come from a counter that counts nothing.
+    #[test]
+    fn the_calling_threads_allocations_are_counted() {
+        let before = thread_allocations();
+        let mut grown = black_box(Vec::<u8>::with_capacity(64));
+        grown.reserve_exact(4096);
+        black_box(&grown);
+        black_box(vec![0u8; 64]);
+        assert_eq!(
+            thread_allocations() - before,
+            3,
+            "alloc, realloc, alloc_zeroed"
+        );
+    }
 }

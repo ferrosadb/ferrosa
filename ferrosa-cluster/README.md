@@ -347,8 +347,8 @@ only an `Arc<WriteSetSpill>` plus indices; `DepWaitApplier::parked_residency` re
 the resident-vs-staged split, and a large park must show `resident_payload_bytes == 0`
 (see `parked_write_sets_spill_so_residency_is_bounded_not_proportional_to_payload`, with
 its negative control `control_resident_parks_grow_with_the_payload_when_staging_is_disabled`).
-An unresolvable park is additionally reclaimed by time (see the apply-phase section
-below); the `ApplyMutation::data` doc carries a compiling doctest showing the Arc-owns
+A park is never dropped for its age (CL-109, see the apply-phase section below);
+the `ApplyMutation::data` doc carries a compiling doctest showing the Arc-owns
 -and-borrows-inside shape.
 
 **Version skew.** A peer that did not advertise `CAP_ACCORD_APPLY_REGION` receives
@@ -772,10 +772,10 @@ build; the codec's own cost is its delta against `none`.
   `DEFAULT_RANGE_READ_LIMIT` — the old 10_000-row *result* cap — is gone; the
   value survives as `LEGACY_RANGE_READ_REPLICA_WINDOW`, a **resource** bound on
   one legacy single-shot range RPC message, never a result bound.
-  `range_read_limited_rows` and `coordinate_range_read_stream_limited_rows`
-  honor the caller's own bound (a user `LIMIT N`) uncapped, and
-  `range_read_limited_rows_checked` now probes exactly one partition past the
-  caller's own bound instead of a hard cap; no query path selects it. The window
+  `coordinate_range_read_stream_limited_rows` honors the caller's own bound (a
+  user `LIMIT N`) uncapped. `WritePath` has no `Vec`-returning capped read: the
+  `range_read`, `range_read_limited` and `range_read_limited_rows[_checked]`
+  wrappers are gone, so a caller pulls from a stream. The window
   is never applied as a result cap on a streaming `*_stream_all_*` scan
   (spec: `../ferrosa/specs/proposed/streaming-range-reads-no-cap.md`).
   The same bounded Bulk frames now carry global secondary-index walks, in row
@@ -904,7 +904,7 @@ spilling_to_the_staging_file_applies_every_mutation, resident_buffer_knob_is_tun
 
 **Kept, and why** — each cannot affect data completeness: `accord` `APPLY_FANOUT_WINDOW`
 (bounds resident Apply *frames*, not their size — CL-53); `accord/apply.rs`
-`DEFAULT_PARKED_APPLY_RECLAIM_SECS` (a TIME bound; parked write-sets already spill, CL-55);
+`DEFAULT_PARKED_APPLY_RECLAIM_SECS` (decides when a stalled park is REPORTED; it drops nothing, CL-109);
 `repair` fetch/apply chunk sizes (mid-stream chunks carrying a resume cursor, every batch
 sent; the apply queue is moved into its wire chunks, never cloned — CL-84); `hints/` per-peer byte budget (`ClusterError::Overloaded` — loud backpressure,
 never a silent drop); `MAX_CONNECTED_PEERS` / `MAX_PENDING_JOINS` / `MAX_SEEN_INVITE_INITIATORS`
@@ -1099,6 +1099,9 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
 - `hints/` — per-peer on-disk hint segments (CRC32, crash-recoverable),
   byte-budget backpressure (no silent loss → `needs_repair` + ERROR), FIFO
   at-least-once delivery as `MutationForward`. **No time-based TTL** (budget cap).
+  A hint whose table this node has dropped is discarded at delivery (counted in
+  `ferrosa_coordinator_hints_discarded_dropped_table_total`, logged once per
+  table and pass), so it cannot block the hints stored after it.
 - `repair/coordinator.rs::ring_health` / `RingHealth` / `ring_data_scatter_risk`
   — pure ring-membership health derived from node states. A member that is not
   `Normal` (`Joining` / `Leaving` / `Decommissioned` / `Learner`) is excluded
@@ -1207,6 +1210,11 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   a read set of any size. The staging is `ferrosa-storage`'s `row_read_set` (FMEA ST-WS-03); the
   front-end gate is
   `ferrosa-postgres/tests/pg_full_scan_memory_bound.rs::keyed_read_set_residency_stays_flat_through_the_postgres_front_end`.
+- `wait_log.rs` — bounded, throttled diagnostics for stalled waits (CL-108). A
+  stall report gives a total, a count per phase and the oldest eight
+  transactions, at most once per 30 s per replica, with
+  `suppressed_since_last_report` counting the repeats. The error is never
+  dropped without being counted.
 - `coordinator.rs` / `state_machine.rs` — PreAccept → {fast path | Accept} →
   Commit → [read-vote] → Apply, fast/slow quorum math, HLC timestamps + `TxnId`.
   Accept is dependency-monotonic: replicas retain dependencies seen locally
@@ -1276,16 +1284,24 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   this, two transactions whose PreAccepts crossed each waited on the other until
   the dependency wait failed both, with every replica live (FMEA CL-28). A
   dependency cycle among parked transactions is refused loudly, never dropped.
-  A parked write-set that is never resolved is **reclaimed by time**, so it
-  cannot retain its payloads forever: the graph bounds its own
-  `applied`/`aborted` bookkeeping, and `DepWaitApplier::reclaim_stale` is the
-  payload-side counterpart — a park whose dependency never arrives (an abandoned
-  dependency, a lost apply, a dead coordinator) is released after
+  A committed write-set is **kept until it applies** (FMEA CL-109), for as long
+  as the process runs: a restart loses it (t_1cd00fbb). The
+  coordinator returns at quorum and does not send an Apply again, so this replica
+  holds the only copy that can still reach its storage. One that storage refuses
+  (disk reserve, memtable backpressure, a failed fsync) is kept too, and the
+  maintenance loop offers it again every second, off the state lock. After
   `FERROSA_ACCORD_PARKED_APPLY_RECLAIM_SECS` (default 60 s, strictly above the
-  apply bound), and every release is **reported at ERROR** with the unresolved
-  dependency set — never a silent drop. The reclaimed transaction's graph waits
-  are cleared, so a dependency that resolves *later* can never wake it into a
-  false `Applied` with nothing left to persist.
+  apply bound) `DepWaitApplier::stalled` reports the backlog at ERROR once a
+  minute: its size, the transaction it is queued on, that transaction's phase, and
+  whether its write-set is missing, refused (with the reason) or waiting. A
+  no-write finalize releases the write-set held for its transaction.
+  An Apply processed **before its own Commit** is kept until the Commit arrives
+  (FMEA CL-116): inbound messages run as separate tasks, so they can be processed
+  out of order, and only the Commit fixes the execution timestamp and the
+  dependencies. One that waits past the same bound is reported at ERROR once a
+  minute with the transaction that has waited longest.
+  An Apply delivered again while the first copy is being released does not park
+  the transaction a second time (CL-113).
   The wait is **bounded and operator-tunable**: `FERROSA_ACCORD_TXN_TIMEOUT_SECS`
   (config `[accord] txn_timeout_secs`), defaulting to
   `epoch_drain::DEFAULT_TXN_TIMEOUT` (10 s, single-sourced so the drain that must
@@ -1433,10 +1449,8 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   payloads reach the staging floor is held as a `ParkedWriteSet::Staged`
   (`Arc<WriteSetSpill>` + per-entry indices) rather than resident bytes, so the
   park keeps a pointer plus indices, not the payload; `parked_residency()` reports
-  the resident-vs-staged split. An unresolvable park (a dependency that never
-  arrives) is reclaimed by time (`FERROSA_ACCORD_PARKED_APPLY_RECLAIM_SECS`) and
-  every release is reported at ERROR — never a silent drop — with its graph waits
-  cleared so a late dependency cannot wake it into a false `Applied`. **The
+  the resident-vs-staged split. A park is never dropped by age (CL-109); it ends
+  when its transaction applies or is finalized without a write. **The
   dep-wait graph's own `applied`/`aborted` sets are forgotten the same way:**
   `prune_applied` passes the ids it just removed to `DepWaitGraph::forget`, which
   drops those records by exact id — its age-based `prune(max_age)` is test-only, so
@@ -1454,11 +1468,18 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   ordering unions dependencies across ALL keys: PreAccept fans `AccordPreAcceptV2`
   (every key) so each replica registers the txn under all its keys and returns the
   dep union, serializing transactions that overlap on a non-first key (t_276e12).
-- `dep_wait.rs` — waits-for graph, kept acyclic. `register_waits` adds all of a
+- `dep_wait.rs` — waits-for graph, kept acyclic. It stores no edges: a waiter
+  holds the same shared `DepSet` its `TxnState` does, and an edge exists while
+  that list names a dependency that has not resolved since the waiter registered.
+  One stalled transaction makes every later one on its key name the whole
+  backlog, so N waiters have N²/2 edges; storing them, and one list per
+  transaction, held 1.6 GB at 4,000 (t_243e5110). Each waiter watches its newest
+  unresolved dependency and looks at its list again only when that one resolves.
+  What a transaction waits on did not change. `register_waits` adds all of a
   waiter's edges and searches for a cycle ONCE (`find_cycle_through`): only a path
   from a newly added dependency back to the waiter can close one, so the search is
-  iterative and bidirectional (forward along `waiting_on` from the new deps,
-  backward along `waited_by` from the waiter, cheaper side first, stopping when
+  iterative and bidirectional (forward from the new deps to what they wait on,
+  backward from the waiter to what waits on it, cheaper side first, stopping when
   either side is exhausted) and costs about one unit per dependency on an in-order
   backlog. A refusal rolls back exactly the edges that call added. The per-
   dependency full re-walk it replaced pinned a node's apply thread (CL-103,
@@ -1508,8 +1529,8 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
 timestamps are microseconds. It is the write stamp, the read-at-`t` bound and
 the read-vote stamp. Rows an older build stamped in nanoseconds are normalised
 at decode (see ferrosa-storage), which is what keeps CAS on them working; the
-two changes ship together. `agreed_row` compares read votes in canonical form
-(decoded and re-encoded), so replicas on different builds agree on the same
+two changes ship together. `RowVotes` counts read votes in canonical form
+(decoded and re-encoded) and holds each distinct row once, so replicas on different builds agree on the same
 row during a rolling upgrade (t_b986c335). `tests/accord_legacy_ns_compat.rs`
 runs real two-node LWTs over data the old build wrote.
 

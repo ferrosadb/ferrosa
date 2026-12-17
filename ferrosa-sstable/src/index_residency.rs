@@ -262,16 +262,6 @@ pub fn render_prometheus(out: &mut String) {
             mapped_refusals_total(cause)
         ));
     }
-    out.push_str(
-        "# HELP ferrosa_sstable_index_lock_ahead_total Mapped index components of generations this node just wrote (flush, compaction) locked before publication, by outcome. budget means the free index budget was short, so nothing was locked or evicted and the first reads lock their own pages on a blocking thread.\n\
-         # TYPE ferrosa_sstable_index_lock_ahead_total counter\n",
-    );
-    for (label, counter) in LOCK_AHEAD_LABELS.iter().zip(&LOCK_AHEAD) {
-        out.push_str(&format!(
-            "ferrosa_sstable_index_lock_ahead_total{{outcome=\"{label}\"}} {}\n",
-            counter.load(Ordering::Relaxed)
-        ));
-    }
     eviction::render_prometheus(out);
 }
 
@@ -364,80 +354,6 @@ static MAPPED_REFUSALS: [AtomicU64; 6] = [
 /// Resident-only reads whose first refusal was a mapped index read, by cause.
 pub fn mapped_refusals_total(cause: MappedRefusalCause) -> u64 {
     MAPPED_REFUSALS[cause.index()].load(Ordering::Relaxed)
-}
-
-/// How locking a just-written generation's mapped index ahead of its reads ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LockAhead {
-    /// Every page is locked; `bytes` were newly locked (and reserved).
-    Locked {
-        /// Bytes newly locked by this call.
-        bytes: u64,
-    },
-    /// Page locking is off (`FERROSA_SSTABLE_INDEX_MMAP_LOCK_RESIDENT`).
-    Disabled,
-    /// The free index budget is short of `bytes`: nothing was locked and nothing was evicted.
-    /// The generation's first reads lock their pages on the blocking path, as before.
-    Budget {
-        /// Bytes the whole mapping needed.
-        bytes: u64,
-    },
-    /// `mlock` refused (counted in `ferrosa_sstable_index_page_lock_refused_total` too).
-    Refused(PageLockRefusal),
-}
-
-impl LockAhead {
-    /// Stable label for metrics and logs.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Locked { .. } => "locked",
-            Self::Disabled => "disabled",
-            Self::Budget { .. } => "budget",
-            Self::Refused(reason) => reason.name(),
-        }
-    }
-
-    fn index(self) -> usize {
-        match self {
-            Self::Locked { .. } => 0,
-            Self::Disabled => 1,
-            Self::Budget { .. } => 2,
-            Self::Refused(PageLockRefusal::MemlockLimit) => 3,
-            Self::Refused(PageLockRefusal::Permission) => 4,
-            Self::Refused(
-                PageLockRefusal::Other | PageLockRefusal::Disabled | PageLockRefusal::Budget,
-            ) => 5,
-        }
-    }
-}
-
-/// Labels of the lock-ahead counter, in `LockAhead::index` order.
-const LOCK_AHEAD_LABELS: [&str; 6] = [
-    "locked",
-    "disabled",
-    "budget",
-    "memlock_limit",
-    "permission",
-    "other",
-];
-
-static LOCK_AHEAD: [AtomicU64; 6] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
-
-/// Mapped index components of just-written generations locked ahead of their reads, by
-/// outcome label (`locked`, `disabled`, `budget`, `memlock_limit`, `permission`, `other`);
-/// `None` for any other label.
-pub fn lock_ahead_total(outcome: &str) -> Option<u64> {
-    LOCK_AHEAD_LABELS
-        .iter()
-        .position(|label| *label == outcome)
-        .map(|i| LOCK_AHEAD[i].load(Ordering::Relaxed))
 }
 
 /// One bit per OS page of a mapping: set means locked resident. A bit is set only under the
@@ -703,33 +619,6 @@ impl ResidentPages {
         self.any_locked.store(false, Ordering::Relaxed);
     }
 
-    /// Lock every page of `mapping` before any read reaches it, taking only free budget: never
-    /// evicts another mapping's pages. Blocking path only: `mlock` faults in pages that are not
-    /// resident. Access bits stay clear, so pages no read uses are the first eviction victims.
-    pub(crate) fn lock_ahead(&self, mapping: &[u8]) -> LockAhead {
-        debug_assert_eq!(mapping.len() as u64, self.len);
-        ferrosa_common::read_scope::assert_may_block("mapped index lock ahead");
-        if !self.locking.enabled {
-            return LockAhead::Disabled;
-        }
-        let Some((first, last)) = self.span(0, mapping.len()) else {
-            return LockAhead::Locked { bytes: 0 };
-        };
-        let mut ledger = self.ledger.lock().expect("index page lock ledger poisoned");
-        let missing = self.missing_pages(first, last);
-        if missing == 0 {
-            return LockAhead::Locked { bytes: 0 };
-        }
-        let bytes = missing * page_size() as u64;
-        let Some(reservation) = self.locking.budget.reserve(bytes) else {
-            return LockAhead::Budget { bytes };
-        };
-        match self.lock_reserved(mapping, &mut ledger, reservation, first, last) {
-            Ok(bytes) => LockAhead::Locked { bytes },
-            Err(reason) => LockAhead::Refused(reason),
-        }
-    }
-
     /// A lock of this mapping's pages was refused: counted and edge-logged process-wide, and
     /// remembered here so the inline refusals that follow are named `lock_refused`.
     fn refuse_lock(&self, reason: PageLockRefusal, bytes: u64) {
@@ -775,8 +664,6 @@ impl Drop for ResidentPages {
 #[cfg(test)]
 mod eviction_tests;
 #[cfg(test)]
-mod lock_ahead_tests;
-#[cfg(test)]
 mod memlock_tests;
 
 /// A demand-paged index mapping with its resident-page bitmap.
@@ -813,21 +700,6 @@ impl MappedIndex {
             return Err(read_scope::refuse(read_scope::ReadRefusal::IndexMapped));
         }
         Ok(())
-    }
-
-    /// Lock the whole mapping ahead of reads (see [`ResidentPages::lock_ahead`]), counted by
-    /// outcome. A short budget is logged at debug: it is the designed fallback, and the counter
-    /// is what an operator watches.
-    pub(crate) fn lock_ahead(&self) -> LockAhead {
-        let outcome = self.resident.lock_ahead(&self.mmap);
-        LOCK_AHEAD[outcome.index()].fetch_add(1, Ordering::Relaxed);
-        if let LockAhead::Budget { bytes } = outcome {
-            tracing::debug!(
-                bytes,
-                "index of a new generation not locked ahead: the free index budget is short"
-            );
-        }
-        outcome
     }
 
     /// After a read of `[offset, offset + len)`: on the blocking path, lock what it touched.

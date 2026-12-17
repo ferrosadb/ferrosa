@@ -16,11 +16,13 @@ pub mod sharded;
 #[cfg(feature = "skiplist-memtable")]
 pub mod skiplist;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use ferrosa_common::key::DecoratedKey;
 use ferrosa_common::schema::{validate_cell_bytes, validate_clustering_shape};
-use ferrosa_common::{CellValue, Error, Result, TableSchema};
+use ferrosa_common::{CellValue, Error, Result, RowRange, TableSchema};
+use ferrosa_sstable::reader::{RangeSlice, RowDirection};
 use ferrosa_sstable::types::{DeletionTime, Partition, Row};
 
 /// Fail-loud guard: validate every cell in `row` against the column's
@@ -934,6 +936,23 @@ pub trait Memtable: Send + Sync {
         Ok(self
             .get(key)?
             .map(|partition| slice_partition(&partition, slice)))
+    }
+
+    /// Up to `limit` rows of `key` inside `range`, from the end `direction`
+    /// names, with the partition's deletion and static row, and whether that is
+    /// all of the range. `None` when the memtable holds no partition for `key`.
+    /// Both backings seek. There is no slower default: a backing without it
+    /// reports that instead of reading the whole partition.
+    fn read_range(
+        &self,
+        key: &DecoratedKey,
+        range: &RowRange,
+        direction: RowDirection,
+        limit: NonZeroUsize,
+    ) -> Result<Option<RangeSlice>> {
+        Err(Error::InvalidData(format!(
+            "this memtable cannot read a range: {range:?}, {direction:?}, limit {limit}, {key:?}"
+        )))
     }
 
     /// Visit every partition in token order within `[start, end]`, borrowed,

@@ -133,6 +133,8 @@ race-stress = []
 slow-tests = []
 
 [dev-dependencies]
+# Per-thread allocation counter for the tests that bound allocations.
+ferrosa-alloc-count = { path = "../tools/alloc-count" }
 criterion = "0.5"
 async-trait = "0.1"
 ferrosa-common = { path = "../ferrosa-common", features = ["test-generators"] }

@@ -352,7 +352,8 @@ impl LayoutMapping {
     }
 
     /// [`Self::map_cells`] of every row, returning the cells left out. On
-    /// error no row is changed. A row shared with another holder is copied.
+    /// error no row is changed. A row with a moved cell is copied if another
+    /// holder shares it; every other row stays shared.
     pub fn map_rows(
         &self,
         rows: &mut [Arc<Row>],

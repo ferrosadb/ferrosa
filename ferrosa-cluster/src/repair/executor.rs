@@ -469,9 +469,9 @@ impl SessionExecutor for LocalRepairExecutor {
                 to_remote.number_by(&local_res.layout).await?;
                 to_local.number_by(&local_res.layout).await?;
                 remote_res.renumber(local_res.layout.as_deref())?;
-                let (local_parts, local_next) = (local_res.partitions, local_res.next_cursor);
-                let (remote_parts, remote_next) = (remote_res.partitions, remote_res.next_cursor);
-                if local_parts.is_empty() && remote_parts.is_empty() {
+                let (mut local_in, local_next) = (local_res.partitions, local_res.next_cursor);
+                let (mut remote_in, remote_next) = (remote_res.partitions, remote_res.next_cursor);
+                if local_in.is_empty() && remote_in.is_empty() {
                     break;
                 }
                 // Pick `sub_end` = smallest cursor frontier so the
@@ -480,17 +480,10 @@ impl SessionExecutor for LocalRepairExecutor {
                 let local_high = local_next.unwrap_or(span_end);
                 let remote_high = remote_next.unwrap_or(span_end);
                 let sub_end = local_high.min(remote_high).min(span_end);
-                // Filter each side to partitions strictly before
-                // `sub_end` (the rest will be re-read on the next
-                // pass after the lagging side catches up).
-                let in_window = |p: &Partition| p.key.token.0 < sub_end;
-                let (mut local_in, local_keep): (Vec<Partition>, Vec<Partition>) =
-                    local_parts.into_iter().partition(in_window);
-                let (mut remote_in, remote_keep): (Vec<Partition>, Vec<Partition>) =
-                    remote_parts.into_iter().partition(in_window);
-                // Pre-sorted invariant from the chunked Fetch
-                // handler — but we partitioned the windowed half
-                // out, so re-establish the order.
+                // Compare only partitions strictly before `sub_end`. The
+                // rest are read again on the next pass, which starts there.
+                local_in.retain(|p| p.key.token.0 < sub_end);
+                remote_in.retain(|p| p.key.token.0 < sub_end);
                 local_in.sort_by_key(|p| (p.key.token.0, p.key.key.as_bytes().to_vec()));
                 remote_in.sort_by_key(|p| (p.key.token.0, p.key.key.as_bytes().to_vec()));
 
@@ -515,23 +508,15 @@ impl SessionExecutor for LocalRepairExecutor {
                         queue.flush().await?;
                     }
                 }
-                // Carry the "future" half forward in the input
-                // vecs so we don't pay a re-read for it.
-                let _ = (local_keep, remote_keep);
-
-                // Advance whichever side hasn't already passed
-                // `sub_end`; the other side stays at its cursor.
-                local_cursor = match local_next {
-                    Some(c) if c <= sub_end => Some(c),
-                    _ => local_cursor,
-                };
-                remote_cursor = match remote_next {
-                    Some(c) if c <= sub_end => Some(c),
-                    _ => remote_cursor,
-                };
                 if local_next.is_none() && remote_next.is_none() {
                     break;
                 }
+                // Both sides resume at `sub_end`: everything before it has been
+                // compared. A side left at its old cursor read those partitions
+                // again, found them "missing" on the other side, and re-sent
+                // them on every pass.
+                local_cursor = Some(sub_end);
+                remote_cursor = Some(sub_end);
             }
             // End-of-span flush.
             to_remote.flush().await?;
@@ -872,6 +857,61 @@ mod tests {
         // For k3, both sides must hold the A-newer ("new") value.
         assert_eq!(value_for_key(&a_snap, b"k3"), Some(&b"new"[..]));
         assert_eq!(value_for_key(&b_snap, b"k3"), Some(&b"new"[..]));
+    }
+
+    /// The two sides' chunks rarely end at the same token. The side that read
+    /// further ahead must lose nothing, and must not send again what both sides
+    /// already compared: the peer's chunk starts after it, so it looks missing.
+    #[tokio::test]
+    async fn lopsided_chunks_lose_nothing_and_stream_only_what_is_missing() {
+        // (which of 400 neighbouring keys each side holds); all in one leaf.
+        type Held = fn(i64) -> bool;
+        let cases: [(&str, Held, Held); 4] = [
+            ("the local side ends early", |i| i < 40, |_| true),
+            ("the remote side ends early", |_| true, |i| i < 40),
+            ("the local side is sparse", |i| i % 7 == 0, |_| true),
+            (
+                "each side holds its own keys",
+                |i| i % 2 == 0,
+                |i| i % 5 == 0,
+            ),
+        ];
+        for (case, on_local, on_remote) in cases {
+            let local = Arc::new(InMemoryRepairStore::new());
+            let remote = Arc::new(InMemoryRepairStore::new());
+            let (mut only_local, mut only_remote) = (0u64, 0u64);
+            for i in 0..400i64 {
+                let held = test_partition_at(1_000 + i, &i.to_be_bytes(), b"v", 100);
+                if on_local(i) {
+                    local.insert(held.clone()).await;
+                }
+                if on_remote(i) {
+                    remote.insert(held).await;
+                }
+                only_local += u64::from(on_local(i) && !on_remote(i));
+                only_remote += u64::from(on_remote(i) && !on_local(i));
+            }
+            let executor = LocalRepairExecutor {
+                local: local.clone(),
+                remotes: [(2u64, remote.clone() as Arc<dyn RepairStore>)].into(),
+            };
+            let stats = executor
+                .run_session(&TableId::new("ks", "t"), i64::MIN, i64::MAX, 2)
+                .await
+                .unwrap();
+
+            let wanted: std::collections::BTreeSet<Vec<u8>> = (0..400i64)
+                .filter(|&i| on_local(i) || on_remote(i))
+                .map(|i| i.to_be_bytes().to_vec())
+                .collect();
+            assert_eq!(keys_in(&local.snapshot().await), wanted, "{case}: local");
+            assert_eq!(keys_in(&remote.snapshot().await), wanted, "{case}: remote");
+            assert_eq!(
+                (stats.partitions_streamed_out, stats.partitions_streamed_in),
+                (only_local, only_remote),
+                "{case}: (sent, received) must be what each side lacked"
+            );
+        }
     }
 
     #[tokio::test]

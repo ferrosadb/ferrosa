@@ -1225,6 +1225,14 @@ fn char_table_ddl(node: &Node, table: &str) -> Result<Vec<Vec<Option<String>>>, 
     )
 }
 
+/// Whether `error` is `node` saying `table` does not exist. Builds up to 0.29
+/// answer 58000 and name the missing registration; later ones answer 42P01.
+fn says_no_such_table(node: &Node, table: &str, error: &str) -> bool {
+    error.contains("42P01")
+        || (node.running != "this build"
+            && error.contains(&format!("{table} is not registered")))
+}
+
 /// While any node runs 0.38.10, a `char(n)` column cannot be replicated
 /// without losing its width or stalling the old followers, so it must be
 /// refused by name, nothing created, and Raft must keep committing.
@@ -1249,7 +1257,8 @@ fn assert_char_width_ddl_refused_while_mixed(nodes: &[Node], step: &str) {
         for reader in nodes {
             let read = pg(reader.ports.pg, &format!("SELECT id FROM {table}"));
             assert!(
-                read.as_ref().is_err_and(|e| e.contains("42P01")),
+                read.as_ref()
+                    .is_err_and(|e| says_no_such_table(reader, &table, e)),
                 "{step}: a refused `{table}` must not exist anywhere; node {} answered {read:?}",
                 reader.index
             );

@@ -23,7 +23,6 @@ pub mod column_layout;
 pub mod commitlog;
 pub mod compaction;
 pub mod count;
-pub mod data_store;
 pub mod engine;
 pub(crate) mod evicted_read;
 pub mod evicted_reconcile;
@@ -55,6 +54,7 @@ pub mod pin_config;
 pub mod quantized_range_cache;
 pub mod quarantine;
 pub mod range_merger;
+pub mod range_page;
 #[cfg(test)]
 mod read_span_level_tests;
 pub mod reader_pool;
@@ -104,7 +104,6 @@ pub use commitlog::{
 pub use compaction::{
     CompactionConfig, CompactionExecutor, CompactionStrategy, SizeTieredStrategy,
 };
-pub use data_store::{DataStore, LocalDataStore};
 pub use engine::{
     BatchOp, BatchTxn, IncrementalCompactionSchedule, IndexReloadOutcome, InlineRead, InlineWrite,
     InlineWriteRefusal, PendingObserverDispatch, PersistedIndexRow, PointRead, StorageEngine,

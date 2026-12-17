@@ -8,7 +8,7 @@ executive_summary: >
   upload, STCS/UCS compaction, local NVMe cache + pinning, the secondary-index
   build pipeline, snapshot/PITR, and the corruption quarantine + self-heal
   controller. Every front-end and the cluster layer read and write through it,
-  almost always via the Arc&lt;dyn DataStore&gt; boundary. Local disk is a
+  through StorageEngine, behind the cluster WritePath. Local disk is a
   write-behind cache; S3 is the authoritative durable store.
 ---
 
@@ -27,9 +27,9 @@ memtable, and retained-WAL pressure is charged only to the table pinning the
 oldest closed segment after a fixed byte budget. Existing SSTable backlogs are
 drained by bounded maintenance rounds even when no new writes arrive.
 
-Its upstream boundary is the `DataStore` trait: front-ends hold
-`Arc<dyn DataStore>` rather than `Arc<StorageEngine>`, so the same call sites
-serve standalone (`LocalDataStore`) and cluster-routed deployments. Its downstream
+Its upstream boundary is `StorageEngine`. Front-ends that serve both standalone
+and cluster deployments hold `ferrosa-cluster`'s `WritePath`, which calls the
+local engine or routes to the replicas. Its downstream
 boundary is `ferrosa-sstable` (BTI I/O) and `object_store` (S3). It knows nothing
 about CQL/SQL protocol framing or query planning — those belong to the front-ends.
 
@@ -63,7 +63,6 @@ without changing the process environment. Digest verification is unconditional.
 | `quarantine`, `self_heal/` | Malformed-row quarantine sidecar; deterministic self-heal control loop + corrupt-SSTable detector |
 | `accord/` | Per-shard conflict index + protocol log for Accord transactions. The protocol log's framing reader bounds a record by the FILE length, not a fixed size ceiling: a valid record of any size is recovered, never mistaken for a torn tail. The conflict index stores each key ONCE (`HashMap<Vec<u8>, KeyEntry>`): its writes buffer is seeded at capacity one and its per-key execution-timestamp HWM lives on the same entry, not a parallel map — a measured 366 B/key cut at N = 1,000,112 keys (~573 MiB -> ~224 MiB), guarded by `tests/conflict_index_residency.rs` (per-PR) and `tests/conflict_index_residency_absolute.rs` (nightly) |
 | `timeseries/` | Ring aggregation, late-data, WASM aggregates, materialization |
-| `data_store` | `DataStore` trait + `LocalDataStore` |
 | `spill_budget` | Process RAM-budget detection (cgroup v2/v1 → `/proc/meminfo` → floor, injectable + cached) and the ORDER BY spill threshold (50% default; `FERROSA_RANGE_SPILL_THRESHOLD_{PCT,BYTES}`) |
 | `spill_pool` | The node-wide spill memory pool sized from the spill threshold: every `ExternalSorter` and SQL `ReplayBuffer` charges it in `retained_bytes`; a refused operator buffers up to its floor (default `min(1 MiB, threshold)`, counted) before spilling, and one over its fair share of an exhausted pool spills; bound `limit + operators × (floor + one row)`; edge-logged exhaustion/recovery |
 | `external_sort` | Bounded-memory spilling external merge sort of CQL rows (`ExternalSorter`, cascade k-way merge, `MERGE_FANIN`) for unbounded `ORDER BY`; `SortedRows::into_disk_backed` parks a remainder on disk for CQL result cursors; fail-loud on spill/merge I/O |
@@ -868,7 +867,7 @@ throughput, p99, backlog and memory effects require matched load validation.
 
 ### Shared OS read cache
 
-`FERROSA_STORAGE_PAGE_CACHE` defaults to `1`: checksum-verified foreground SSTable pages remain eligible for reuse in the OS page cache. Compaction inputs independently default to bounded direct scans (`O_DIRECT` on Linux, `F_NOCACHE` on macOS), including when foreground caching is enabled. `FERROSA_COMPACTION_DIRECT_READ=0` explicitly selects buffered compaction inputs; otherwise the broader `FERROSA_DIRECT_IO` setting applies, with the specific setting taking precedence. Unsupported direct I/O falls back with a warning and a counter. Setting `FERROSA_STORAGE_PAGE_CACHE=0` restores post-verification DONTNEED hints without changing compaction input selection. After publishing a compacted view, removed input readers leave the reader pool; their native chunks retire when the last reader closes, while borrowed immutable buffers remain valid and charged until released. New reads populate chunks belonging to the replacement SSTables. Checksum verification, corruption refusal, WAL sync and atomic publication are unchanged. Output verification still includes buffered reads; this policy does not eliminate all background page-cache traffic.
+`FERROSA_STORAGE_PAGE_CACHE` defaults to `1`: checksum-verified foreground SSTable pages remain eligible for reuse in the OS page cache. Compaction inputs independently default to bounded direct scans (`O_DIRECT` on Linux, `F_NOCACHE` on macOS), including when foreground caching is enabled. `FERROSA_COMPACTION_DIRECT_READ=0` explicitly selects buffered compaction inputs; otherwise the broader `FERROSA_DIRECT_IO` setting applies, with the specific setting taking precedence. Unsupported direct I/O falls back with a warning and a counter. Setting `FERROSA_STORAGE_PAGE_CACHE=0` restores post-verification DONTNEED hints without changing compaction input selection. After publishing a compacted view, removed input readers leave the reader pool; their native chunks retire when the last reader closes, while borrowed immutable buffers remain valid and charged until released. New reads populate chunks belonging to the replacement SSTables. Checksum verification, corruption refusal, WAL sync and atomic publication are unchanged. Output verification still includes buffered reads; this policy does not eliminate all background page-cache traffic. New SSTables follow the same split (ST-116): a flush writes through the page cache and the resident chunk cache (`OutputCache::WriteThrough`), so reads of just-written data and the write verify are served from memory; a compaction output is written with `OutputCache::Bypass` and enters neither cache.
 
 The cache is demand-filled and reclaimable by the kernel under host/cgroup memory pressure. It adds no private full-file cache, eager host-sized allocation, or foreground lock. This switch does not reserve headroom or enforce an exact cache byte capacity. `MemAvailable` includes reclaimable cache; it is not a target allocation. Streaming/bulk workloads can opt out when measured cache pollution outweighs reuse.
 
@@ -940,14 +939,20 @@ fetches are added to `ferrosa_storage_compaction_scan_fetch_bytes_total`, and
 a cold already-open input is fetched about once per byte through the
 read-ahead window (FMEA ST-119).
 
-## Pre-publication index lock (2026-12-14)
+## Which caches a new generation goes through (2026-12-16)
 
-`TableStore::seed_new_reader` runs for flush and compaction outputs before
-the view install. Behind the warm switches it first calls
-`SSTableReader::lock_index_ahead` (ferrosa-sstable): a demand-paged
-`Partitions.db`/`Rows.db` is `mlock`ed whole from free index budget, nothing
-evicted, so the generation's first resident-only reads pass the mapped-index
-gate. Then it warms the data chunks, then seeds the reader pool.
+A flush is inbound client data, likely to be read back: it is written through
+the page cache, and each data chunk is admitted to the resident chunk cache as
+the writer produces it (`OutputCache::WriteThrough`, chosen in
+`TableStore::options_for` unless `FERROSA_SSTABLE_WARM` or the table's switch is
+off). Admission evicts by LRU like a read's, so nothing assumes the data fits.
+`FileFlushTarget::promote_staged` hands the chunks to the published reader
+after verification, so verification reads the file. A compaction output is
+cleanup: written around the page cache (`OutputCache::Bypass`), admitted to no
+cache, and read cold until reads load it. `seed_reader` installs both. The
+earlier pre-publication warm (read the whole file back) and index lock-ahead
+(lock the whole index from free budget) are removed: both assumed a whole file
+fits.
 
 ### Vector metric registration
 

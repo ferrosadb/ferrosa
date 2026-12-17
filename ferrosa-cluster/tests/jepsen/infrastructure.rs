@@ -556,7 +556,7 @@ impl JepsenCluster {
                 if state.t > agreed_t {
                     agreed_t = state.t;
                 }
-                for dep in &state.deps {
+                for dep in state.deps.iter() {
                     all_deps.push(*dep);
                 }
             }

@@ -46,7 +46,8 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use ferrosa_common::schema::TableSchema;
-use ferrosa_common::{ClusteringComparator, Error, Result};
+use ferrosa_common::{ClusteringComparator, Error, Result, RowRange};
+use ferrosa_sstable::reader::RowDirection;
 use ferrosa_sstable::types::Row;
 
 use super::sharded::{estimate_row_size, merge_into_stored_row, ARC_HEADER_BYTES, ROW_SLOT_BYTES};
@@ -401,6 +402,34 @@ impl RowTrie {
             })?,
         }
         drain(stack, visit);
+        Ok(())
+    }
+
+    /// Visit the rows of `range` from the end `direction` names, until `visit`
+    /// returns `false`. Rows outside the range are never walked.
+    pub(crate) fn visit_range(
+        &self,
+        range: &RowRange,
+        order: &ClusteringComparator,
+        direction: RowDirection,
+        visit: &mut dyn FnMut(&Arc<Row>) -> bool,
+    ) -> Result<()> {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let Some(root) = self.root.as_deref() else {
+            return Ok(());
+        };
+        let side = |row: &Row| range.locate(order, &row.clustering);
+        let mut visit_inside = |row: &Arc<Row>| side(row) == Equal && visit(row);
+        match direction {
+            RowDirection::Ascending => {
+                let rows = rows_after(root, &|row| side(row) == Less)?;
+                drain(rows, &mut visit_inside);
+            }
+            RowDirection::Descending => {
+                let rows = rows_of_prefix(root, &|row| side(row) != Greater)?;
+                drain_backward(rows, &mut visit_inside);
+            }
+        }
         Ok(())
     }
 
@@ -855,6 +884,104 @@ fn drain(mut stack: Vec<Frame<'_>>, visit: &mut dyn FnMut(&Arc<Row>) -> bool) {
                 };
                 stack.push(Frame::Children(rest));
                 push_node(first, &mut stack);
+            }
+        }
+    }
+}
+
+/// How many of `children` begin with a row `in_prefix` holds for.
+/// `in_prefix` must hold for the first rows in order and for no later one.
+fn children_begun(children: &[(u8, Arc<Node>)], in_prefix: &dyn Fn(&Row) -> bool) -> Result<usize> {
+    let (mut low, mut high) = (0usize, children.len());
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if in_prefix(leftmost(&children[mid].1)?) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(low)
+}
+
+/// Stack the rows after the prefix `in_prefix` holds for, for [`drain`].
+fn rows_after<'a>(root: &'a Node, in_prefix: &dyn Fn(&Row) -> bool) -> Result<Vec<Frame<'a>>> {
+    let mut stack = Vec::new();
+    let mut node = root;
+    for _ in 0..MAX_LEVELS {
+        let inner = match node {
+            Node::Leaf(rows) => {
+                let from = rows.partition_point(|row| in_prefix(row));
+                stack.push(Frame::Rows(&rows[from..]));
+                return Ok(stack);
+            }
+            Node::Inner(inner) => inner,
+        };
+        if inner.value.as_ref().is_some_and(|row| !in_prefix(row)) {
+            push_node(node, &mut stack);
+            return Ok(stack);
+        }
+        // Only the last child that has begun can hold the end of the prefix.
+        let begun = children_begun(&inner.children, in_prefix)?;
+        stack.push(Frame::Children(&inner.children[begun..]));
+        let Some(index) = begun.checked_sub(1) else {
+            return Ok(stack);
+        };
+        node = &inner.children[index].1;
+    }
+    Err(invariant("a range seek walked past the level bound"))
+}
+
+/// Stack the rows of the prefix `in_prefix` holds for, for [`drain_backward`].
+fn rows_of_prefix<'a>(root: &'a Node, in_prefix: &dyn Fn(&Row) -> bool) -> Result<Vec<Frame<'a>>> {
+    let mut stack = Vec::new();
+    let mut node = root;
+    for _ in 0..MAX_LEVELS {
+        let inner = match node {
+            Node::Leaf(rows) => {
+                let to = rows.partition_point(|row| in_prefix(row));
+                stack.push(Frame::Rows(&rows[..to]));
+                return Ok(stack);
+            }
+            Node::Inner(inner) => inner,
+        };
+        if inner.value.as_ref().is_some_and(|row| !in_prefix(row)) {
+            return Ok(stack);
+        }
+        stack.push(Frame::Rows(inner.value.as_slice()));
+        let begun = children_begun(&inner.children, in_prefix)?;
+        let Some(index) = begun.checked_sub(1) else {
+            return Ok(stack);
+        };
+        stack.push(Frame::Children(&inner.children[..index]));
+        node = &inner.children[index].1;
+    }
+    Err(invariant("a range seek walked past the level bound"))
+}
+
+/// [`drain`], from the last row to the first.
+fn drain_backward(mut stack: Vec<Frame<'_>>, visit: &mut dyn FnMut(&Arc<Row>) -> bool) {
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Rows(rows) => {
+                for row in rows.iter().rev() {
+                    if !visit(row) {
+                        return;
+                    }
+                }
+            }
+            Frame::Children(children) => {
+                let Some(((_, last), rest)) = children.split_last() else {
+                    continue;
+                };
+                stack.push(Frame::Children(rest));
+                match &**last {
+                    Node::Leaf(rows) => stack.push(Frame::Rows(rows)),
+                    Node::Inner(inner) => {
+                        stack.push(Frame::Rows(inner.value.as_slice()));
+                        stack.push(Frame::Children(&inner.children));
+                    }
+                }
             }
         }
     }

@@ -125,13 +125,6 @@ pub trait ReadAt {
     /// generation no read has used yet is named `cold_mapping`. A no-op for every other reader.
     fn opened(&self) {}
 
-    /// Lock every page of a demand-paged index mapping before any read reaches it, from free
-    /// index budget only (see [`crate::index_residency::LockAhead`]). `None` for every other
-    /// reader. Blocking: may fault pages in; never call inside a read scope.
-    fn lock_ahead(&self) -> Option<crate::index_residency::LockAhead> {
-        None
-    }
-
     /// Returns true if the underlying data is empty.
     fn is_empty(&self) -> Result<bool> {
         Ok(self.len()? == 0)
@@ -189,9 +182,6 @@ impl<T: ReadAt + ?Sized> ReadAt for &T {
     }
     fn opened(&self) {
         (**self).opened();
-    }
-    fn lock_ahead(&self) -> Option<crate::index_residency::LockAhead> {
-        (**self).lock_ahead()
     }
 }
 
@@ -299,7 +289,7 @@ impl FdCache {
         }
     }
 
-    /// Eviction removes cache ownership; active readers retain their Arc<File>.
+    /// Eviction removes cache ownership; active readers retain their `Arc<File>`.
     fn invalidate(&self, path: &std::path::Path) {
         let mut entries = self.inner.lock().expect("fd cache poisoned");
         if entries.remove(path).is_none() {
@@ -981,13 +971,6 @@ impl ReadAt for FileReadAt {
     fn opened(&self) {
         if let FileReadAtInner::Mmap { mapped, .. } = &self.inner {
             mapped.resident.opened();
-        }
-    }
-
-    fn lock_ahead(&self) -> Option<crate::index_residency::LockAhead> {
-        match &self.inner {
-            FileReadAtInner::Mmap { mapped, .. } => Some(mapped.lock_ahead()),
-            _ => None,
         }
     }
 

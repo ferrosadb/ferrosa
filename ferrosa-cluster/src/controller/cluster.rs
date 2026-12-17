@@ -2490,6 +2490,8 @@ impl ModeController {
                     urgent_flush_interval_millis,
                 ));
                 let mut ticks = 0u64;
+                let mut applies_stalled = false;
+                let mut commits_overdue = false;
                 loop {
                     // Stop promptly on shutdown instead of being force-aborted.
                     tokio::select! {
@@ -2543,6 +2545,20 @@ impl ModeController {
                         );
                     }
 
+                    // A committed write-set storage refused is this replica's only
+                    // copy: the coordinator does not send the Apply again.
+                    let retry_ticks = (1_000u64 / urgent_flush_interval_millis).max(1);
+                    if ticks.is_multiple_of(retry_ticks) {
+                        let retried =
+                            crate::accord::handlers::retry_refused_applies(&accord_state).await;
+                        if let Some(applied @ 1..) = retried {
+                            tracing::info!(
+                                applied,
+                                "maintenance: applied Accord write-sets storage had refused"
+                            );
+                        }
+                    }
+
                     let prune_ticks = (60_000u64 / urgent_flush_interval_millis).max(1);
                     if ticks.is_multiple_of(prune_ticks) {
                         // Prune applied Accord transactions to prevent unbounded
@@ -2572,24 +2588,55 @@ impl ModeController {
                             );
                         }
 
-                        // Reclaim parked write-sets whose dependency never arrived.
-                        // The graph bounds its own bookkeeping; this bounds the parked
-                        // PAYLOADS. Reported at ERROR — a fact, never a silent drop.
-                        let reclaimed =
-                            crate::accord::handlers::on_state_machine(&accord_state, move |sm| {
-                                sm.reclaim_stale_parked_applies_default()
+                        // Name what a stalled backlog is queued on. One line a
+                        // minute while it lasts, and one when it clears.
+                        let stalled =
+                            crate::accord::handlers::on_state_machine(&accord_state, |sm| {
+                                sm.stalled_applies_default()
                             })
-                            .await;
-                        if let Some(reclaimed) = reclaimed {
-                            if !reclaimed.is_empty() {
-                                tracing::error!(
-                                    count = reclaimed.len(),
-                                    "maintenance: reclaimed unresolvable parked Accord write-sets \
-                                     (dependency never arrived; NOT applied — the coordinator \
-                                     abandons the txn and the client retries)"
-                                );
-                            }
+                            .await
+                            .flatten();
+                        match &stalled {
+                            Some((stalled, root_phase)) => tracing::error!(
+                                total = stalled.total,
+                                refused = stalled.refused,
+                                oldest = ?stalled.oldest,
+                                waited = ?stalled.waited,
+                                root = ?stalled.root,
+                                ?root_phase,
+                                root_write_set = ?stalled.root_write_set,
+                                "maintenance: committed Accord write-sets are not applying on \
+                                 this replica; they are kept until the root transaction applies"
+                            ),
+                            None if applies_stalled => tracing::info!(
+                                "maintenance: the stalled Accord write-sets have applied"
+                            ),
+                            None => {}
                         }
+                        applies_stalled = stalled.is_some();
+
+                        // An Apply kept for a Commit that has not arrived. Same
+                        // rhythm: one line a minute, and one when it clears.
+                        let overdue =
+                            crate::accord::handlers::on_state_machine(&accord_state, |sm| {
+                                sm.overdue_early_applies_default()
+                            })
+                            .await
+                            .flatten();
+                        match &overdue {
+                            Some(overdue) => tracing::error!(
+                                total = overdue.total,
+                                oldest = ?overdue.oldest,
+                                waited = ?overdue.waited,
+                                "maintenance: Accord write-sets arrived here but their Commit has \
+                                 not; they are kept until it does"
+                            ),
+                            None if commits_overdue => tracing::info!(
+                                "maintenance: no Accord write-set is waiting for its Commit"
+                            ),
+                            None => {}
+                        }
+                        commits_overdue = overdue.is_some();
 
                         // Log table-level memory stats.
                         let table_count = storage.table_count();

@@ -226,7 +226,7 @@ mod tests {
         let mut receiver = layer.take_receiver().expect("receiver must be available");
 
         let subscriber = tracing_subscriber::registry().with(layer);
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::test_tracing::set_default(subscriber);
 
         {
             let _span = tracing::info_span!("test_span").entered();
@@ -254,7 +254,7 @@ mod tests {
         // Do NOT take the receiver — channel will fill up.
 
         let subscriber = tracing_subscriber::registry().with(layer);
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::test_tracing::set_default(subscriber);
 
         // Create more spans than channel capacity. Must not block.
         for i in 0..10 {
@@ -277,7 +277,7 @@ mod tests {
         let _receiver = layer.take_receiver().expect("receiver");
 
         let subscriber = tracing_subscriber::registry().with(layer);
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::test_tracing::set_default(subscriber);
 
         // Fill channel: capacity=2, so first 2 spans succeed.
         {
@@ -309,7 +309,7 @@ mod tests {
         let mut receiver = layer.take_receiver().expect("receiver");
 
         let subscriber = tracing_subscriber::registry().with(layer);
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::test_tracing::set_default(subscriber);
 
         for _ in 0..10 {
             let _span = tracing::info_span!("sampled_span").entered();
@@ -333,7 +333,7 @@ mod tests {
         let mut receiver = layer.take_receiver().expect("receiver");
 
         let subscriber = tracing_subscriber::registry().with(layer);
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::test_tracing::set_default(subscriber);
 
         let count = 5;
         for _ in 0..count {

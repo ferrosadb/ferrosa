@@ -74,6 +74,7 @@ pub use durability::{
 };
 mod index_read;
 mod missing_index;
+mod range_read;
 mod write;
 pub use write::{InlineWrite, InlineWriteRefusal, PendingObserverDispatch};
 mod inline_read;
@@ -1670,6 +1671,74 @@ fn eager_index_build_job(
         filter_predicate,
         clustering_types: store.clustering_types(),
     })
+}
+
+/// Which live generations a full-text query has answered from their sidecars.
+#[derive(Default)]
+struct FulltextCoverage {
+    /// Sidecar read to the end: nothing more to look at.
+    read: std::collections::HashSet<String>,
+    /// Sidecar present but not readable: scan the SSTable, rebuild the sidecar.
+    unreadable: std::collections::HashSet<String>,
+}
+
+impl FulltextCoverage {
+    fn note_unreadable(&mut self, gen: String, path: &Path, error: &str) {
+        tracing::warn!(
+            path = %path.display(),
+            error,
+            "fts: sidecar could not be read; scanning its SSTable and rebuilding it"
+        );
+        self.unreadable.insert(gen);
+    }
+}
+
+/// One sidecar's hits for a conjunction. The per-term scans are unbounded on
+/// purpose: a doc ranked poorly for one term can be the best conjunction match,
+/// so any limit belongs on the intersection.
+fn scan_conjunction(
+    path: &Path,
+    terms: &[String],
+) -> Result<Vec<ferrosa_index::fulltext::reader::FtsHit>, String> {
+    use ferrosa_index::fulltext::stream::{intersect_conjunction, scan_term_top_k};
+    let per_term = terms
+        .iter()
+        .map(|term| scan_term_top_k(path, term.as_str(), None))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(intersect_conjunction(per_term))
+}
+
+/// One sidecar's `(doc key, score)` matches, or why it could not be read.
+///
+/// The evaluator comes from `plan`, the value the replica handler logs, so the
+/// log cannot drift from what runs. The two streamed shapes never hold the
+/// whole index; `ReadWholeSidecar` costs the size of the index.
+fn search_fulltext_sidecar(
+    path: &Path,
+    plan: &crate::fulltext_observability::FulltextPlan,
+    parsed: &ferrosa_index::fulltext::query::FtsQuery,
+    limit: Option<usize>,
+) -> Result<Vec<(Vec<u8>, f64)>, String> {
+    use crate::fulltext_observability::FulltextPlan;
+    let hits = match plan {
+        FulltextPlan::StreamSingleTerm(term) => {
+            ferrosa_index::fulltext::stream::scan_term_top_k(path, term.as_str(), limit)?
+        }
+        FulltextPlan::StreamConjunction(terms) => scan_conjunction(path, terms)?,
+        FulltextPlan::ReadWholeSidecar => {
+            let bytes = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
+            let reader = ferrosa_index::fulltext::reader::FullTextIndexReader::open(bytes)
+                .map_err(|e| e.to_string())?;
+            match limit {
+                Some(k) => reader.search_top_k(parsed, k),
+                None => reader.search(parsed),
+            }
+        }
+    };
+    Ok(hits
+        .into_iter()
+        .map(|h| (h.partition_key, h.score))
+        .collect())
 }
 
 #[cfg(test)]
@@ -3913,35 +3982,63 @@ impl StorageEngine {
     /// exactly one caller to run `statvfs` per ~1s window; everyone else reads
     /// the last cached value. On `statvfs` error we log and return the cached
     /// value rather than clobbering it (fail-visible, not fail-silent).
-    fn disk_free_bytes_cached(&self) -> u64 {
+    ///
+    /// Before the first measurement there is no value to serve, so each caller
+    /// measures for itself. `None` means free space has never been measured and
+    /// could not be now; it is not zero.
+    fn disk_free_bytes_cached(&self) -> Option<u64> {
         let now_ms = reference_instant().elapsed().as_millis() as u64;
         let last = self.disk_free_checked_at_ms.load(Ordering::Acquire);
-        let stale = last == u64::MAX || now_ms.saturating_sub(last) >= 1000;
-        if stale
+        if last == u64::MAX {
+            return self.measure_disk_free(Some(now_ms));
+        }
+        if now_ms.saturating_sub(last) >= 1000
             && self
                 .disk_free_checked_at_ms
                 .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            match fs2::available_space(&self.config.data_dir) {
-                Ok(available) => {
-                    self.cached_disk_free_bytes
-                        .store(available, Ordering::Release);
-                    if available < self.local_disk_eviction_low_water_bytes() {
-                        self.request_s3_sync();
-                    }
-                    return available;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        path = %self.config.data_dir.display(),
-                        error = %e,
-                        "statvfs failed during disk-free refresh; serving cached value"
-                    );
-                }
+            if let Some(available) = self.measure_disk_free(None) {
+                return Some(available);
             }
         }
-        self.cached_disk_free_bytes.load(Ordering::Acquire)
+        Some(self.cached_disk_free_bytes.load(Ordering::Acquire))
+    }
+
+    /// Run `statvfs` and cache the result. `first_at_ms` marks the cache as
+    /// measured, after the value is in place: a caller that sees the mark must
+    /// never read the initial 0.
+    fn measure_disk_free(&self, first_at_ms: Option<u64>) -> Option<u64> {
+        match fs2::available_space(&self.config.data_dir) {
+            Ok(available) => {
+                self.cached_disk_free_bytes
+                    .store(available, Ordering::Release);
+                if let Some(now_ms) = first_at_ms {
+                    self.disk_free_checked_at_ms
+                        .store(now_ms, Ordering::Release);
+                }
+                if available < self.local_disk_eviction_low_water_bytes() {
+                    self.request_s3_sync();
+                }
+                Some(available)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %self.config.data_dir.display(),
+                    error = %e,
+                    measured_before = first_at_ms.is_none(),
+                    "statvfs failed during disk-free refresh"
+                );
+                None
+            }
+        }
+    }
+
+    fn disk_free_unmeasured(&self) -> ferrosa_common::Error {
+        ferrosa_common::Error::InvalidData(format!(
+            "local disk free space could not be measured: path={}",
+            self.config.data_dir.display()
+        ))
     }
 
     /// Test-only override of the disk-free cache. Marks the cache fresh so the
@@ -3962,7 +4059,9 @@ impl StorageEngine {
             return Ok(());
         }
 
-        let available = self.disk_free_bytes_cached();
+        let available = self
+            .disk_free_bytes_cached()
+            .ok_or_else(|| self.disk_free_unmeasured())?;
         if available < reserve {
             // Cancellation requests reclamation; it does not prove space has
             // already been freed. Keep admission closed until the reserve recovers.
@@ -6544,6 +6643,21 @@ impl StorageEngine {
         self.remove_time_series_consolidator(table_id);
         self.install_time_series_consolidator(table_id.clone(), time_series_handle);
         Ok(())
+    }
+
+    /// Whether `table_id` was dropped here and no table of that name exists now.
+    ///
+    /// A table this node never had is not "dropped": only the durable drop
+    /// record answers yes. An unreadable record is an error, never a guess.
+    pub fn table_was_dropped(&self, table_id: &TableId) -> ferrosa_common::Result<bool> {
+        if self.table_schema(table_id).is_some() {
+            return Ok(false);
+        }
+        let drops = crate::table_drops::load(&self.config.data_dir)?;
+        Ok(drops.contains_key(&crate::table_drops::ledger_key(
+            table_id.keyspace(),
+            table_id.table(),
+        )))
     }
 
     /// Unregisters a table from the storage engine.
@@ -12004,7 +12118,6 @@ impl StorageEngine {
     ) -> ferrosa_common::Result<Vec<(Vec<u8>, f64)>> {
         use ferrosa_index::fulltext::analyzer::default_analyzer;
         use ferrosa_index::fulltext::query::{analyze_query, parse_fts_query};
-        use ferrosa_index::fulltext::reader::FullTextIndexReader;
         use std::collections::HashMap;
 
         // Parse once, up front: an invalid query fails loudly before any
@@ -12025,10 +12138,11 @@ impl StorageEngine {
             None => return Ok(vec![]),
         };
 
-        // The LIVE SSTables' sidecars, plus the generations they cover so any
-        // live SSTable still without one is scanned instead of dropped
-        // (BUG-F-007 / t_0455c0a1).
-        let (fti_files, covered_gens) = self.fulltext_sidecars_for_query(table_id, index_name)?;
+        // The LIVE SSTables' sidecars. A generation counts as covered only once
+        // its sidecar has been read; every other live SSTable is scanned
+        // instead of dropped (BUG-F-007 / t_0455c0a1, t_80b49ae5).
+        let sidecars = self.fulltext_sidecars_for_query(table_id, index_name)?;
+        let mut coverage = FulltextCoverage::default();
 
         let mut score_map: HashMap<Vec<u8>, f64> = HashMap::new();
         let merge_hits = |score_map: &mut HashMap<Vec<u8>, f64>, hits: Vec<(Vec<u8>, f64)>| {
@@ -12053,112 +12167,21 @@ impl StorageEngine {
         // One plan for this query, shared with the replica handler's log line.
         let plan = crate::fulltext_observability::plan_for_query(&parsed);
 
-        for fti_path in fti_files {
+        for (gen, fti_path) in sidecars {
             #[cfg(test)]
             FTS_SIDECAR_FILES_CONSULTED.with(|c| c.set(c.get() + 1));
-            // Single-term queries (the live-OOM shape) stream postings straight
-            // off the sidecar file with a bounded top-k working set — the whole
-            // index is never read or deserialized into memory.
-            // One decision, made once, in `fulltext_observability::plan_for_query`
-            // — the same value the replica handler logs. Matching on the plan
-            // here rather than re-matching the query shape is what stops the log
-            // drifting out of step with what the engine actually does.
-            match &plan {
-                crate::fulltext_observability::FulltextPlan::StreamSingleTerm(term) => {
-                    match ferrosa_index::fulltext::stream::scan_term_top_k(
-                        &fti_path,
-                        term.as_str(),
-                        limit,
-                    ) {
-                        Ok(hits) => merge_hits(
-                            &mut score_map,
-                            hits.into_iter()
-                                .map(|h| (h.partition_key, h.score))
-                                .collect(),
-                        ),
-                        Err(e) => {
-                            tracing::warn!(path = %fti_path.display(), "bad FTI (stream): {e}")
-                        }
-                    }
-                    continue;
+            match search_fulltext_sidecar(&fti_path, &plan, &parsed, limit) {
+                Ok(hits) => {
+                    coverage.read.insert(gen);
+                    merge_hits(&mut score_map, hits);
                 }
-                crate::fulltext_observability::FulltextPlan::StreamConjunction(terms) => {
-                    // Stream each term's postings and intersect. `limit` is
-                    // applied to the INTERSECTION, never per term: the best
-                    // conjunction hit need not be any single term's best hit, so
-                    // per-term top-k would drop it before the intersection saw it.
-                    let mut per_term = Vec::with_capacity(terms.len());
-                    let mut stream_failed = false;
-                    for term in terms {
-                        match ferrosa_index::fulltext::stream::scan_term_top_k(
-                            &fti_path,
-                            term.as_str(),
-                            None,
-                        ) {
-                            Ok(hits) => per_term.push(hits),
-                            Err(e) => {
-                                tracing::warn!(
-                                    path = %fti_path.display(),
-                                    "bad FTI (multi-term stream): {e}"
-                                );
-                                stream_failed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !stream_failed {
-                        let hits = ferrosa_index::fulltext::stream::intersect_conjunction(per_term);
-                        merge_hits(
-                            &mut score_map,
-                            hits.into_iter()
-                                .map(|h| (h.partition_key, h.score))
-                                .collect(),
-                        );
-                    }
-                    continue;
-                }
-                // No streaming path for this shape yet: fall through to the
-                // whole-file read below, whose cost is the size of the index.
-                crate::fulltext_observability::FulltextPlan::ReadWholeSidecar => {}
+                Err(e) => coverage.note_unreadable(gen, &fti_path, &e),
             }
-
-            let bytes = match std::fs::read(&fti_path) {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!(path = %fti_path.display(), "failed to read FTI: {e}");
-                    continue;
-                }
-            };
-            let reader = match FullTextIndexReader::open(bytes) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(path = %fti_path.display(), "bad FTI: {e}");
-                    continue;
-                }
-            };
-            let hits = match limit {
-                Some(k) => reader.search_top_k(&parsed, k),
-                None => reader.search(&parsed),
-            };
-            merge_hits(
-                &mut score_map,
-                hits.into_iter()
-                    .map(|h| (h.partition_key, h.score))
-                    .collect(),
-            );
         }
 
-        // Fallback: scan any LIVE SSTable whose on-disk FTI sidecar is missing
-        // (the transient compaction / async-rebuild window) so a stable row is
-        // never dropped from full-text search (BUG-F-007 / t_0455c0a1).
         merge_hits(
             &mut score_map,
-            state.store.fulltext_sstable_scan_missing_sidecar(
-                index_name,
-                query,
-                &covered_gens,
-                limit,
-            )?,
+            Self::fulltext_uncovered_hits(&state, index_name, query, &coverage, limit)?,
         );
         // A DROP undeclares the index and then deletes its sidecars, so a
         // search it overtook may have skipped one: refuse, never a part.
@@ -12183,9 +12206,36 @@ impl StorageEngine {
             .map_or(0, |t| t.store.upgrade_legacy_fulltext_sidecars(budget))
     }
 
-    /// The FTI sidecars a query against `table_id`'s `index_name` reads, and
-    /// the generations they cover. An error if the table or the index is not
-    /// registered on this node.
+    /// The matches in every live SSTable whose sidecar this query did not read:
+    /// those without one (the transient compaction / async-rebuild window) and
+    /// those whose sidecar is unreadable. Unreadable sidecars are then rebuilt,
+    /// so the next query does not scan their SSTables again.
+    fn fulltext_uncovered_hits(
+        state: &TableState,
+        index_name: &str,
+        query: &str,
+        coverage: &FulltextCoverage,
+        limit: Option<usize>,
+    ) -> ferrosa_common::Result<Vec<(Vec<u8>, f64)>> {
+        let hits = state.store.fulltext_sstable_scan_missing_sidecar(
+            index_name,
+            query,
+            &coverage.read,
+            limit,
+        )?;
+        if !coverage.unreadable.is_empty() {
+            let outcome = state
+                .store
+                .plan_unreadable_fulltext_sidecars(index_name, &coverage.unreadable)
+                .run();
+            tracing::info!(index_name, ?outcome, "fts: rebuilt unreadable sidecars");
+        }
+        Ok(hits)
+    }
+
+    /// The generation and path of each FTI sidecar a query against
+    /// `table_id`'s `index_name` reads. An error if the table or the index is
+    /// not registered on this node.
     ///
     /// First builds a sidecar for any live SSTable that has none, so a query
     /// tokenizes such an SSTable at most once instead of on every call. The
@@ -12197,7 +12247,7 @@ impl StorageEngine {
         &self,
         table_id: &TableId,
         index_name: &str,
-    ) -> ferrosa_common::Result<(Vec<std::path::PathBuf>, std::collections::HashSet<String>)> {
+    ) -> ferrosa_common::Result<Vec<(String, std::path::PathBuf)>> {
         let build = self
             .require_fulltext_table(table_id, index_name)?
             .store
@@ -12206,13 +12256,10 @@ impl StorageEngine {
             let outcome = build.run();
             tracing::debug!(table = %table_id, index_name, ?outcome, "fts: sidecar backfill before query");
         }
-        let live = self
+        Ok(self
             .require_fulltext_table(table_id, index_name)?
             .store
-            .fulltext_live_sidecars(index_name);
-        let covered_gens = live.iter().map(|(gen, _)| gen.clone()).collect();
-        let files = live.into_iter().map(|(_, path)| path).collect();
-        Ok((files, covered_gens))
+            .fulltext_live_sidecars(index_name))
     }
 
     /// Streaming full-text search: hands each matching doc key to `on_hit` as
@@ -12254,8 +12301,9 @@ impl StorageEngine {
     /// # Errors
     ///
     /// Fails loudly on a malformed query BEFORE any walk work (no callback
-    /// fires), and on memtable/fallback scan errors. A corrupt individual
-    /// sidecar is logged and skipped, matching [`Self::fulltext_search`].
+    /// fires), and on memtable/fallback scan errors. An unreadable sidecar is
+    /// logged, its SSTable scanned instead and the sidecar rebuilt, matching
+    /// [`Self::fulltext_search`]; keys it yielded before the error may repeat.
     pub fn fulltext_search_each(
         &self,
         table_id: &TableId,
@@ -12310,7 +12358,8 @@ impl StorageEngine {
             }
         };
 
-        let (fti_files, covered_gens) = self.fulltext_sidecars_for_query(table_id, index_name)?;
+        let sidecars = self.fulltext_sidecars_for_query(table_id, index_name)?;
+        let mut coverage = FulltextCoverage::default();
 
         // Memtable overlay — collect under the lock, forward after release.
         let memtable_hits = state
@@ -12323,7 +12372,7 @@ impl StorageEngine {
         }
 
         // FTI sidecars — the O(1) streaming walk.
-        for fti_path in fti_files {
+        for (gen, fti_path) in sidecars {
             #[cfg(test)]
             FTS_SIDECAR_FILES_CONSULTED.with(|c| c.set(c.get() + 1));
             let mut stopped = false;
@@ -12339,7 +12388,7 @@ impl StorageEngine {
                             }
                         })
                     {
-                        tracing::warn!(path = %fti_path.display(), "bad FTI (stream): {e}");
+                        coverage.note_unreadable(gen, &fti_path, &e);
                         continue;
                     }
                 }
@@ -12354,29 +12403,14 @@ impl StorageEngine {
                     // term is NOT the top-k of the intersection, since a doc
                     // ranked poorly for one term can be the best conjunction
                     // match. Any limit belongs on the intersection.
-                    let mut per_term = Vec::with_capacity(terms.len());
-                    let mut scan_failed = false;
-                    for term in terms {
-                        match ferrosa_index::fulltext::stream::scan_term_top_k(
-                            &fti_path,
-                            term.as_str(),
-                            None,
-                        ) {
-                            Ok(hits) => per_term.push(hits),
-                            Err(e) => {
-                                tracing::warn!(
-                                    path = %fti_path.display(),
-                                    "bad FTI (multi-term stream): {e}"
-                                );
-                                scan_failed = true;
-                                break;
-                            }
+                    let hits = match scan_conjunction(&fti_path, terms) {
+                        Ok(hits) => hits,
+                        Err(e) => {
+                            coverage.note_unreadable(gen, &fti_path, &e);
+                            continue;
                         }
-                    }
-                    if scan_failed {
-                        continue;
-                    }
-                    for hit in ferrosa_index::fulltext::stream::intersect_conjunction(per_term) {
+                    };
+                    for hit in hits {
                         if on_hit(hit.partition_key).is_break() {
                             stopped = true;
                             break;
@@ -12387,16 +12421,12 @@ impl StorageEngine {
             if stopped {
                 return Ok(());
             }
+            coverage.read.insert(gen);
         }
 
-        // Missing-sidecar fallback (transient rebuild window) — collect under
-        // the lock, forward after release.
-        let fallback_hits = state.store.fulltext_sstable_scan_missing_sidecar(
-            index_name,
-            query,
-            &covered_gens,
-            None,
-        )?;
+        // The SSTables no sidecar answered for — collected, then forwarded.
+        let fallback_hits =
+            Self::fulltext_uncovered_hits(&state, index_name, query, &coverage, None)?;
         for (key, _score) in fallback_hits {
             if on_hit(key).is_break() {
                 return Ok(());
@@ -13070,9 +13100,9 @@ impl StorageEngine {
         self.commit_log.inject_sync_panic();
     }
 
-    /// Turn pre-publication warming of `table_id`'s new SSTables on or off
-    /// (on by default, subject to `FERROSA_SSTABLE_WARM*`). Tests that need a
-    /// just-flushed generation to be cold turn it off.
+    /// Turn write-through of `table_id`'s flushes into the resident chunk
+    /// cache on or off (on by default, subject to `FERROSA_SSTABLE_WARM`).
+    /// Tests that need a just-flushed generation to be cold turn it off.
     ///
     /// # Errors
     /// The table is not registered.
@@ -15156,7 +15186,9 @@ impl StorageEngine {
         }
 
         let input_bytes = inputs.iter().map(|input| input.size_bytes).sum::<u64>();
-        let available_bytes = self.disk_free_bytes_cached();
+        let available_bytes = self
+            .disk_free_bytes_cached()
+            .ok_or_else(|| self.disk_free_unmeasured())?;
         let required_bytes = incremental_compaction_disk_reservation(
             input_bytes,
             self.config.local_disk_free_reserve_bytes,
@@ -17266,7 +17298,9 @@ impl StorageEngine {
             .candidates
             .iter()
             .fold(0u64, |acc, c| acc.saturating_add(c.size));
-        let mut free = self.disk_free_bytes_cached();
+        let mut free = self
+            .disk_free_bytes_cached()
+            .ok_or_else(|| self.disk_free_unmeasured())?;
         let mut restored = 0usize;
         for (dir_name, gens) in evicted {
             let Some((keyspace, table)) = dir_name.split_once('.') else {
@@ -18709,6 +18743,7 @@ mod tests {
     include!("engine_evicted_reconcile_tests.rs");
     include!("engine_outage_tests.rs");
     include!("engine_durability_tests.rs");
+    include!("engine_page_cache_tests.rs");
     include!("engine_finalize_offload_tests.rs");
     include!("rrd_segment_tests.rs");
 
@@ -34782,6 +34817,60 @@ mod tests {
         assert_eq!(engine.sstable_count(&tid), 0);
     }
 
+    /// A new node refused its first 64 inserts with `available=0` and 1.6 TB
+    /// free: one caller was still measuring and the others read the cache's
+    /// initial 0.
+    #[test]
+    fn the_first_concurrent_writes_are_admitted_on_a_disk_with_room() {
+        const WRITERS: usize = 32;
+        // The window is as long as one statvfs, so give it several new engines.
+        for _ in 0..40 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = StorageEngineConfig::test_config(dir.path());
+            config.local_disk_free_reserve_bytes = 1;
+            let engine = StorageEngine::new(config, None).unwrap();
+            let start = std::sync::Barrier::new(WRITERS);
+            std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..WRITERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            engine.check_write_admission()
+                        })
+                    })
+                    .collect();
+                for writer in writers {
+                    writer.join().unwrap().unwrap();
+                }
+            });
+        }
+    }
+
+    /// Free space that cannot be measured is not a full disk: the write is
+    /// refused for that reason, and no running compaction is cancelled for it.
+    #[tokio::test]
+    async fn unmeasurable_free_space_is_not_reported_as_a_full_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, _store, _prefix, _tid) = make_engine_with_pending_compaction(&dir).await;
+        let result = engine.compaction_executor.poll_results().pop().unwrap();
+        engine.config.local_disk_free_reserve_bytes = 1;
+        engine.config.data_dir = dir.path().join("gone");
+        engine
+            .disk_free_checked_at_ms
+            .store(u64::MAX, Ordering::Release);
+
+        let refused = engine.check_write_admission().unwrap_err().to_string();
+
+        assert!(!result.cancel.is_cancelled(), "cancelled a compaction");
+        assert!(refused.contains("could not be measured"), "{refused}");
+        assert!(!refused.contains("available=0"), "{refused}");
+        crate::compaction::executor::remove_staged_output_components(
+            &result.output.path,
+            &result.output.id,
+        );
+        engine.compaction_executor.release_task_inputs(&result.task);
+    }
+
     #[tokio::test]
     async fn cancel_source_disk_reserve_cancels_work_and_keeps_admission_closed() {
         let dir = tempfile::tempdir().unwrap();
@@ -43756,6 +43845,106 @@ mod tests {
             1,
             "the sidecar built for the uncovered SSTable must be persisted"
         );
+    }
+
+    /// Overwrite one live SSTable's FTI sidecar with bytes no reader accepts.
+    fn corrupt_one_fti_sidecar(dir: &tempfile::TempDir, tid: &TableId) -> std::path::PathBuf {
+        let table_dir = dir.path().join("sstables").join(tid.to_string());
+        let path = std::fs::read_dir(table_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().ends_with("-FTI-idx_body.db"))
+            .expect("a flushed sidecar");
+        std::fs::write(&path, [0xFFu8; 64]).unwrap();
+        path
+    }
+
+    const ALL_THREE_DOCS: [&str; 3] = ["doc_00", "doc_01", "doc_02"];
+
+    /// A live SSTable whose sidecar cannot be read still has its rows: the
+    /// search scans it instead of answering without it, and replaces the
+    /// sidecar so the next query does not scan again (t_80b49ae5). One query
+    /// per evaluator: streamed term, streamed conjunction, whole-file read.
+    async fn assert_unreadable_sidecar_hides_nothing(query: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, tid) = engine_with_matching_sidecars(&dir, ALL_THREE_DOCS.len()).await;
+        let bad = corrupt_one_fti_sidecar(&dir, &tid);
+
+        let hits = engine
+            .fulltext_search(&tid, "idx_body", query, None)
+            .unwrap();
+        assert_eq!(
+            fts_partition_keys(&hits),
+            ALL_THREE_DOCS,
+            "`{query}`: rows behind an unreadable sidecar are missing"
+        );
+
+        assert_ne!(
+            std::fs::read(&bad).unwrap(),
+            [0xFFu8; 64],
+            "`{query}`: the unreadable sidecar must be rebuilt"
+        );
+        FTS_SSTABLE_FULL_SCANS.with(|c| c.set(0));
+        let again = engine
+            .fulltext_search(&tid, "idx_body", query, None)
+            .unwrap();
+        assert_eq!(fts_partition_keys(&again), ALL_THREE_DOCS);
+        assert_eq!(
+            FTS_SSTABLE_FULL_SCANS.with(|c| c.get()),
+            0,
+            "`{query}`: the next query must read the rebuilt sidecar"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_term_search_finds_the_rows_behind_an_unreadable_sidecar() {
+        assert_unreadable_sidecar_hides_nothing("ferrosaftsalpha").await;
+    }
+
+    #[tokio::test]
+    async fn a_conjunction_search_finds_the_rows_behind_an_unreadable_sidecar() {
+        assert_unreadable_sidecar_hides_nothing("ferrosaftsalpha ferrosaftsbeta").await;
+    }
+
+    #[tokio::test]
+    async fn a_boolean_search_finds_the_rows_behind_an_unreadable_sidecar() {
+        assert_unreadable_sidecar_hides_nothing("ferrosaftsalpha OR ferrosaftsbeta").await;
+    }
+
+    async fn assert_streaming_walk_survives_an_unreadable_sidecar(query: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, tid) = engine_with_matching_sidecars(&dir, ALL_THREE_DOCS.len()).await;
+        let bad = corrupt_one_fti_sidecar(&dir, &tid);
+
+        let mut streamed: Vec<Vec<u8>> = Vec::new();
+        engine
+            .fulltext_search_each(&tid, "idx_body", query, &mut |key| {
+                streamed.push(key);
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(
+            fts_partition_keys(&streamed),
+            ALL_THREE_DOCS,
+            "`{query}`: rows behind an unreadable sidecar are missing"
+        );
+        assert_ne!(
+            std::fs::read(&bad).unwrap(),
+            [0xFFu8; 64],
+            "`{query}`: the unreadable sidecar must be rebuilt"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_streamed_term_walk_finds_the_rows_behind_an_unreadable_sidecar() {
+        assert_streaming_walk_survives_an_unreadable_sidecar("ferrosaftsalpha").await;
+    }
+
+    #[tokio::test]
+    async fn a_streamed_conjunction_walk_finds_the_rows_behind_an_unreadable_sidecar() {
+        assert_streaming_walk_survives_an_unreadable_sidecar("ferrosaftsalpha ferrosaftsbeta")
+            .await;
     }
 
     /// A burst of queries that all find the same SSTables without a sidecar

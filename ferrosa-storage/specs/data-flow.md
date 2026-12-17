@@ -23,7 +23,7 @@ actual bytes and only for the table pinning the oldest closed segment.
 
 ```mermaid
 flowchart TD
-    FE["Front-end / cluster<br/>Arc&lt;dyn DataStore&gt;"] --> W["StorageEngine::write / write_atomic_batch"]
+    FE["Front-end / cluster<br/>WritePath"] --> W["StorageEngine::write / write_atomic_batch"]
     W --> ADM{"admission:<br/>local_disk_free_reserve_bytes OK?"}
     ADM -- no --> FAIL["fail closed<br/>(before commit-log append)"]
     ADM -- yes --> CL["CommitLog::append<br/>CAS alloc into active segment"]

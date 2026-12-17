@@ -150,6 +150,10 @@ open work lives in specs and the items below.
 
 ## Next
 
+- **Write-through follow-ups (FMEA ST-116, ST-140).** Lock a flush's index
+  pages as they are written, with eviction; write `fnf` flushes through; measure
+  and cut the flush write-verify read-back (t_ef98fe39).
+
 - **Compaction cancel safety — cancellation itself (T-021,
   `compaction-cancel-safety.md`).** T-022 (durable replacement record, with
   the output generation chosen and reserved before the record is written,
@@ -312,7 +316,7 @@ open work lives in specs and the items below.
   front-ends (`ferrosa-cql`, `ferrosa-postgres`, `ferrosa-sparql`,
   `ferrosa-graph`).
 - Cluster routing/consensus — owned by `ferrosa-cluster`; this crate exposes the
-  `DataStore` seam it routes through.
+  `StorageEngine` API it routes to.
 
 ### Pump wiring acceptance (T-045)
 
@@ -504,10 +508,8 @@ builder (t_339e6c0f). Readers outside the cluster are not gated
 
 ## New generations' mapped indexes locked before publication (2026-12-14)
 
-Implemented (t_bdad08a4, FMEA ST-140): `TableStore::seed_new_reader` locks a
-just-written generation's demand-paged index from free budget before the view
-install. Locally, 5,000 first inline reads of a just-flushed SSTable went from
-4,887 hand-offs to 0. Next: confirm in a lab run with
-`ferrosa_sstable_index_mapped_refusals_total{cause}` and
-`ferrosa_sstable_index_lock_ahead_total{outcome}`; recovered and rehydrated
-generations are still published unlocked.
+Implemented (t_bdad08a4, FMEA ST-140): every `index_mapped` refusal names its
+cause. The whole-index lock-ahead that shipped with it was removed on 2026-12-16
+because it assumed a new index fits the free budget; pages now lock as reads
+touch them. Next: read `ferrosa_sstable_index_mapped_refusals_total{cause}` in
+a lab run; `cold_mapping` is the cost of locking on first read.

@@ -428,7 +428,7 @@ fn epaxos_24_step_linearizability() {
         let p2_c2 = p2.txn_states.get_mut(&c2).expect("p2 must have c2 state");
         // Reset to post-step-5 state: max_ballot_seen=2, accepted_ballot=0
         p2_c2.accepted_ballot = AcceptedBallot::default();
-        p2_c2.deps = HashSet::new();
+        p2_c2.deps = Default::default();
         p2_c2.phase = TxnPhase::PreAccepted;
         // max_ballot_seen stays at 2 from the Recover
     }

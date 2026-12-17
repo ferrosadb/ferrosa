@@ -559,6 +559,7 @@ fn arb_write_options() -> impl Strategy<Value = WriteOptions> {
             chunk_size,
             verify_output: true,
             format: Default::default(),
+            output_cache: ferrosa_sstable::OutputCache::Plain,
         })
 }
 

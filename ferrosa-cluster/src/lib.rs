@@ -40,6 +40,8 @@ pub mod streaming;
 pub mod system_table_loader;
 pub mod system_table_writer;
 pub mod telemetry;
+#[cfg(test)]
+mod test_tracing;
 pub mod txn_fence;
 pub mod write_path;
 

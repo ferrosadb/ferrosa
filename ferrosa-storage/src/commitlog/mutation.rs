@@ -2198,6 +2198,44 @@ mod tests {
         }
     }
 
+    /// A column added between two others moves only the cells after it, so a
+    /// row without such a cell is shared with the mutation and not copied.
+    #[test]
+    fn only_rows_with_a_moved_cell_are_copied_for_another_column_order() {
+        let row = |ck: u8, ordinal: u16| {
+            Arc::new(Row {
+                clustering: vec![ck],
+                cells: vec![(ordinal, CellValue::live(b"v".to_vec(), 10))],
+                deletion: DeletionTime::LIVE,
+                primary_key_liveness: LivenessInfo::with_timestamp(10),
+            })
+        };
+        let mutation = Mutation::new(
+            "ks".to_string(),
+            "t".to_string(),
+            DecoratedKey::new(PartitionKey::new(b"k".to_vec())),
+            vec![row(1, 0), row(2, 1)],
+            10,
+        )
+        .planned_under(&Arc::new(layout_of(&["a", "c"])));
+
+        let rows = mutation
+            .rows_numbered_by(
+                &Arc::new(layout_of(&["a", "b", "c"])),
+                crate::column_layout::UnknownColumn::Refuse,
+            )
+            .unwrap();
+
+        let ordinals: Vec<u16> = rows.iter().map(|row| row.cells[0].0).collect();
+        assert_eq!(ordinals, [0, 2], "`c` is the third column now");
+        assert_eq!(mutation.rows[1].cells[0].0, 1, "the mutation is unchanged");
+        assert!(!Arc::ptr_eq(&rows[1], &mutation.rows[1]));
+        assert!(
+            Arc::ptr_eq(&rows[0], &mutation.rows[0]),
+            "a row whose cells stay where they are was copied"
+        );
+    }
+
     #[test]
     fn bytes_after_the_rows_that_are_no_layout_are_an_error() {
         let mut part = one_row_mutation("t", b"k", 1, vec![], 10);

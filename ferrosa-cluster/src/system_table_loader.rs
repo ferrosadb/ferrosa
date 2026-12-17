@@ -2226,7 +2226,7 @@ mod tests {
         );
         let log = CapturedLog::default();
         let (schema, report) =
-            tracing::subscriber::with_default(log.clone(), || restart(&engine, &config));
+            crate::test_tracing::with_default(log.clone(), || restart(&engine, &config));
 
         assert_eq!(
             report,
@@ -2276,7 +2276,7 @@ mod tests {
         let config = SeedConfig::from_parts(DeploymentMode::Production, None);
         let log = CapturedLog::default();
         let (schema, report) =
-            tracing::subscriber::with_default(log.clone(), || restart(&engine, &config));
+            crate::test_tracing::with_default(log.clone(), || restart(&engine, &config));
 
         assert!(!report.admin_reseeded);
         assert!(
@@ -2312,7 +2312,7 @@ mod tests {
         );
         let log = CapturedLog::default();
         let (schema, report) =
-            tracing::subscriber::with_default(log.clone(), || restart(&engine, &config));
+            crate::test_tracing::with_default(log.clone(), || restart(&engine, &config));
 
         assert!(!report.admin_reseeded);
         assert!(schema
@@ -2346,7 +2346,7 @@ mod tests {
         .with_admin_reset(true);
         let log = CapturedLog::default();
         let (schema, report) =
-            tracing::subscriber::with_default(log.clone(), || restart(&engine, &config));
+            crate::test_tracing::with_default(log.clone(), || restart(&engine, &config));
 
         assert!(report.admin_reseeded);
         assert!(log.contains(tracing::Level::WARN, "reset ferrosa_admin"));
@@ -2381,7 +2381,7 @@ mod tests {
             SeedConfig::from_parts(DeploymentMode::Production, None).with_admin_reset(true);
         let log = CapturedLog::default();
         let (_schema, report) =
-            tracing::subscriber::with_default(log.clone(), || restart(&engine, &config));
+            crate::test_tracing::with_default(log.clone(), || restart(&engine, &config));
 
         assert!(!report.admin_reseeded);
         assert!(role_verifies(
