@@ -454,6 +454,95 @@ impl<'input> Parser<'input> {
         })
     }
 
+    // Preserve the WITH projection (including its global ordering and limit)
+    // as the driving input to a correlated read. The final RETURN belongs
+    // outside that loop, just like a trailing RETURN after CALL.
+    fn parse_following_match(
+        &mut self,
+        pattern: Vec<Pattern>,
+        where_clause: Option<Expr>,
+        pipeline: WithPipeline,
+    ) -> ParseResult<Statement> {
+        let span = self.lexer.next_token()?.span;
+        let unsupported =
+            || ParseError::new("expected a connected path rooted at a WITH vertex", span);
+        if pipeline.where_clause.is_some() {
+            return Err(unsupported());
+        }
+        let mut segments = self.parse_pattern_list()?.into_iter();
+        let Some(Pattern::Path(mut parts)) = segments.next() else {
+            return Err(unsupported());
+        };
+        for segment in segments {
+            let Pattern::Path(tail) = segment else {
+                return Err(unsupported());
+            };
+            if !matches!((parts.last(),tail.first()),(Some(Pattern::Node{var:Some(a),..}),Some(Pattern::Node{var:Some(b),label:None,props})) if a==b && props.is_empty())
+            {
+                return Err(unsupported());
+            }
+            parts.extend(tail.into_iter().skip(1));
+        }
+        let Some(Pattern::Node {
+            var: Some(root),
+            label: None,
+            props,
+        }) = parts.first()
+        else {
+            return Err(unsupported());
+        };
+        if !props.is_empty()
+            || !pipeline.clause.items.iter().any(
+                |item| matches!(&item.expr,Expr::Var(v) if item.alias.as_ref().unwrap_or(v)==root),
+            )
+        {
+            return Err(unsupported());
+        }
+        let mut items = vec![];
+        for part in &parts[1..] {
+            if let Pattern::Node {
+                var: Some(name), ..
+            }
+            | Pattern::Rel {
+                var: Some(name), ..
+            } = part
+            {
+                if pipeline.clause.items.iter().any(|i| {
+                    i.alias.as_ref() == Some(name) || matches!(&i.expr,Expr::Var(v) if v==name)
+                }) {
+                    return Err(unsupported());
+                }
+                items.push(ReturnItem {
+                    expr: Expr::Var(name.clone()),
+                    alias: None,
+                });
+            }
+        }
+        if items.is_empty() {
+            return Err(unsupported());
+        }
+        Ok(Statement::CallSubquery {
+            imports: vec![root.clone()],
+            outer: Box::new(Statement::Match {
+                pattern,
+                where_clause,
+                return_clause: pipeline.clause,
+            }),
+            inner: Box::new(Statement::Match {
+                pattern: vec![Pattern::Path(parts)],
+                where_clause: None,
+                return_clause: ReturnClause {
+                    items,
+                    distinct: false,
+                    order_by: vec![],
+                    limit: None,
+                    skip: 0,
+                },
+            }),
+            return_clause: Some(self.parse_return_clause()?),
+        })
+    }
+
     fn parse_match(&mut self) -> ParseResult<Statement> {
         self.lexer.expect(&TokenKind::Keyword(Keyword::Match))?;
         let mut pattern = Vec::new();
@@ -503,6 +592,9 @@ impl<'input> Parser<'input> {
             }
             TokenKind::Keyword(Keyword::With) => {
                 let with_pipeline = self.parse_with_pipeline()?;
+                if self.lexer.peek()?.kind == TokenKind::Keyword(Keyword::Match) && path.is_none() {
+                    return self.parse_following_match(pattern, where_clause, with_pipeline);
+                }
                 if self.lexer.peek()?.kind == TokenKind::Keyword(Keyword::Unwind) {
                     return self.parse_grouped_unwind(pattern, where_clause, with_pipeline);
                 }

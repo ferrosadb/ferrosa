@@ -107,14 +107,12 @@ pub(super) fn shared_label_hops(
     let Some(labels) = parts
         .iter()
         .step_by(2)
-        .map(|node| {
-            let Pattern::Node {
+        .map(|node| match node {
+            Pattern::Node {
                 label: Some(name), ..
-            } = node
-            else {
-                return None;
-            };
-            Some(crate::planner::logical::matching_vertices(snap, ks, name))
+            } => Some(crate::planner::logical::matching_vertices(snap, ks, name)),
+            Pattern::Node { label: None, .. } => Some(vertex_labels(snap, ks)),
+            _ => None,
         })
         .collect::<Option<Vec<_>>>()
     else {
@@ -146,6 +144,19 @@ pub(super) fn shared_label_hops(
     fixed_paths(snap, ks, parts, &labels, max_arms)
 }
 
+fn vertex_labels<'a>(snap: &'a SchemaSnapshot, ks: &str) -> Vec<&'a str> {
+    snap.tables
+        .values()
+        .filter(|m| {
+            m.keyspace == ks
+                && m.extensions
+                    .get("graph.type")
+                    .is_some_and(|s| s == "vertex")
+        })
+        .filter_map(|m| m.extensions.get("graph.label").map(String::as_str))
+        .collect()
+}
+
 /// Each additional hop can switch physical edge tables. Expand the
 /// prefix in increasing length and reuse the fixed path planner so trail
 /// uniqueness, permissions and the suffix all apply to every arm.
@@ -159,17 +170,7 @@ fn variable_prefix(
     max_arms: usize,
 ) -> crate::error::Result<Option<Vec<Pattern>>> {
     let mut arms = Vec::new();
-    let vertices: Vec<_> = snap
-        .tables
-        .values()
-        .filter(|m| {
-            m.keyspace == ks
-                && m.extensions
-                    .get("graph.type")
-                    .is_some_and(|s| s == "vertex")
-        })
-        .filter_map(|m| m.extensions.get("graph.label").map(String::as_str))
-        .collect();
+    let vertices = vertex_labels(snap, ks);
     let mut step = parts[1].clone();
     if let Pattern::Rel { length_range, .. } = &mut step {
         *length_range = None;

@@ -1545,3 +1545,31 @@ async fn variable_reply_prefix_keeps_the_tail_and_zero_length_endpoint() {
         .await
         .is_empty());
 }
+
+#[tokio::test]
+async fn with_top_messages_correlates_second_match_by_vertex() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Person {id:1})",
+        "CREATE (n:Person {id:2})",
+        "CREATE (n:Message:Post {id:3})",
+        "CREATE (n:Message:Post {id:4})",
+        "CREATE (n:Message:Comment {id:5})",
+        "CREATE (n:Message:Comment {id:6})",
+        "MATCH (a:Post {id:3}), (b:Person {id:1}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Post {id:4}), (b:Person {id:2}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Comment {id:5}), (b:Person {id:1}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Comment {id:6}), (b:Person {id:1}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Comment {id:5}), (b:Post {id:4}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Comment {id:6}), (b:Post {id:3}) CREATE (a)-[:REPLY_OF]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q="MATCH (:Person {id:1})<-[:HAS_CREATOR]-(m) WITH m, m.id AS mid ORDER BY mid ASC LIMIT 2 MATCH (m)-[:REPLY_OF*0..]->(p:Post), (p)-[:HAS_CREATOR]->(author) RETURN mid,p.id,author.id ORDER BY mid DESC";
+    use PackValue::Int;
+    assert_eq!(
+        f.query(&mut c, q).await,
+        vec![vec![Int(5), Int(4), Int(2)], vec![Int(3), Int(3), Int(1)]]
+    );
+}

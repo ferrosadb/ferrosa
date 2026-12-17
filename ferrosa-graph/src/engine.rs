@@ -2794,6 +2794,8 @@ impl GraphEngine {
         //    The outer match set is read COMPLETELY, into a spill-backed run,
         //    before the first inner execution: an inner write must not change
         //    the rows the outer MATCH is still producing (Halloween).
+        let following_match = matches!(&outer,Statement::Match{return_clause,..} if !return_clause.items.is_empty())
+            && matches!(&inner, Statement::Match { .. });
         let outer = project_imports(outer, imports)?;
         let (import_cols, outer_rows, _outer_stats) =
             self.execute_statement_streaming(outer, request).await?;
@@ -2829,6 +2831,15 @@ impl GraphEngine {
             let mut bound_inner = inner.clone();
             for name in imports {
                 if let Some(value) = import_bindings.get(name) {
+                    if following_match {
+                        bind_imported_vertex(
+                            &self.schema.snapshot(),
+                            request.keyspace,
+                            &mut bound_inner,
+                            value,
+                        )?;
+                        continue;
+                    }
                     let replacement = value_to_expr(value)?;
                     bound_inner = subst_var_statement(bound_inner, name, &replacement);
                 }
@@ -3474,6 +3485,59 @@ fn bind_statement_params(
                 .transpose()?,
         },
     })
+}
+
+/// Rebind using the complete physical identity, including composite keys.
+/// An arbitrary user-facing property named id is not sufficient.
+fn bind_imported_vertex(
+    snapshot: &ferrosa_schema::SchemaSnapshot,
+    ks: &str,
+    stmt: &mut Statement,
+    value: &Value,
+) -> Result<()> {
+    let invalid =
+        || GraphError::Validation("WITH requires a vertex with its complete primary key".into());
+    let Statement::Match { pattern, .. } = stmt else {
+        return Err(invalid());
+    };
+    let [Pattern::Path(parts)] = pattern.as_mut_slice() else {
+        return Err(invalid());
+    };
+    let Some(Pattern::Node { label, props, .. }) = parts.first_mut() else {
+        return Err(invalid());
+    };
+    let full = value
+        .get("__ferrosa_labels")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)?
+        .join(":");
+    let meta = snapshot
+        .tables
+        .values()
+        .find(|m| {
+            m.keyspace == ks
+                && m.extensions.get("graph.label") == Some(&full)
+                && m.extensions
+                    .get("graph.type")
+                    .is_some_and(|t| t == "vertex")
+        })
+        .ok_or_else(invalid)?;
+    for key in meta
+        .partition_key
+        .iter()
+        .chain(meta.clustering_key.iter().map(|(k, _)| k))
+    {
+        props.push((
+            key.clone(),
+            value_to_expr(value.get(key).ok_or_else(invalid)?)?,
+        ));
+    }
+    *label = Some(full);
+    Ok(())
 }
 
 /// Rewrite the `outer` driving statement of a CALL {} subquery so it projects each
