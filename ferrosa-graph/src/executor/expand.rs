@@ -4321,13 +4321,7 @@ fn create_row_from_schema(
         })?;
         clustering_components.push(expr_to_column_bytes(expr, &column.column_type)?);
     }
-    let clustering = if clustering_components.is_empty() {
-        vec![]
-    } else if clustering_components.len() == 1 {
-        clustering_components.remove(0)
-    } else {
-        encode_components(&clustering_components)
-    };
+    let clustering = row_key(meta, clustering_components)?;
 
     let property_exprs = op
         .props
@@ -5168,7 +5162,7 @@ fn build_schema_aware_merge_shape(
     }
 
     let partition_key = encode_partition_components(&partition_components);
-    let clustering = encode_clustering_components(&clustering_components);
+    let clustering = row_key(meta, clustering_components)?;
     let create_cells = encode_storage_ordered_cells(meta, &property_exprs, timestamp)?;
 
     Ok(Some(MergeWriteShape {
@@ -5366,7 +5360,7 @@ async fn infer_schema_aware_merge_shape(
     }
 
     let partition_key = encode_partition_components(&partition_components);
-    let clustering = encode_clustering_components(&clustering_components);
+    let clustering = row_key(&meta, clustering_components)?;
     let create_cells = encode_storage_ordered_cells(&meta, &property_exprs, timestamp)?;
 
     Ok(Some(MergeWriteShape {
@@ -5621,6 +5615,21 @@ fn encode_partition_components(components: &[Vec<u8>]) -> Vec<u8> {
         buf.push(0x00);
     }
     buf
+}
+
+/// The clustering bytes of the row whose clustering columns hold `components`.
+/// A key that storage would read as the partition, or that does not fit its
+/// length prefix, is refused naming the column (t_2f8f982c).
+fn row_key(
+    meta: &ferrosa_schema::metadata::table::TableMetadata,
+    components: Vec<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let names = meta.clustering_key.iter().map(|(name, _)| name.as_str());
+    ferrosa_row_bridge::RowKey::from_encoded(names, components)
+        .map(ferrosa_row_bridge::RowKey::into_clustering)
+        .map_err(|error| {
+            GraphError::Validation(format!("{}.{}: {error}", meta.keyspace, meta.name))
+        })
 }
 
 fn encode_clustering_components(components: &[Vec<u8>]) -> Vec<u8> {
@@ -6877,6 +6886,19 @@ async fn execute_delete(
                         })?
                         .unwrap_or_default()
                 };
+                // No clustering bytes on a clustered table is the partition, so
+                // the tombstone below would delete every row of it. A vertex
+                // reached through the adjacency index carries only its id.
+                let clustered = table_meta
+                    .as_ref()
+                    .is_some_and(|meta| !meta.clustering_key.is_empty());
+                if clustered && clustering.is_empty() {
+                    return Err(GraphError::Validation(format!(
+                        "DELETE of {col_name} in {keyspace}.{table_name}: the binding does not \
+                         carry its row's clustering key, and deleting without it would delete \
+                         the whole partition. MATCH the vertex by its label first"
+                    )));
+                }
 
                 if detach && !is_edge_table {
                     // DETACH DELETE: every incident edge (both directions)

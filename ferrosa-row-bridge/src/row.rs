@@ -1012,6 +1012,52 @@ impl RowKey {
         Ok(Self(clustering))
     }
 
+    /// [`Self::row`] for values already encoded, one per clustering column
+    /// `names`, as the graph front-end produces them.
+    ///
+    /// # Errors
+    /// As [`Self::row`], except that encoded bytes cannot be null.
+    pub fn from_encoded<'n>(
+        names: impl ExactSizeIterator<Item = &'n str>,
+        mut components: Vec<Vec<u8>>,
+    ) -> Result<Self, RowBridgeError> {
+        let refuse = |name: &str, why: &str| {
+            Err(RowBridgeError::invalid(format!(
+                "clustering column '{name}' {why}"
+            )))
+        };
+        let columns = names.len();
+        if components.len() > columns {
+            return Err(RowBridgeError::invalid(format!(
+                "{} clustering values for {columns} clustering columns",
+                components.len(),
+            )));
+        }
+        if columns == 1 {
+            let only = names.into_iter().next().unwrap_or_default();
+            return match components.pop() {
+                None => refuse(only, "has no value"),
+                Some(encoded) if encoded.is_empty() => refuse(
+                    only,
+                    "is empty, which is not supported when it is the only clustering column",
+                ),
+                Some(encoded) => Ok(Self(encoded)),
+            };
+        }
+        let mut clustering = Vec::new();
+        for (position, name) in names.enumerate() {
+            let Some(encoded) = components.get(position) else {
+                return refuse(name, "has no value");
+            };
+            let Ok(len) = u16::try_from(encoded.len()) else {
+                return refuse(name, "is longer than 65535 bytes");
+            };
+            clustering.extend_from_slice(&len.to_be_bytes());
+            clustering.extend_from_slice(encoded);
+        }
+        Ok(Self(clustering))
+    }
+
     /// The clustering bytes storage keeps.
     pub fn into_clustering(self) -> Vec<u8> {
         self.0
@@ -1896,5 +1942,31 @@ mod row_key_tests {
             assert!(refused.contains("'ck'"), "{refused}");
         }
         assert!(key(&["a"], &[text("a"), text("b")]).is_err());
+    }
+
+    #[test]
+    fn encoded_components_make_the_same_key_as_their_values() {
+        let encoded = |names: &[&str], parts: &[&[u8]]| {
+            let parts = parts.iter().map(|p| p.to_vec()).collect();
+            RowKey::from_encoded(names.iter().copied(), parts)
+                .map(RowKey::into_clustering)
+                .map_err(RowBridgeError::into_message)
+        };
+        assert_eq!(encoded(&["a"], &[b"x"]), key(&["a"], &[text("x")]));
+        assert_eq!(
+            encoded(&["a", "b"], &[b"", b"y"]),
+            key(&["a", "b"], &[text(""), text("y")])
+        );
+        assert_eq!(encoded(&[], &[]), Ok(Vec::new()));
+        let long = vec![0u8; 1 << 16];
+        for (names, parts) in [
+            (&["ck"][..], &[&b""[..]][..]),
+            (&["ck"][..], &[][..]),
+            (&["a", "ck"][..], &[&b"a"[..]][..]),
+            (&["a", "ck"][..], &[&b"a"[..], &long[..]][..]),
+        ] {
+            let refused = encoded(names, parts).unwrap_err();
+            assert!(refused.contains("'ck'"), "{refused}");
+        }
     }
 }
