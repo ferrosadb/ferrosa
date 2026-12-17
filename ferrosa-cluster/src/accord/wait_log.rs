@@ -93,8 +93,10 @@ impl PendingConflicts {
             *summary.by_phase.entry(conflict.phase).or_default() += 1;
             let at = summary.oldest.partition_point(|kept| *kept < conflict);
             if at < MAX_LOGGED_ENTRIES {
+                if summary.oldest.len() == MAX_LOGGED_ENTRIES {
+                    summary.oldest.pop();
+                }
                 summary.oldest.insert(at, conflict);
-                summary.oldest.truncate(MAX_LOGGED_ENTRIES);
             }
         }
         summary
