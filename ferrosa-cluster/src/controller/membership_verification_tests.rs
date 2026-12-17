@@ -1062,7 +1062,16 @@ async fn verification_membership_sequential_three_four_five_preserves_rf5_canary
         .write(
             &table,
             &key,
-            Arc::new(row.clone()),
+            crate::row_layout::planned_now(
+                nodes[leader_index]
+                    .controller
+                    .write_path
+                    .load_full()
+                    .local_engine()
+                    .unwrap(),
+                &table,
+                Arc::new(row.clone()),
+            ),
             1000,
             CL::Quorum,
             &strategy,

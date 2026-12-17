@@ -247,6 +247,7 @@ mod tests {
         assert_eq!(observer.count(), 0);
 
         let mutation = Mutation {
+            layout: None,
             mutation_id: [0x20u8; 16],
             keyspace: "ks".to_string(),
             table: "tbl".to_string(),
@@ -274,6 +275,7 @@ mod tests {
         let table = TableId::new("ks", "tbl");
         let observer = CountingObserver::new(ObserverMode::Sync, vec![table.clone()]);
         let mutation = Mutation {
+            layout: None,
             mutation_id: [0x21u8; 16],
             keyspace: "ks".to_string(),
             table: "tbl".to_string(),
@@ -306,6 +308,7 @@ mod tests {
         let table = TableId::new("ks", "tbl");
         let observer = CountingObserver::new(ObserverMode::Sync, vec![table.clone()]);
         let mutation = Mutation {
+            layout: None,
             mutation_id: [0x22u8; 16],
             keyspace: "ks".to_string(),
             table: "tbl".to_string(),

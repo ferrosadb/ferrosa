@@ -107,6 +107,12 @@ pub struct Mutation {
     pub rows: Vec<Arc<Row>>,
     /// Mutation timestamp (microseconds since epoch).
     pub timestamp: i64,
+    /// The columns the cells of `rows` are numbered by, when the writer said
+    /// so. The engine renumbers the rows by name if the table's columns have
+    /// changed since. `None` means the engine's current columns: right only
+    /// for rows numbered from the engine's own schema. Not part of the
+    /// commit-log entry; see `column_layout` for how it crosses nodes.
+    pub layout: Option<Arc<ColumnLayout>>,
 }
 
 impl Mutation {
@@ -130,7 +136,33 @@ impl Mutation {
             key,
             rows,
             timestamp,
+            layout: None,
         }
+    }
+
+    /// A one-row mutation of a statement, with the columns it was planned
+    /// under.
+    pub fn of_planned_row(
+        table_id: &crate::TableId,
+        key: DecoratedKey,
+        planned: crate::column_layout::PlannedRow,
+        timestamp: i64,
+    ) -> Self {
+        Self::new(
+            table_id.keyspace.clone(),
+            table_id.table.clone(),
+            key,
+            vec![planned.row],
+            timestamp,
+        )
+        .planned_under(&planned.columns)
+    }
+
+    /// Say which columns the cells are numbered by. See [`Self::layout`].
+    #[must_use]
+    pub fn planned_under(mut self, layout: &Arc<ColumnLayout>) -> Self {
+        self.layout = Some(Arc::clone(layout));
+        self
     }
 
     /// Returns `true` if this mutation carries the legacy zero `mutation_id`.
@@ -862,6 +894,53 @@ impl Mutation {
         buf.extend_from_slice(layout.encoded());
     }
 
+    /// Replace `buf` with this mutation and the columns it was planned under
+    /// ([`Self::layout`]), for a reader on another node or in a later step. A
+    /// mutation that does not name them is refused: its reader would have to
+    /// guess.
+    pub fn serialize_planned_into(&self, buf: &mut Vec<u8>) -> ferrosa_common::Result<()> {
+        let layout = self.layout.as_ref().ok_or_else(|| {
+            ferrosa_common::Error::InvalidData(format!(
+                "a write to {}.{} does not say which columns its cells use",
+                self.keyspace, self.table
+            ))
+        })?;
+        self.serialize_with_layout_into(layout, buf);
+        Ok(())
+    }
+
+    /// This mutation's rows with their cells numbered by `columns`, for a
+    /// reader that decodes by position. Rows are copied only when the numbers
+    /// differ; a mutation that names no columns is returned as it is.
+    pub fn rows_numbered_by(
+        &self,
+        columns: &Arc<ColumnLayout>,
+    ) -> ferrosa_common::Result<std::borrow::Cow<'_, [Arc<Row>]>> {
+        use std::borrow::Cow;
+        let Some(own) = &self.layout else {
+            return Ok(Cow::Borrowed(&self.rows));
+        };
+        let mapping = crate::store::admission::mapping_between(own, columns);
+        if mapping.is_identity() {
+            return Ok(Cow::Borrowed(&self.rows));
+        }
+        let mut rows = self.rows.clone();
+        mapping
+            .map_rows(&mut rows, crate::column_layout::UnknownColumn::Refuse)
+            .map_err(|e| {
+                crate::store::admission::schema_changed(&self.keyspace, &self.table, &e)
+            })?;
+        Ok(Cow::Owned(rows))
+    }
+
+    /// Read what [`Self::serialize_planned_into`] wrote. The layout stays with
+    /// the mutation; it is `None` for a frame that had none.
+    pub fn deserialize_planned(buf: &[u8]) -> Result<Self> {
+        let (mut mutation, layout) = Self::deserialize_with_layout(buf, None)?;
+        mutation.layout = layout.map(Arc::new);
+        Ok(mutation)
+    }
+
     /// Decode a mutation and return it with the undecoded bytes after its last
     /// row: a column layout, or nothing from a sender that predates them.
     /// `rebind_t` is as for [`Self::deserialize_from_rebinding_list_paths`].
@@ -929,6 +1008,7 @@ impl Mutation {
         }
 
         let mutation = Mutation {
+            layout: None,
             mutation_id,
             keyspace,
             table,
@@ -1084,6 +1164,7 @@ mod tests {
     #[test]
     fn golden_key_bytes_in_commit_log_entry() {
         let m = Mutation {
+            layout: None,
             mutation_id: [7u8; 16],
             keyspace: "k".to_string(),
             table: "t".to_string(),
@@ -1116,6 +1197,7 @@ mod tests {
     fn legacy_ns_mutation_bytes(micros: i64) -> Vec<u8> {
         let ns = micros * 1_000 + 789;
         let m = Mutation {
+            layout: None,
             mutation_id: [3u8; 16],
             keyspace: "ks".to_string(),
             table: "t".to_string(),
@@ -1186,6 +1268,7 @@ mod tests {
     #[test]
     fn legacy_ns_decoding_leaves_microsecond_mutations_alone() {
         let m = Mutation {
+            layout: None,
             mutation_id: [4u8; 16],
             keyspace: "ks".to_string(),
             table: "t".to_string(),
@@ -1210,6 +1293,7 @@ mod tests {
     /// Helper to create a simple mutation for testing.
     fn simple_mutation() -> Mutation {
         Mutation {
+            layout: None,
             mutation_id: [1u8; 16],
             keyspace: "test_ks".to_string(),
             table: "test_table".to_string(),
@@ -1413,6 +1497,7 @@ mod tests {
     #[test]
     fn round_trip_tombstone() {
         let m = Mutation {
+            layout: None,
             mutation_id: [2u8; 16],
             keyspace: "ks".to_string(),
             table: "tbl".to_string(),
@@ -1440,6 +1525,7 @@ mod tests {
     #[test]
     fn round_trip_expiring() {
         let m = Mutation {
+            layout: None,
             mutation_id: [3u8; 16],
             keyspace: "ks".to_string(),
             table: "tbl".to_string(),
@@ -1471,6 +1557,7 @@ mod tests {
     #[test]
     fn round_trip_empty_rows() {
         let m = Mutation {
+            layout: None,
             mutation_id: [4u8; 16],
             keyspace: "ks".to_string(),
             table: "tbl".to_string(),
@@ -1490,6 +1577,7 @@ mod tests {
     #[test]
     fn round_trip_multiple_rows() {
         let m = Mutation {
+            layout: None,
             mutation_id: [5u8; 16],
             keyspace: "ks".to_string(),
             table: "tbl".to_string(),
@@ -1633,6 +1721,7 @@ mod tests {
     /// test can pre-set the 0x4000 rebind flag exactly as the coordinator would.
     fn mutation_with_cells(cells: Vec<(u16, CellValue)>) -> Vec<u8> {
         let m = Mutation {
+            layout: None,
             mutation_id: [7u8; 16],
             keyspace: "ks".into(),
             table: "t".into(),
@@ -1792,6 +1881,7 @@ mod tests {
     /// `mutation_id` is fixed, so the two fixtures below differ only in the id.
     fn golden_mutation(mutation_id: [u8; 16]) -> Mutation {
         Mutation {
+            layout: None,
             mutation_id,
             keyspace: "golden_ks".to_string(),
             table: "wire_format".to_string(),
@@ -2166,6 +2256,7 @@ mod prop_tests {
                     mutation_id[0] = 1;
                 }
                 Mutation {
+                    layout: None,
                     mutation_id,
                     keyspace,
                     table,
@@ -2231,6 +2322,7 @@ mod prop_tests {
                     mutation_id[0] = 1;
                 }
                 Mutation {
+                    layout: None,
                     mutation_id,
                     keyspace,
                     table,

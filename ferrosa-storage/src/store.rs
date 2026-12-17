@@ -59,6 +59,7 @@ use crate::memtable::vector_index::VectorMemtableIndex;
 use crate::memtable::Memtable;
 use crate::merge;
 use crate::range_merger::ColumnOrdinalMapping;
+pub(crate) mod admission;
 mod index_read;
 #[cfg(test)]
 mod point_read_early_exit_tests;
@@ -4954,13 +4955,20 @@ impl<F: FlushTarget> TableStore<F> {
     /// The columns the current schema's cell ordinals stand for. Built once
     /// per schema version: later calls check one pointer and bump a refcount.
     pub fn column_layout(&self) -> Result<Arc<crate::column_layout::ColumnLayout>> {
-        let schema = Arc::clone(self.view.load().schema());
+        self.layout_of(self.view.load().schema())
+    }
+
+    /// The columns of `schema`, one of this table's versions.
+    fn layout_of(
+        &self,
+        schema: &Arc<TableSchema>,
+    ) -> Result<Arc<crate::column_layout::ColumnLayout>> {
         if let Some(cached) = &*self.column_layout.load() {
-            if Arc::ptr_eq(&cached.schema, &schema) {
+            if Arc::ptr_eq(&cached.schema, schema) {
                 return Ok(Arc::clone(&cached.layout));
             }
         }
-        let layout = crate::column_layout::ColumnLayout::from_schema(&schema)
+        let layout = crate::column_layout::ColumnLayout::from_schema(schema)
             .map(Arc::new)
             .map_err(|e| {
                 ferrosa_common::Error::InvalidData(format!(
@@ -4971,7 +4979,7 @@ impl<F: FlushTarget> TableStore<F> {
         // Two callers may both build it; either result is right for `schema`,
         // and one for a replaced schema is never returned (checked above).
         self.column_layout.store(Some(Arc::new(CachedLayout {
-            schema,
+            schema: Arc::clone(schema),
             layout: Arc::clone(&layout),
         })));
         Ok(layout)
@@ -7030,6 +7038,13 @@ impl<F: FlushTarget> TableStore<F> {
         // replaced them, because the rows carry the bound schema's ordinals.
         let bound_schema = Arc::clone(&sealed.bound.schema);
         let bound_catalog = Arc::clone(&sealed.bound.catalog);
+
+        // An earlier rotation may have given up waiting for this memtable's
+        // writers (their append can wait for a slow disk). Snapshotting with
+        // one still inside would drop its row from the SSTable and then
+        // discard the memtable, so wait again; with none inside this is one
+        // atomic load.
+        sealed.bound.gate.seal_and_drain(MEMTABLE_SEAL_DEADLINE)?;
 
         // Snapshot the sealed memtable.
         let phase_start = Instant::now();

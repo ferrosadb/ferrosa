@@ -282,6 +282,7 @@ pub fn entry_to_mutation(entry: Entry, section: &Section) -> ferrosa_common::Res
         .map(|r| Arc::new(row_of(r)))
         .collect();
     Ok(Mutation {
+        layout: None,
         mutation_id: entry.mutation_id,
         keyspace,
         table,

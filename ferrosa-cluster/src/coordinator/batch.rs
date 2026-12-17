@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use ferrosa_net::task_pool::TaskPool;
 use ferrosa_storage::batchlog::BatchlogEntry;
+use ferrosa_storage::column_layout::PlannedRow;
 use ferrosa_storage::Mutation;
 
 use super::ClusterCoordinator;
@@ -60,18 +61,8 @@ impl ClusterCoordinator {
 
         let layouts = mutations
             .iter()
-            .map(|m| {
-                let table_id = ferrosa_storage::TableId::new(&m.keyspace, &m.table);
-                // Only an unregistered table has no layout. Its write below
-                // fails; the batch's other writes must not.
-                self.storage
-                    .column_layout(&table_id)
-                    .inspect_err(|e| {
-                        tracing::warn!(table = %table_id, "logged batch: no column layout: {e}");
-                    })
-                    .ok()
-            })
-            .collect();
+            .map(|m| crate::row_layout::planned_columns(m).map(|layout| Some(Arc::clone(layout))))
+            .collect::<crate::error::Result<Vec<_>>>()?;
         let entry = BatchlogEntry {
             id: batch_id,
             created_at: now_ms,
@@ -97,7 +88,10 @@ impl ClusterCoordinator {
                     crate::error::ClusterError::Internal("batch semaphore closed".to_string())
                 })?;
                 let key = m.key.clone();
-                let row = Arc::clone(row);
+                let row = PlannedRow::new(
+                    Arc::clone(row),
+                    Arc::clone(crate::row_layout::planned_columns(m)?),
+                );
                 let ts = m.timestamp;
                 let tid = table_id.clone();
                 futs.push(async move {
@@ -352,9 +346,12 @@ fn apply_entry(storage: &StorageEngine, mut entry: BatchlogEntry) -> Result<(), 
     }
     for m in entry.mutations {
         let table_id = ferrosa_storage::TableId::new(&m.keyspace, &m.table);
+        let columns = crate::row_layout::planned_columns(&m)
+            .map_err(|e| e.to_string())?
+            .clone();
         for row in m.rows {
             storage
-                .write(&table_id, &m.key, row, m.timestamp)
+                .write_planned(&table_id, &m.key, row, m.timestamp, &columns)
                 .map_err(|e| format!("{table_id}: {e}"))?;
         }
     }
@@ -563,6 +560,11 @@ mod tests {
         );
 
         let mutations = vec![Mutation {
+            layout: Some(
+                storage
+                    .column_layout(&TableId::new("test_ks", "test_tbl"))
+                    .unwrap(),
+            ),
             mutation_id: [0x92u8; 16],
             keyspace: "test_ks".to_string(),
             table: "test_tbl".to_string(),
@@ -654,6 +656,7 @@ mod tests {
             id: Uuid::new_v4(),
             created_at: 1000,
             mutations: vec![Mutation {
+                layout: None,
                 mutation_id: [0x93u8; 16],
                 keyspace: "test_ks".to_string(),
                 table: "test_tbl".to_string(),
@@ -691,6 +694,7 @@ mod tests {
                 id: batch_id,
                 created_at: 0,
                 mutations: vec![Mutation {
+                    layout: None,
                     mutation_id: [0x94u8; 16],
                     keyspace: "test_ks".to_string(),
                     table: "test_tbl".to_string(),

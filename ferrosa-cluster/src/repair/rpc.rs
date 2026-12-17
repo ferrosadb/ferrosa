@@ -326,27 +326,33 @@ impl RpcHandler for RepairApplyHandler {
             .into_iter()
             .map(partition_from_wire)
             .collect();
-        if let Err(e) = crate::row_layout::map_partitions_when_ready(
+        let mapped = crate::row_layout::map_partitions_when_ready(
             &self.storage,
             &table_id,
             &mut partitions,
             sender.as_ref(),
         )
-        .await
-        {
-            tracing::warn!(reason = %e, table = %table_id, "repair apply refused");
-            let refused = RepairApplyResponsePayload {
-                applied: 0,
-                error: Some(format!("apply refused: {e}")),
-            };
-            return reply_outcome(HANDLER, &refused, Message::RepairApplyResponse);
-        }
+        .await;
+        let columns = match mapped {
+            Ok(columns) => columns,
+            Err(e) => {
+                tracing::warn!(reason = %e, table = %table_id, "repair apply refused");
+                let refused = RepairApplyResponsePayload {
+                    applied: 0,
+                    error: Some(format!("apply refused: {e}")),
+                };
+                return reply_outcome(HANDLER, &refused, Message::RepairApplyResponse);
+            }
+        };
         let mut applied: u64 = 0;
         let mut last_err: Option<String> = None;
         // The whole partition — deletion, static row and rows. `PartitionWire`
         // carries all three; writing rows alone dropped the other two (P0-3).
         for partition in partitions {
-            match self.storage.apply_partition(&table_id, partition) {
+            match self
+                .storage
+                .apply_partition(&table_id, partition, Some(&columns))
+            {
                 Ok(written) => applied += written as u64,
                 Err(e) => {
                     tracing::warn!(%e, ?table_id, "RepairApplyHandler: partition apply failed");

@@ -3978,6 +3978,7 @@ mod tests {
 
         let vote = |cell_ts: i64, mutation_ts: i64| {
             let m = Mutation {
+                layout: None,
                 mutation_id: [0u8; 16],
                 keyspace: "ks".to_string(),
                 table: "t".to_string(),

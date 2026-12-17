@@ -93,6 +93,27 @@ impl PartialEq for ColumnLayout {
 }
 impl Eq for ColumnLayout {}
 
+/// A row and the columns its cells are numbered by. A write carries both from
+/// the planner to storage: a row alone does not say which columns it means once
+/// an `ALTER` has run.
+#[derive(Debug, Clone)]
+pub struct PlannedRow {
+    pub row: Arc<Row>,
+    pub columns: Arc<ColumnLayout>,
+}
+
+impl PlannedRow {
+    pub fn new(row: Arc<Row>, columns: Arc<ColumnLayout>) -> Self {
+        Self { row, columns }
+    }
+
+    /// A row tombstone, or any other row without cells.
+    pub fn without_cells(row: Row) -> Self {
+        debug_assert!(row.cells.is_empty(), "a cell needs its column layout");
+        Self::new(Arc::new(row), ColumnLayout::of_no_columns())
+    }
+}
+
 /// What to do with a cell whose column the receiving layout does not have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnknownColumn {
@@ -104,20 +125,54 @@ pub enum UnknownColumn {
 
 impl ColumnLayout {
     pub fn from_schema(schema: &TableSchema) -> Result<Self, LayoutError> {
+        Self::from_columns(&schema.static_columns, &schema.regular_columns)
+    }
+
+    /// The columns a statement planned from `table` numbers its cells by. Take
+    /// it from the same snapshot as the ordinals.
+    pub fn for_table(
+        table: &ferrosa_schema::metadata::table::TableMetadata,
+    ) -> ferrosa_common::Result<Arc<Self>> {
+        let (statics, regulars) = table.storage_columns();
+        Self::from_columns(&statics, &regulars)
+            .map(Arc::new)
+            .map_err(|e| {
+                ferrosa_common::Error::InvalidData(format!(
+                    "{}.{}: {e}",
+                    table.keyspace, table.name
+                ))
+            })
+    }
+
+    /// The layout of a row without cells, such as a row tombstone: there is no
+    /// ordinal to explain, so it fits every version of every table.
+    pub fn of_no_columns() -> Arc<Self> {
+        static NONE: std::sync::LazyLock<Arc<ColumnLayout>> = std::sync::LazyLock::new(|| {
+            let none = ColumnLayout::from_columns(&[], &[]);
+            Arc::new(none.expect("no columns fit a layout"))
+        });
+        Arc::clone(&NONE)
+    }
+
+    /// The ordinal of `name` in this layout.
+    pub fn ordinal(&self, name: &str) -> Option<u16> {
+        let at = self.columns.iter().position(|c| &*c.name == name)?;
+        u16::try_from(at).ok()
+    }
+
+    fn from_columns(
+        statics: &[ColumnDefinition],
+        regulars: &[ColumnDefinition],
+    ) -> Result<Self, LayoutError> {
         let column = |c: &ColumnDefinition| LayoutColumn {
             name: Arc::from(c.name.as_str()),
             type_hash: type_hash(&c.type_name),
         };
-        let columns: Box<[LayoutColumn]> = schema
-            .static_columns
-            .iter()
-            .chain(&schema.regular_columns)
-            .map(column)
-            .collect();
-        let encoded = encode(&columns, schema.static_columns.len())?;
+        let columns: Box<[LayoutColumn]> = statics.iter().chain(regulars).map(column).collect();
+        let encoded = encode(&columns, statics.len())?;
         Ok(Self {
             columns,
-            static_count: schema.static_columns.len(),
+            static_count: statics.len(),
             encoded,
         })
     }

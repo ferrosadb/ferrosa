@@ -204,10 +204,15 @@ impl StreamSession {
         Ok(())
     }
 
-    /// From the sender's columns to this node's.
-    fn column_mapping(&self, storage: &StorageEngine) -> Result<LayoutMapping> {
+    /// From the sender's columns to this node's, and this node's. The latter go
+    /// with every row to storage: an `ALTER` can land while the session is
+    /// being applied.
+    fn column_mapping(&self, storage: &StorageEngine) -> Result<SessionColumns> {
         let Some(table) = &self.table else {
-            return Ok(LayoutMapping::identity());
+            return Ok(SessionColumns {
+                mapping: LayoutMapping::identity(),
+                own: None,
+            });
         };
         if self.sender_layout.is_some() && self.several_tables {
             return Err(ClusterError::Internal(
@@ -217,10 +222,12 @@ impl StreamSession {
         let own = storage
             .column_layout(table)
             .map_err(|e| ClusterError::Internal(format!("stream: the columns of {table}: {e}")))?;
-        Ok(crate::row_layout::mapping(
-            self.sender_layout.as_ref(),
-            Some(&own),
-        ))
+        // Without a sender layout the session may hold rows of several tables,
+        // and `own` describes only the first.
+        Ok(SessionColumns {
+            mapping: crate::row_layout::mapping(self.sender_layout.as_ref(), Some(&own)),
+            own: (!self.several_tables).then_some(own),
+        })
     }
 
     /// Validate `StreamEnd` and apply all accumulated mutations to `storage`.
@@ -347,6 +354,13 @@ impl StreamSession {
     }
 }
 
+/// How a session's cells are numbered by its sender and by this node.
+struct SessionColumns {
+    mapping: LayoutMapping,
+    /// `None` when the session does not name one table.
+    own: Option<std::sync::Arc<ColumnLayout>>,
+}
+
 /// Write one streamed partition, its cells renumbered by `columns`. Refused,
 /// with nothing written, when a cell has no place in this node's columns.
 fn store_partition(
@@ -354,30 +368,31 @@ fn store_partition(
     table_id: &TableId,
     key: &DecoratedKey,
     streamed: super::StreamedPartition,
-    columns: &LayoutMapping,
+    columns: &SessionColumns,
 ) -> Result<usize> {
+    let SessionColumns { mapping, own } = columns;
     let super::StreamedPartition {
         deletion,
         mut static_row,
         rows,
     } = streamed;
-    let written = if columns.is_identity() {
-        storage.apply_partition_parts(table_id, key, deletion, static_row, rows)
+    let written = if mapping.is_identity() {
+        storage.apply_partition_parts(table_id, key, deletion, static_row, rows, own.as_ref())
     } else {
         let refused = |e| {
             crate::row_layout::note_refused();
             ClusterError::Internal(format!("stream: refusing a partition of {table_id}: {e}"))
         };
         if let Some(row) = &mut static_row {
-            columns
+            mapping
                 .map_cells(&mut row.cells, UnknownColumn::Refuse)
                 .map_err(refused)?;
         }
         let mut rows: Vec<_> = rows.collect();
-        columns
+        mapping
             .map_rows(&mut rows, UnknownColumn::Refuse)
             .map_err(refused)?;
-        storage.apply_partition_parts(table_id, key, deletion, static_row, rows)
+        storage.apply_partition_parts(table_id, key, deletion, static_row, rows, own.as_ref())
     };
     written.map_err(|e| ClusterError::Internal(format!("stream: storage write failed: {e}")))
 }

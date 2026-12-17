@@ -828,6 +828,7 @@ pub fn encode_partition_at(
     // read snapshot.
     let cell_ts = accord_cell_timestamp(t);
     let mutation = Mutation {
+        layout: None,
         mutation_id: [0u8; 16],
         keyspace: keyspace.to_string(),
         table: table.to_string(),
@@ -1399,7 +1400,45 @@ impl ferrosa_storage::write_set_stage::WriteSetSource for AccordWriteSet<'_, '_>
     }
 }
 
+/// How often a transaction is renumbered again because an `ALTER` of one of its
+/// tables landed between the resolve pass and the store. Each retry needs
+/// another `ALTER`, and those are serialized, so more than one is already rare.
+const SCHEMA_RACE_ATTEMPTS: usize = 5;
+
 impl EngineStorageApplier {
+    /// Store the surviving partitions as one atomic batch. Storage refuses the
+    /// whole batch when a table's columns changed since `layouts` was read;
+    /// nothing is stored then, so the same frames are renumbered to the new
+    /// columns and stored again.
+    fn store_survivors(
+        &self,
+        mutations: &[MutationView<'_>],
+        survivors: &[usize],
+        mut layouts: LocalLayouts,
+        op_count: usize,
+    ) -> Result<(), String> {
+        let mut attempt = 1;
+        loop {
+            let stored = self.engine.write_committed_transaction(AccordWriteSet {
+                mutations,
+                survivors,
+                layouts: &layouts,
+                op_count,
+            });
+            match stored {
+                Err(e)
+                    if attempt < SCHEMA_RACE_ATTEMPTS
+                        && matches!(e.kind(), ferrosa_common::ErrorKind::SchemaChanged { .. }) =>
+                {
+                    tracing::info!(%e, attempt, "accord apply: an ALTER landed first; renumbering");
+                    layouts.reload(&self.engine).map_err(|e| e.to_string())?;
+                    attempt += 1;
+                }
+                other => return other.map_err(|e| e.to_string()),
+            }
+        }
+    }
+
     /// Decode + restamp every partition of a write-set and commit it atomically,
     /// driven from a BORROWED view of the payloads, **without materializing the
     /// decoded batch**.
@@ -1589,17 +1628,11 @@ impl EngineStorageApplier {
         // decoded write-set is never resident — the `Vec<BatchOp>`/`Vec<Mutation>`
         // this replaces is gone, not merely consumed. Atomicity is unchanged: it is
         // still a single all-or-nothing batch, never split across calls.
-        self.engine
-            .write_committed_transaction(AccordWriteSet {
-                mutations,
-                survivors: &survivors,
-                layouts: &layouts,
-                op_count,
-            })
-            .map_err(|e| {
+        self.store_survivors(mutations, &survivors, layouts, op_count)
+            .map_err(|reason| {
                 ApplyError::from(crate::accord::apply::ApplyErrorInfo {
                     txn_id,
-                    reason: format!("storage apply_batch failed for writeset: {e}"),
+                    reason: format!("storage apply_batch failed for writeset: {reason}"),
                 })
             })?;
         if let Some(started) = apply_started {

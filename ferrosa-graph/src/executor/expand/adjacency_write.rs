@@ -12,11 +12,18 @@ pub(super) fn explicit_adjacency_for(
     schema: Option<&Schema>,
     table_id: &TableId,
     key: &DecoratedKey,
-    row: &Row,
+    row: &PlannedRow,
     timestamp: i64,
 ) -> Vec<Mutation> {
     match schema {
-        Some(schema) => derive_adjacency_row_mutations(schema, table_id, key, row, timestamp),
+        Some(schema) => derive_adjacency_row_mutations(
+            schema,
+            table_id,
+            key,
+            &row.row,
+            Some(&row.columns),
+            timestamp,
+        ),
         None => Vec::new(),
     }
 }
@@ -177,7 +184,7 @@ async fn adjacency_write_with_retry(
                 key,
                 // Every attempt shares the one derived row; it reaches the
                 // memtable as this same allocation.
-                Arc::clone(&row),
+                planned_adjacency_row(Arc::clone(&row)),
                 timestamp,
                 graph_write_consistency(),
                 strategy,
@@ -311,7 +318,7 @@ mod tests {
             &self,
             table_id: &TableId,
             key: &DecoratedKey,
-            row: Arc<Row>,
+            row: PlannedRow,
             timestamp: i64,
             cl: ConsistencyLevel,
             strategy: &ReplicationStrategy,

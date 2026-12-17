@@ -383,10 +383,8 @@ impl RpcHandler for MutationForwardHandler {
             );
             return None;
         }
-        let key = mutation.key;
-        let timestamp = mutation.timestamp;
-        for row in mutation.rows {
-            if let Err(e) = self.storage.write(&table_id, &key, row, timestamp) {
+        for row in &mutation.rows {
+            if let Err(e) = row_layout::store_mapped_row(&self.storage, &table_id, &mutation, row) {
                 metrics::inc_inbound_mutation_failure();
                 // CRITICAL: Do NOT return MutationAck when the write fails.
                 // Returning ACK here would make the coordinator count this as a
@@ -530,10 +528,8 @@ impl RpcHandler for RepairWriteHandler {
             );
             return None;
         }
-        let key = mutation.key;
-        let timestamp = mutation.timestamp;
-        for row in mutation.rows {
-            if let Err(e) = self.storage.write(&table_id, &key, row, timestamp) {
+        for row in &mutation.rows {
+            if let Err(e) = row_layout::store_mapped_row(&self.storage, &table_id, &mutation, row) {
                 tracing::warn!("RepairWriteHandler: storage write failed: {e}");
                 self.metrics.inc_failed();
                 return None;
@@ -815,7 +811,12 @@ mod tests {
         let row = test_row();
 
         coordinator
-            .coordinate_write(&table_id, &key, Arc::new(row), 1000)
+            .coordinate_write(
+                &table_id,
+                &key,
+                crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
+                1000,
+            )
             .await
             .unwrap();
 
@@ -851,7 +852,12 @@ mod tests {
         let row = test_row();
 
         let result = coordinator
-            .coordinate_write(&table_id, &key, Arc::new(row), 1000)
+            .coordinate_write(
+                &table_id,
+                &key,
+                crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
+                1000,
+            )
             .await;
         assert!(result.is_err());
         match result.unwrap_err().into_kind() {
@@ -913,6 +919,7 @@ mod tests {
         let handler = MutationForwardHandler::new(storage.clone());
 
         let mutation = Mutation {
+            layout: None,
             mutation_id: [0x90u8; 16],
             keyspace: "test_ks".to_string(),
             table: "test_tbl".to_string(),
@@ -955,6 +962,7 @@ mod tests {
         };
 
         let mutation = Mutation {
+            layout: None,
             mutation_id: [0x91u8; 16],
             keyspace: "test_ks".to_string(),
             table: "test_tbl".to_string(),
@@ -983,6 +991,7 @@ mod tests {
         let storage = test_storage(dir.path());
         let handler = MutationForwardHandler::new(storage.clone());
         let mutation = Mutation {
+            layout: None,
             mutation_id: [0x92u8; 16],
             keyspace: "test_ks".to_string(),
             table: "never_created".to_string(),
@@ -1125,6 +1134,7 @@ mod tests {
         let handler = MutationForwardHandler::new(storage.clone());
 
         let mutation = Mutation {
+            layout: None,
             mutation_id: [0x91u8; 16],
             keyspace: "nonexistent_ks".to_string(),
             table: "nonexistent_tbl".to_string(),
@@ -1214,6 +1224,7 @@ mod tests {
         let handler = super::RepairWriteHandler::new(storage.clone(), metrics.clone());
 
         let mutation = Mutation {
+            layout: None,
             mutation_id: [0x91u8; 16],
             keyspace: "test_ks".to_string(),
             table: "test_tbl".to_string(),
@@ -1346,7 +1357,12 @@ mod tests {
         let row = test_row();
 
         coordinator
-            .coordinate_write(&table_id, &key, Arc::new(row), 1000)
+            .coordinate_write(
+                &table_id,
+                &key,
+                crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
+                1000,
+            )
             .await
             .unwrap();
         coordinator.coordinate_read(&table_id, &key).await.unwrap();
@@ -1394,14 +1410,25 @@ mod tests {
         let mut sizes = vec![
             (
                 "WritePath::write",
-                size_of_val(&path.write(&table_id, &key, row.clone(), 1, cl, &strategy)),
+                size_of_val(&path.write(
+                    &table_id,
+                    &key,
+                    crate::row_layout::planned_now(
+                        path.local_engine().unwrap(),
+                        &table_id,
+                        row.clone(),
+                    ),
+                    1,
+                    cl,
+                    &strategy,
+                )),
             ),
             (
                 "coordinate_write_with",
                 size_of_val(&coordinator.coordinate_write_with(
                     &table_id,
                     &key,
-                    row.clone(),
+                    crate::row_layout::planned_now(&coordinator.storage, &table_id, row.clone()),
                     1,
                     cl,
                     3,
@@ -1412,7 +1439,7 @@ mod tests {
                 size_of_val(&coordinator.coordinate_write_nts(
                     &table_id,
                     &key,
-                    row.clone(),
+                    crate::row_layout::planned_now(&coordinator.storage, &table_id, row.clone()),
                     1,
                     cl,
                     &strategy,

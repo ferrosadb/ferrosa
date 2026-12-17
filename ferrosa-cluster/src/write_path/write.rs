@@ -3,7 +3,7 @@
 use super::*;
 
 impl WritePath {
-    /// Write a row. In standalone mode this goes directly to storage.
+    /// Write a row, numbered by the columns it carries. In standalone mode this goes directly to storage.
     /// In pair mode this goes through the PairCoordinator which handles
     /// replication (primary) or forwarding (secondary).
     /// In cluster mode the replication strategy determines whether to use
@@ -12,14 +12,16 @@ impl WritePath {
         &self,
         table_id: &TableId,
         key: &DecoratedKey,
-        row: Arc<Row>,
+        row: PlannedRow,
         timestamp: i64,
         cl: ConsistencyLevel,
         strategy: &ReplicationStrategy,
     ) -> ferrosa_common::Result<()> {
         self.await_write_admission(table_id).await?;
         match self {
-            Self::Direct(engine) => engine.write(table_id, key, row, timestamp),
+            Self::Direct(engine) => {
+                engine.write_planned(table_id, key, row.row, timestamp, &row.columns)
+            }
             Self::Unavailable => Err(ferrosa_common::Error::InvalidData(
                 "pair mode: primary unavailable, writes rejected until operator promotes".into(),
             )),
@@ -31,9 +33,10 @@ impl WritePath {
                     table_id.keyspace.clone(),
                     table_id.table.clone(),
                     key.clone(),
-                    vec![row],
+                    vec![row.row],
                     timestamp,
-                );
+                )
+                .planned_under(&row.columns);
                 // Boxed: the pair coordinator's future is several KiB, and an
                 // inline arm sizes this future for every mode, so each cluster
                 // write would copy that space too (t_7cba4b23;
@@ -65,7 +68,7 @@ impl WritePath {
                     &coordinator.storage,
                     table_id,
                     key,
-                    std::slice::from_ref(&row),
+                    std::slice::from_ref(&row.row),
                     timestamp,
                 );
                 let res = match strategy {

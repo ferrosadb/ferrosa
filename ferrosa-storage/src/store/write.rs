@@ -23,36 +23,9 @@ impl<F: FlushTarget> TableStore<F> {
     /// Legacy nanosecond timestamps are normalised to microseconds before the
     /// row reaches the indexes or the memtable (t_cf637b6e), so no producer can
     /// put one where a comparison would see it.
-    pub fn write(&self, key: &DecoratedKey, mut row: Arc<Row>) -> Result<()> {
-        if self.retired.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(ferrosa_common::Error::InvalidData(
-                "write refused: store is retired".into(),
-            ));
-        }
-        normalise_legacy_ns_row(&mut row);
-        for _ in 0..MAX_SEALED_MEMTABLE_RETRIES {
-            let guard = self.view.load();
-            if let Some(_admitted) = guard.indexes.gate.try_enter() {
-                // Retirement may close admission after the first check. An
-                // earlier writer that already passed this check is counted by
-                // the same gate that retire_checked seals and drains.
-                if self.retired.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Err(ferrosa_common::Error::InvalidData(
-                        "write refused: store is retired".into(),
-                    ));
-                }
-                return self.write_admitted(&guard, key, row);
-            }
-            // Sealed: a flush already published the next memtable.
-            std::thread::yield_now();
-        }
-        tracing::error!(
-            attempts = MAX_SEALED_MEMTABLE_RETRIES,
-            "store: every memtable this write loaded was already sealed; the write is refused"
-        );
-        Err(ferrosa_common::Error::InvalidData(format!(
-            "write refused: met a sealed memtable {MAX_SEALED_MEMTABLE_RETRIES} times in a row"
-        )))
+    pub fn write(&self, key: &DecoratedKey, row: Arc<Row>) -> Result<()> {
+        let admission = self.admit()?;
+        self.write_to(&admission, key, row)
     }
 
     /// [`Self::write`] once it holds an admission to `guard`'s memtable.

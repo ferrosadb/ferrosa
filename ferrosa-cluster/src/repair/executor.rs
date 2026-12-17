@@ -275,9 +275,10 @@ impl RepairStore for StorageEngineRepairStore {
         layout: Option<&ColumnLayout>,
         mut parts: Vec<Partition>,
     ) -> Result<(), String> {
-        crate::row_layout::map_partitions_when_ready(&self.engine, table, &mut parts, layout)
-            .await
-            .map_err(|e| format!("apply refused: {e}"))?;
+        let columns =
+            crate::row_layout::map_partitions_when_ready(&self.engine, table, &mut parts, layout)
+                .await
+                .map_err(|e| format!("apply refused: {e}"))?;
         let engine = self.engine.clone();
         let table = table.clone();
         TaskPool::current("repair-apply")
@@ -287,7 +288,7 @@ impl RepairStore for StorageEngineRepairStore {
                 // data on the repaired replica (P0-3).
                 for partition in parts {
                     engine
-                        .apply_partition(&table, partition)
+                        .apply_partition(&table, partition, Some(&columns))
                         .map_err(|e| format!("apply write: {e}"))?;
                 }
                 Ok(())

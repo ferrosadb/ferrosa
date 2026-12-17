@@ -20,6 +20,7 @@ fn mutation_with_value(n: u32, value_len: usize) -> Mutation {
     let ts = BASE + i64::from(n);
     let value: Vec<u8> = (0..value_len).map(|i| (i as u32 ^ n) as u8).collect();
     Mutation {
+        layout: None,
         mutation_id: next_mutation_id(),
         keyspace: "ks".into(),
         table: "t".into(),

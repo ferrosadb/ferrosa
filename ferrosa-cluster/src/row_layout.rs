@@ -15,8 +15,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use ferrosa_common::accord::Timestamp;
 use ferrosa_common::key::DecoratedKey;
-use ferrosa_sstable::types::{Partition, Row};
-use ferrosa_storage::column_layout::{ColumnLayout, LayoutError, LayoutMapping, UnknownColumn};
+use ferrosa_sstable::types::Partition;
+use ferrosa_storage::column_layout::{
+    ColumnLayout, LayoutError, LayoutMapping, PlannedRow, UnknownColumn,
+};
 use ferrosa_storage::engine::StorageEngine;
 use ferrosa_storage::{Mutation, TableId};
 
@@ -108,39 +110,36 @@ pub(crate) fn note_refused() {
     REFUSED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// This node's layout of a table it is about to send rows of.
-fn own_layout(
-    storage: &StorageEngine,
-    table_id: &TableId,
-) -> crate::error::Result<Arc<ColumnLayout>> {
-    storage
-        .column_layout(table_id)
-        .map_err(crate::error::ClusterError::Storage)
+/// The columns `mutation`'s cells are numbered by. A mutation without them
+/// cannot leave this node: the engine's columns now may not be the ones the
+/// statement was planned under, and the receiver could not tell.
+pub(crate) fn planned_columns(mutation: &Mutation) -> crate::error::Result<&Arc<ColumnLayout>> {
+    mutation.layout.as_ref().ok_or_else(|| {
+        crate::error::ClusterError::Internal(format!(
+            "a write to {}.{} does not say which columns its cells use",
+            mutation.keyspace, mutation.table
+        ))
+    })
 }
 
-/// `mutation` for another node, with this node's layout of its table.
-pub(crate) fn encode_mutation(
-    storage: &StorageEngine,
-    mutation: &Mutation,
-) -> crate::error::Result<Bytes> {
-    let table_id = TableId::new(&mutation.keyspace, &mutation.table);
-    let layout = own_layout(storage, &table_id)?;
+/// `mutation` for another node, with the columns it was planned under.
+pub(crate) fn encode_mutation(mutation: &Mutation) -> crate::error::Result<Bytes> {
+    let layout = planned_columns(mutation)?;
     let mut body = Vec::with_capacity(mutation.serialized_size() + layout.encoded().len());
-    mutation.serialize_with_layout_into(&layout, &mut body);
+    mutation.serialize_with_layout_into(layout, &mut body);
     Ok(Bytes::from(body))
 }
 
 /// A one-row mutation for other nodes, encoded from the borrowed row into one
-/// allocation, with this node's layout of `table_id`.
+/// allocation, with the columns it was planned under.
 pub(crate) fn encode_single_row(
-    storage: &StorageEngine,
     table_id: &TableId,
     key: &DecoratedKey,
-    row: &Row,
+    planned: &PlannedRow,
     timestamp: i64,
-) -> crate::error::Result<Bytes> {
+) -> Bytes {
     let (keyspace, table) = (&table_id.keyspace, &table_id.table);
-    let layout = own_layout(storage, table_id)?;
+    let (row, layout) = (&*planned.row, &planned.columns);
     let rows = Mutation::serialized_size_for_single_row(keyspace, table, key, row);
     let mut body = vec![0u8; rows + layout.encoded().len()];
     Mutation::serialize_single_row_into(
@@ -153,7 +152,7 @@ pub(crate) fn encode_single_row(
         &mut body[..rows],
     );
     body[rows..].copy_from_slice(layout.encoded());
-    Ok(Bytes::from(body))
+    Bytes::from(body)
 }
 
 /// Why a received mutation cannot be stored now.
@@ -176,8 +175,9 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// Renumber `mutation`, written under `sender`, to this node's columns. On
-/// error it is unchanged.
+/// Renumber `mutation`, written under `sender`, to this node's columns, and
+/// label it with them: an `ALTER` can land before it is stored. On error it is
+/// unchanged.
 pub(crate) fn map_to_local(
     storage: &StorageEngine,
     mutation: &mut Mutation,
@@ -187,8 +187,29 @@ pub(crate) fn map_to_local(
     let own = storage.column_layout(&table_id).map_err(Refusal::Schema)?;
     mapping(sender, Some(&own))
         .map_rows(&mut mutation.rows, UnknownColumn::Refuse)
-        .map(drop)
-        .map_err(Refusal::Layout)
+        .map_err(Refusal::Layout)?;
+    mutation.layout = Some(own);
+    Ok(())
+}
+
+/// Store one row of `mutation` after [`map_to_local`]. An `ALTER` since then
+/// renumbers it again, or refuses it.
+pub(crate) fn store_mapped_row(
+    storage: &StorageEngine,
+    table_id: &TableId,
+    mutation: &Mutation,
+    row: &Arc<ferrosa_sstable::types::Row>,
+) -> crate::error::Result<()> {
+    let columns = planned_columns(mutation)?;
+    storage
+        .write_planned(
+            table_id,
+            &mutation.key,
+            Arc::clone(row),
+            mutation.timestamp,
+            columns,
+        )
+        .map_err(crate::error::ClusterError::Storage)
 }
 
 /// [`map_to_local`], waiting up to [`SCHEMA_ARRIVAL_WAIT`] for this node to
@@ -225,16 +246,17 @@ pub(crate) async fn map_to_local_when_ready(
 }
 
 /// Renumber partitions of `table_id`, sent under `sender`, to this node's
-/// columns, waiting once as [`await_columns`] does when they do not fit. On
-/// error every partition is unchanged.
+/// columns, waiting once as [`await_columns`] does when they do not fit.
+/// Returns those columns, for the write that stores them. On error every
+/// partition is unchanged.
 pub(crate) async fn map_partitions_when_ready(
     storage: &StorageEngine,
     table_id: &TableId,
     partitions: &mut [Partition],
     sender: Option<&ColumnLayout>,
-) -> Result<(), Refusal> {
-    if map_partitions(storage, table_id, partitions, sender).is_ok() {
-        return Ok(());
+) -> Result<Arc<ColumnLayout>, Refusal> {
+    if let Ok(own) = map_partitions(storage, table_id, partitions, sender) {
+        return Ok(own);
     }
     if let Some(sender) = sender {
         await_columns(storage, table_id, sender).await;
@@ -247,7 +269,7 @@ pub(crate) fn map_partitions(
     table_id: &TableId,
     partitions: &mut [Partition],
     sender: Option<&ColumnLayout>,
-) -> Result<(), Refusal> {
+) -> Result<Arc<ColumnLayout>, Refusal> {
     let own = storage.column_layout(table_id).map_err(Refusal::Schema)?;
     let mapping = mapping(sender, Some(&own));
     for partition in partitions.iter() {
@@ -260,7 +282,7 @@ pub(crate) fn map_partitions(
             .map_partition(partition, UnknownColumn::Refuse)
             .map_err(Refusal::Layout)?;
     }
-    Ok(())
+    Ok(own)
 }
 
 /// Wait, up to [`SCHEMA_ARRIVAL_WAIT`], until this node knows every column of
@@ -328,7 +350,16 @@ impl LocalLayouts {
         if renumber(&mut mutation, trailer, own)? {
             REMAPPED.fetch_add(1, Ordering::Relaxed);
         }
+        mutation.layout = Some(Arc::clone(own));
         Ok(mutation)
+    }
+
+    /// Read the columns of every remembered table again, after an `ALTER`.
+    pub(crate) fn reload(&mut self, storage: &StorageEngine) -> Result<(), Refusal> {
+        for (table_id, layout) in &mut self.tables {
+            *layout = storage.column_layout(table_id).map_err(Refusal::Schema)?;
+        }
+        Ok(())
     }
 
     /// [`Self::decode`] for a frame it has decoded before.
@@ -348,6 +379,7 @@ impl LocalLayouts {
             .get(&table_id)
             .ok_or_else(|| Refusal::Decode(format!("{table_id} was not seen by the first pass")))?;
         renumber(&mut mutation, trailer, own)?;
+        mutation.layout = Some(Arc::clone(own));
         Ok(mutation)
     }
 }
@@ -442,11 +474,35 @@ pub(crate) fn render_prometheus() -> String {
     .concat()
 }
 
+/// `row` as a statement planned under `storage`'s columns of `table_id` now. A
+/// table it does not serve gets no columns, for tests of that refusal.
+#[cfg(test)]
+pub(crate) fn planned_now(
+    storage: &StorageEngine,
+    table_id: &TableId,
+    row: Arc<ferrosa_sstable::types::Row>,
+) -> PlannedRow {
+    let columns = storage.column_layout(table_id).unwrap_or_else(|_| {
+        let none = ferrosa_common::schema::TableSchema {
+            keyspace: table_id.keyspace.clone(),
+            table: table_id.table.clone(),
+            key_type: String::new(),
+            clustering_columns: vec![],
+            static_columns: vec![],
+            regular_columns: vec![],
+            extensions: Default::default(),
+        };
+        Arc::new(ColumnLayout::from_schema(&none).unwrap())
+    });
+    PlannedRow::new(row, columns)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ferrosa_common::schema::{ColumnDefinition, TableSchema};
     use ferrosa_common::{CellValue, PartitionKey};
+    use ferrosa_sstable::types::Row;
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo};
     use serde::{de::DeserializeOwned, Serialize};
 
@@ -502,6 +558,7 @@ mod tests {
     /// The write the fixture holds: `a = 1, b = 2` as ordinals 0 and 1.
     fn mutation() -> Mutation {
         Mutation {
+            layout: None,
             mutation_id: [7; 16],
             keyspace: "ks".into(),
             table: "t".into(),

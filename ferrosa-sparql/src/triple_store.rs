@@ -7,8 +7,11 @@
 //! Last revised: 2026-10-27
 //! Last changed: Borrow typed scalar fields while preserving the persisted v2 codec.
 
+use std::sync::Arc;
+
 use ferrosa_common::key::{DecoratedKey, PartitionKey};
 use ferrosa_common::schema::{ColumnDefinition, TableSchema};
+use ferrosa_storage::column_layout::ColumnLayout;
 use ferrosa_storage::TableId;
 
 /// Table name for RDF triples within a keyspace.
@@ -85,6 +88,15 @@ pub fn rdf_triples_schema(keyspace: &str) -> TableSchema {
         .regular_columns
         .sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
     schema
+}
+
+/// The columns the `COL_*` ordinals count, for every v2 write to carry.
+pub fn triple_columns() -> Arc<ColumnLayout> {
+    static COLUMNS: std::sync::LazyLock<Arc<ColumnLayout>> = std::sync::LazyLock::new(|| {
+        let columns = ColumnLayout::from_schema(&rdf_triples_schema(""));
+        Arc::new(columns.expect("the fixed RDF columns fit a layout"))
+    });
+    Arc::clone(&COLUMNS)
 }
 
 /// Build a TableId for the RDF triples table in the given keyspace.

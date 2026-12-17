@@ -164,9 +164,16 @@ impl PairCoordinator {
     /// Apply a mutation to local storage.
     pub(crate) fn apply_locally(&self, mutation: &Mutation) -> Result<()> {
         let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        let columns = row_layout::planned_columns(mutation)?;
         for row in &mutation.rows {
             self.storage
-                .write(&table_id, &mutation.key, row.clone(), mutation.timestamp)
+                .write_planned(
+                    &table_id,
+                    &mutation.key,
+                    row.clone(),
+                    mutation.timestamp,
+                    columns,
+                )
                 .map_err(ClusterError::Storage)?;
         }
         self.storage
@@ -196,7 +203,7 @@ impl PairCoordinator {
 
     /// Send a mutation to the peer and wait for ACK.
     pub(crate) async fn replicate_to_peer(&self, mutation: &Mutation) -> Result<()> {
-        let body = row_layout::encode_mutation(&self.storage, mutation)?;
+        let body = row_layout::encode_mutation(mutation)?;
         let resp = self
             .peer_manager
             .send_with_timeout(
@@ -222,7 +229,7 @@ impl PairCoordinator {
     /// The primary applies it under its own authority and replicates it back, so the ACK still means
     /// two copies — the secondary never confirms a write on its own.
     async fn forward_to_primary(&self, mutation: &Mutation) -> Result<()> {
-        let body = row_layout::encode_mutation(&self.storage, mutation)?;
+        let body = row_layout::encode_mutation(mutation)?;
         let resp = self
             .peer_manager
             .send_with_timeout(
@@ -249,11 +256,9 @@ impl PairCoordinator {
             .await
     }
 
-    /// [`encode_batch`] with this node's column layout after each mutation.
+    /// [`encode_batch`] with each mutation's planned columns after it.
     fn encode_batch(&self, batch_id: Uuid, mutations: &[Mutation]) -> Result<Bytes> {
-        let frames = mutations
-            .iter()
-            .map(|m| row_layout::encode_mutation(&self.storage, m));
+        let frames = mutations.iter().map(row_layout::encode_mutation);
         encode_frames(batch_id, frames)
     }
 
@@ -572,7 +577,26 @@ mod tests {
     use ferrosa_net::rpc::handler::PeerId;
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 
+    fn test_schema() -> ferrosa_common::schema::TableSchema {
+        ferrosa_common::schema::TableSchema {
+            keyspace: "test_ks".to_string(),
+            table: "test_tbl".to_string(),
+            key_type: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+            clustering_columns: vec![ferrosa_common::schema::ColumnDefinition {
+                name: "ck".to_string(),
+                type_name: "org.apache.cassandra.db.marshal.Int32Type".to_string(),
+            }],
+            static_columns: vec![],
+            regular_columns: vec![ferrosa_common::schema::ColumnDefinition {
+                name: "val".to_string(),
+                type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+            }],
+            extensions: Default::default(),
+        }
+    }
+
     fn test_mutation() -> Mutation {
+        let columns = ColumnLayout::from_schema(&test_schema()).unwrap();
         let key = DecoratedKey {
             token: Token(42),
             key: PartitionKey::new(vec![1, 2, 3]),
@@ -588,6 +612,7 @@ mod tests {
             primary_key_liveness: LivenessInfo::with_timestamp(1000),
         };
         Mutation {
+            layout: Some(Arc::new(columns)),
             mutation_id: [0x82u8; 16],
             keyspace: "test_ks".to_string(),
             table: "test_tbl".to_string(),
@@ -645,7 +670,6 @@ mod tests {
         store: Option<Arc<dyn object_store::ObjectStore>>,
         background: bool,
     ) -> (PairCoordinator, Uuid) {
-        use ferrosa_common::schema::{ColumnDefinition, TableSchema};
         use ferrosa_storage::{
             CommitLogBatchConfig, CommitLogConfig, CompactionConfig, StorageEngine,
             StorageEngineConfig, SyncStrategyConfig,
@@ -695,21 +719,7 @@ mod tests {
         // Register test_ks.test_tbl so apply_locally succeeds; we want to
         // isolate the replication error path, not storage validation errors.
         storage
-            .register_table(TableSchema {
-                keyspace: "test_ks".to_string(),
-                table: "test_tbl".to_string(),
-                key_type: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
-                clustering_columns: vec![ColumnDefinition {
-                    name: "ck".to_string(),
-                    type_name: "org.apache.cassandra.db.marshal.Int32Type".to_string(),
-                }],
-                static_columns: vec![],
-                regular_columns: vec![ColumnDefinition {
-                    name: "val".to_string(),
-                    type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
-                }],
-                extensions: Default::default(),
-            })
+            .register_table(test_schema())
             .expect("register table");
 
         let local_id = Uuid::new_v4();

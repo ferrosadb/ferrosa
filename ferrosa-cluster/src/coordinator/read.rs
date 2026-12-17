@@ -3462,7 +3462,12 @@ fn apply_repair_locally(
     crate::row_layout::map_to_local(storage, &mut mutation, layout.as_ref())
         .map_err(|e| failed(e.to_string()))?;
     storage
-        .apply_partition_rows(table_id, &mutation.key, mutation.rows)
+        .apply_partition_rows(
+            table_id,
+            &mutation.key,
+            mutation.rows,
+            mutation.layout.as_ref(),
+        )
         .map(drop)
         .map_err(|e| failed(e.to_string()))
 }
@@ -6542,7 +6547,7 @@ mod tests {
         }
         if let Some(marker) = ferrosa_storage::partition_apply::deletion_marker(remote_deletion) {
             remote
-                .apply_partition_rows(&table_id, &key, vec![Arc::new(marker)])
+                .apply_partition_rows(&table_id, &key, vec![Arc::new(marker)], None)
                 .unwrap();
         }
         let (server, addr, remote_host_id) = start_read_server(Arc::new(

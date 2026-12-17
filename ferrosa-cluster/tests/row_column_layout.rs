@@ -49,7 +49,7 @@ use ferrosa_net::peer::{PeerEventListener, PeerManager};
 use ferrosa_net::rpc::handler::{HandlerRegistry, PeerId, RpcHandler};
 use ferrosa_net::rpc::server::RpcServer;
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Partition, Row};
-use ferrosa_storage::column_layout::ColumnLayout;
+use ferrosa_storage::column_layout::{ColumnLayout, PlannedRow};
 use ferrosa_storage::{Mutation, StorageEngine, StorageEngineConfig, TableId};
 
 const KS: &str = "layout_ks";
@@ -116,6 +116,12 @@ fn row(columns: Columns, values: &[(&str, Vec<u8>)], timestamp: i64) -> Arc<Row>
         deletion: DeletionTime::LIVE,
         primary_key_liveness: LivenessInfo::with_timestamp(timestamp),
     })
+}
+
+/// `row` as a statement planned under `columns` hands it to the write path.
+fn planned(columns: Columns, row: Arc<Row>) -> PlannedRow {
+    let columns = ColumnLayout::from_schema(&schema(columns)).expect("layout");
+    PlannedRow::new(row, Arc::new(columns))
 }
 
 /// What `rows` say, by the column names of `columns`.
@@ -431,7 +437,7 @@ async fn a_forwarded_write_is_stored_by_column_name(local: Columns, remote: Colu
         .coordinate_write_with(
             &table(),
             &key(),
-            row(local, &values(), 1000),
+            planned(local, row(local, &values(), 1000)),
             1000,
             ConsistencyLevel::All,
             2,
@@ -553,7 +559,7 @@ fn a_value_for_a_column_the_receiver_lacks_is_refused_until_the_alter_arrives() 
             .coordinate_write_with(
                 &table(),
                 &key(),
-                sent.clone(),
+                planned(AFTER, sent.clone()),
                 1000,
                 ConsistencyLevel::All,
                 2,

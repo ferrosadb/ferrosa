@@ -40,6 +40,7 @@ use ferrosa_net::rpc::handler::PeerId;
 use ferrosa_net::rpc::server::RpcServer;
 use ferrosa_net::rpc::{HandlerRegistry, RpcHandler};
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+use ferrosa_storage::column_layout::{ColumnLayout, PlannedRow};
 use ferrosa_storage::{
     CommitLogConfig, CompactionConfig, StorageEngine, StorageEngineConfig, TableId,
 };
@@ -71,6 +72,23 @@ impl PeerEventListener for NoopListener {
     fn on_peer_suspected(&self, _peer: PeerId) {}
     fn on_peer_recovered(&self, _peer_id: Uuid) {}
     fn on_peer_failed(&self, _peer_id: Uuid) {}
+}
+
+/// The bench table's one column, as its planner would name it.
+fn columns() -> ColumnLayout {
+    ColumnLayout::from_schema(&ferrosa_common::schema::TableSchema {
+        keyspace: "bench_ks".into(),
+        table: "bench_tbl".into(),
+        key_type: "org.apache.cassandra.db.marshal.BytesType".into(),
+        clustering_columns: vec![],
+        static_columns: vec![],
+        regular_columns: vec![ferrosa_common::schema::ColumnDefinition {
+            name: "v".into(),
+            type_name: "org.apache.cassandra.db.marshal.BytesType".into(),
+        }],
+        extensions: Default::default(),
+    })
+    .expect("bench columns")
 }
 
 fn storage(dir: &std::path::Path) -> Arc<StorageEngine> {
@@ -184,7 +202,7 @@ fn bench_post_quorum_fanout(c: &mut Criterion) {
         token: Token(42),
         key: PartitionKey::new(vec![1, 2, 3]),
     };
-    let row = Arc::new(row());
+    let row = PlannedRow::new(Arc::new(row()), Arc::new(columns()));
 
     let write_batch = || {
         let coordinator = coordinator.clone();

@@ -320,6 +320,7 @@ mod tests {
                     DeletionTime::LIVE,
                     None,
                     std::iter::once(std::sync::Arc::new(row)),
+                    None,
                 )
                 .unwrap();
         }

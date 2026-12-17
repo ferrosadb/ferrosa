@@ -643,6 +643,12 @@ impl From<ferrosa_common::Error> for CqlError {
             ferrosa_common::ErrorKind::Overloaded { reason, table } => {
                 return Self::Overloaded(format!("table={table} reason={reason}"));
             }
+            // Nothing was written and the same statement, planned again, will
+            // fit. Overloaded is the protocol's "retry" answer; Invalid would
+            // tell the driver to give up.
+            ferrosa_common::ErrorKind::SchemaChanged { .. } => {
+                return Self::Overloaded(err.to_string());
+            }
             // A coordinator's timeouts and unavailability arrive typed through
             // `WritePath` and leave as the protocol's own errors, so drivers
             // classify them (outage 2026-10-10, t_43f70b3a).
@@ -800,6 +806,7 @@ impl From<ferrosa_cluster::ClusterError> for CqlError {
                 if matches!(
                     e.kind(),
                     ferrosa_common::ErrorKind::Overloaded { .. }
+                        | ferrosa_common::ErrorKind::SchemaChanged { .. }
                         | ferrosa_common::ErrorKind::ReadTimeout { .. }
                         | ferrosa_common::ErrorKind::WriteTimeout { .. }
                         | ferrosa_common::ErrorKind::Unavailable { .. }

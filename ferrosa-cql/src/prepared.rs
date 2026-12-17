@@ -7,6 +7,7 @@
 use crate::ast::Statement;
 use crate::types::CqlType;
 use ferrosa_schema::{ColumnKind, SchemaSnapshot, TableMetadata};
+use ferrosa_storage::column_layout::ColumnLayout;
 use md5::{Digest, Md5};
 use moka::sync::Cache;
 use std::sync::{Arc, Weak};
@@ -130,6 +131,8 @@ pub(crate) struct InsertLayout {
     pub(crate) columns: Vec<InsertColumn>,
     /// The partition key's types, in key order.
     pub(crate) pk_types: Vec<CqlType>,
+    /// The columns `storage_index` counts, for the write to carry.
+    pub(crate) planned: Arc<ColumnLayout>,
 }
 
 impl InsertLayout {
@@ -138,6 +141,7 @@ impl InsertLayout {
         table: &TableMetadata,
         columns: Vec<InsertColumn>,
         pk_types: Vec<CqlType>,
+        planned: Arc<ColumnLayout>,
     ) -> Self {
         Self {
             snapshot: Arc::downgrade(snapshot),
@@ -145,6 +149,7 @@ impl InsertLayout {
             table: table.name.clone(),
             columns,
             pk_types,
+            planned,
         }
     }
 
@@ -153,7 +158,8 @@ impl InsertLayout {
             + self.keyspace.capacity()
             + self.table.capacity()
             + self.columns.capacity() * std::mem::size_of::<InsertColumn>()
-            + self.pk_types.capacity() * std::mem::size_of::<CqlType>();
+            + self.pk_types.capacity() * std::mem::size_of::<CqlType>()
+            + self.planned.encoded().len();
         u32::try_from(bytes).unwrap_or(u32::MAX)
     }
 }
