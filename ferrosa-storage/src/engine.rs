@@ -6574,6 +6574,21 @@ impl StorageEngine {
         Ok(())
     }
 
+    /// Whether `table_id` was dropped here and no table of that name exists now.
+    ///
+    /// A table this node never had is not "dropped": only the durable drop
+    /// record answers yes. An unreadable record is an error, never a guess.
+    pub fn table_was_dropped(&self, table_id: &TableId) -> ferrosa_common::Result<bool> {
+        if self.table_schema(table_id).is_some() {
+            return Ok(false);
+        }
+        let drops = crate::table_drops::load(&self.config.data_dir)?;
+        Ok(drops.contains_key(&crate::table_drops::ledger_key(
+            table_id.keyspace(),
+            table_id.table(),
+        )))
+    }
+
     /// Unregisters a table from the storage engine.
     ///
     /// Removes the `TableState` from the engine's table map AND deletes the

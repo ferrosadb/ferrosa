@@ -1077,6 +1077,9 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
 - `hints/` — per-peer on-disk hint segments (CRC32, crash-recoverable),
   byte-budget backpressure (no silent loss → `needs_repair` + ERROR), FIFO
   at-least-once delivery as `MutationForward`. **No time-based TTL** (budget cap).
+  A hint whose table this node has dropped is discarded at delivery (counted in
+  `ferrosa_coordinator_hints_discarded_dropped_table_total`, logged once per
+  table and pass), so it cannot block the hints stored after it.
 - `repair/coordinator.rs::ring_health` / `RingHealth` / `ring_data_scatter_risk`
   — pure ring-membership health derived from node states. A member that is not
   `Normal` (`Joining` / `Leaving` / `Decommissioned` / `Learner`) is excluded
