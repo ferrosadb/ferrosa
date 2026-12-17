@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 fn test_mutation(idx: u8, ts: i64) -> Mutation {
     Mutation {
+        layout: None,
         mutation_id: {
             let mut id = [0u8; 16];
             id[0] = idx + 1; // non-zero

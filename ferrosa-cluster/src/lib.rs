@@ -32,6 +32,7 @@ pub mod repair;
 #[cfg(test)]
 mod result_size_ratchets;
 pub mod ring;
+pub(crate) mod row_layout;
 pub mod state;
 pub mod streaming;
 pub mod system_table_loader;

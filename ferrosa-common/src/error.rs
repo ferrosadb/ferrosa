@@ -114,6 +114,15 @@ pub enum ErrorKind {
     /// store answers (t_bbf28115, R2 outage on the Mac memory cluster
     /// 2026-12-13).
     ObjectStoreUnavailable(String),
+    /// A write was planned under columns the table no longer has, or does not
+    /// have yet, because an `ALTER TABLE` ran in between. Nothing was written.
+    /// The statement is valid to retry: planned again, it sees one schema.
+    SchemaChanged {
+        /// The table as `keyspace.table`.
+        table: String,
+        /// Which column did not fit.
+        detail: String,
+    },
 }
 
 impl Error {
@@ -227,6 +236,11 @@ impl fmt::Display for ErrorKind {
             ErrorKind::Overloaded { reason, table } => {
                 write!(f, "overloaded: table={table} reason={reason}")
             }
+            ErrorKind::SchemaChanged { table, detail } => write!(
+                f,
+                "the columns of {table} changed while the statement ran ({detail}); nothing was \
+                 written, retry the statement"
+            ),
             ErrorKind::InvalidFormat(msg) => write!(f, "invalid format: {msg}"),
             ErrorKind::ChecksumMismatch { expected, actual } => {
                 write!(

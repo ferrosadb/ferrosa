@@ -161,8 +161,8 @@ impl TxnWriteSet {
         self.incarnations.insert(name, write.1);
         self.tables
             .insert(format!("{}.{}", mutation.keyspace, mutation.table));
-        let mut frame = vec![0u8; mutation.serialized_size()];
-        mutation.serialize_into(&mut frame);
+        let mut frame = Vec::new();
+        mutation.serialize_planned_into(&mut frame)?;
         self.stage.append(&frame)?;
         if let Some(tokens) = &mut self.copy_tokens {
             tokens.insert(mutation.key.token.0);
@@ -237,7 +237,7 @@ impl TxnWriteSet {
         self.stage.for_each_staged(&mut |frame| {
             #[cfg(test)]
             PENDING_DECODED.set(PENDING_DECODED.get() + 1);
-            let mutation = Mutation::deserialize_from(frame).map_err(|e| {
+            let mutation = Mutation::deserialize_planned(frame).map_err(|e| {
                 Error::InvalidData(format!(
                     "txn write-set: staged entry is not a decodable mutation frame: {e}"
                 ))
@@ -383,7 +383,8 @@ mod ownership_tests {
         // COPY uses this synchronous staging seam, before acquiring writer ownership.
         writes
             .push(PgWrite(
-                Mutation::new("ks".into(), "t".into(), key.clone(), vec![], 1),
+                Mutation::new("ks".into(), "t".into(), key.clone(), vec![], 1)
+                    .planned_under(&ferrosa_storage::column_layout::ColumnLayout::of_no_columns()),
                 id,
             ))
             .unwrap();

@@ -41,6 +41,7 @@ use ferrosa_schema::{
     UserTypeMetadata, VirtualColumnUpdate, VirtualTableUpdate,
 };
 use ferrosa_session::SessionCore;
+use ferrosa_storage::column_layout::{ColumnLayout, PlannedRow};
 use ferrosa_storage::StorageEngine;
 use ferrosa_storage::TableId;
 use ferrosa_storage::FILTER_PREDICATE_OPTION_KEY;
@@ -3359,7 +3360,7 @@ fn build_lwt_mutation(
             .as_micros() as i64)
     };
 
-    let (table_id, key, mut row, ts, list_append_cols) = match stmt {
+    let (table_id, key, mut planned, ts, list_append_cols) = match stmt {
         Statement::Insert(s) => {
             let (t, k, r, ts) = materialize_insert(state, ctx, s, now_micros()?)?;
             (t, k, r, ts, Vec::new())
@@ -3378,26 +3379,27 @@ fn build_lwt_mutation(
 
     // Accord write path: flag list-append cells so apply rebinds their paths to
     // the agreed execution ts (t_68f226b5).
-    flag_accord_list_append_cells(&mut row, &list_append_cols);
+    flag_accord_list_append_cells(Arc::make_mut(&mut planned.row), &list_append_cols);
 
     let key_bytes = key.key.as_bytes().to_vec();
-    let clustering = row.clustering.clone();
+    let clustering = planned.row.clustering.clone();
 
-    let mutation = Mutation::new(
-        table_id.keyspace.clone(),
-        table_id.table.clone(),
-        key,
-        vec![Arc::new(row)],
-        ts,
-    );
-    let mut mutation_bytes = vec![0u8; mutation.serialized_size()];
-    mutation.serialize_into(&mut mutation_bytes);
+    let mutation = Mutation::of_planned_row(&table_id, key, planned, ts);
+    let mutation_bytes = encode_accord_write(&mutation)?;
 
     Ok(LwtWrite {
         key: key_bytes,
         clustering,
         mutation: mutation_bytes,
     })
+}
+
+/// `mutation` as an Accord write frame: its rows, then the columns they were
+/// planned under, because a replica may not have applied the same `ALTER`s.
+fn encode_accord_write(mutation: &ferrosa_storage::Mutation) -> Result<Vec<u8>, CqlError> {
+    let mut frame = Vec::new();
+    mutation.serialize_planned_into(&mut frame)?;
+    Ok(frame)
 }
 
 /// One LWT statement encoded for the Accord coordinator.
@@ -3543,7 +3545,7 @@ fn build_transaction_write(
     }
     refuse_client_timestamp_in_transaction(stmt)?;
 
-    let (table_id, key, mut row, ts, list_append_cols) = match stmt {
+    let (table_id, key, mut planned, ts, list_append_cols) = match stmt {
         Statement::Insert(s) => {
             let (t, k, r, ts) = materialize_insert(state, ctx, s, timestamp)?;
             (t, k, r, ts, Vec::new())
@@ -3562,19 +3564,12 @@ fn build_transaction_write(
 
     // Accord write path: flag list-append cells so apply rebinds their paths to
     // the agreed execution ts (t_68f226b5).
-    flag_accord_list_append_cells(&mut row, &list_append_cols);
+    flag_accord_list_append_cells(Arc::make_mut(&mut planned.row), &list_append_cols);
 
     let keyspace = table_id.keyspace.clone();
     let key_bytes = key.key.as_bytes().to_vec();
-    let mutation = Mutation::new(
-        table_id.keyspace.clone(),
-        table_id.table.clone(),
-        key,
-        vec![Arc::new(row)],
-        ts,
-    );
-    let mut mutation_bytes = vec![0u8; mutation.serialized_size()];
-    mutation.serialize_into(&mut mutation_bytes);
+    let mutation = Mutation::of_planned_row(&table_id, key, planned, ts);
+    let mutation_bytes = encode_accord_write(&mutation)?;
 
     Ok(ferrosa_storage::accord::TransactionWrite {
         keyspace,
@@ -11056,7 +11051,7 @@ pub async fn route_prepared_insert_fast_taking(
             .write(
                 &table_id,
                 &decorated_key,
-                Arc::new(row),
+                PlannedRow::new(Arc::new(row), Arc::clone(&layout.planned)),
                 timestamp,
                 ctx.consistency,
                 &strategy,
@@ -11116,7 +11111,11 @@ fn build_insert_layout(
         .map(|name| resolve_col_type(&table_meta.columns[name].column_type, ks, schema))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(crate::prepared::InsertLayout::new(
-        snap, table_meta, columns, pk_types,
+        snap,
+        table_meta,
+        columns,
+        pk_types,
+        ColumnLayout::for_table(table_meta)?,
     ))
 }
 
@@ -11349,7 +11348,7 @@ async fn route_insert(
         .write(
             &table_id,
             &decorated_key,
-            Arc::new(row),
+            PlannedRow::new(Arc::new(row), ColumnLayout::for_table(table_meta)?),
             timestamp,
             ctx.consistency,
             &strategy,
@@ -12424,7 +12423,7 @@ async fn route_update(
         .write(
             &table_id,
             &decorated_key,
-            Arc::new(row),
+            PlannedRow::new(Arc::new(row), ColumnLayout::for_table(table_meta)?),
             timestamp,
             ctx.consistency,
             &strategy,
@@ -12617,7 +12616,7 @@ async fn route_delete(
         path.write(
             &table_id,
             &key,
-            Arc::new(row),
+            PlannedRow::new(Arc::new(row), ColumnLayout::for_table(table_meta)?),
             timestamp,
             ctx.consistency,
             &strategy,
@@ -12684,7 +12683,7 @@ async fn route_delete(
         .write(
             &table_id,
             &decorated_key,
-            Arc::new(row),
+            PlannedRow::new(Arc::new(row), ColumnLayout::for_table(table_meta)?),
             timestamp,
             ctx.consistency,
             &strategy,
@@ -12834,13 +12833,7 @@ async fn route_logged_batch(
         match stmt {
             Statement::Insert(s) => {
                 let (table_id, key, row, ts) = materialize_insert(state, ctx, s, batch_timestamp)?;
-                mutations.push(Mutation::new(
-                    table_id.keyspace.clone(),
-                    table_id.table.clone(),
-                    key,
-                    vec![Arc::new(row)],
-                    ts,
-                ));
+                mutations.push(Mutation::of_planned_row(&table_id, key, row, ts));
             }
             Statement::Update(s) => {
                 // Logged batches are NOT Accord transactions — their list elements
@@ -12848,23 +12841,11 @@ async fn route_logged_batch(
                 // the list-append rebind columns are intentionally ignored here.
                 let (table_id, key, row, ts, _list_append_cols) =
                     materialize_update(state, ctx, s, batch_timestamp)?;
-                mutations.push(Mutation::new(
-                    table_id.keyspace.clone(),
-                    table_id.table.clone(),
-                    key,
-                    vec![Arc::new(row)],
-                    ts,
-                ));
+                mutations.push(Mutation::of_planned_row(&table_id, key, row, ts));
             }
             Statement::Delete(s) => {
                 let (table_id, key, row, ts) = materialize_delete(state, ctx, s, batch_timestamp)?;
-                mutations.push(Mutation::new(
-                    table_id.keyspace.clone(),
-                    table_id.table.clone(),
-                    key,
-                    vec![Arc::new(row)],
-                    ts,
-                ));
+                mutations.push(Mutation::of_planned_row(&table_id, key, row, ts));
             }
             _ => {
                 return Err(CqlError::Invalid(
@@ -12898,15 +12879,7 @@ fn materialize_insert(
     ctx: &RequestContext<'_>,
     s: &InsertStatement,
     batch_timestamp: i64,
-) -> Result<
-    (
-        TableId,
-        ferrosa_common::DecoratedKey,
-        ferrosa_sstable::types::Row,
-        i64,
-    ),
-    CqlError,
-> {
+) -> Result<(TableId, ferrosa_common::DecoratedKey, PlannedRow, i64), CqlError> {
     let ks = resolve_keyspace(&s.keyspace, ctx.current_keyspace)?;
 
     check_write_permission(state, ctx, ks, &s.table, s.if_not_exists)?;
@@ -12976,8 +12949,14 @@ fn materialize_insert(
         row.cells.sort_by_key(|(idx, _)| *idx);
     }
     let table_id = TableId::new(ks, &s.table);
+    let columns = ColumnLayout::for_table(table_meta)?;
 
-    Ok((table_id, decorated_key, row, timestamp))
+    Ok((
+        table_id,
+        decorated_key,
+        PlannedRow::new(Arc::new(row), columns),
+        timestamp,
+    ))
 }
 
 /// Materialize an UPDATE statement into its key, row, and table ID without
@@ -12999,7 +12978,7 @@ fn materialize_update(
     (
         TableId,
         ferrosa_common::DecoratedKey,
-        ferrosa_sstable::types::Row,
+        PlannedRow,
         i64,
         Vec<u16>,
     ),
@@ -13176,8 +13155,15 @@ fn materialize_update(
         row.cells.sort_by_key(|(idx, _)| *idx);
     }
     let table_id = TableId::new(ks, &s.table);
+    let columns = ColumnLayout::for_table(table_meta)?;
 
-    Ok((table_id, decorated_key, row, timestamp, list_append_cols))
+    Ok((
+        table_id,
+        decorated_key,
+        PlannedRow::new(Arc::new(row), columns),
+        timestamp,
+        list_append_cols,
+    ))
 }
 
 /// Set the transient Accord list-path rebind flag on `row`'s list-append cells —
@@ -13298,15 +13284,7 @@ fn materialize_delete(
     ctx: &RequestContext<'_>,
     s: &DeleteStatement,
     batch_timestamp: i64,
-) -> Result<
-    (
-        TableId,
-        ferrosa_common::DecoratedKey,
-        ferrosa_sstable::types::Row,
-        i64,
-    ),
-    CqlError,
-> {
+) -> Result<(TableId, ferrosa_common::DecoratedKey, PlannedRow, i64), CqlError> {
     let ks = resolve_keyspace(&s.keyspace, ctx.current_keyspace)?;
 
     check_write_permission(
@@ -13362,8 +13340,14 @@ fn materialize_delete(
     )?;
     let decorated_key = bridge::build_decorated_key(&pk_values, &pk_types)?;
     let table_id = TableId::new(ks, &s.table);
+    let columns = ColumnLayout::for_table(table_meta)?;
 
-    Ok((table_id, decorated_key, row, timestamp))
+    Ok((
+        table_id,
+        decorated_key,
+        PlannedRow::new(Arc::new(row), columns),
+        timestamp,
+    ))
 }
 
 /// The storage row a DELETE writes (forge t_9f4fed77).
@@ -20481,6 +20465,9 @@ mod tests {
     /// `IF <col> <op> <value>` compares by the column's CQL type (t_d6aefdaa).
     mod lwt_condition_types;
 
+    /// Writes while an ALTER is half applied (t_54e2cb63).
+    mod alter_gap;
+
     /// Index reads of a DESC table follow the declared order (t_9d61cfdc).
     mod clustering_order_index;
 
@@ -22612,7 +22599,8 @@ mod tests {
             1,
             "a list append reports exactly its column for Accord rebind"
         );
-        let elem_cells: Vec<_> = row.cells.iter().filter(|(_, c)| c.path.is_some()).collect();
+        let cells = &row.row.cells;
+        let elem_cells: Vec<_> = cells.iter().filter(|(_, c)| c.path.is_some()).collect();
         assert_eq!(
             elem_cells.len(),
             1,

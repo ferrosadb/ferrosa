@@ -19,6 +19,7 @@ use ferrosa_cluster::config::ClusterConfig;
 use ferrosa_cluster::pair::node::PairNode;
 use ferrosa_cluster::pair::PairRole;
 use ferrosa_net::config::NetConfig;
+use ferrosa_storage::column_layout::ColumnLayout;
 use ferrosa_storage::engine::{StorageEngine, StorageEngineConfig};
 use ferrosa_storage::{CommitLogConfig, CompactionConfig, Mutation, TableId};
 
@@ -66,8 +67,8 @@ fn test_net_config() -> NetConfig {
     }
 }
 
-fn register_test_table(storage: &StorageEngine) {
-    let schema = TableSchema {
+fn test_schema() -> TableSchema {
+    TableSchema {
         keyspace: "test_ks".to_string(),
         table: "test_tbl".to_string(),
         key_type: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
@@ -78,13 +79,18 @@ fn register_test_table(storage: &StorageEngine) {
             type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
         }],
         extensions: Default::default(),
-    };
-    storage.register_table(schema).unwrap();
+    }
+}
+
+fn register_test_table(storage: &StorageEngine) {
+    storage.register_table(test_schema()).unwrap();
 }
 
 fn make_mutation(key_id: u64, timestamp: i64) -> Mutation {
+    let columns = ColumnLayout::from_schema(&test_schema()).unwrap();
     let key_bytes = key_id.to_be_bytes().to_vec();
     Mutation {
+        layout: Some(Arc::new(columns)),
         mutation_id: {
             let mut id = [0u8; 16];
             id[..8].copy_from_slice(&key_id.to_be_bytes());

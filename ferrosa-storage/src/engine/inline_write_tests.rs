@@ -77,7 +77,7 @@ fn periodic_sync_write_is_applied_inline_and_readable() {
     let engine = engine_with(dir.path(), periodic(), |_| {});
 
     let outcome = engine
-        .try_write_inline(&table(), &key(1), row(16), 1000)
+        .try_write_inline(&table(), &key(1), row(16), 1000, None)
         .unwrap();
 
     assert!(matches!(outcome, InlineWrite::Applied), "got {outcome:?}");
@@ -94,7 +94,7 @@ fn batch_sync_refuses_the_inline_write_and_writes_nothing() {
     let sent = row(16);
 
     let outcome = engine
-        .try_write_inline(&table(), &key(1), Arc::clone(&sent), 1000)
+        .try_write_inline(&table(), &key(1), Arc::clone(&sent), 1000, None)
         .unwrap();
 
     let (returned, reason) = refusal(outcome);
@@ -118,7 +118,7 @@ fn group_sync_refuses_the_inline_write() {
     let engine = engine_with(dir.path(), group, |_| {});
 
     let outcome = engine
-        .try_write_inline(&table(), &key(1), row(16), 1000)
+        .try_write_inline(&table(), &key(1), row(16), 1000, None)
         .unwrap();
 
     assert_eq!(refusal(outcome).1, InlineWriteRefusal::SyncWaitsForFsync);
@@ -139,7 +139,7 @@ fn full_commit_log_segment_refuses_the_inline_write_without_rotating() {
     let mut refused = None;
     for n in 0..8u8 {
         match engine
-            .try_write_inline(&table(), &key(n), row(1000), 1000)
+            .try_write_inline(&table(), &key(n), row(1000), 1000, None)
             .unwrap()
         {
             InlineWrite::Applied => {}
@@ -227,8 +227,11 @@ fn late_observer_rotation_is_deferred_and_source_is_logged_once() {
                 &key(1),
                 row(16),
                 1000,
-                WatermarkAdmission::PlainWrite,
-                BlockingWork::Refused(&engine),
+                RowWrite {
+                    planned: None,
+                    admission: WatermarkAdmission::PlainWrite,
+                    blocking: BlockingWork::Refused(&engine),
+                },
             )
             .unwrap();
         let InlineWrite::NeedsObserverDispatch(pending) = outcome else {
@@ -303,8 +306,11 @@ fn observer_registered_after_inline_admission_is_not_called_inline() {
             &key(1),
             row(16),
             1000,
-            WatermarkAdmission::PlainWrite,
-            BlockingWork::Refused(&engine),
+            RowWrite {
+                planned: None,
+                admission: WatermarkAdmission::PlainWrite,
+                blocking: BlockingWork::Refused(&engine),
+            },
         )
         .unwrap();
     assert!(engine.read(&table(), &key(1)).unwrap().is_some());
@@ -343,7 +349,7 @@ fn observed_table_refuses_the_inline_write() {
     engine.register_observer(Arc::new(NoopObserver));
 
     let outcome = engine
-        .try_write_inline(&table(), &key(1), row(16), 1000)
+        .try_write_inline(&table(), &key(1), row(16), 1000, None)
         .unwrap();
 
     assert_eq!(refusal(outcome).1, InlineWriteRefusal::TableHasObservers);
@@ -360,12 +366,12 @@ fn inline_write_is_refused_by_memtable_backpressure() {
 
     // An empty memtable is below the 1-byte limit; the next write is not.
     let first = engine
-        .try_write_inline(&table(), &key(1), row(16), 1000)
+        .try_write_inline(&table(), &key(1), row(16), 1000, None)
         .unwrap();
     assert!(matches!(first, InlineWrite::Applied), "got {first:?}");
 
     let err = engine
-        .try_write_inline(&table(), &key(2), row(16), 1000)
+        .try_write_inline(&table(), &key(2), row(16), 1000, None)
         .expect_err("a write over the memtable limit must be refused");
     assert!(
         matches!(err.kind(), ferrosa_common::ErrorKind::Overloaded { .. }),
@@ -380,7 +386,7 @@ fn inline_write_to_an_unregistered_table_is_an_error() {
     let engine = engine_with(dir.path(), periodic(), |_| {});
 
     let err = engine
-        .try_write_inline(&TableId::new("ks", "missing"), &key(1), row(16), 1000)
+        .try_write_inline(&TableId::new("ks", "missing"), &key(1), row(16), 1000, None)
         .expect_err("an unregistered table must fail the write, not defer it");
     assert!(err.to_string().contains("table not registered"), "{err}");
 }

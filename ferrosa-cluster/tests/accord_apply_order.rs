@@ -16,7 +16,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use ferrosa_cluster::accord::apply::{ApplyError, ApplyErrorInfo, ApplyMutation, StorageApplier};
+use ferrosa_cluster::accord::apply::{
+    ApplyError, ApplyErrorInfo, ApplyMutation, MutationView, StorageApplier,
+};
 use ferrosa_cluster::accord::state_machine::{
     execute_apply_durability, execute_apply_retry, AccordStateMachine, ApplyStep,
 };
@@ -62,6 +64,8 @@ impl Refuses {
 #[derive(Default)]
 struct Storage {
     refuses: parking_lot::Mutex<Refuses>,
+    /// This node has not learned a column yet, which is why it refuses.
+    lacks_column: parking_lot::Mutex<bool>,
     written: parking_lot::Mutex<Vec<usize>>,
     repeats: parking_lot::Mutex<Vec<usize>>,
 }
@@ -81,6 +85,10 @@ impl StorageApplier for Storage {
             written.push(index(&txn_id));
         }
         Ok(())
+    }
+
+    fn awaiting_schema(&self, _mutations: &[MutationView<'_>]) -> Option<String> {
+        (*self.lacks_column.lock()).then(|| "a column this node does not have yet".to_string())
     }
 }
 
@@ -435,6 +443,23 @@ fn step(n: usize) -> impl proptest::strategy::Strategy<Value = Step> {
         1 => prop_oneof![Just(Refuses::Nothing), Just(Refuses::Everything)].prop_map(Step::Refuse),
         1 => Just(Step::Retry),
     ]
+}
+
+/// Nothing sends an Apply again, so a write-set that arrives before its column
+/// does must be kept, whether or not it also waits for another transaction.
+#[test]
+fn a_write_that_arrives_before_its_column_and_its_dependency_is_not_lost() {
+    let mut replica = chain();
+    *replica.storage.lacks_column.lock() = true;
+    replica.step(Step::Refuse(Refuses::Only(B)));
+    replica.step(Step::ApplyAcrossPrune(B));
+    replica.step(Step::Apply(A));
+    assert_eq!(replica.written(), [A], "B still lacks its column");
+    *replica.storage.lacks_column.lock() = false;
+    replica.step(Step::Refuse(Refuses::Nothing));
+    replica.step(Step::Retry);
+    assert_eq!(replica.written(), [A, B]);
+    replica.finish();
 }
 
 /// Any dependency lists (a transaction may name one proposed after it, as a

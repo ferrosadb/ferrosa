@@ -380,11 +380,13 @@ impl OfflineMigration {
                     ));
                 }
                 let timestamp = row.primary_key_liveness.timestamp;
-                self.storage.write(
+                let row = migrated_row(&predicate, &term, timestamp)?;
+                self.storage.write_planned(
                     &target,
                     &fragment.key,
-                    Arc::new(migrated_row(&predicate, &term, timestamp)?),
+                    Arc::new(row),
                     timestamp,
+                    &triple_columns(),
                 )?;
                 count += 1;
                 if count.is_multiple_of(256) {

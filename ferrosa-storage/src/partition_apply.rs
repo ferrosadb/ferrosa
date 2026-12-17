@@ -20,6 +20,7 @@
 //! Because these are ordinary rows they travel through the commit log and
 //! through the existing `Mutation` wire format unchanged.
 
+use crate::column_layout::ColumnLayout;
 use std::sync::Arc;
 
 use ferrosa_common::{DecoratedKey, Error, Result};
@@ -133,14 +134,22 @@ impl StorageEngine {
     /// Returns the number of rows written. Stops at the first failed write
     /// and returns its error; earlier writes stay applied (they are idempotent
     /// LWW merges, so a retry of the whole partition is safe).
-    pub fn apply_partition(&self, table_id: &TableId, partition: Partition) -> Result<usize> {
+    ///
+    /// `planned` names the columns the cells are numbered by (see
+    /// [`Self::write_planned`]); `None` is this table's current columns.
+    pub fn apply_partition(
+        &self,
+        table_id: &TableId,
+        partition: Partition,
+        planned: Option<&Arc<ColumnLayout>>,
+    ) -> Result<usize> {
         let Partition {
             key,
             deletion,
             static_row,
             rows,
         } = partition;
-        self.apply_partition_parts(table_id, &key, deletion, static_row, rows)
+        self.apply_partition_parts(table_id, &key, deletion, static_row, rows, planned)
     }
 
     /// [`Self::apply_partition`] from a partition's parts, with the clustered
@@ -153,6 +162,7 @@ impl StorageEngine {
         deletion: DeletionTime,
         static_row: Option<Row>,
         rows: impl IntoIterator<Item = Arc<Row>>,
+        planned: Option<&Arc<ColumnLayout>>,
     ) -> Result<usize> {
         if static_row.is_some() {
             let schema = self
@@ -170,6 +180,7 @@ impl StorageEngine {
             table_id,
             key,
             partition_state_rows(key, deletion, static_row)?.chain(rows),
+            planned,
         )
     }
 
@@ -185,11 +196,12 @@ impl StorageEngine {
         table_id: &TableId,
         key: &DecoratedKey,
         rows: impl IntoIterator<Item = Arc<Row>>,
+        planned: Option<&Arc<ColumnLayout>>,
     ) -> Result<usize> {
         let mut written = 0usize;
         for row in rows {
             let ts = row_write_timestamp(&row);
-            self.write_replica_copy(table_id, key, row, ts)?;
+            self.write_replica_copy(table_id, key, row, ts, planned)?;
             written += 1;
         }
         Ok(written)
@@ -321,7 +333,7 @@ mod tests {
         let partition = pre_advisory_partition();
         let key = partition.key.clone();
 
-        engine.apply_partition(&table, partition).expect(
+        engine.apply_partition(&table, partition, None).expect(
             "a replica copy stamped below the advisory floor must land; refusing it leaves a \
              pre-advisory row below quorum forever",
         );

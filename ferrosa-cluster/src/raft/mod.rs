@@ -20,6 +20,7 @@ pub(crate) mod physical_apply;
 pub mod quarantine;
 pub mod replicated_schema;
 pub mod replication_health;
+mod schema_floor;
 pub mod snapshot_pusher;
 pub mod snapshot_transport;
 pub mod state_machine;

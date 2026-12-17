@@ -244,8 +244,13 @@ pub enum ApplyStep {
 /// Durability ordering is unchanged: this returns only after `write_atomic_batch`
 /// (storage commit-log `force_sync`) has returned, and the transaction is not
 /// advanced to `Applied` until [`AccordStateMachine::finish_apply`] runs.
+///
+/// A write that names a table or column this node has not learned yet is tried
+/// again until the schema arrives, for at most
+/// `row_layout::SCHEMA_ARRIVAL_WAIT`: nothing
+/// sends this replica the Apply again. The gate is free during the wait.
 pub fn execute_apply_durability(work: ApplyDurableWork) -> ApplyDurableOutcome {
-    let _gate = work.gate.lock();
+    use crate::row_layout::{SCHEMA_ARRIVAL_POLL, SCHEMA_ARRIVAL_WAIT};
     let views: Vec<MutationView<'_>> = work
         .writes
         .iter()
@@ -255,10 +260,28 @@ pub fn execute_apply_durability(work: ApplyDurableWork) -> ApplyDurableOutcome {
             deps: &[],
         })
         .collect();
-    match work
-        .engine
-        .try_apply_waiting_on(work.txn_id, &work.deps, &views)
-    {
+    let attempt = || {
+        let _gate = work.gate.lock();
+        work.engine
+            .try_apply_waiting_on(work.txn_id, &work.deps, &views)
+    };
+    let mut outcome = attempt();
+    if outcome.is_err() {
+        if let Some(reason) = work.engine.applier().awaiting_schema(&views) {
+            tracing::info!(txn_id = ?work.txn_id, %reason, "accord apply: waiting for this node's schema");
+            for _ in 0..SCHEMA_ARRIVAL_WAIT.as_millis() / SCHEMA_ARRIVAL_POLL.as_millis() {
+                std::thread::sleep(SCHEMA_ARRIVAL_POLL);
+                if work.engine.applier().awaiting_schema(&views).is_none() {
+                    break;
+                }
+            }
+            outcome = attempt();
+            if outcome.is_err() {
+                crate::row_layout::note_refused();
+            }
+        }
+    }
+    match outcome {
         Ok(applied) => ApplyDurableOutcome {
             applied,
             storage_ok: true,
@@ -491,19 +514,30 @@ impl AccordStateMachine {
         read: crate::accord::wire::RowRead<'_>,
         key: &[u8],
         t: Timestamp,
-    ) -> Option<Vec<u8>> {
-        let reader = self.reader.as_ref()?;
+    ) -> Result<Option<Vec<u8>>, crate::accord::apply::RowReadError> {
+        let Some(reader) = self.reader.as_ref() else {
+            return Ok(None);
+        };
         let (keyspace, table) = (read.keyspace, read.table);
-        match reader.read_for(read, key, t) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                // Fail loud in logs; the coordinator treats a missing row-vote as
-                // "no dissent" only when it has F+1 agreement, so a read error
-                // here surfaces as the replica abstaining (no current_row), never
-                // as a fabricated success.
-                tracing::error!(%e, keyspace, table, "accord: read_row_at failed during ReadVote");
-                None
-            }
+        reader.read_for(read, key, t).inspect_err(|e| {
+            tracing::error!(%e, keyspace, table, "accord: row read failed during ReadVote; abstaining");
+        })
+    }
+
+    /// This node's columns of `keyspace.table`, for the replicas of a
+    /// read-vote to answer in (see
+    /// [`StorageReader::column_layout`]).
+    pub fn column_layout(
+        &self,
+        keyspace: &str,
+        table: &str,
+    ) -> Result<
+        Option<Arc<ferrosa_storage::column_layout::ColumnLayout>>,
+        crate::accord::apply::RowReadError,
+    > {
+        match self.reader.as_ref() {
+            Some(reader) => reader.column_layout(keyspace, table),
+            None => Ok(None),
         }
     }
 

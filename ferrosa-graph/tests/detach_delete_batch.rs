@@ -29,7 +29,7 @@ use ferrosa_schema::{
     AuthMethod, ClusteringOrder, ColumnKind, ColumnMetadata, DeploymentMode, EnvSecretsProvider,
     PasswordHasher, PasswordPolicy, RateLimitConfig, Schema, SchemaConfig, TestAuditSink,
 };
-use ferrosa_sstable::types::{Partition, Row};
+use ferrosa_sstable::types::Partition;
 use ferrosa_storage::write_set_stage::StagedWriteSet;
 use ferrosa_storage::{
     CommitLogConfig, CompactionConfig, Mutation, StorageEngine, StorageEngineConfig,
@@ -352,7 +352,7 @@ impl GraphWrite for Counting {
         &self,
         table_id: &TableId,
         key: &DecoratedKey,
-        row: Arc<Row>,
+        row: ferrosa_storage::column_layout::PlannedRow,
         timestamp: i64,
         cl: ConsistencyLevel,
         strategy: &ReplicationStrategy,

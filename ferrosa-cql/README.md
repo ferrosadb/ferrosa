@@ -846,3 +846,9 @@ of a whole column and its fields are rejected before the write.
 UDTs are schema types. The WASM function runtime does not participate.
 Legacy whole-value columns without the field layout require migration
 before partial updates. No automatic migration runs at startup.
+
+## Write frames name their columns (t_91e466cd)
+
+An Accord write-set frame ends with the column layout its rows were built under,
+so a replica whose `ALTER TABLE` state differs stores each value under the right
+column or refuses it. See `ferrosa-cluster/specs/row-column-layout.md`.

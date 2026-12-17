@@ -11,7 +11,7 @@ use futures::StreamExt;
 
 use crate::raft::Token;
 use crate::ring::TokenRing;
-use crate::streaming::{StreamConfig, StreamSender, StreamedMutation};
+use crate::streaming::{NumberedRows, StreamConfig, StreamSender, StreamedMutation};
 
 /// A plan describing which tokens to move between nodes to achieve balance.
 #[derive(Debug, Clone)]
@@ -201,7 +201,16 @@ pub async fn execute_rebalance(
             // a reassignment if the token ring currently maps it to the local
             // node AND its token is in the set being moved to a target.
             let mut streamed_for_table = 0usize;
-            let mut partitions = storage.range_iter(&table_id, None, None);
+            // Opening the scan fixes the columns of every partition it yields.
+            let opened = storage
+                .read_with_layout(&table_id, || Ok(storage.range_iter(&table_id, None, None)));
+            let (mut partitions, layout) = match opened {
+                Ok(opened) => opened,
+                Err(e) => {
+                    tracing::warn!(%e, ks, tbl, "rebalance: failed to open the table");
+                    continue;
+                }
+            };
 
             while let Some(partition) = partitions.next().await {
                 let partition = match partition {
@@ -231,14 +240,21 @@ pub async fn execute_rebalance(
                         }
                     };
 
-                    let target_uuid = ring
-                        .get_node(target_node_id)
-                        .map(|n| n.host_id)
-                        .unwrap_or_default();
+                    let Some(target) = ring.get_node(target_node_id) else {
+                        tracing::warn!(
+                            target = target_node_id,
+                            "rebalance: {ks}.{tbl} partition not sent, its target left the ring"
+                        );
+                        continue;
+                    };
+                    let target_uuid = target.host_id;
                     session_counter += 1;
 
                     if let Err(e) = StreamSender::send_stream(
-                        vec![mutation],
+                        NumberedRows {
+                            layout: &layout,
+                            mutations: vec![mutation],
+                        },
                         peer_manager,
                         target_uuid,
                         session_counter,

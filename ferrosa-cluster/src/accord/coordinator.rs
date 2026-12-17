@@ -2466,8 +2466,15 @@ impl AccordCoordinatorDriver {
                 key: key.clone(),
                 predicate: self.read_predicate.clone(),
             };
-            let read_bytes = bincode::serialize(&read_payload)
+            let mut read_bytes = bincode::serialize(&read_payload)
                 .map_err(|e| AccordDriverError::Codec(e.to_string()))?;
+            // Every replica, this node included, answers in these columns: the
+            // votes are compared byte for byte, and the gate decodes the result
+            // with this node's schema.
+            let layout = self.read_vote_layout().await?;
+            if let Some(layout) = &layout {
+                read_bytes.extend_from_slice(layout.encoded());
+            }
             let read_msg = Message::AccordRead(Bytes::from(read_bytes));
 
             let mut votes_true = 0usize;
@@ -2534,16 +2541,18 @@ impl AccordCoordinatorDriver {
                         {
                             let predicate = self.read_predicate.clone();
                             let k = key.clone();
+                            let layout = layout.clone();
                             let row =
                                 crate::accord::handlers::on_state_machine(local_sm, move |sm| {
                                     let read = predicate
                                         .row_read()
-                                        .expect("a row-reading predicate names its row");
+                                        .expect("a row-reading predicate names its row")
+                                        .in_layout(layout.as_deref());
                                     sm.read_row_bytes_at(read, &k, commit_t)
                                 })
                                 .await;
-                            // `None` is a cancelled read (logged): abstain.
-                            if let Some(row) = row {
+                            // A cancelled or failed read (both logged): abstain.
+                            if let Some(Ok(row)) = row {
                                 read_rows.push(row.unwrap_or_default());
                             }
                         } else {
@@ -2555,7 +2564,7 @@ impl AccordCoordinatorDriver {
                             // fails loud below rather than treating a stale read as truth.
                         }
                     } else if let Some(reader) = &self.local_reader {
-                        match reader.read_for(read, &key, commit_t) {
+                        match reader.read_for(read.in_layout(layout.as_deref()), &key, commit_t) {
                             Ok(bytes) => read_rows.push(bytes.unwrap_or_default()),
                             Err(e) => {
                                 return Err(AccordDriverError::Network(format!(
@@ -2749,6 +2758,29 @@ impl AccordCoordinatorDriver {
         residency!("order.readvote_done");
 
         Ok((commit_t, commit_deps))
+    }
+
+    /// The columns a row-reading read-vote asks its replicas to answer in: this
+    /// node's. `None` when the vote reads no row, or without storage (tests).
+    async fn read_vote_layout(
+        &self,
+    ) -> Result<Option<Arc<ferrosa_storage::column_layout::ColumnLayout>>, AccordDriverError> {
+        let Some(read) = self.read_predicate.row_read() else {
+            return Ok(None);
+        };
+        let layout = if let Some(local_sm) = &self.local_accord_state {
+            let (keyspace, table) = (read.keyspace.to_owned(), read.table.to_owned());
+            crate::accord::handlers::on_state_machine(local_sm, move |sm| {
+                sm.column_layout(&keyspace, &table)
+            })
+            .await
+            .ok_or_else(|| AccordDriverError::Network("the node is shutting down".into()))?
+        } else if let Some(reader) = &self.local_reader {
+            reader.column_layout(read.keyspace, read.table)
+        } else {
+            Ok(None)
+        };
+        layout.map_err(|e| AccordDriverError::Network(e.to_string()))
     }
 
     /// Phase 5 of [`Self::run_transaction`]: apply the committed transaction
@@ -3946,6 +3978,7 @@ mod tests {
 
         let vote = |cell_ts: i64, mutation_ts: i64| {
             let m = Mutation {
+                layout: None,
                 mutation_id: [0u8; 16],
                 keyspace: "ks".to_string(),
                 table: "t".to_string(),

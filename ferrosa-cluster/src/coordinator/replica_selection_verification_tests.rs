@@ -303,7 +303,11 @@ async fn exercise(topology: Topology, operation: Operation) -> crate::error::Res
                     .coordinate_write_nts(
                         &table,
                         &key,
-                        partition(0).rows.remove(0),
+                        crate::row_layout::planned_now(
+                            &coordinator.storage,
+                            &table,
+                            partition(0).rows.remove(0),
+                        ),
                         3000,
                         ConsistencyLevel::Quorum,
                         &strategy,

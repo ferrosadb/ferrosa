@@ -187,6 +187,7 @@ impl MaterializedRollup {
             .collect();
 
         Mutation {
+            layout: None,
             mutation_id: materialization_mutation_id(
                 &self.target.target_table,
                 &self.partition_key,

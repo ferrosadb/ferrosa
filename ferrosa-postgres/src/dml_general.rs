@@ -494,7 +494,8 @@ impl Writer<'_> {
             key,
             vec![Arc::new(row)],
             timestamp,
-        ))
+        )
+        .planned_under(&crate::query::planned_columns(meta)?))
     }
 
     /// D13: queue the row's trigger event (`OLD` is the new row with the assigned columns put

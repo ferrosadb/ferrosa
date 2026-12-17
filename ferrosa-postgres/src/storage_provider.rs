@@ -106,6 +106,7 @@ use std::sync::{Arc, Mutex};
 use ferrosa_common::{CqlType, CqlValue};
 use ferrosa_schema::{ColumnKind, Schema, TableMetadata};
 use ferrosa_sql::{Column, RelSchema, Row, TableProvider, Value};
+use ferrosa_storage::column_layout::ColumnLayout;
 use ferrosa_storage::{StorageEngine, TableId};
 use futures::{FutureExt, StreamExt};
 use tokio::runtime::Handle;
@@ -342,6 +343,8 @@ pub(crate) struct TableCodec {
     ck: Vec<usize>,
     /// Storage ordinal -> declared-index map for regular/static columns.
     storage_to_table: Vec<usize>,
+    /// The columns `storage_to_table` is indexed by.
+    columns: Arc<ColumnLayout>,
 }
 
 impl TableCodec {
@@ -373,6 +376,7 @@ impl TableCodec {
             pk: pk_indices(meta),
             ck: ck_indices(meta),
             storage_to_table: storage_to_table_indices(meta),
+            columns: ColumnLayout::for_table(meta).map_err(|error| error.to_string())?,
         })
     }
 
@@ -1343,7 +1347,11 @@ where
             continue;
         }
         let pk_parts = ferrosa_row_bridge::decode_pk(&mutation.key, codec.pk.len());
-        for mutation_row in &mutation.rows {
+        // The statement may have numbered its cells before an ALTER.
+        let rows = mutation
+            .rows_numbered_by(&codec.columns)
+            .map_err(|error| error.to_string())?;
+        for mutation_row in rows.iter() {
             let ck_parts =
                 ferrosa_row_bridge::decode_clustering(&mutation_row.clustering, codec.ck.len());
             let mut key = Vec::with_capacity(codec.pk.len() + codec.ck.len());
@@ -2819,6 +2827,7 @@ mod tests {
         // before-image); the rest are MISSING (no storage row).
         let mutations: Vec<ferrosa_storage::Mutation> = (0..TOTAL)
             .map(|i| ferrosa_storage::Mutation {
+                layout: None,
                 mutation_id: [0x42u8; 16],
                 keyspace: "ks".to_string(),
                 table: "t".to_string(),
@@ -2883,8 +2892,14 @@ mod tests {
             saw_present_before |= got.iter().any(|change| change.before.is_some());
             saw_missing_before |= got.iter().any(|change| change.before.is_none());
 
-            let mut bytes = vec![0; mutation.serialized_size()];
-            mutation.serialize_into(&mut bytes);
+            let mut bytes = Vec::new();
+            let columns = engine
+                .column_layout(&ferrosa_storage::TableId::new(
+                    &mutation.keyspace,
+                    &mutation.table,
+                ))
+                .unwrap();
+            mutation.serialize_with_layout_into(&columns, &mut bytes);
             assert_eq!(
                 storage,
                 bytes.as_slice(),
@@ -2927,6 +2942,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, width)| ferrosa_storage::Mutation {
+                layout: None,
                 mutation_id: [0x5Au8; 16],
                 keyspace: "ks".to_string(),
                 table: "t".to_string(),
@@ -2945,8 +2961,14 @@ mod tests {
         let fresh: Vec<Vec<u8>> = mutations
             .iter()
             .map(|mutation| {
-                let mut bytes = vec![0; mutation.serialized_size()];
-                mutation.serialize_into(&mut bytes);
+                let mut bytes = Vec::new();
+                let columns = engine
+                    .column_layout(&ferrosa_storage::TableId::new(
+                        &mutation.keyspace,
+                        &mutation.table,
+                    ))
+                    .unwrap();
+                mutation.serialize_with_layout_into(&columns, &mut bytes);
                 bytes
             })
             .collect();
@@ -3023,6 +3045,7 @@ mod tests {
 
         let mutations: Vec<ferrosa_storage::Mutation> = (0..TOTAL)
             .map(|i| ferrosa_storage::Mutation {
+                layout: None,
                 mutation_id: [0x33u8; 16],
                 keyspace: "ks".to_string(),
                 table: "t".to_string(),

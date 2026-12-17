@@ -5,7 +5,9 @@ use bytes::Bytes;
 use ferrosa_net::message::Message;
 use ferrosa_net::rpc::handler::{PeerId, RpcHandler};
 
-use crate::pair::coordinator::{decode_batch, decode_mutation, PairCoordinator};
+use ferrosa_storage::Mutation;
+
+use crate::pair::coordinator::{decode_batch_with_layouts, PairCoordinator};
 use crate::pair::PairRole;
 
 /// Handles incoming PairWriteForward messages.
@@ -31,10 +33,17 @@ impl RpcHandler for PairWriteForwardHandler {
             _ => return None,
         };
 
-        let mutation = match decode_mutation(&body) {
-            Ok(m) => m,
+        let received = match Mutation::deserialize_with_layout(&body, None) {
+            Ok(received) => received,
             Err(e) => {
                 tracing::error!("failed to decode PairWriteForward: {e}");
+                return None;
+            }
+        };
+        let mutation = match self.coordinator.map_received(vec![received]).await {
+            Ok(mut mapped) => mapped.pop()?,
+            Err(e) => {
+                tracing::error!("PairWriteForward refused, not sending ACK: {e}");
                 return None;
             }
         };
@@ -94,10 +103,17 @@ impl RpcHandler for PairBatchForwardHandler {
             Message::PairBatchForward(b) => b,
             _ => return None,
         };
-        let (_batch_id, mutations) = match decode_batch(&body) {
+        let (_batch_id, received) = match decode_batch_with_layouts(&body) {
             Ok(decoded) => decoded,
             Err(e) => {
                 tracing::error!("failed to decode PairBatchForward: {e}");
+                return None;
+            }
+        };
+        let mutations = match self.coordinator.map_received(received).await {
+            Ok(mapped) => mapped,
+            Err(e) => {
+                tracing::error!("PairBatchForward refused, not sending ACK: {e}");
                 return None;
             }
         };
