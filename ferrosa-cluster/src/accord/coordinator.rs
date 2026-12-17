@@ -1199,6 +1199,27 @@ impl AccordCoordinatorDriver {
         }
     }
 
+    /// Wait for the answers to a voting step, but not past the deadline.
+    ///
+    /// Once this coordinator's clock has reached the deadline, the check that
+    /// follows the step refuses the write whatever else is answered, and only
+    /// this coordinator could send its Apply. So the write is missed already,
+    /// and waiting on, for a replica that is silent, would hold its key until
+    /// the RPC times out. The steps in flight are refused where they arrive.
+    async fn before_deadline<T>(
+        &self,
+        answers: impl std::future::Future<Output = T>,
+    ) -> Result<T, AccordDriverError> {
+        let Some((deadline, clock)) = &self.deadline else {
+            return Ok(answers.await);
+        };
+        tokio::select! {
+            biased;
+            answers = answers => Ok(answers),
+            () = clock.wait_until_reached(*deadline) => Err(AccordDriverError::DeadlineExceeded),
+        }
+    }
+
     /// Refuse a deadline this transaction or one of its replicas cannot honour.
     ///
     /// A replica whose capabilities are unknown has never connected here. It
@@ -2400,7 +2421,9 @@ impl AccordCoordinatorDriver {
                     });
 
                     let mut accept_error = None;
-                    while let Some((peer_id, result)) = accept_rx.recv().await {
+                    while let Some((peer_id, result)) =
+                        self.before_deadline(accept_rx.recv()).await?
+                    {
                         if accept_error.is_some() {
                             continue;
                         }
@@ -2587,10 +2610,8 @@ impl AccordCoordinatorDriver {
                     .map(|ok| ok.txn_id == commit_txn)
                     .unwrap_or(false))
         };
-        if !self
-            .quorum_broadcast(commit_msg, &participant, is_commit_ok)
-            .await
-        {
+        let committed = self.quorum_broadcast(commit_msg, &participant, is_commit_ok);
+        if !self.before_deadline(committed).await? {
             // No Apply follows a commit without a quorum, so this is definite.
             if refused_late.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(AccordDriverError::DeadlineExceeded);

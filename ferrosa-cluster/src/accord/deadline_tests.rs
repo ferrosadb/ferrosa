@@ -32,6 +32,7 @@ const UNCERTAINTY: Duration = Duration::from_millis(500);
 #[derive(Clone)]
 struct TestClocks {
     base_ns: u64,
+    start: tokio::time::Instant,
     advanced_ms: Arc<AtomicI64>,
     skew_ms: [Arc<AtomicI64>; 3],
 }
@@ -40,6 +41,7 @@ impl TestClocks {
     fn new() -> Self {
         Self {
             base_ns: system_now_ns(),
+            start: tokio::time::Instant::now(),
             advanced_ms: Arc::default(),
             skew_ms: Default::default(),
         }
@@ -50,7 +52,8 @@ impl TestClocks {
     }
 
     fn true_ms(&self) -> i64 {
-        self.advanced_ms.load(Ordering::SeqCst)
+        let elapsed = i64::try_from(self.start.elapsed().as_millis()).expect("fits");
+        self.advanced_ms.load(Ordering::SeqCst) + elapsed
     }
 
     /// A deadline `ms` after the start of the test.
@@ -60,14 +63,10 @@ impl TestClocks {
     }
 
     fn node(&self, index: usize) -> DeadlineClock {
-        let (base, advanced, skew) = (
-            self.base_ns,
-            Arc::clone(&self.advanced_ms),
-            Arc::clone(&self.skew_ms[index]),
-        );
+        let (base, clocks, skew) = (self.base_ns, self.clone(), Arc::clone(&self.skew_ms[index]));
         DeadlineClock::new(
             move || {
-                let ms = advanced.load(Ordering::SeqCst) + skew.load(Ordering::SeqCst);
+                let ms = clocks.true_ms() + skew.load(Ordering::SeqCst);
                 base.saturating_add_signed(ms * 1_000_000)
             },
             UNCERTAINTY,
@@ -93,7 +92,7 @@ impl StorageApplier for CountingApplier {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Step {
     PreAccept,
     Accept,
@@ -129,6 +128,8 @@ struct Net {
     handlers: Vec<AccordHandler>,
     capabilities: Mutex<HashMap<Uuid, Option<bool>>>,
     hook: Mutex<Option<Hook>>,
+    /// How long a step to a replica is on its way.
+    delay: Mutex<HashMap<(usize, Step), Duration>>,
     sent: Mutex<Vec<(usize, Message)>>,
     /// True time of each acknowledged commit, for the oracle.
     commit_acks_ms: Mutex<Vec<i64>>,
@@ -150,6 +151,10 @@ impl AccordTransport for Net {
             if !hook(index, step) {
                 return Err(NetError::Timeout("dropped by the test".into()));
             }
+        }
+        let delay = self.delay.lock().get(&(index, step)).copied();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
         }
         let reply = self.deliver(index, msg).await;
         if step == Step::Commit && matches!(reply, Some(Message::AccordCommit(_))) {
@@ -220,6 +225,7 @@ impl Cluster {
             handlers,
             capabilities: Mutex::default(),
             hook: Mutex::default(),
+            delay: Mutex::default(),
             sent: Mutex::default(),
             commit_acks_ms: Mutex::default(),
             clocks: clocks.clone(),
@@ -360,6 +366,39 @@ async fn a_commit_delivered_after_the_deadline_is_not_acknowledged() {
     assert!(is_missed(&c.write(10_000).await));
     assert!(c.sent(Step::Commit) > 0);
     assert!(c.nothing_applied());
+}
+
+/// With one replica silent the write needs the other one. When that one answers
+/// too late, the write is missed, whatever the silent replica does. Waiting for
+/// it anyway kept the key blocked until the RPC timed out, and on a cluster with
+/// a paused node every write on the partition failed in that time.
+async fn a_missed_write_does_not_wait_for_a_silent_replica(step: Step) {
+    let c = Cluster::new();
+    if step == Step::Accept {
+        c.force_slow_path(50);
+    }
+    let ten_seconds = Duration::from_secs(10);
+    let slow = [
+        ((1, step), Duration::from_millis(1_600)),
+        ((2, step), ten_seconds),
+    ];
+    c.net.delay.lock().extend(slow);
+    let start = tokio::time::Instant::now();
+    assert!(is_missed(&c.write(2_000).await));
+    let waited = start.elapsed();
+    assert!(waited < Duration::from_millis(1_700), "waited {waited:?}");
+    tokio::time::sleep(2 * ten_seconds).await;
+    assert!(c.sent(step) > 0 && c.nothing_applied());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missed_accept_does_not_wait_for_a_silent_replica() {
+    a_missed_write_does_not_wait_for_a_silent_replica(Step::Accept).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missed_commit_does_not_wait_for_a_silent_replica() {
+    a_missed_write_does_not_wait_for_a_silent_replica(Step::Commit).await;
 }
 
 /// Clocks are early, yet a conflict moves the execution time past the deadline.
