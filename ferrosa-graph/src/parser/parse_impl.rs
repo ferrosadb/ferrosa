@@ -1485,6 +1485,18 @@ impl<'input> Parser<'input> {
                     return self.parse_pattern_predicate_from_start(start_var, next_span, true);
                 }
 
+                if let Expr::PatternPredicate {
+                    start_var,
+                    hops,
+                    negated,
+                } = inner
+                {
+                    return Ok(Expr::PatternPredicate {
+                        start_var,
+                        hops,
+                        negated: !negated,
+                    });
+                }
                 return Ok(Expr::Not(Box::new(inner)));
             }
 
@@ -1531,6 +1543,7 @@ impl<'input> Parser<'input> {
                 ));
             }
             let Pattern::Node {
+                var: target_var,
                 label: target_label,
                 props: target_props,
                 ..
@@ -1539,6 +1552,7 @@ impl<'input> Parser<'input> {
                 unreachable!("parse_node_pattern returns Pattern::Node")
             };
             hops.push(PatternPredicateHop {
+                target_var,
                 rel_type,
                 direction,
                 target_label,
@@ -1781,8 +1795,10 @@ impl<'input> Parser<'input> {
                         index: Box::new(index),
                     };
                 }
-            } else if matches!(expr, Expr::Function { .. } | Expr::Index { .. })
-                && self.lexer.eat(&TokenKind::Dot)?
+            } else if matches!(
+                expr,
+                Expr::Function { .. } | Expr::Index { .. } | Expr::Property { .. }
+            ) && self.lexer.eat(&TokenKind::Dot)?
             {
                 let name = self.parse_label_name()?;
                 expr = Expr::Index {
@@ -2058,7 +2074,27 @@ impl<'input> Parser<'input> {
         })
     }
 
+    // Keep non-recursive token handling off the recursive parenthesis stack.
     fn parse_primary(&mut self) -> ParseResult<Expr> {
+        if self.lexer.peek()?.kind != TokenKind::LParen {
+            return self.parse_atom();
+        }
+        // Parenthesized expression — recursion depth is tracked
+        // via parse_expr's enter_expr/exit_expr.
+        self.lexer.next_token()?;
+        let expr = self.parse_expr()?;
+        self.lexer.expect(&TokenKind::RParen)?;
+        if let Expr::Var(ref var) = expr {
+            let next = self.lexer.peek()?;
+            if matches!(next.kind, TokenKind::DashBracket | TokenKind::ArrowLeft) {
+                let span = next.span;
+                return self.parse_pattern_predicate_from_start(var.clone(), span, false);
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_atom(&mut self) -> ParseResult<Expr> {
         let tok = self.lexer.peek()?;
         match &tok.kind {
             TokenKind::Integer(_) => {
@@ -2130,14 +2166,6 @@ impl<'input> Parser<'input> {
             }
             TokenKind::LBracket => self.parse_bracket_expr(),
             TokenKind::LBrace => Ok(Expr::Map(self.parse_prop_map()?)),
-            TokenKind::LParen => {
-                // Parenthesized expression — recursion depth is tracked
-                // via parse_expr's enter_expr/exit_expr.
-                self.lexer.next_token()?;
-                let expr = self.parse_expr()?;
-                self.lexer.expect(&TokenKind::RParen)?;
-                Ok(expr)
-            }
             TokenKind::Ident(_) => {
                 let tok = self.lexer.next_token()?;
                 let name = if let TokenKind::Ident(s) = tok.kind {

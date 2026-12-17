@@ -1621,3 +1621,34 @@ async fn successive_with_clauses_filter_grouped_ranges_after_distinct() {
     use PackValue::Int;
     assert_eq!(f.query(&mut c, q).await, vec![vec![Int(1), Int(2)]]);
 }
+
+#[tokio::test]
+async fn latest_per_group_uses_bound_endpoints_for_relationship_test() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Person {id:1})",
+        "CREATE (n:Person {id:2})",
+        "CREATE (n:Person {id:3})",
+        "MATCH (a:Person {id:1}),(b:Person {id:2}) CREATE (a)-[:KNOWS]->(b)",
+        "MATCH (a:Person {id:3}),(b:Person {id:2}) CREATE (a)-[:KNOWS]->(b)",
+        "MATCH (a:Person {id:1}),(b:Person {id:2}) CREATE (a)-[:LIKES {time:10}]->(b)",
+        "MATCH (a:Person {id:1}),(b:Person {id:3}) CREATE (a)-[:LIKES {time:20}]->(b)",
+        "MATCH (a:Person {id:2}),(b:Person {id:1}) CREATE (a)-[:LIKES {time:30}]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q="MATCH (p:Person)-[l:LIKES]->(m:Person) WITH p,m,l.time AS t ORDER BY t DESC WITH p,m,head(collect({msg:m,time:t})) AS latest RETURN p.id,latest.msg.id,not((p)-[:KNOWS]-(m)) AS isNew ORDER BY p.id";
+    use PackValue::{Bool, Int};
+    let r = f.query(&mut c, q).await;
+    assert_eq!(r.len(), 3);
+    assert!(r.contains(&vec![Int(1), Int(3), Bool(true)]));
+    assert!(r.contains(&vec![Int(2), Int(1), Bool(false)]));
+    let q="MATCH (p:Person)-[l:LIKES]->(m:Person) WITH p,m,l.time AS t ORDER BY t DESC WITH p,head(collect({msg:m,time:t})) AS latest RETURN p.id,latest.msg.id ORDER BY p.id";
+    assert_eq!(
+        f.query(&mut c, q).await,
+        vec![vec![Int(1), Int(3)], vec![Int(2), Int(1)]]
+    );
+    let incoming = "MATCH (m:Person {id:1})<-[l:LIKES]-(p:Person) RETURN l.time";
+    assert_eq!(f.query(&mut c, incoming).await, vec![vec![Int(30)]]);
+}

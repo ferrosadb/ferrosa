@@ -2818,6 +2818,15 @@ async fn expand_optional_state(
             ) else {
                 continue;
             };
+            // The adjacency entry follows the traversal direction. The edge
+            // table and the relationship value always use stored orientation.
+            // traversable_neighbor_id validated the direction component above.
+            let incoming = row.clustering.get(2) == Some(&DIRECTION_IN);
+            let (source, target) = if incoming {
+                (neighbor_id.as_slice(), vertex_key.key.as_bytes())
+            } else {
+                (vertex_key.key.as_bytes(), neighbor_id.as_slice())
+            };
             let edge_match = if !hop.prop_filters.is_empty() || hop.rel_var.is_some() {
                 if let (Some(et), Some(meta)) = (hop.edge_table.as_ref(), edge_meta.as_ref()) {
                     let edge_tid = TableId::new(&et.keyspace, &et.table);
@@ -2827,8 +2836,8 @@ async fn expand_optional_state(
                         meta,
                         &state.bindings,
                         &hop.prop_filters,
-                        vertex_key.key.as_bytes(),
-                        &neighbor_id,
+                        source,
+                        target,
                         schema,
                     )
                     .await?
@@ -2901,8 +2910,8 @@ async fn expand_optional_state(
                     row,
                     edge_match.as_ref(),
                     hop.edge_label.as_deref(),
-                    vertex_key,
-                    &neighbor_id,
+                    if incoming { &neighbor_key } else { vertex_key },
+                    target,
                 );
                 bindings.insert(rel_var.clone(), edge_json);
             }
@@ -4061,8 +4070,8 @@ async fn hydrate_hop_neighbor(
                 meta,
                 &state.bindings,
                 &hop.prop_filters,
-                vertex_key.key.as_bytes(),
-                &neighbor_id,
+                src,
+                dst,
                 schema,
             )
             .await?
@@ -4128,8 +4137,12 @@ async fn hydrate_hop_neighbor(
             row,
             edge_match.as_ref(),
             eff_edge_label,
-            vertex_key,
-            &neighbor_id,
+            if neighbor_direction == DIRECTION_IN {
+                &neighbor_key
+            } else {
+                vertex_key
+            },
+            dst,
         );
         if let Some(meta) = eff_edge_meta {
             let endpoints: Vec<_> = ["graph.source", "graph.target"]

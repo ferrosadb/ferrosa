@@ -180,6 +180,7 @@ pub enum MapProjectionSelector {
 /// One relationship+target-node hop in a WHERE pattern predicate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PatternPredicateHop {
+    pub target_var: Option<String>,
     pub rel_type: Option<String>,
     pub direction: Direction,
     pub target_label: Option<String>,

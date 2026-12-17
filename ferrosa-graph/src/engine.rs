@@ -1898,6 +1898,66 @@ impl GraphEngine {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    async fn bound_relationship_exists(
+        &self,
+        request: QueryRequest<'_>,
+        bindings: &HashMap<String, Value>,
+        start: &str,
+        hops: &[crate::parser::PatternPredicateHop],
+    ) -> Result<bool> {
+        use futures::TryStreamExt as _;
+        let unsupported = || {
+            GraphError::Validation(
+                "projected pattern requires one typed relationship and two bound endpoints".into(),
+            )
+        };
+        let [hop] = hops else {
+            return Err(unsupported());
+        };
+        let end = hop.target_var.as_deref().ok_or_else(unsupported)?;
+        if hop.rel_type.is_none() || hop.target_label.is_some() || !hop.target_props.is_empty() {
+            return Err(unsupported());
+        }
+        let snap = self.schema.snapshot();
+        let vertex = |name: &str| -> Result<Pattern> {
+            let mut node = Pattern::Node {
+                var: Some(name.to_owned()),
+                label: None,
+                props: vec![],
+            };
+            bind_vertex_key(
+                &snap,
+                request.keyspace,
+                &mut node,
+                bindings.get(name).ok_or_else(unsupported)?,
+            )?;
+            Ok(node)
+        };
+        let rel = Pattern::Rel {
+            var: None,
+            rel_type: hop.rel_type.clone(),
+            direction: hop.direction,
+            props: vec![],
+            length_range: None,
+        };
+        let probe = Statement::Match {
+            pattern: vec![Pattern::Path(vec![vertex(start)?, rel, vertex(end)?])],
+            where_clause: None,
+            return_clause: ReturnClause {
+                items: vec![ReturnItem {
+                    expr: Expr::Literal(Literal::Integer(1)),
+                    alias: None,
+                }],
+                distinct: false,
+                order_by: vec![],
+                limit: Some(1),
+                skip: 0,
+            },
+        };
+        let (_, mut rows, _) = self.execute_statement_streaming(probe, request).await?;
+        Ok(rows.try_next().await?.is_some())
+    }
+
     async fn execute_bound_stream(
         &self,
         statement: Statement,
@@ -1959,13 +2019,41 @@ impl GraphEngine {
                 self.execute_statement_streaming(*source, request).await?;
             for (i, stage) in stages.iter().enumerate() {
                 let next = stages.get(i + 1).map_or(&return_clause, |s| &s.clause);
-                let mut trailing = TrailingReturn::new(next, &self.config)?;
+                let mut projected = std::borrow::Cow::Borrowed(next);
+                let mut checks = vec![];
+                for (idx, item) in next.items.iter().enumerate() {
+                    let (inner, invert) = match &item.expr {
+                        Expr::Not(e) => (e.as_ref(), true),
+                        e => (e, false),
+                    };
+                    if let Expr::PatternPredicate {
+                        start_var,
+                        hops,
+                        negated,
+                    } = inner
+                    {
+                        let key = format!(" predicate {idx}");
+                        let field = &mut projected.to_mut().items[idx];
+                        if field.alias.is_none() {
+                            field.alias = Some(build_columns(next)[idx].clone());
+                        }
+                        field.expr = Expr::Var(key.clone());
+                        checks.push((key, start_var, hops, invert ^ *negated));
+                    }
+                }
+                let mut trailing = TrailingReturn::new(&projected, &self.config)?;
                 while let Some(row) = rows.try_next().await? {
-                    let binding = cols.iter().cloned().zip(row).collect();
+                    let mut binding: HashMap<_, _> = cols.iter().cloned().zip(row).collect();
                     if let Some(filter) = &stage.where_clause {
                         if eval_expr(filter, &binding)? != Value::Bool(true) {
                             continue;
                         }
+                    }
+                    for (key, var, hops, invert) in &checks {
+                        let exists = self
+                            .bound_relationship_exists(request, &binding, var, hops)
+                            .await?;
+                        binding.insert(key.clone(), Value::Bool(exists ^ invert));
                     }
                     trailing.feed(&binding)?;
                 }
@@ -3170,6 +3258,7 @@ fn bind_expr_params(expr: Expr, params: &HashMap<String, Value>) -> Result<Expr>
                 .into_iter()
                 .map(|hop| {
                     Ok(crate::parser::PatternPredicateHop {
+                        target_var: hop.target_var,
                         rel_type: hop.rel_type,
                         direction: hop.direction,
                         target_label: hop.target_label,
@@ -3562,7 +3651,17 @@ fn bind_imported_vertex(
     let [Pattern::Path(parts)] = pattern.as_mut_slice() else {
         return Err(invalid());
     };
-    let Some(Pattern::Node { label, props, .. }) = parts.first_mut() else {
+    bind_vertex_key(snapshot, ks, parts.first_mut().ok_or_else(invalid)?, value)
+}
+
+fn bind_vertex_key(
+    snapshot: &ferrosa_schema::SchemaSnapshot,
+    ks: &str,
+    node: &mut Pattern,
+    value: &Value,
+) -> Result<()> {
+    let invalid = || GraphError::Validation("expected a vertex with complete primary key".into());
+    let Pattern::Node { label, props, .. } = node else {
         return Err(invalid());
     };
     let full = value
@@ -3748,6 +3847,23 @@ struct AggregateSlot {
     acc: Box<dyn Accumulator>,
 }
 
+/// head(collect(x)) only needs the first non-null input of each group.
+#[derive(Default)]
+struct FirstValue(Value);
+impl Accumulator for FirstValue {
+    fn accumulate(&mut self, value: &Value) {
+        if self.0.is_null() && !value.is_null() {
+            self.0 = value.clone();
+        }
+    }
+    fn finish(&self) -> Value {
+        self.0.clone()
+    }
+    fn name(&self) -> &str {
+        "head(collect)"
+    }
+}
+
 impl AggregateSlot {
     /// Validate a RETURN aggregate expression and start its accumulator.
     ///
@@ -3765,6 +3881,23 @@ impl AggregateSlot {
         let Expr::Function { name, args } = expr else {
             return Err(unsupported());
         };
+        if name.eq_ignore_ascii_case("head") {
+            if let [Expr::Function { name, args }] = args.as_slice() {
+                if let [arg] = args.as_slice() {
+                    if name.eq_ignore_ascii_case("collect")
+                        && !matches!(arg, Expr::Distinct(_))
+                        && !expr_contains_aggregate(arg)
+                    {
+                        return Ok(Self {
+                            arg: Some(arg.clone()),
+                            count_star: false,
+                            seen: None,
+                            acc: Box::new(FirstValue::default()),
+                        });
+                    }
+                }
+            }
+        }
         if !is_aggregate_function(name) {
             return Err(unsupported());
         }

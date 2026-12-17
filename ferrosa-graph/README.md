@@ -135,6 +135,11 @@ use those same stored endpoint keys.
   across matches. A single collect(DISTINCT vertex) immediately unwound
   before such a MATCH can use the distinct vertices directly. Arbitrary
   sequences of correlated and optional matches remain unsupported.
+- **Relationship projections** use the stored source and target when
+  reading incoming edge properties. In consecutive WITH stages,
+  `head(collect(x))` retains the first non-null value per group and
+  nested map access can select its properties. A one-hop typed predicate
+  can test two bound vertices in the final projection.
 - **Numeric projections** preserve integer sums until overflow or a floating
   input. Two comparisons can share a middle property or variable.
 - **Optional paths** can start at an earlier bound vertex. A repeated target
