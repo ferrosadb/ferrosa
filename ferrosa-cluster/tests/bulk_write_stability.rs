@@ -159,20 +159,24 @@ async fn setup_pair() -> (PairNode, PairNode, Arc<StorageEngine>, Arc<StorageEng
     (node1, node2, storage1, storage2)
 }
 
-/// The injected commit-log sync that the latency bounds below count in.
+/// The simulated commit-log sync that the latency bounds below count in.
 ///
-/// Every device sync on both nodes sleeps this long after the real sync, so
-/// a write's latency is a number of these plus the device's own time. The
-/// bounds compare two measurements taken in the same test, so the device's
-/// time is in both and cancels; they never compare against a wall-clock
-/// constant. Large against a loaded disk's F_FULLFSYNC (p99 118 ms under 27
-/// compilers on this Mac), so half of one is a margin the device cannot eat.
+/// Every device sync on both nodes takes this long INSTEAD of the real sync,
+/// so a write's latency is a number of these. The delay used to come on top of
+/// the real sync, on the assumption that the device's own time is in both
+/// measurements and cancels. It does not: a device stalls for one sync and not
+/// the next. Merge queue runs 49912205523 and 49919074435 failed on stalls of
+/// 160-300 ms, and on a busy Linux disk 18 of 25 runs failed where the same
+/// binary on tmpfs had no late write in 500 (t_389eb8b4).
 const SYNC: Duration = Duration::from_millis(400);
 
-/// Delays every commit-log sync on both nodes by `delay`.
-fn inject_sync_delay(storages: [&Arc<StorageEngine>; 2], delay: Duration) {
+/// Makes every commit-log sync on both nodes take `latency` without touching
+/// the disk; `Duration::ZERO` gives the real device back.
+fn simulate_sync(storages: [&Arc<StorageEngine>; 2], latency: Duration) {
     for storage in storages {
-        storage.commit_log_sync_faults_for_test().set_delay(delay);
+        storage
+            .commit_log_sync_faults_for_test()
+            .simulate_device(latency);
     }
 }
 
@@ -214,7 +218,7 @@ fn slowest(latencies: &[Duration]) -> Duration {
 /// write latencies spike, and on a 3-node cluster the Raft heartbeat is
 /// starved — causing an election storm.
 ///
-/// The bound is counted in injected syncs ([`SYNC`]), not milliseconds: a
+/// The bound is counted in simulated syncs ([`SYNC`]), not milliseconds: a
 /// lone sequential write waits for one sync on each node, in parallel, and
 /// for nothing else. Written before and after the 2000-write run, a write
 /// must cost the same sync within half of one; queueing behind leftover work
@@ -226,9 +230,9 @@ fn slowest(latencies: &[Duration]) -> Duration {
 #[serial]
 async fn sequential_bulk_writes_complete_without_timeout() {
     let (node1, _node2, storage1, storage2) = setup_pair().await;
-    inject_sync_delay([&storage1, &storage2], SYNC);
+    simulate_sync([&storage1, &storage2], SYNC);
     let before = timed_writes(&node1, 3_000_000, 3).await;
-    inject_sync_delay([&storage1, &storage2], Duration::ZERO);
+    simulate_sync([&storage1, &storage2], Duration::ZERO);
 
     let num_writes = 2000u64;
     let mut latencies = Vec::with_capacity(num_writes as usize);
@@ -292,7 +296,7 @@ async fn sequential_bulk_writes_complete_without_timeout() {
         latencies.len()
     );
 
-    inject_sync_delay([&storage1, &storage2], SYNC);
+    simulate_sync([&storage1, &storage2], SYNC);
     let after = timed_writes(&node1, 3_100_000, 5).await;
     eprintln!("  sync {SYNC:?}: a write before the run {before:?}, after it {after:?}");
 
@@ -302,9 +306,8 @@ async fn sequential_bulk_writes_complete_without_timeout() {
         before_max >= SYNC,
         "precondition: a write waits one injected sync ({SYNC:?}), took {before:?}"
     );
-    // The device's own time is in both, so the bound is relative to the
-    // write before the run: half a sync of slack, where waiting for any
-    // leftover work costs a whole one more.
+    // Half a sync of slack, where waiting for any leftover work costs a
+    // whole one more.
     assert!(
         after_max < before_max + SYNC / 2,
         "after {num_writes} sequential writes a write took {after_max:?}, before them \
@@ -414,7 +417,7 @@ async fn concurrent_burst_writes_measure_lane_saturation() {
 /// writer's work, rather than for its own durability, mirrors how Raft
 /// election timeouts get missed in production.
 ///
-/// The bound is counted in injected syncs ([`SYNC`]), not milliseconds.
+/// The bound is counted in simulated syncs ([`SYNC`]), not milliseconds.
 /// Alone, a probe waits for one sync on each node, in parallel. Beside one
 /// sequential bulk writer it may also wait out what is left of a sync
 /// already in flight (a range publishes only after every earlier range: a
@@ -429,7 +432,7 @@ async fn concurrent_burst_writes_measure_lane_saturation() {
 #[serial]
 async fn bulk_writes_do_not_starve_probe_latency() {
     let (node1, _node2, storage1, storage2) = setup_pair().await;
-    inject_sync_delay([&storage1, &storage2], SYNC);
+    simulate_sync([&storage1, &storage2], SYNC);
     let alone = timed_writes(&node1, 2_000_000, 3).await;
 
     let write_count = Arc::new(AtomicU64::new(0));
@@ -479,9 +482,8 @@ async fn bulk_writes_do_not_starve_probe_latency() {
         alone_max >= SYNC,
         "precondition: a probe alone waits one injected sync ({SYNC:?}), took {alone:?}"
     );
-    // The device's own time is in both measurements, so the bound is
-    // relative to the probe alone: half a sync of slack, where waiting for
-    // the writer's sync and then its own costs a whole one more.
+    // Half a sync of slack, where waiting for the writer's sync and then its
+    // own costs a whole one more.
     assert!(
         beside_max < alone_max + SYNC / 2,
         "a probe beside one sequential bulk writer took {beside_max:?}, alone {alone_max:?}, \
