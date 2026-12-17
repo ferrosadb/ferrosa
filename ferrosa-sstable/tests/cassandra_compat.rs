@@ -217,6 +217,7 @@ fn ferrosa_write_read_roundtrip_all_cell_types() {
         chunk_size: 65536,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
 
     let timestamp = 1_000_100i64;
@@ -517,6 +518,7 @@ fn ferrosa_roundtrips_nonfrozen_list_complex_column() {
         chunk_size: 65536,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
     let ts = 1_000_100i64;
 
@@ -600,6 +602,7 @@ fn ferrosa_roundtrips_complex_column_deletion() {
         chunk_size: 65536,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
 
     // Collection deletion at ts=499 (a `path=None` tombstone), one element at ts=500.
@@ -683,6 +686,7 @@ fn ferrosa_roundtrips_nonfrozen_set_map_and_tombstone() {
         chunk_size: 65536,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
     let ts = 1_000_100i64;
 
@@ -780,6 +784,7 @@ fn ferrosa_projected_read_over_complex_column() {
         chunk_size: 65536,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
     let ts = 1_000_100i64;
 
@@ -959,6 +964,7 @@ fn sstable_compat_simple_types() {
         chunk_size: 65536,
         verify_output: true,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
 
     let ts = 1_743_120_000_000_000i64;

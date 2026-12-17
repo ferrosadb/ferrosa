@@ -161,6 +161,7 @@ fn build(chunk_size: usize, partitions: usize, rows_per_partition: usize) -> Fix
         chunk_size,
         verify_output: false,
         format: Default::default(),
+        output_cache: ferrosa_sstable::OutputCache::Plain,
     };
 
     let mut writer = SSTableWriter::new(options, header());

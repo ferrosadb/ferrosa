@@ -121,18 +121,22 @@ struct ChunkCache {
     max_bytes: usize,
 }
 
+/// Whether readers use the legacy per-reader chunk cache instead of the
+/// process-wide resident cache. Explicit legacy overrides retain their old
+/// per-reader semantics; the process-wide override wins if both are set.
+pub(crate) fn legacy_chunk_cache_configured() -> bool {
+    std::env::var_os("FERROSA_STORAGE_CACHE_BYTES").is_none()
+        && [
+            "FERROSA_SSTABLE_CHUNK_CACHE_ENTRIES",
+            "FERROSA_SSTABLE_CHUNK_CACHE_BYTES",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+}
+
 impl ChunkCache {
     fn for_reader() -> Result<Self> {
-        // Explicit legacy overrides retain their old per-reader semantics.
-        // The process-wide override wins if both kinds are configured.
-        if std::env::var_os("FERROSA_STORAGE_CACHE_BYTES").is_none()
-            && [
-                "FERROSA_SSTABLE_CHUNK_CACHE_ENTRIES",
-                "FERROSA_SSTABLE_CHUNK_CACHE_BYTES",
-            ]
-            .iter()
-            .any(|name| std::env::var_os(name).is_some())
-        {
+        if legacy_chunk_cache_configured() {
             return Ok(Self::new(ChunkCacheConfig::from_env()));
         }
         let mut cache = Self::new(ChunkCacheConfig {
@@ -1512,6 +1516,37 @@ impl<R: ReadAt> SSTableReader<R> {
         Ok(())
     }
 
+    /// Take over the chunks its writer wrote through to the resident cache
+    /// ([`crate::OutputCache::WriteThrough`]), so reads of what was just
+    /// written are served from memory without reading `Data.db`. They belong
+    /// to the cache this reader would otherwise start empty: the compressed
+    /// file's decompressed chunks, or an uncompressed file's `CRC.db`-verified
+    /// ones. A file whose chunks are not cached here (`fnf`, no `CRC.db`,
+    /// legacy per-reader cache) drops them, which evicts them.
+    pub fn adopt_written_chunks(&mut self, written: crate::resident_cache::WrittenChunks) {
+        if self.fnf.is_some() {
+            return;
+        }
+        let cache = if self.compression_info.is_some() {
+            &mut self.decompressed_chunks
+        } else if self.crc_table.is_some() {
+            &mut self.verified_uncompressed_chunks
+        } else {
+            return;
+        };
+        if cache.resident.is_some() {
+            cache.resident = Some(written.into_handle());
+        }
+    }
+
+    /// How many of this SSTable's data chunks reached the resident cache by
+    /// reading `Data.db` back, as opposed to being written through by the
+    /// writer that produced it. `0` when its chunks are not cacheable.
+    pub fn data_chunks_loaded_from_file(&self) -> u64 {
+        self.resident_handle()
+            .map_or(0, |cache| cache.file_loaded_chunks())
+    }
+
     /// `(resident, total)` data chunks of this SSTable in the process-wide
     /// resident cache. `(0, 0)` when its chunks are not cacheable (no
     /// resident cache, or an uncompressed file without `CRC.db`).
@@ -1520,59 +1555,6 @@ impl<R: ReadAt> SSTableReader<R> {
             return (0, 0);
         };
         (cache.resident_count(total), total)
-    }
-
-    /// Load this SSTable's data chunks into the resident cache before it
-    /// serves reads (t_2aa63e9e step 4): a file written with `O_DIRECT` is in
-    /// no cache, so without this its first reads each miss to the device.
-    /// Best effort and observable: the report says how far it got and why it
-    /// stopped; the cache counts warmed chunks, skips and incomplete warms.
-    pub fn warm_resident_cache(
-        &self,
-        config: &crate::resident_cache::WarmConfig,
-    ) -> crate::resident_cache::WarmReport {
-        use crate::resident_cache::{WarmOutcome, WarmReport};
-        let source = match self.data_source() {
-            Ok(source) => source,
-            Err(error) => return WarmReport::skipped(WarmOutcome::Failed(error.to_string())),
-        };
-        match &source {
-            ReadSource::Compressed(d) => match &d.cache.resident {
-                Some(cache) => cache.warm(&CompressedSource { data: d, cache }, config),
-                None => WarmReport::skipped(WarmOutcome::NotCacheable),
-            },
-            ReadSource::Verified(d) => match &d.cache.resident {
-                Some(cache) => cache.warm(&UncompressedSource { data: d }, config),
-                None => WarmReport::skipped(WarmOutcome::NotCacheable),
-            },
-            // A compaction source peeks the cache and reads the rest once; it
-            // is built only by the compaction scan, never by `data_source`.
-            ReadSource::Raw(_) | ReadSource::Scan(_) | ReadSource::Compaction(_) => {
-                WarmReport::skipped(WarmOutcome::NotCacheable)
-            }
-            // An `fnf` slot is cached as a chunk is.
-            ReadSource::Fnf(_) => match (&self.fnf, &self.decompressed_chunks.resident) {
-                (Some(file), Some(cache)) => cache.warm(
-                    &fnf_source::FnfSlots {
-                        data: &self.data,
-                        file,
-                    },
-                    config,
-                ),
-                _ => WarmReport::skipped(WarmOutcome::NotCacheable),
-            },
-        }
-    }
-
-    /// Lock this SSTable's demand-paged index components (`Partitions.db`, `Rows.db`) before it
-    /// serves reads, from free index budget only, so its first inline reads are not handed off
-    /// as `index_mapped`. For a generation this node just wrote, before publication. `None` for
-    /// a component that is not a mapping (buffered, positional or in memory). Blocking.
-    pub fn lock_index_ahead(&self) -> [Option<crate::index_residency::LockAhead>; 2] {
-        [
-            self.partition_index.reader().lock_ahead(),
-            self.rows.lock_ahead(),
-        ]
     }
 
     fn resident_handle(&self) -> Option<&crate::resident_cache::chunks::CacheHandle> {
@@ -3336,6 +3318,83 @@ mod tests {
         );
     }
 
+    /// A writer asked to write through ([`crate::OutputCache::WriteThrough`])
+    /// admits every data chunk as it writes it, compressed or `CRC.db`-checked,
+    /// and the reader that adopts them reads the partition back from memory:
+    /// the bytes are the written bytes, and no chunk is read from `Data.db`.
+    fn write_through_admits_every_chunk(compression: Option<crate::Compression>) {
+        use crate::writer::{OutputCache, SSTableWriter, WriteOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let options = WriteOptions {
+            compression,
+            chunk_size: 4096,
+            verify_output: false,
+            bloom_fp_chance: 0.01,
+            format: Default::default(),
+            output_cache: OutputCache::WriteThrough,
+        };
+        let mut writer =
+            SSTableWriter::new_file_backed(options, test_header(), dir.path().join("Data.db"))
+                .unwrap();
+        let key = DecoratedKey::new(PartitionKey::from(b"hot".as_slice()));
+        let value = |i: usize| -> Vec<u8> { (0..600).map(|b| (b * 7 + i) as u8).collect() };
+        let rows: Vec<_> = (0..100)
+            .map(|i| {
+                Arc::new(crate::types::Row {
+                    clustering: (i as i32).to_be_bytes().to_vec(),
+                    cells: vec![(0, ferrosa_common::CellValue::live(value(i), 1_000_000))],
+                    deletion: crate::types::DeletionTime::LIVE,
+                    primary_key_liveness: crate::types::LivenessInfo::with_timestamp(1_000_000),
+                })
+            })
+            .collect();
+        writer
+            .add_partition(&Partition {
+                key: key.clone(),
+                deletion: crate::types::DeletionTime::LIVE,
+                static_row: None,
+                rows,
+            })
+            .unwrap();
+        let mut files = writer.finish_to_directory(dir.path()).unwrap();
+        let written = files.take_written_chunks().expect("write-through is on");
+        let output = files.read_to_memory().unwrap();
+        let crc = output.crc.clone();
+        let mut reader = SSTableReader::open(components_from(output)).unwrap();
+        if let Some(crc) = crc {
+            reader.load_crc_table(&crc).unwrap();
+        }
+        reader.adopt_written_chunks(written);
+
+        let (resident, total) = reader.resident_data_chunks();
+        assert!(total > 1, "the fixture spans several chunks, has {total}");
+        assert_eq!(resident, total, "every chunk is written through");
+        let partition = reader.get_partition(&key).unwrap().expect("partition");
+        assert_eq!(partition.rows.len(), 100);
+        for (i, row) in partition.rows.iter().enumerate() {
+            assert_eq!(
+                row.cells[0].1.value.as_deref(),
+                Some(value(i).as_slice()),
+                "row {i}"
+            );
+        }
+        assert_eq!(
+            reader.data_chunks_loaded_from_file(),
+            0,
+            "the read was served from the written-through chunks"
+        );
+    }
+
+    #[test]
+    fn write_through_admits_every_compressed_chunk() {
+        write_through_admits_every_chunk(Some(crate::Compression::Lz4));
+    }
+
+    #[test]
+    fn write_through_admits_every_crc_checked_chunk() {
+        write_through_admits_every_chunk(None);
+    }
+
     fn verification_fixture(
         compression: Option<crate::Compression>,
         chunk_size: usize,
@@ -3355,6 +3414,7 @@ mod tests {
                 verify_output: false,
                 bloom_fp_chance: 0.01,
                 format: Default::default(),
+                output_cache: crate::writer::OutputCache::Plain,
             },
             test_header(),
         );
@@ -4331,6 +4391,7 @@ mod tests {
                 chunk_size: 512,
                 verify_output: false,
                 format: Default::default(),
+                output_cache: crate::writer::OutputCache::Plain,
             },
             test_header(),
         );
@@ -4385,6 +4446,7 @@ mod tests {
                 chunk_size: 65_536,
                 verify_output: false,
                 format: Default::default(),
+                output_cache: crate::writer::OutputCache::Plain,
             },
             test_header(),
         );
@@ -4531,12 +4593,11 @@ mod tests {
     }
 
     /// A Cassandra compaction output lists one empty trailing chunk after its
-    /// 26 data chunks (`tests/fixtures/cassandra_lz4_compacted`). Warming and
-    /// residency count data chunks only: decoding that empty chunk as LZ4
-    /// fails, so counting it would turn every warm of such a file into a
-    /// failure.
+    /// 26 data chunks (`tests/fixtures/cassandra_lz4_compacted`). Residency
+    /// counts data chunks only: that empty chunk is never read, so counting it
+    /// would leave such a file short of fully resident forever.
     #[test]
-    fn warming_a_cassandra_compaction_output_skips_its_empty_trailing_chunk() {
+    fn residency_of_a_cassandra_compaction_output_skips_its_empty_trailing_chunk() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/cassandra_lz4_compacted");
         let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
@@ -4558,19 +4619,17 @@ mod tests {
 
         let native = crate::resident_cache::ResidentCache::new(4 * 1024 * 1024).unwrap();
         reader.decompressed_chunks.resident = Some(native.handle());
-        let report = reader.warm_resident_cache(&crate::resident_cache::WarmConfig {
-            enabled: true,
-            rate_bytes_per_sec: 1 << 40,
-            max_bytes: 1 << 40,
-            max_duration: std::time::Duration::from_secs(10),
-            span_bytes: 64 * 1024,
-        });
-        assert_eq!(
-            report.outcome,
-            crate::resident_cache::WarmOutcome::Complete,
-            "{report:?}"
-        );
-        assert_eq!((report.chunks, report.warmed_chunks), (26, 26));
+        // Every data chunk, read through the reader's own chunk path.
+        let data = ChunkedCompressedData::with_length(
+            &reader.data,
+            reader.compression_info.as_ref().unwrap(),
+            &reader.decompressed_chunks,
+            ReadAt::len(&reader.data).unwrap(),
+        )
+        .unwrap();
+        for chunk in 0..26 {
+            data.chunk(chunk).unwrap();
+        }
         assert_eq!(reader.resident_data_chunks(), (26, 26));
     }
 
@@ -4650,6 +4709,7 @@ mod tests {
                 chunk_size: 512,
                 verify_output: false,
                 format: Default::default(),
+                output_cache: crate::writer::OutputCache::Plain,
             },
             test_header(),
         );
@@ -4917,7 +4977,6 @@ mod tests {
             max_span_bytes: 64 * 1024,
             max_gap_bytes: 0,
             read_ahead_chunks: N - 1,
-            warm: false,
         };
         for compressed in [false, true] {
             let mut bytes = Vec::new();
@@ -5048,6 +5107,7 @@ mod tests {
                     chunk_size: 512,
                     verify_output: false,
                     format: Default::default(),
+                    output_cache: crate::writer::OutputCache::Plain,
                 },
                 header,
             );
@@ -5150,6 +5210,7 @@ mod tests {
                 chunk_size: 65_536,
                 verify_output: true,
                 format: Default::default(),
+                output_cache: crate::writer::OutputCache::Plain,
             },
             header,
         );
@@ -5236,6 +5297,7 @@ mod tests {
                 chunk_size: 512,
                 verify_output: false,
                 format: Default::default(),
+                output_cache: crate::writer::OutputCache::Plain,
             },
             header,
         );
@@ -5318,6 +5380,7 @@ mod tests {
                 chunk_size: 65_536,
                 verify_output: true,
                 format: Default::default(),
+                output_cache: crate::writer::OutputCache::Plain,
             },
             header,
         );
@@ -6245,6 +6308,7 @@ mod tests {
                 chunk_size: 65_536,
                 verify_output: true,
                 format: Default::default(),
+                output_cache: crate::writer::OutputCache::Plain,
             },
             test_header(),
         );
@@ -6395,6 +6459,7 @@ mod tests {
                 chunk_size,
                 verify_output: true,
                 format: Default::default(),
+                output_cache: crate::writer::OutputCache::Plain,
             },
             header,
         );
@@ -6540,6 +6605,7 @@ mod tests {
                 chunk_size: 4096,
                 verify_output: true,
                 format: Default::default(),
+                output_cache: crate::writer::OutputCache::Plain,
             },
             header,
         );

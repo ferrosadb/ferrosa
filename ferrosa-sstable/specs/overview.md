@@ -199,17 +199,16 @@ skips the opt-in) keeps working.
    read-ahead (`read_ahead_chunks`) read one span and decode and publish each
    chunk on its own; both are off by default (see the README for the
    measurement). Waiters per load are capped (`read_coalesce_max_waiters`);
-   overflow reads uncached and is counted.
-8. **A new SSTable is warm before it serves (t_2aa63e9e step 4).**
-   `SSTableReader::warm_resident_cache` loads every data chunk into the
-   resident cache in 1 MiB reads through the same flight table, published
-   speculative. It is rate-capped (`FERROSA_SSTABLE_WARM_RATE_MB_S`), waits
-   while any foreground miss is loading, skips a file larger than
-   `FERROSA_SSTABLE_WARM_MAX_BYTES` or than the cache's free room (never
-   evicts to warm), and stops at `FERROSA_SSTABLE_WARM_MAX_MILLIS`, a refused
-   admission or a failed read. Every skip and stop is returned and counted;
-   `ferrosa-storage` calls it before the view install of a flushed or
-   compacted generation.
+   overflow reads uncached and is counted. Leaders recheck gathered and
+   speculative chunks after claiming them, then read only contiguous
+   missing ranges, including when the leader itself hit the cache.
+8. **A flush writes through; compaction writes cold (ST-28).**
+   `WriteOptions::output_cache`: `WriteThrough` admits each data chunk to the
+   resident cache from the writer's bytes as it is produced (speculative,
+   evicting by LRU, never reading the file); the published reader adopts them
+   (`SSTableReader::adopt_written_chunks`). `Bypass` writes around the page
+   cache and admits nothing. The pre-publication warm that read each new file
+   back whole is removed.
 
 ## Compression into caller-owned buffers (T-036)
 
@@ -472,15 +471,13 @@ skipped when busy), the victims' bits are cleared (`SeqCst`), then
 (`FERROSA_SSTABLE_INDEX_UNLOCK_DRAIN_TIMEOUT_MS`, default 1000) the bits are
 set again and nothing is unlocked. The lock is then tried once more.
 
-Refusal causes and lock-ahead (t_bdad08a4): `ResidentPages` also keeps an
-`ever_locked` and a `refused` bit per page, a per-mapping `lock_failed` code and
-an `any_locked` flag that `ReadAt::opened` clears once the reader has finished
-opening the component. `MappedIndex::admit` names the cause of a read's first
-refusal (`refusal_cause`, loads only, refusal path only) and counts it in
-`ferrosa_sstable_index_mapped_refusals_total{cause}`. `ReadAt::lock_ahead`
-(a mapped `FileReadAt` only) reserves the whole mapping's missing pages from
-free budget, never evicting, and locks them with access bits clear;
-`SSTableReader::lock_index_ahead` applies it to `Partitions.db` and `Rows.db`.
+Refusal causes (t_bdad08a4): `ResidentPages` also keeps an `ever_locked` and a
+`refused` bit per page, a per-mapping `lock_failed` code and an `any_locked`
+flag that `ReadAt::opened` clears once the reader has finished opening the
+component. `MappedIndex::admit` names the cause of a read's first refusal
+(`refusal_cause`, loads only, refusal path only) and counts it in
+`ferrosa_sstable_index_mapped_refusals_total{cause}`. Pages lock as reads touch
+them; nothing locks a whole index ahead of its reads.
 
 ## Point-read ownership
 

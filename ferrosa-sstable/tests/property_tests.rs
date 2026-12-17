@@ -138,6 +138,7 @@ mod cell_roundtrip {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: ferrosa_sstable::OutputCache::Plain,
         }
     }
 
@@ -447,6 +448,7 @@ mod reader_fuzz {
                 chunk_size: 65536,
                 verify_output: true,
                 format: Default::default(),
+                output_cache: ferrosa_sstable::OutputCache::Plain,
             };
 
             let partition = Partition {
@@ -510,6 +512,7 @@ mod reader_fuzz {
                 chunk_size: 65536,
                 verify_output: true,
                 format: Default::default(),
+                output_cache: ferrosa_sstable::OutputCache::Plain,
             };
 
             let partition = Partition {

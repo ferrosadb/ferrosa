@@ -397,7 +397,9 @@ const STORAGE_TUNABLE_BRIDGES: &[(&str, &str, &str, TunableKind)] = &[
         "read_ahead_chunks",
         TunableKind::Count,
     ),
-    // Pre-publication warming of new SSTables (ferrosa-sstable resident cache).
+    // Write-through of flushed SSTables into the resident chunk cache. The
+    // three warm-rate/size/time keys are retired: still bridged so that a set
+    // one is named at startup (`validate_warm_env`) instead of silently ignored.
     (
         "FERROSA_SSTABLE_WARM",
         "storage",
@@ -867,7 +869,14 @@ fn validate_performance_tunables() -> Result<(), String> {
     ferrosa_common::read_scope::validate_env()?;
     ferrosa_sstable::io::validate_index_env()?;
     ferrosa_sstable::resident_cache::validate_coalesce_env()?;
-    ferrosa_sstable::resident_cache::validate_warm_env()?;
+    for retired in ferrosa_sstable::resident_cache::validate_warm_env()? {
+        tracing::warn!(
+            setting = retired,
+            "retired setting has no effect: new SSTables are no longer warmed by reading \
+             them back. Flushes write through the chunk cache and compaction output is not \
+             cached. Remove it from [storage] or the environment"
+        );
+    }
     ferrosa_storage::validate_tunable_env()?;
     ferrosa_net::tunables::validate_env()?;
     ferrosa_cluster::coordinator::validate_tunable_env()?;
