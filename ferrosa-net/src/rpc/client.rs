@@ -334,6 +334,7 @@ impl RpcClient {
         let peer_rack = peer.rack;
 
         let pending: Arc<PendingReplies> = Arc::new(DashMap::new());
+        let bandwidth = Arc::new(BandwidthMetrics::new());
         let (tx, mut rx) = mpsc::channel::<Frame>(256);
 
         let (alive_tx, _alive_rx_init) = watch::channel(true);
@@ -385,6 +386,7 @@ impl RpcClient {
         // Read loop — signals `alive_tx` false when the stream ends or errors,
         // or when the connection is closed locally (`close`).
         let pending_clone = pending.clone();
+        let read_bandwidth = bandwidth.clone();
         let alive_tx_clone = alive_tx.clone();
         let read_loop_peer = peer_addr;
         let read_closing = closing.clone();
@@ -417,6 +419,12 @@ impl RpcClient {
                         break;
                     }
                 };
+                // Count what crossed the wire, for every reply frame, here
+                // where its length is known: an error reply is received bytes
+                // too, and no request has to re-encode its reply to measure it.
+                read_bandwidth
+                    .bytes_received
+                    .fetch_add(frame.body.len() as u64, Ordering::Relaxed);
                 let stream_id = frame.header.stream_id;
                 let reply = decode_reply(&frame, read_loop_peer);
                 deliver_reply(&pending_clone, read_loop_peer, stream_id, reply);
@@ -459,7 +467,7 @@ impl RpcClient {
             tx,
             next_stream_id: Arc::new(AtomicU32::new(1)),
             alive_tx,
-            bandwidth: Arc::new(BandwidthMetrics::new()),
+            bandwidth,
             in_flight: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             closing,
         })
@@ -575,17 +583,8 @@ impl RpcClient {
         self.in_flight
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
 
-        let response = result?;
-
-        // Track received bytes (approximate from response encode size).
-        let mut resp_buf = BytesMut::new();
-        if response.encode(&mut resp_buf).is_ok() {
-            self.bandwidth
-                .bytes_received
-                .fetch_add(resp_buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        Ok(response)
+        // Received bytes are counted by the read loop as each frame arrives.
+        result
     }
 
     pub async fn fire(&self, msg: Message, lane: Lane) -> Result<()> {

@@ -51,6 +51,7 @@ use uuid::Uuid;
 use crate::codec::Lane;
 use crate::config::NetConfig;
 use crate::error::{NetError, NetErrorKind, Result};
+use crate::lane_direct::{send_direct, DirectPath};
 use crate::message::Message;
 use crate::metrics;
 use crate::reconnect::{
@@ -124,6 +125,9 @@ pub(crate) enum LaneCommand {
         result: Result<()>,
         reply: oneshot::Sender<Result<()>>,
     },
+    /// A request sent on the data lane's direct path ended. Sent for a
+    /// failure, and for a success while the lane's health is not clear.
+    DirectOutcome { ok: bool },
     /// Internal wake-up used when a lane was blocked by the process-wide Data
     /// lane cap and no completion on this particular peer lane is guaranteed
     /// to arrive.
@@ -173,13 +177,18 @@ type InFlightRpc = Pin<Box<dyn Future<Output = LaneCommand> + Send>>;
 /// - **A panic stays in its request.** [`rpc_outcome`] answers a panicking
 ///   request with an error, so the actor survives and the stream slot and the
 ///   process-wide in-flight count are released (a panicking task leaked both).
+///
+/// The slot count itself is [`DirectPath`]'s, shared with the data lane's
+/// direct send path.
 struct StreamWindow {
-    in_flight_streams: usize,
     rpcs: FuturesUnordered<InFlightRpc>,
 }
 
 /// The result of one request future, with a panic turned into an error.
-async fn rpc_outcome<T>(lane: Lane, request: impl Future<Output = Result<T>>) -> Result<T> {
+pub(crate) async fn rpc_outcome<T>(
+    lane: Lane,
+    request: impl Future<Output = Result<T>>,
+) -> Result<T> {
     match AssertUnwindSafe(request).catch_unwind().await {
         Ok(result) => result,
         Err(_panic) => {
@@ -372,6 +381,9 @@ pub struct LaneHandle {
     lane: Lane,
     default_timeout: Duration,
     cancelled: Arc<AtomicBool>,
+    /// State shared with the actor: the stream window, and on the data lane
+    /// the direct send path.
+    direct: Arc<DirectPath>,
     /// `None` for actors that run on a runtime owned elsewhere (a `TaskPool`);
     /// only the pooled Raft lane actor needs reaping.
     _guard: Option<Arc<HandleGuard>>,
@@ -404,6 +416,12 @@ impl LaneHandle {
         timeout_override: Option<Duration>,
     ) -> Result<Message> {
         let timeout = timeout_override.unwrap_or(self.default_timeout);
+        let shut_down = self.cancelled.load(Ordering::Acquire);
+        if let Some(client) = self.direct.try_begin(&msg, shut_down) {
+            // Connected, nothing queued, a slot taken: send it here rather
+            // than through the actor (see `lane_direct`).
+            return send_direct(Arc::clone(&self.direct), client, msg, timeout).await;
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         // The budget starts now, before any wait for the lane (D2).
         let enqueued_at = tokio::time::Instant::now();
@@ -626,6 +644,7 @@ pub fn spawn_lane_actor_with_timeout(
 ) -> LaneHandle {
     let (tx, rx) = mpsc::channel(lane_channel_capacity());
     let handle = LaneHandle {
+        direct: Arc::new(DirectPath::new(lane, tx.downgrade())),
         tx,
         lane,
         default_timeout,
@@ -633,6 +652,9 @@ pub fn spawn_lane_actor_with_timeout(
         _guard: None,
     };
     let ctx = ctx_builder(handle.clone());
+    handle
+        .direct
+        .arm(&ctx.config, ctx.task_pool.clone(), &initial_state);
     ctx.task_pool
         .spawn(lane_actor_loop(lane, initial_state, rx, ctx.clone(), None));
     handle
@@ -647,6 +669,7 @@ pub(crate) fn spawn_lane_actor_on_pool_with_timeout(
 ) -> LaneHandle {
     let (tx, rx) = mpsc::channel(lane_channel_capacity());
     let handle = LaneHandle {
+        direct: Arc::new(DirectPath::new(lane, tx.downgrade())),
         tx,
         lane,
         default_timeout,
@@ -654,6 +677,9 @@ pub(crate) fn spawn_lane_actor_on_pool_with_timeout(
         _guard: None,
     };
     let ctx = ctx_builder(handle.clone());
+    handle
+        .direct
+        .arm(&ctx.config, ctx.task_pool.clone(), &initial_state);
     task_pool.spawn(lane_actor_loop(lane, initial_state, rx, ctx, None));
     handle
 }
@@ -693,6 +719,7 @@ pub(crate) fn spawn_raft_lane_actor_with_timeout(
     let cancelled = Arc::new(AtomicBool::new(false));
     let reaper = Arc::new(ThreadReaper::new(Arc::clone(&cancelled)));
     let handle = LaneHandle {
+        direct: Arc::new(DirectPath::new(lane, tx.downgrade())),
         tx,
         lane,
         default_timeout,
@@ -709,6 +736,9 @@ pub(crate) fn spawn_raft_lane_actor_with_timeout(
     let mut ctx_handle = handle.clone();
     ctx_handle._guard = None;
     let ctx = ctx_builder(ctx_handle);
+    handle
+        .direct
+        .arm(&ctx.config, ctx.task_pool.clone(), &initial_state);
 
     // Assign the actor to the pool instead of spawning a thread. A worker hosts
     // several actors concurrently (they are network-wait dominated), so the pool
@@ -737,8 +767,8 @@ async fn lane_actor_loop(
 ) {
     let stream_limit = ctx.config.max_streams_per_lane.max(1);
     let pending_stream_capacity = lane_pending_stream_capacity();
+    let direct = Arc::clone(&ctx.handle.direct);
     let mut window = StreamWindow {
-        in_flight_streams: 0,
         rpcs: FuturesUnordered::new(),
     };
     let mut pending_streams = VecDeque::new();
@@ -898,7 +928,7 @@ async fn lane_actor_loop(
                 );
             }
             LaneCommand::SendComplete { result, reply } => {
-                window.in_flight_streams = window.in_flight_streams.saturating_sub(1);
+                direct.release_slot();
                 let action = note_lane_outcome(&mut health, &result, lane, &ctx.peer_host);
                 let _ = reply.send(result);
                 match action {
@@ -919,7 +949,7 @@ async fn lane_actor_loop(
                 );
             }
             LaneCommand::FireComplete { result, reply } => {
-                window.in_flight_streams = window.in_flight_streams.saturating_sub(1);
+                direct.release_slot();
                 let action = note_lane_outcome(&mut health, &result, lane, &ctx.peer_host);
                 let _ = reply.send(result);
                 match action {
@@ -938,6 +968,16 @@ async fn lane_actor_loop(
                     &mut pending_streams,
                     dispatch_retry_scheduled,
                 );
+            }
+            LaneCommand::DirectOutcome { ok } => {
+                // The request already released its slot; only health is left.
+                match note_outcome(&mut health, ok, lane, &ctx.peer_host) {
+                    LaneAction::Probe => spawn_lane_probe(&ctx),
+                    LaneAction::Reconnect => {
+                        condemn_lane(&mut state, &mut pending_streams, lane, &ctx)
+                    }
+                    LaneAction::None => {}
+                }
             }
             LaneCommand::DispatchPending => {
                 dispatch_retry_scheduled = false;
@@ -993,6 +1033,7 @@ async fn lane_actor_loop(
                     tracing::info!(?lane, peer = %ctx.peer_host, "lane reconnected");
                 }
                 watch_connection(&new_client, &ctx);
+                direct.publish_client(Some(&new_client));
                 state = LaneState::Connected(Box::new(new_client));
                 dispatch_retry_scheduled = dispatch_stream_window(
                     &state,
@@ -1006,7 +1047,7 @@ async fn lane_actor_loop(
             }
             LaneCommand::ConnectionLost => {
                 if matches!(state, LaneState::Connected(_)) {
-                    begin_reconnect(&mut state, &mut pending_streams, lane, &ctx.peer_host);
+                    begin_reconnect(&mut state, &mut pending_streams, lane, &ctx);
                 }
             }
             LaneCommand::MarkFailed { exhaustion_count } => {
@@ -1130,7 +1171,9 @@ async fn lane_actor_loop(
                 break;
             }
         }
+        direct.publish_health(health.is_clear());
     }
+    direct.publish_client(None);
 
     // Channel closed without explicit Shutdown — clean up dormant count.
     if matches!(state, LaneState::Dormant) {
@@ -1178,18 +1221,23 @@ fn dispatch_stream_window(
     pending_streams: &mut VecDeque<PendingLaneCommand>,
     retry_already_scheduled: bool,
 ) -> bool {
+    let direct = &ctx.handle.direct;
     let client = match state {
         LaneState::Connected(c) => c.clone(),
         LaneState::Reconnecting { .. } | LaneState::Dormant => {
             fail_pending_streams_reconnecting(lane, pending_streams);
+            direct.publish_queued(pending_streams.len());
             metrics::observe_lane_pending_streams(lane, pending_streams.len());
             return false;
         }
     };
     let mut retry_scheduled = false;
 
-    while window.in_flight_streams < stream_limit {
+    // Published before trying for a slot: see `DirectPath::publish_queued`.
+    direct.publish_queued(pending_streams.len());
+    while !pending_streams.is_empty() && direct.try_acquire_slot(stream_limit) {
         let Some(pending) = pending_streams.pop_front() else {
+            direct.release_slot();
             break;
         };
 
@@ -1203,11 +1251,13 @@ fn dispatch_stream_window(
                 let remaining = match queued_verdict(reply.is_closed(), timeout, enqueued_at) {
                     QueuedVerdict::Dispatch(remaining) => remaining,
                     QueuedVerdict::Abandoned => {
+                        direct.release_slot();
                         metrics::record_lane_abandoned_unsent(lane);
                         tracing::debug!(?lane, peer = %ctx.peer_host, "queued request abandoned by its caller; not sent");
                         continue;
                     }
                     QueuedVerdict::Expired { queued } => {
+                        direct.release_slot();
                         metrics::record_lane_expired_in_queue(lane);
                         metrics::record_rpc_timeout(lane);
                         // The caller is still waiting (checked above); if it
@@ -1217,6 +1267,7 @@ fn dispatch_stream_window(
                     }
                 };
                 if !metrics::try_start_rpc(lane, ctx.config.data_lane_max_in_flight) {
+                    direct.release_slot();
                     // Requeued with its original `enqueued_at`: the wait for
                     // the process-wide cap also counts against its budget.
                     pending_streams.push_front(PendingLaneCommand::Send {
@@ -1234,7 +1285,6 @@ fn dispatch_stream_window(
                 }
 
                 metrics::record_lane_stream_wait(lane, enqueued_at.elapsed(), stream_limit);
-                window.in_flight_streams += 1;
                 let client = client.clone();
                 if lane == Lane::Data
                     && matches!(msg, Message::MutationForward(_))
@@ -1273,11 +1323,13 @@ fn dispatch_stream_window(
                 let remaining = match queued_verdict(reply.is_closed(), timeout, enqueued_at) {
                     QueuedVerdict::Dispatch(remaining) => remaining,
                     QueuedVerdict::Abandoned => {
+                        direct.release_slot();
                         metrics::record_lane_abandoned_unsent(lane);
                         tracing::debug!(?lane, peer = %ctx.peer_host, "queued fire abandoned by its caller; not sent");
                         continue;
                     }
                     QueuedVerdict::Expired { queued } => {
+                        direct.release_slot();
                         metrics::record_lane_expired_in_queue(lane);
                         metrics::record_rpc_timeout(lane);
                         let _ = reply.send(Err(expired_in_queue_error(lane, timeout, queued)));
@@ -1285,6 +1337,7 @@ fn dispatch_stream_window(
                     }
                 };
                 if !metrics::try_start_rpc(lane, ctx.config.data_lane_max_in_flight) {
+                    direct.release_slot();
                     pending_streams.push_front(PendingLaneCommand::Fire {
                         msg,
                         timeout,
@@ -1300,7 +1353,6 @@ fn dispatch_stream_window(
                 }
 
                 metrics::record_lane_stream_wait(lane, enqueued_at.elapsed(), stream_limit);
-                window.in_flight_streams += 1;
                 let client = client.clone();
                 window.rpcs.push(Box::pin(async move {
                     let fire = async {
@@ -1322,6 +1374,7 @@ fn dispatch_stream_window(
             }
         }
     }
+    direct.publish_queued(pending_streams.len());
     metrics::observe_lane_pending_streams(lane, pending_streams.len());
     retry_scheduled
 }
@@ -1557,7 +1610,12 @@ fn note_lane_outcome<T>(
     lane: Lane,
     peer: &str,
 ) -> LaneAction {
-    if result.is_ok() {
+    note_outcome(health, result.is_ok(), lane, peer)
+}
+
+/// [`note_lane_outcome`] for an outcome known only as success or failure.
+fn note_outcome(health: &mut LaneHealth, ok: bool, lane: Lane, peer: &str) -> LaneAction {
+    if ok {
         if let Some(episode) = health.record_success(Instant::now()) {
             tracing::info!(
                 ?lane,
@@ -1636,18 +1694,21 @@ fn begin_reconnect(
     state: &mut LaneState,
     pending_streams: &mut VecDeque<PendingLaneCommand>,
     lane: Lane,
-    peer: &str,
+    ctx: &ActorReconnectContext,
 ) {
     tracing::warn!(
         ?lane,
-        peer = %peer,
+        peer = %ctx.peer_host,
         "lane connection lost; entering reconnecting state"
     );
+    // Withdrawn first, so no direct request starts on a lost connection.
+    ctx.handle.direct.publish_client(None);
     *state = LaneState::Reconnecting {
         attempt: 0,
         exhaustion_count: 0,
     };
     fail_pending_streams_reconnecting(lane, pending_streams);
+    ctx.handle.direct.publish_queued(pending_streams.len());
 }
 
 /// Give up on a connected lane that its own failure run condemned (timeouts,
@@ -1670,7 +1731,7 @@ fn condemn_lane(
         return;
     };
     client.close();
-    begin_reconnect(state, pending_streams, lane, &ctx.peer_host);
+    begin_reconnect(state, pending_streams, lane, ctx);
     ctx.spawn_reconnect(0);
 }
 

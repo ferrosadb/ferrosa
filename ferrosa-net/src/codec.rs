@@ -301,6 +301,17 @@ impl MsgType {
                 | Self::FulltextSearchStreamDone
         )
     }
+
+    /// True for a request whose handler normally completes on its first poll,
+    /// so the RPC server runs it in the connection's read loop and spawns a
+    /// task only if it is still pending (t_f19500d6).
+    ///
+    /// Only the replica write: its storage write is synchronous and short.
+    /// A remote read is excluded because it can be real CPU work; run in the
+    /// read loop, it would serialize a peer's reads on one thread.
+    pub fn completes_inline(self) -> bool {
+        matches!(self, Self::MutationForward)
+    }
 }
 
 impl TryFrom<u8> for MsgType {
