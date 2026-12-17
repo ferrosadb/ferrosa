@@ -116,8 +116,9 @@ impl SnapshotManager {
         Ok(meta)
     }
 
-    /// Lists all snapshots stored under this prefix, sorted by `created_at`.
-    pub async fn list_snapshots(&self) -> ferrosa_common::Result<Vec<SnapshotMetadata>> {
+    /// The names of everything under `{prefix}/snapshots/`, also of snapshots
+    /// that are only partly written or deleted.
+    async fn snapshot_names(&self) -> ferrosa_common::Result<Vec<String>> {
         let prefix_path = ObjectPath::from(format!("{}/snapshots/", self.prefix));
 
         // Use list_with_delimiter to get the "directories" one level deep.
@@ -128,19 +129,24 @@ impl SnapshotManager {
             .map_err(|e| {
                 ferrosa_common::Error::InvalidFormat(format!("failed to list snapshots: {e}"))
             })?;
+        Ok(list_result
+            .common_prefixes
+            .iter()
+            .filter_map(|dir_path| extract_snapshot_name(&self.prefix, dir_path))
+            .collect())
+    }
 
-        let mut snapshots = Vec::with_capacity(list_result.common_prefixes.len());
+    /// Lists all snapshots stored under this prefix, sorted by `created_at`.
+    pub async fn list_snapshots(&self) -> ferrosa_common::Result<Vec<SnapshotMetadata>> {
+        let names = self.snapshot_names().await?;
+        let mut snapshots = Vec::with_capacity(names.len());
 
-        for dir_path in list_result.common_prefixes {
-            // Each common_prefix looks like "{prefix}/snapshots/{name}/".
-            // Extract the snapshot name from the path.
-            let name = extract_snapshot_name(&self.prefix, &dir_path);
-            if let Some(name) = name {
-                match self.load_snapshot_metadata(&name).await {
-                    Ok(meta) => snapshots.push(meta),
-                    Err(_) => {
-                        // Skip snapshots whose metadata is unreadable (partial upload, etc.).
-                    }
+        for name in names {
+            match self.load_snapshot_metadata(&name).await {
+                Ok(meta) => snapshots.push(meta),
+                Err(error) => {
+                    // A partly written or deleted snapshot has no metadata.
+                    tracing::warn!(snapshot = name, %error, "snapshot left out of the list: its metadata cannot be read");
                 }
             }
         }
@@ -154,6 +160,8 @@ impl SnapshotManager {
     /// Deletes a snapshot's three metadata objects from S3.
     ///
     /// Does NOT delete any SSTables — snapshot manifests are references only.
+    /// `StorageEngine::delete_snapshot_with_store` releases the ones nothing
+    /// else needs.
     /// Returns `Err` if the snapshot does not exist.
     pub async fn delete_snapshot(&self, name: &str) -> ferrosa_common::Result<()> {
         validate_snapshot_name(name)?;
@@ -188,6 +196,43 @@ impl SnapshotManager {
                 "failed to parse snapshot manifest for '{name}': {e}"
             ))
         })
+    }
+
+    /// The name of a snapshot that lists this SSTable, if any does.
+    ///
+    /// Reads one snapshot manifest at a time. A snapshot that is still being
+    /// written counts as soon as its manifest is there. A manifest that cannot
+    /// be read is an error, never "not listed": the caller is about to delete.
+    pub async fn snapshot_listing(
+        &self,
+        table_id: &str,
+        sstable_id: &str,
+    ) -> ferrosa_common::Result<Option<String>> {
+        for name in self.snapshot_names().await? {
+            let path = self.manifest_path(&name);
+            let data = match self.store.get(&path).await {
+                Ok(object) => object.bytes().await,
+                // Deleted since the listing, or its manifest is not written yet.
+                Err(object_store::Error::NotFound { .. }) => continue,
+                Err(e) => Err(e),
+            };
+            let manifest: Manifest = data
+                .map_err(|e| e.to_string())
+                .and_then(|data| serde_json::from_slice(&data).map_err(|e| e.to_string()))
+                .map_err(|e| {
+                    ferrosa_common::Error::InvalidFormat(format!(
+                        "cannot read the manifest of snapshot '{name}' at {path}: {e}"
+                    ))
+                })?;
+            let listed = manifest
+                .sstables
+                .get(table_id)
+                .is_some_and(|entries| entries.iter().any(|entry| entry.id == sstable_id));
+            if listed {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
     }
 
     /// Collects all SSTable IDs referenced across every live snapshot.

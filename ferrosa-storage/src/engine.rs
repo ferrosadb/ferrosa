@@ -12984,15 +12984,69 @@ impl StorageEngine {
         manager.list_snapshots().await
     }
 
-    /// Deletes a snapshot from S3 using an injected store (for testing).
+    /// Deletes a snapshot from S3, and then the SSTables only it still listed.
+    ///
+    /// Compaction leaves an SSTable in the object store while a snapshot lists
+    /// it, so the last snapshot to go must release it. The upload manager checks
+    /// again after the grace period that no other snapshot needs the file.
     pub async fn delete_snapshot_with_store(
         &self,
         name: &str,
         store: std::sync::Arc<dyn object_store::ObjectStore>,
         prefix: &str,
     ) -> ferrosa_common::Result<()> {
-        let manager = crate::snapshot::SnapshotManager::new(store, prefix.to_string());
-        manager.delete_snapshot(name).await
+        let manager = crate::snapshot::SnapshotManager::new(Arc::clone(&store), prefix.to_string());
+        let listed = match manager.load_snapshot_manifest(name).await {
+            Ok(manifest) => manifest.sstables,
+            Err(error) => {
+                tracing::error!(snapshot = name, %error,
+                    "snapshot delete: its manifest cannot be read, so SSTables only it listed \
+                     stay in the object store");
+                HashMap::default()
+            }
+        };
+        manager.delete_snapshot(name).await?;
+
+        let (live, _version) = crate::manifest::Manifest::load(store.as_ref(), prefix).await?;
+        for (table_id, entries) in listed {
+            let in_use: std::collections::HashSet<&str> = live
+                .sstables
+                .get(&table_id)
+                .map(|entries| entries.iter().map(|e| e.id.as_str()).collect())
+                .unwrap_or_default();
+            for entry in entries {
+                if !in_use.contains(entry.id.as_str()) {
+                    self.release_uploaded_sstable(&table_id, entry.id).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete an uploaded SSTable after the grace period, unless something
+    /// still needs it then.
+    async fn release_uploaded_sstable(
+        &self,
+        table_id: &str,
+        sstable_id: String,
+    ) -> ferrosa_common::Result<()> {
+        let Some(uploads) = self.upload_manager.as_ref() else {
+            tracing::error!(
+                table = table_id,
+                sstable = sstable_id,
+                "snapshot delete: no upload manager runs, so an SSTable only the snapshot listed \
+                 stays in the object store"
+            );
+            return Ok(());
+        };
+        uploads
+            .submit(crate::upload::UploadTask::DeleteSSTable {
+                table_id: table_id.to_string(),
+                sstable_id,
+                grace_period: std::time::Duration::from_secs(3600),
+                on_complete: None,
+            })
+            .await
     }
 
     /// Force-syncs the commit log to disk.

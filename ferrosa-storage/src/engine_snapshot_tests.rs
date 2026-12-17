@@ -459,3 +459,83 @@ async fn a_restored_node_uploads_what_it_flushes() {
         "the restored node has an object store and uploads nothing to it"
     );
 }
+
+/// Two snapshots list the same file after a compaction replaced it. It must
+/// outlive the first one, and go when the second goes.
+#[tokio::test(start_paused = true)]
+async fn the_last_snapshot_to_go_releases_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    let replaced = flush_and_name(&engine, "k1");
+    flush_and_name(&engine, "k2");
+    for name in ["first", "second"] {
+        engine
+            .create_snapshot_with_store(
+                name,
+                "node-1",
+                None,
+                false,
+                uploads.clone(),
+                SNAPSHOT_PREFIX,
+            )
+            .await
+            .unwrap();
+    }
+    engine.force_compact_all();
+    assert!(engine.await_compaction_result(std::time::Duration::from_secs(60)));
+    engine.poll_compactions().await;
+
+    let delete = |name: &'static str| {
+        engine.delete_snapshot_with_store(name, uploads.clone(), SNAPSHOT_PREFIX)
+    };
+    tokio::time::sleep(A_DAY).await;
+    delete("first").await.unwrap();
+    tokio::time::sleep(A_DAY).await;
+    assert!(
+        uploaded_files_of(&uploads, &replaced).await > 0,
+        "the second snapshot still lists the file"
+    );
+
+    delete("second").await.unwrap();
+    tokio::time::sleep(A_DAY).await;
+    assert_eq!(
+        uploaded_files_of(&uploads, &replaced).await,
+        0,
+        "no snapshot lists the file any more, and it was never deleted"
+    );
+}
+
+/// A file may go only when every snapshot was read. One that cannot be read
+/// might list it.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_snapshot_keeps_files_from_being_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, uploads) = engine_with_gated_uploads(dir.path(), Some(b"{}")).await;
+    let replaced = flush_and_name(&engine, "k1");
+    flush_and_name(&engine, "k2");
+    start_snapshot(&engine, &uploads).await.unwrap().unwrap();
+    let manifest = format!("{SNAPSHOT_PREFIX}/snapshots/snap/manifest.json");
+    object_store::ObjectStore::put(uploads.as_ref(), &manifest.into(), "{ torn".into())
+        .await
+        .unwrap();
+
+    engine.force_compact_all();
+    assert!(engine.await_compaction_result(std::time::Duration::from_secs(60)));
+    engine.poll_compactions().await;
+    tokio::time::sleep(A_DAY).await;
+    assert!(uploaded_files_of(&uploads, &replaced).await > 0);
+}
+
+/// How many component files of `generation` are in the object store.
+async fn uploaded_files_of(uploads: &Arc<GatedUploads>, generation: &str) -> usize {
+    use futures::TryStreamExt;
+    let infix = format!("/{generation}/");
+    object_store::ObjectStore::list(uploads.as_ref(), None)
+        .try_filter(|object| {
+            let hit = object.location.as_ref().contains(&infix);
+            async move { hit }
+        })
+        .try_fold(0, |n, _| async move { Ok(n + 1) })
+        .await
+        .unwrap()
+}
