@@ -12,8 +12,8 @@
 //! only close a cycle through the waiter itself, via a path from one of the
 //! edges it ADDED back to the waiter. `find_cycle_through` searches for exactly
 //! that path, once per registration (not once per dependency), iteratively, and
-//! BIDIRECTIONALLY: forward from the new dependencies along `waiting_on` and
-//! backward from the waiter along `waited_by`, always expanding the side that
+//! BIDIRECTIONALLY: forward from the new dependencies to what they wait on and
+//! backward from the waiter to what waits on it, always expanding the side that
 //! has done less work, and stopping as soon as either side is exhausted. Its
 //! cost is therefore bounded by about twice the SMALLER of the two reachable
 //! sets (plus one node's degree), never by the whole backlog: an in-order
@@ -37,10 +37,11 @@
 // these calls block waiting on other transactions; the wait dominates any return cost.
 #![allow(clippy::result_large_err)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use ferrosa_common::accord::TxnId;
+use ferrosa_common::accord_deps::DepSet;
 
 /// Default dependency wait timeout: 10 seconds.
 const DEP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -222,18 +223,58 @@ impl std::error::Error for DepWaitError {}
 // DepWaitGraph
 // ---------------------------------------------------------------------------
 
+/// One parked transaction.
+struct Wait {
+    /// What it was registered on. SHARED with the transaction's own state, so it
+    /// also names dependencies that have resolved since; ask
+    /// [`DepWaitGraph::is_open_for`] which still hold it up.
+    deps: DepSet,
+    /// When it registered, in registration order (see [`DepWaitGraph::open`]).
+    seq: u64,
+    /// One dependency that still holds it up. Only when that one resolves is the
+    /// list looked at again. `None` only for a waiter whose last dependency was
+    /// aborted, which nothing wakes.
+    watch: Option<TxnId>,
+    /// For timeout tracking.
+    since: Instant,
+}
+
+/// The earliest possible id, for range scans over `(dependency, waiter)` pairs.
+const FIRST_TXN: TxnId = TxnId(ferrosa_common::accord::Timestamp {
+    epoch: 0,
+    time: 0,
+    seq: 0,
+    node: 0,
+});
+
 /// Waits-for graph for Accord dependency ordering.
 ///
 /// Tracks which transactions are waiting on which dependencies, detects
 /// cycles, and breaks deadlocks by aborting the transaction with the
 /// highest `t0` in the cycle.
+///
+/// # Storage (t_243e5110)
+///
+/// A waiter `w` waits on dependency `d` exactly when `w`'s list names `d` and `d`
+/// has not resolved since `w` registered. No edge is stored on its own: N
+/// transactions stalled on one key have N²/2 edges, and holding those twice was
+/// most of the memory that killed a node. Both directions are answered from the
+/// shared lists and `open`.
 pub struct DepWaitGraph {
-    /// Forward edges: waiter -> set of txns it is waiting on.
-    waiting_on: HashMap<TxnId, HashSet<TxnId>>,
-    /// Reverse edges: dep -> set of txns waiting on it.
-    waited_by: HashMap<TxnId, HashSet<TxnId>>,
-    /// Registration timestamps for timeout tracking.
-    wait_start: HashMap<TxnId, Instant>,
+    /// The parked transactions.
+    waiting: HashMap<TxnId, Wait>,
+    /// The same, by registration order, for [`Self::waiters_of`].
+    by_seq: BTreeMap<u64, TxnId>,
+    /// Dependencies some waiter registered on that have not resolved, with the
+    /// `seq` of the first registration that named them.
+    ///
+    /// An entry applies only to waiters registered at or after it. That keeps a
+    /// resolved dependency resolved for the waiters that saw it resolve even when
+    /// its `applied` record is forgotten and a later waiter names it again.
+    open: BTreeMap<TxnId, u64>,
+    /// `(dependency, waiter)` for every waiter's `watch`.
+    watched: BTreeSet<(TxnId, TxnId)>,
+    next_seq: u64,
     /// Applied transactions mapped to the time they were marked applied.
     /// Entries are pruned by [`prune()`](Self::prune) to bound memory.
     applied: HashMap<TxnId, Instant>,
@@ -263,7 +304,7 @@ pub struct WaitRegistration {
 /// Search state reused across registrations: parent maps that double as the
 /// visited sets, and the two work stacks. Cleared, not reallocated, per search.
 #[derive(Default)]
-pub(crate) struct SearchScratch {
+struct SearchScratch {
     /// Forward-visited node -> the node it was reached from (a seed maps to the
     /// waiter, which ends the walk back).
     forward: HashMap<TxnId, TxnId>,
@@ -294,24 +335,17 @@ impl SearchScratch {
 impl DepWaitGraph {
     /// Create a new empty wait graph with the default 10-second timeout.
     pub fn new() -> Self {
-        Self {
-            waiting_on: HashMap::new(),
-            waited_by: HashMap::new(),
-            wait_start: HashMap::new(),
-            applied: HashMap::new(),
-            aborted: HashMap::new(),
-            timeout: DEP_WAIT_TIMEOUT,
-            search_work: 0,
-            scratch: SearchScratch::default(),
-        }
+        Self::with_timeout(DEP_WAIT_TIMEOUT)
     }
 
     /// Create a new wait graph with a custom timeout.
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
-            waiting_on: HashMap::new(),
-            waited_by: HashMap::new(),
-            wait_start: HashMap::new(),
+            waiting: HashMap::new(),
+            by_seq: BTreeMap::new(),
+            open: BTreeMap::new(),
+            watched: BTreeSet::new(),
+            next_seq: 0,
             applied: HashMap::new(),
             aborted: HashMap::new(),
             timeout,
@@ -326,7 +360,8 @@ impl DepWaitGraph {
     /// or `Err(DepWaitError::CycleDetected)` if adding this edge would create a cycle.
     /// The single-edge form of [`Self::register_waits`].
     pub fn register_wait(&mut self, waiter: TxnId, dep: TxnId) -> Result<(), DepWaitError> {
-        self.register_waits(waiter, &[dep]).map(|_| ())
+        self.register_waits(waiter, &DepSet::from(vec![dep]))
+            .map(|_| ())
     }
 
     /// Register every wait `waiter` has on `deps` as ONE step: add each edge to
@@ -345,30 +380,23 @@ impl DepWaitGraph {
     pub fn register_waits(
         &mut self,
         waiter: TxnId,
-        deps: &[TxnId],
+        deps: &DepSet,
     ) -> Result<WaitRegistration, DepWaitError> {
+        let held = self.waiting.get(&waiter);
         let mut waiting = false;
         let mut added: Vec<TxnId> = Vec::new();
-        for dep in deps {
+        for dep in deps.iter() {
             if self.applied.contains_key(dep) {
                 continue;
             }
             waiting = true;
-            if self.waiting_on.entry(waiter).or_default().insert(*dep) {
-                self.waited_by.entry(*dep).or_default().insert(waiter);
+            if !held.is_some_and(|wait| self.waits_on(wait, dep)) {
                 added.push(*dep);
             }
         }
-        if !waiting {
-            return Ok(WaitRegistration {
-                waiting,
-                added,
-                work: 0,
-            });
-        }
-        self.wait_start.entry(waiter).or_insert_with(Instant::now);
         if added.is_empty() {
-            // Every edge was already admitted: nothing new can close a cycle.
+            // Nothing to wait for, or every edge was already admitted: nothing
+            // new can close a cycle.
             return Ok(WaitRegistration {
                 waiting,
                 added,
@@ -376,13 +404,8 @@ impl DepWaitGraph {
             });
         }
 
-        let (cycle, work) = find_cycle_through(
-            &self.waiting_on,
-            &self.waited_by,
-            waiter,
-            &added,
-            &mut self.scratch,
-        );
+        self.add_edges(waiter, deps, &added);
+        let (cycle, work) = self.find_cycle_through(waiter, &added);
         self.search_work = self.search_work.saturating_add(work);
         if let Some(cycle) = cycle {
             self.unregister_waits(waiter, &added);
@@ -395,29 +418,108 @@ impl DepWaitGraph {
         })
     }
 
+    /// Record `waiter` as waiting on `added` (the unresolved entries of `deps` it
+    /// was not waiting on yet) besides whatever it already waits on.
+    fn add_edges(&mut self, waiter: TxnId, deps: &DepSet, added: &[TxnId]) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let (deps, since) = match self.waiting.get(&waiter) {
+            // Share the caller's list whole. The entries in it that have applied
+            // are not open, so they hold nothing up.
+            None => (deps.clone(), Instant::now()),
+            // The new `seq` would reopen a dependency that resolved for this
+            // waiter and that another one has named since, so drop the resolved.
+            Some(wait) => {
+                let mut merged = wait.deps.clone();
+                for dep in wait.deps.iter().filter(|dep| !self.waits_on(wait, dep)) {
+                    merged.remove(dep);
+                }
+                for dep in added {
+                    merged.insert(*dep);
+                }
+                (merged, wait.since)
+            }
+        };
+        self.remove_waiter(&waiter);
+        for dep in added {
+            self.open.entry(*dep).or_insert(seq);
+        }
+        self.by_seq.insert(seq, waiter);
+        self.waiting.insert(
+            waiter,
+            Wait {
+                deps,
+                seq,
+                watch: None,
+                since,
+            },
+        );
+        let watching = self.watch_next(waiter);
+        debug_assert!(watching, "a waiter with an added edge waits on something");
+    }
+
+    /// Whether `dep`, named by a waiter that registered at `seq`, still holds it up.
+    fn is_open_for(&self, seq: u64, dep: &TxnId) -> bool {
+        self.open.get(dep).is_some_and(|opened| *opened <= seq)
+    }
+
+    fn waits_on(&self, wait: &Wait, dep: &TxnId) -> bool {
+        self.is_open_for(wait.seq, dep) && wait.deps.contains(dep)
+    }
+
+    /// Point `waiter`'s watch at a dependency that still holds it up. `false`
+    /// when there is none left.
+    fn watch_next(&mut self, waiter: TxnId) -> bool {
+        let Some(wait) = self.waiting.get(&waiter) else {
+            return false;
+        };
+        let (old, next) = (wait.watch, self.unresolved_dep(wait));
+        if let Some(old) = old {
+            self.watched.remove(&(old, waiter));
+        }
+        if let Some(next) = next {
+            self.watched.insert((next, waiter));
+        }
+        if let Some(wait) = self.waiting.get_mut(&waiter) {
+            wait.watch = next;
+        }
+        next.is_some()
+    }
+
+    /// A dependency that still holds `wait` up, if there is one.
+    ///
+    /// Looks at the waiter's list and at the open dependencies in step, newest
+    /// first, and stops when either runs out: the cost is about twice the shorter
+    /// of the two. The newest is the best one to watch, because a backlog drains
+    /// oldest first and the watch then moves at most once.
+    fn unresolved_dep(&self, wait: &Wait) -> Option<TxnId> {
+        let (first, last) = (wait.deps.first()?, wait.deps.last()?);
+        let mut open = self.open.range(first..=last).rev();
+        for dep in wait.deps.iter().rev() {
+            if self.is_open_for(wait.seq, dep) {
+                return Some(*dep);
+            }
+            let (candidate, opened) = open.next()?;
+            if *opened <= wait.seq && wait.deps.contains(candidate) {
+                return Some(*candidate);
+            }
+        }
+        None
+    }
+
     /// Roll back exactly the edges `waiter -> dep` for each `dep` in `added`
     /// (what one [`Self::register_waits`] call returned), leaving every other
     /// wait in place. When that leaves `waiter` waiting on nothing, its wait
-    /// entry and start time are cleared too, as for a woken waiter.
+    /// entry is cleared too, as for a woken waiter.
     pub fn unregister_waits(&mut self, waiter: TxnId, added: &[TxnId]) {
+        let Some(wait) = self.waiting.get_mut(&waiter) else {
+            return;
+        };
         for dep in added {
-            if let Some(waiters) = self.waited_by.get_mut(dep) {
-                waiters.remove(&waiter);
-                if waiters.is_empty() {
-                    self.waited_by.remove(dep);
-                }
-            }
-            if let Some(waits) = self.waiting_on.get_mut(&waiter) {
-                waits.remove(dep);
-            }
+            wait.deps.remove(dep);
         }
-        let now_idle = self
-            .waiting_on
-            .get(&waiter)
-            .is_none_or(|waits| waits.is_empty());
-        if now_idle {
-            self.waiting_on.remove(&waiter);
-            self.wait_start.remove(&waiter);
+        if !self.watch_next(waiter) {
+            self.remove_waiter(&waiter);
         }
     }
 
@@ -448,31 +550,29 @@ impl DepWaitGraph {
     /// are now unblocked (have no remaining dependencies).
     pub fn mark_applied(&mut self, txn_id: TxnId) -> Vec<TxnId> {
         self.applied.insert(txn_id, Instant::now());
+        self.open.remove(&txn_id);
 
+        // Only a waiter watching this dependency can have lost its last one: any
+        // other is watching one that is still open.
         let mut woken = Vec::new();
-
-        // Remove txn_id from all waiters' dependency sets.
-        if let Some(waiters) = self.waited_by.remove(&txn_id) {
-            for waiter in &waiters {
-                if let Some(deps) = self.waiting_on.get_mut(waiter) {
-                    deps.remove(&txn_id);
-                    if deps.is_empty() {
-                        woken.push(*waiter);
-                    }
-                }
-            }
-            // Clean up empty entries.
-            for w in &woken {
-                self.waiting_on.remove(w);
-                self.wait_start.remove(w);
+        for waiter in self.watchers_of(txn_id) {
+            if !self.watch_next(waiter) {
+                self.remove_waiter(&waiter);
+                woken.push(waiter);
             }
         }
 
         // Also remove the txn itself if it was waiting on anything.
-        self.waiting_on.remove(&txn_id);
-        self.wait_start.remove(&txn_id);
-
+        self.remove_waiter(&txn_id);
         woken
+    }
+
+    fn watchers_of(&self, dep: TxnId) -> Vec<TxnId> {
+        self.watched
+            .range((dep, FIRST_TXN)..)
+            .take_while(|(watched, _)| *watched == dep)
+            .map(|(_, waiter)| *waiter)
+            .collect()
     }
 
     /// Forget every wait `waiter` registered (its forward edges only; others
@@ -480,25 +580,39 @@ impl DepWaitGraph {
     /// refused part-way through registering its waits, so no half-registered
     /// waiter is later woken with nothing parked to apply.
     pub fn clear_waits(&mut self, waiter: TxnId) {
-        if let Some(deps) = self.waiting_on.remove(&waiter) {
-            for dep in deps {
-                if let Some(waiters) = self.waited_by.get_mut(&dep) {
-                    waiters.remove(&waiter);
-                    if waiters.is_empty() {
-                        self.waited_by.remove(&dep);
-                    }
-                }
+        self.remove_waiter(&waiter);
+    }
+
+    fn remove_waiter(&mut self, waiter: &TxnId) {
+        if let Some(wait) = self.waiting.remove(waiter) {
+            self.by_seq.remove(&wait.seq);
+            if let Some(dep) = wait.watch {
+                self.watched.remove(&(dep, *waiter));
             }
         }
-        self.wait_start.remove(&waiter);
     }
 
     /// The transactions currently parked waiting on `dep`.
     pub fn waiters_of(&self, dep: &TxnId) -> Vec<TxnId> {
-        self.waited_by
-            .get(dep)
-            .map(|waiters| waiters.iter().copied().collect())
-            .unwrap_or_default()
+        self.possible_waiters_of(dep)
+            .filter(|waiter| self.is_edge(waiter, dep))
+            .collect()
+    }
+
+    /// Every waiter that registered since `dep` was first named: the only ones
+    /// that can be waiting on it. Empty for a dependency nobody names, which is
+    /// what a transaction committing in order is.
+    fn possible_waiters_of(&self, dep: &TxnId) -> impl Iterator<Item = TxnId> + '_ {
+        let opened = self.open.get(dep).copied();
+        opened
+            .into_iter()
+            .flat_map(|opened| self.by_seq.range(opened..).map(|(_, waiter)| *waiter))
+    }
+
+    fn is_edge(&self, waiter: &TxnId, dep: &TxnId) -> bool {
+        self.waiting
+            .get(waiter)
+            .is_some_and(|wait| self.waits_on(wait, dep))
     }
 
     /// Drop `waiter`'s wait on `dep` WITHOUT marking `dep` applied: the caller
@@ -508,28 +622,11 @@ impl DepWaitGraph {
     /// Returns `false` when `waiter` still waits on others or was not waiting on
     /// `dep` at all.
     pub fn waive(&mut self, waiter: TxnId, dep: TxnId) -> bool {
-        let removed = self
-            .waiting_on
-            .get_mut(&waiter)
-            .is_some_and(|deps| deps.remove(&dep));
-        if !removed {
+        if !self.is_edge(&waiter, &dep) {
             return false;
         }
-        if let Some(waiters) = self.waited_by.get_mut(&dep) {
-            waiters.remove(&waiter);
-            if waiters.is_empty() {
-                self.waited_by.remove(&dep);
-            }
-        }
-        let unblocked = self
-            .waiting_on
-            .get(&waiter)
-            .is_some_and(|deps| deps.is_empty());
-        if unblocked {
-            self.waiting_on.remove(&waiter);
-            self.wait_start.remove(&waiter);
-        }
-        unblocked
+        self.unregister_waits(waiter, &[dep]);
+        !self.waiting.contains_key(&waiter)
     }
 
     /// Check if a transaction has been applied.
@@ -594,17 +691,39 @@ impl DepWaitGraph {
             }
             self.aborted.remove(txn);
         }
+        // A dependency whose last waiter was waived or refused stays open until
+        // it applies. One that never does would stay for good.
+        if self.waiting.is_empty() {
+            self.open.clear();
+        }
         forgotten
     }
 
     /// Check if a transaction is currently waiting.
     pub fn is_waiting(&self, txn_id: &TxnId) -> bool {
-        self.waiting_on.contains_key(txn_id)
+        self.waiting.contains_key(txn_id)
     }
 
-    /// Get the set of transactions that `txn_id` is waiting on.
-    pub fn deps_of(&self, txn_id: &TxnId) -> Option<&HashSet<TxnId>> {
-        self.waiting_on.get(txn_id)
+    /// The transactions that `txn_id` is waiting on, earliest first. `None` when
+    /// it is not parked.
+    pub fn deps_of(&self, txn_id: &TxnId) -> Option<Vec<TxnId>> {
+        self.waiting
+            .get(txn_id)
+            .map(|wait| self.unresolved(wait).collect())
+    }
+
+    /// The earliest transaction that `txn_id` is waiting on.
+    pub fn earliest_dep_of(&self, txn_id: &TxnId) -> Option<TxnId> {
+        self.waiting
+            .get(txn_id)
+            .and_then(|wait| self.unresolved(wait).next())
+    }
+
+    fn unresolved<'a>(&'a self, wait: &'a Wait) -> impl Iterator<Item = TxnId> + 'a {
+        wait.deps
+            .iter()
+            .copied()
+            .filter(move |dep| self.is_open_for(wait.seq, dep))
     }
 
     /// Check for timed-out waiters.
@@ -612,11 +731,9 @@ impl DepWaitGraph {
     /// Returns the list of transactions that have exceeded the timeout.
     pub fn check_timeouts(&self) -> Vec<TxnId> {
         let now = Instant::now();
-        self.wait_start
+        self.waiting
             .iter()
-            .filter(|(txn_id, start)| {
-                now.duration_since(**start) >= self.timeout && self.waiting_on.contains_key(txn_id)
-            })
+            .filter(|(_, wait)| now.duration_since(wait.since) >= self.timeout)
             .map(|(txn_id, _)| *txn_id)
             .collect()
     }
@@ -626,9 +743,9 @@ impl DepWaitGraph {
     /// Returns a `DepWaitError::Timeout` with the elapsed duration.
     pub fn abort_timeout(&mut self, txn_id: TxnId) -> DepWaitError {
         let waited = self
-            .wait_start
+            .waiting
             .get(&txn_id)
-            .map(|start| Instant::now().duration_since(*start))
+            .map(|wait| Instant::now().duration_since(wait.since))
             .unwrap_or(self.timeout);
 
         self.remove_txn(txn_id);
@@ -646,142 +763,142 @@ impl DepWaitGraph {
 
     /// Return the number of transactions currently waiting.
     pub fn waiting_count(&self) -> usize {
-        self.waiting_on.len()
+        self.waiting.len()
     }
 
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
 
-    /// Remove a transaction from the graph entirely.
+    /// Remove a transaction from the graph entirely: its own waits, and every
+    /// wait on it. A waiter that leaves with nothing to wait for stays parked;
+    /// only an applied dependency wakes one.
     fn remove_txn(&mut self, txn_id: TxnId) {
-        // Remove forward edges (txn_id -> deps).
-        if let Some(deps) = self.waiting_on.remove(&txn_id) {
-            for dep in &deps {
-                if let Some(waiters) = self.waited_by.get_mut(dep) {
-                    waiters.remove(&txn_id);
-                    if waiters.is_empty() {
-                        self.waited_by.remove(dep);
-                    }
-                }
+        self.remove_waiter(&txn_id);
+        self.open.remove(&txn_id);
+        for waiter in self.watchers_of(txn_id) {
+            self.watch_next(waiter);
+        }
+    }
+
+    /// Find a path from one of `seeds` (the dependencies a registration just added
+    /// as `waiter -> seed` edges) back to `waiter`, i.e. a cycle those edges close.
+    ///
+    /// Returns the cycle (starting at `waiter`, in wait order) or `None`, plus the
+    /// work done: one unit per seed and per edge examined. The search is iterative
+    /// and bidirectional (see the module docs): it always expands the side that has
+    /// examined fewer edges, and a side that runs out of nodes has enumerated its
+    /// whole reachable set without meeting the other, which proves no path exists.
+    ///
+    /// Precondition: the graph WITHOUT the seed edges is acyclic (the invariant
+    /// [`Self::register_waits`] maintains), so any new cycle passes through
+    /// `waiter` and one of the seed edges. The answer (cycle or not) is
+    /// deterministic, and only the cycle's existence is acted on.
+    fn find_cycle_through(&mut self, waiter: TxnId, seeds: &[TxnId]) -> (Option<Vec<TxnId>>, u64) {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let found = self.search(waiter, seeds, &mut scratch);
+        self.scratch = scratch;
+        found
+    }
+
+    fn search(
+        &self,
+        waiter: TxnId,
+        seeds: &[TxnId],
+        scratch: &mut SearchScratch,
+    ) -> (Option<Vec<TxnId>>, u64) {
+        scratch.reset();
+        let mut work: u64 = 0;
+        for seed in seeds {
+            work += 1;
+            if *seed == waiter {
+                return (Some(vec![waiter]), work);
+            }
+            if scratch.forward.insert(*seed, waiter).is_none() {
+                scratch.forward_stack.push(*seed);
             }
         }
+        scratch.backward.insert(waiter, waiter);
+        scratch.backward_stack.push(waiter);
 
-        // Remove reverse edges (others -> txn_id).
-        if let Some(waiters) = self.waited_by.remove(&txn_id) {
-            for waiter in &waiters {
-                if let Some(deps) = self.waiting_on.get_mut(waiter) {
-                    deps.remove(&txn_id);
-                    // Don't remove the waiter entry here -- they may have other deps.
-                }
+        let (mut forward_work, mut backward_work) = (0u64, 0u64);
+        // Each iteration pops a node that was pushed at most once per side, so the
+        // loop runs at most once per node of either side. Reaching the cap would mean
+        // a node was pushed twice — a broken visited set — and is refused loudly
+        // rather than answered "no cycle".
+        let max_iterations = 2 * (self.waiting.len() + self.open.len() + seeds.len() + 2);
+        for iteration in 0.. {
+            assert!(
+                iteration <= max_iterations,
+                "dep-wait cycle search exceeded its node bound ({max_iterations}): visited sets are corrupt"
+            );
+            let meet = if backward_work <= forward_work {
+                let Some(node) = scratch.backward_stack.pop() else {
+                    break;
+                };
+                // A waiter that turns out not to name the node was still examined.
+                let waiters = self
+                    .possible_waiters_of(&node)
+                    .map(|waiter| self.is_edge(&waiter, &node).then_some(waiter));
+                expand(
+                    waiters,
+                    node,
+                    &mut scratch.backward,
+                    &scratch.forward,
+                    &mut scratch.backward_stack,
+                    &mut backward_work,
+                )
+            } else {
+                let Some(node) = scratch.forward_stack.pop() else {
+                    break;
+                };
+                let deps = self
+                    .waiting
+                    .get(&node)
+                    .into_iter()
+                    .flat_map(|wait| self.unresolved(wait).map(Some));
+                expand(
+                    deps,
+                    node,
+                    &mut scratch.forward,
+                    &scratch.backward,
+                    &mut scratch.forward_stack,
+                    &mut forward_work,
+                )
+            };
+            if let Some(meet) = meet {
+                work += forward_work + backward_work;
+                return (Some(cycle_through(waiter, meet, scratch)), work);
             }
         }
-
-        self.wait_start.remove(&txn_id);
+        work += forward_work + backward_work;
+        (None, work)
     }
-}
-
-/// Find a path from one of `seeds` (the dependencies a registration just added
-/// as `waiter -> seed` edges) back to `waiter`, i.e. a cycle those edges close.
-///
-/// Returns the cycle (starting at `waiter`, in wait order) or `None`, plus the
-/// work done: one unit per seed and per edge examined. The search is iterative
-/// and bidirectional (see the module docs): it always expands the side that has
-/// examined fewer edges, and a side that runs out of nodes has enumerated its
-/// whole reachable set without meeting the other, which proves no path exists.
-///
-/// Precondition: the graph WITHOUT the seed edges is acyclic (the invariant
-/// [`DepWaitGraph::register_waits`] maintains), so any new cycle passes through
-/// `waiter` and one of the seed edges. The answer (cycle or not) is
-/// deterministic; which cycle is reported may depend on hash order, and only its
-/// existence is acted on.
-pub(crate) fn find_cycle_through(
-    waiting_on: &HashMap<TxnId, HashSet<TxnId>>,
-    waited_by: &HashMap<TxnId, HashSet<TxnId>>,
-    waiter: TxnId,
-    seeds: &[TxnId],
-    scratch: &mut SearchScratch,
-) -> (Option<Vec<TxnId>>, u64) {
-    scratch.reset();
-    let mut work: u64 = 0;
-    for seed in seeds {
-        work += 1;
-        if *seed == waiter {
-            return (Some(vec![waiter]), work);
-        }
-        if scratch.forward.insert(*seed, waiter).is_none() {
-            scratch.forward_stack.push(*seed);
-        }
-    }
-    scratch.backward.insert(waiter, waiter);
-    scratch.backward_stack.push(waiter);
-
-    let (mut forward_work, mut backward_work) = (0u64, 0u64);
-    // Each iteration pops a node that was pushed at most once per side, so the
-    // loop runs at most once per node of either side. Reaching the cap would mean
-    // a node was pushed twice — a broken visited set — and is refused loudly
-    // rather than answered "no cycle".
-    let max_iterations = 2 * (waiting_on.len() + waited_by.len() + seeds.len() + 2);
-    for iteration in 0.. {
-        assert!(
-            iteration <= max_iterations,
-            "dep-wait cycle search exceeded its node bound ({max_iterations}): visited sets are corrupt"
-        );
-        let meet = if backward_work <= forward_work {
-            let Some(node) = scratch.backward_stack.pop() else {
-                break;
-            };
-            expand(
-                waited_by,
-                node,
-                &mut scratch.backward,
-                &scratch.forward,
-                &mut scratch.backward_stack,
-                &mut backward_work,
-            )
-        } else {
-            let Some(node) = scratch.forward_stack.pop() else {
-                break;
-            };
-            expand(
-                waiting_on,
-                node,
-                &mut scratch.forward,
-                &scratch.backward,
-                &mut scratch.forward_stack,
-                &mut forward_work,
-            )
-        };
-        if let Some(meet) = meet {
-            work += forward_work + backward_work;
-            return (Some(cycle_through(waiter, meet, scratch)), work);
-        }
-    }
-    work += forward_work + backward_work;
-    (None, work)
 }
 
 /// Expand `node` on one side of the search: visit each neighbour once, recording
-/// `node` as its parent. Returns the first neighbour the OTHER side has already
-/// visited — where the two searches meet.
+/// `node` as its parent. `None` is a candidate that proved not to be one. Returns
+/// the first neighbour the OTHER side has already visited — where the two
+/// searches meet.
 fn expand(
-    edges: &HashMap<TxnId, HashSet<TxnId>>,
+    neighbours: impl Iterator<Item = Option<TxnId>>,
     node: TxnId,
     visited: &mut HashMap<TxnId, TxnId>,
     other: &HashMap<TxnId, TxnId>,
     stack: &mut Vec<TxnId>,
     work: &mut u64,
 ) -> Option<TxnId> {
-    for next in edges.get(&node).into_iter().flatten() {
+    for next in neighbours {
         *work += 1;
-        if visited.contains_key(next) {
+        let Some(next) = next else { continue };
+        if visited.contains_key(&next) {
             continue;
         }
-        visited.insert(*next, node);
-        if other.contains_key(next) {
-            return Some(*next);
+        visited.insert(next, node);
+        if other.contains_key(&next) {
+            return Some(next);
         }
-        stack.push(*next);
+        stack.push(next);
     }
     None
 }
@@ -832,6 +949,7 @@ impl Default for DepWaitGraph {
 mod tests {
     use super::*;
     use ferrosa_common::accord::Timestamp;
+    use std::collections::HashSet;
 
     /// Helper: create a TxnId with a given time value for easy ordering.
     fn txn(time: u64) -> TxnId {
@@ -1321,7 +1439,7 @@ mod tests {
                 candidate.entry(waiter).or_default().extend(deps.iter().copied());
                 let expect_cycle = naive_has_cycle(&candidate);
                 let ids: Vec<TxnId> = deps.iter().map(|d| txn(*d)).collect();
-                match graph.register_waits(txn(waiter), &ids) {
+                match graph.register_waits(txn(waiter), &DepSet::from(ids.clone())) {
                     Ok(registration) => {
                         proptest::prop_assert!(!expect_cycle, "admitted a cycle: {waiter} -> {deps:?}");
                         proptest::prop_assert!(registration.waiting);
@@ -1346,7 +1464,11 @@ mod tests {
                 }
                 // The graph's edges equal the model's, after every step.
                 for n in 0u64..12 {
-                    let got: HashSet<TxnId> = graph.deps_of(&txn(n)).cloned().unwrap_or_default();
+                    let got: HashSet<TxnId> = graph
+                        .deps_of(&txn(n))
+                        .into_iter()
+                        .flatten()
+                        .collect();
                     let want: HashSet<TxnId> =
                         model.get(&n).into_iter().flatten().map(|d| txn(*d)).collect();
                     proptest::prop_assert_eq!(got, want, "edges of {}", n);
@@ -1371,10 +1493,12 @@ mod tests {
     fn a_waiter_nobody_waits_on_costs_one_unit_per_new_dependency() {
         let mut graph = DepWaitGraph::new();
         for i in 1..2_000u64 {
-            graph.register_waits(txn(i), &[txn(i - 1)]).unwrap();
+            graph
+                .register_waits(txn(i), &vec![txn(i - 1)].into())
+                .unwrap();
         }
         let registration = graph
-            .register_waits(txn(5_000), &[txn(1_999), txn(1_000), txn(7)])
+            .register_waits(txn(5_000), &vec![txn(1_999), txn(1_000), txn(7)].into())
             .unwrap();
         assert_eq!(registration.work, 3, "three seeds, an empty reverse side");
         assert_eq!(registration.added.len(), 3);
@@ -1385,8 +1509,9 @@ mod tests {
     #[test]
     fn re_registering_held_edges_is_free_and_still_waiting() {
         let mut graph = DepWaitGraph::new();
-        graph.register_waits(txn(2), &[txn(1)]).unwrap();
-        let again = graph.register_waits(txn(2), &[txn(1)]).unwrap();
+        let deps = DepSet::from(vec![txn(1)]);
+        graph.register_waits(txn(2), &deps).unwrap();
+        let again = graph.register_waits(txn(2), &deps).unwrap();
         assert!(again.waiting);
         assert!(again.added.is_empty());
         assert_eq!(again.work, 0);

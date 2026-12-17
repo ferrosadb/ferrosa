@@ -262,6 +262,32 @@ impl ColumnOrdinalMapping {
         }
     }
 
+    /// Mapping for reading a memtable that took its writes under `bound` after
+    /// an ALTER published `current`. Memtable rows already use flat ordinals,
+    /// so both sides are flat. A column `current` lacks, or has with another
+    /// type, is left out, as it is for an SSTable.
+    pub(crate) fn for_memtable(current: &TableSchema, bound: &TableSchema) -> Self {
+        use ferrosa_common::schema::ColumnDefinition;
+        let map = |source: &[ColumnDefinition], target: &[ColumnDefinition], first: usize| {
+            let place = |c: &ColumnDefinition| target.iter().position(|t| t == c);
+            let flat = |at: usize| u16::try_from(first + at).ok();
+            let mapped: Vec<Option<u16>> = source.iter().map(|c| place(c).and_then(flat)).collect();
+            mapped
+        };
+        let mut regular_columns = vec![None; bound.static_columns.len()];
+        regular_columns.extend(map(
+            &bound.regular_columns,
+            &current.regular_columns,
+            current.static_columns.len(),
+        ));
+        Self {
+            static_columns: map(&bound.static_columns, &current.static_columns, 0),
+            regular_columns,
+            identity: bound.static_columns == current.static_columns
+                && bound.regular_columns == current.regular_columns,
+        }
+    }
+
     pub fn is_identity(&self) -> bool {
         self.identity
     }

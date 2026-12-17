@@ -192,7 +192,7 @@ impl<R: RowSource> MutationParts<'_, R> {
     }
 
     /// [`Self::size`] and [`Self::encode`] in one pass, into `stage`; see
-    /// [`stage_entry`](super::v2_codec::stage_entry).
+    /// [`stage_entry`].
     pub(crate) fn stage(
         &self,
         stage: &mut Vec<u8>,
@@ -282,6 +282,7 @@ pub fn entry_to_mutation(entry: Entry, section: &Section) -> ferrosa_common::Res
         .map(|r| Arc::new(row_of(r)))
         .collect();
     Ok(Mutation {
+        layout: None,
         mutation_id: entry.mutation_id,
         keyspace,
         table,

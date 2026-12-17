@@ -24,6 +24,7 @@ const WINDOW_BYTES: usize = 64 * 1024 + 3;
 fn big_mutation(n: u32, value_len: usize) -> Mutation {
     let ts = 1_765_500_000_000_000 + i64::from(n);
     Mutation {
+        layout: None,
         mutation_id: {
             let mut id = [0xA5u8; 16];
             id[..4].copy_from_slice(&(n + 1).to_le_bytes());

@@ -6,7 +6,7 @@
 //! Correctness: a write is acknowledged only while the sync machinery keeps up.
 //!   A dead sync thread, a failing fsync, or an fsync that has fallen behind
 //!   `sync_stall_deadline` makes the write path return
-//!   [`ferrosa_common::ErrorKind::CommitLogNotDurable`](ferrosa_common::ErrorKind::CommitLogNotDurable)
+//!   [`ferrosa_common::ErrorKind::CommitLogNotDurable`]
 //!   instead of an acknowledgement. No locks were added: durability state is
 //!   atomics ([`SyncHealth`]); the condvar mutexes predate this change.
 //! Last revised: 2026-10-08
@@ -1609,6 +1609,7 @@ mod tests {
     /// Helper to create a simple mutation for testing.
     fn simple_mutation() -> Mutation {
         Mutation {
+            layout: None,
             mutation_id: [0x10u8; 16],
             keyspace: "test_ks".to_string(),
             table: "test_table".to_string(),

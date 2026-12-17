@@ -240,11 +240,7 @@ impl ModeController {
         let tables = super::data_movement::replicated_tables(&self.schema.snapshot())?;
         let storage = self.storage.clone();
         let scan = move |table: &ferrosa_storage::TableId| {
-            use futures::StreamExt as _;
-            storage
-                .range_iter(table, None, None)
-                .map(|r| r.map(Arc::unwrap_or_clone))
-                .boxed()
+            super::data_movement::TableScan::open(&storage, table)
         };
         // Membership / data-movement commands change no schema, so this proposer
         // carries the node's CURRENT schema version rather than minting one

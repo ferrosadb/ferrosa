@@ -202,41 +202,47 @@ mod tests {
         assert_eq!(page, None);
     }
 
-    proptest! {
-        /// Up to four sources with their own writes, deletions and page sizes.
-        #[test]
-        fn pages_add_up_to_a_full_merge(
-            sources in prop::collection::vec(
-                (
-                    prop::collection::vec((-20..20i32, 1..6i64, any::<bool>()), 0..40),
-                    prop::option::weighted(0.2, 1..6i64),
-                    1..9usize,
-                ),
-                1..5,
-            ),
-            from in prop::option::of((-22..22i32, any::<bool>())),
-            to in prop::option::of((-22..22i32, any::<bool>())),
-            descending in any::<bool>(),
-        ) {
+    /// Up to four sources with their own writes, deletions and page sizes.
+    #[test]
+    fn pages_add_up_to_a_full_merge() {
+        let writes = prop::collection::vec((-20..20i32, 1..6i64, any::<bool>()), 0..40);
+        let deleted_at = prop::option::weighted(0.2, 1..6i64);
+        let end = || prop::option::of((-22..22i32, any::<bool>()));
+        let reads = (
+            prop::collection::vec((writes, deleted_at, 1..9usize), 1..5),
+            end(),
+            end(),
+            any::<bool>(),
+        );
+        ferrosa_common::property_check::check(512, &reads, |(sources, from, to, descending)| {
             let bound = |(ck, after): (i32, bool)| {
                 let key = ck.to_be_bytes().to_vec();
-                if after { RowBound::After(key) } else { RowBound::Before(key) }
+                if after {
+                    RowBound::After(key)
+                } else {
+                    RowBound::Before(key)
+                }
             };
-            let range = RowRange { start: from.map(bound), end: to.map(bound) };
+            let range = RowRange {
+                start: from.map(bound),
+                end: to.map(bound),
+            };
             let direction = if descending {
                 RowDirection::Descending
             } else {
                 RowDirection::Ascending
             };
             let limits: Vec<usize> = sources.iter().map(|s| s.2).collect();
-            let sources: Vec<Partition> =
-                sources.iter().map(|(writes, at, _)| source(writes, *at)).collect();
+            let sources: Vec<Partition> = sources
+                .iter()
+                .map(|(writes, at, _)| source(writes, *at))
+                .collect();
             let mut want = merge_partitions(sources.clone(), &order()).rows;
             want.retain(|r| range.locate(&order(), &r.clustering) == Ordering::Equal);
             if descending {
                 want.reverse();
             }
-            prop_assert_eq!(read_all(&sources, &limits, &range, direction), want);
-        }
+            assert_eq!(read_all(&sources, &limits, &range, direction), want);
+        });
     }
 }

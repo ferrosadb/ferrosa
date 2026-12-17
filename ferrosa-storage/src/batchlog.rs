@@ -5,10 +5,11 @@
 //! persists entries and supports scan-for-stale queries for background replay.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
 
+use crate::column_layout::ColumnLayout;
 use crate::commitlog::mutation::Mutation;
 
 /// A logged batch entry. Persisted in the batchlog until all mutations
@@ -22,22 +23,37 @@ pub struct BatchlogEntry {
     /// The mutations comprising this batch. Each `Mutation` targets a
     /// single (keyspace, table, partition_key) combination.
     pub mutations: Vec<Mutation>,
+    /// The columns each mutation's cells are numbered by, in the order of
+    /// `mutations`. An entry written by a build without layouts has `None`,
+    /// and an index past the end means the same.
+    pub layouts: Vec<Option<Arc<ColumnLayout>>>,
 }
 
 /// Binary layout:
 /// uuid:16 | created_at:i64 | mutation_count:u16
-/// | (mutation_size:u32 | mutation_bytes)...
+/// | (mutation_size:u32 | mutation_bytes | column layout)...
+///
+/// `mutation_size` covers the layout, so a build without layouts reads the
+/// mutation and skips the rest of its frame.
 impl BatchlogEntry {
+    /// The columns mutation `index` is numbered by, `None` when its writer sent
+    /// no layout.
+    pub fn layout_of(&self, index: usize) -> Option<&ColumnLayout> {
+        self.layouts.get(index)?.as_deref()
+    }
+
     /// Serialize this entry to bytes.
     pub fn serialize(&self) -> Vec<u8> {
         // Compute total size.
         let mut size = 16 + 8 + 2; // uuid + created_at + mutation_count
         let mut mutation_bufs: Vec<Vec<u8>> = Vec::with_capacity(self.mutations.len());
-        for m in &self.mutations {
-            let msize = m.serialized_size();
-            let mut buf = vec![0u8; msize];
-            m.serialize_into(&mut buf);
-            size += 4 + msize; // length prefix + body
+        for (index, m) in self.mutations.iter().enumerate() {
+            let rows = m.serialized_size();
+            let layout = self.layout_of(index).map_or(&[][..], |l| &l.encoded()[..]);
+            let mut buf = vec![0u8; rows + layout.len()];
+            m.serialize_into(&mut buf[..rows]);
+            buf[rows..].copy_from_slice(layout);
+            size += 4 + buf.len(); // length prefix + body
             mutation_bufs.push(buf);
         }
 
@@ -71,6 +87,7 @@ impl BatchlogEntry {
         pos += 2;
 
         let mut mutations = Vec::with_capacity(mutation_count);
+        let mut layouts = Vec::with_capacity(mutation_count);
         for _ in 0..mutation_count {
             if pos + 4 > data.len() {
                 return Err("truncated mutation length".into());
@@ -81,9 +98,10 @@ impl BatchlogEntry {
             if pos + mlen > data.len() {
                 return Err("truncated mutation body".into());
             }
-            let m = Mutation::deserialize_from(&data[pos..pos + mlen])
+            let (m, layout) = Mutation::deserialize_with_layout(&data[pos..pos + mlen], None)
                 .map_err(|e| format!("mutation deserialize: {e}"))?;
             mutations.push(m);
+            layouts.push(layout.map(Arc::new));
             pos += mlen;
         }
 
@@ -91,6 +109,7 @@ impl BatchlogEntry {
             id,
             created_at,
             mutations,
+            layouts,
         })
     }
 
@@ -189,7 +208,6 @@ impl BatchlogManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     #[test]
     fn batchlog_entry_creation() {
@@ -198,6 +216,7 @@ mod tests {
             id,
             created_at: 1000,
             mutations: vec![],
+            layouts: vec![],
         };
         assert_eq!(entry.id, id);
         assert_eq!(entry.created_at, 1000);
@@ -210,6 +229,7 @@ mod tests {
             id: Uuid::new_v4(),
             created_at: 42_000,
             mutations: vec![],
+            layouts: vec![],
         };
         let bytes = entry.serialize();
         let decoded = BatchlogEntry::deserialize(&bytes).unwrap();
@@ -224,6 +244,7 @@ mod tests {
         use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 
         let m1 = Mutation {
+            layout: None,
             mutation_id: [0x30u8; 16],
             keyspace: "ks1".to_string(),
             table: "tbl1".to_string(),
@@ -237,6 +258,7 @@ mod tests {
             timestamp: 1000,
         };
         let m2 = Mutation {
+            layout: None,
             mutation_id: [0x31u8; 16],
             keyspace: "ks1".to_string(),
             table: "tbl2".to_string(),
@@ -254,6 +276,7 @@ mod tests {
             id: Uuid::new_v4(),
             created_at: 5000,
             mutations: vec![m1, m2],
+            layouts: vec![],
         };
         let bytes = entry.serialize();
         let decoded = BatchlogEntry::deserialize(&bytes).unwrap();
@@ -264,6 +287,30 @@ mod tests {
         assert_eq!(decoded.mutations[0].keyspace, "ks1");
         assert_eq!(decoded.mutations[0].table, "tbl1");
         assert_eq!(decoded.mutations[1].table, "tbl2");
+        assert!(decoded.layouts.iter().all(Option::is_none), "none was sent");
+
+        // Each mutation keeps its own layout; one without stays without.
+        let column = ferrosa_common::schema::ColumnDefinition {
+            name: "v".into(),
+            type_name: "org.apache.cassandra.db.marshal.UTF8Type".into(),
+        };
+        let layout = ColumnLayout::from_schema(&ferrosa_common::schema::TableSchema {
+            keyspace: "ks1".into(),
+            table: "tbl2".into(),
+            key_type: column.type_name.clone(),
+            clustering_columns: vec![],
+            static_columns: vec![],
+            regular_columns: vec![column],
+            extensions: Default::default(),
+        })
+        .unwrap();
+        let labelled = BatchlogEntry {
+            layouts: vec![None, Some(Arc::new(layout.clone()))],
+            ..decoded
+        };
+        let decoded = BatchlogEntry::deserialize(&labelled.serialize()).unwrap();
+        assert_eq!(decoded.layout_of(0), None);
+        assert_eq!(decoded.layout_of(1), Some(&layout));
     }
 
     #[test]
@@ -272,6 +319,7 @@ mod tests {
             id: Uuid::new_v4(),
             created_at: 1000,
             mutations: vec![],
+            layouts: vec![],
         };
         // Entry created at t=1000, current time t=25000, threshold 20000ms
         assert!(entry.is_stale(25_000, 20_000));
@@ -291,6 +339,7 @@ mod tests {
             id,
             created_at: 1000,
             mutations: vec![],
+            layouts: vec![],
         };
         mgr.write_entry(entry).unwrap();
         assert_eq!(mgr.entry_count(), 1);
@@ -304,6 +353,7 @@ mod tests {
             id,
             created_at: 1000,
             mutations: vec![],
+            layouts: vec![],
         };
         mgr.write_entry(entry).unwrap();
         assert_eq!(mgr.entry_count(), 1);
@@ -334,6 +384,7 @@ mod tests {
             id: id_old,
             created_at: 1000,
             mutations: vec![],
+            layouts: vec![],
         })
         .unwrap();
 
@@ -343,6 +394,7 @@ mod tests {
             id: id_new,
             created_at: 9000,
             mutations: vec![],
+            layouts: vec![],
         })
         .unwrap();
 
@@ -359,6 +411,7 @@ mod tests {
             id,
             created_at: 100_000,
             mutations: vec![],
+            layouts: vec![],
         })
         .unwrap();
 
@@ -375,6 +428,7 @@ mod tests {
             id,
             created_at: 5000,
             mutations: vec![],
+            layouts: vec![],
         })
         .unwrap();
 

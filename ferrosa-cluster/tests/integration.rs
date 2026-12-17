@@ -44,10 +44,9 @@ fn test_net_config() -> NetConfig {
     }
 }
 
-/// Register a test table on the storage engine so writes succeed.
-fn register_test_table(storage: &StorageEngine) {
+fn test_schema() -> ferrosa_common::schema::TableSchema {
     use ferrosa_common::schema::{ColumnDefinition, TableSchema};
-    let schema = TableSchema {
+    TableSchema {
         keyspace: "test_ks".to_string(),
         table: "test_tbl".to_string(),
         key_type: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
@@ -58,15 +57,22 @@ fn register_test_table(storage: &StorageEngine) {
             type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
         }],
         extensions: Default::default(),
-    };
-    storage.register_table(schema).unwrap();
+    }
+}
+
+/// Register a test table on the storage engine so writes succeed.
+fn register_test_table(storage: &StorageEngine) {
+    storage.register_table(test_schema()).unwrap();
 }
 
 fn test_mutation() -> ferrosa_storage::Mutation {
     use ferrosa_common::{CellValue, DecoratedKey, PartitionKey, Token};
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 
+    let columns =
+        ferrosa_storage::column_layout::ColumnLayout::from_schema(&test_schema()).unwrap();
     ferrosa_storage::Mutation {
+        layout: Some(Arc::new(columns)),
         mutation_id: [0x80u8; 16],
         keyspace: "test_ks".to_string(),
         table: "test_tbl".to_string(),

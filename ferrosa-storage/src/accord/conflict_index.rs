@@ -565,15 +565,18 @@ impl ConflictIndex {
     ///
     /// Used for building the PreAccept dependency set.
     pub fn deps_before_t0(&self, key: &[u8], t0: &Timestamp) -> HashSet<TxnId> {
-        let mut deps = HashSet::new();
-        if let Some(entry) = self.single_key.get(key) {
-            for w in &entry.writes {
-                if w.t0 < *t0 {
-                    deps.insert(w.txn_id);
-                }
-            }
-        }
-        deps
+        self.iter_before_t0(key, *t0).collect()
+    }
+
+    /// What [`Self::deps_before_t0`] returns, streamed in registration order and
+    /// without hashing. An id registered twice on `key` comes twice.
+    pub fn iter_before_t0(&self, key: &[u8], t0: Timestamp) -> impl Iterator<Item = TxnId> + '_ {
+        self.single_key
+            .get(key)
+            .into_iter()
+            .flat_map(|entry| &entry.writes)
+            .filter(move |w| w.t0 < t0)
+            .map(|w| w.txn_id)
     }
 
     /// Returns all conflicting transaction IDs where `t0_gamma < t`.
@@ -997,6 +1000,10 @@ mod tests {
         assert!(deps.contains(&txn(5)));
         assert!(deps.contains(&txn(10)));
         assert!(!deps.contains(&txn(15)));
+
+        let streamed: Vec<TxnId> = idx.iter_before_t0(key, ts(12)).collect();
+        assert_eq!(streamed, [txn(5), txn(10)], "registration order");
+        assert_eq!(idx.iter_before_t0(b"other", ts(12)).count(), 0);
     }
 
     // -----------------------------------------------------------------------

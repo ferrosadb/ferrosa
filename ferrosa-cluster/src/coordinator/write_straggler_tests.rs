@@ -266,7 +266,11 @@ impl Fixture {
                     .coordinate_write_with(
                         &table,
                         &key(),
-                        Arc::new(row()),
+                        crate::row_layout::planned_now(
+                            &self.coordinator.storage,
+                            &table,
+                            Arc::new(row()),
+                        ),
                         1000,
                         ConsistencyLevel::Quorum,
                         3,
@@ -281,7 +285,11 @@ impl Fixture {
                     .coordinate_write_nts(
                         &table,
                         &key(),
-                        Arc::new(row()),
+                        crate::row_layout::planned_now(
+                            &self.coordinator.storage,
+                            &table,
+                            Arc::new(row()),
+                        ),
                         1000,
                         ConsistencyLevel::LocalQuorum,
                         &strategy,

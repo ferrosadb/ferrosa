@@ -87,6 +87,7 @@ fn make_row(value: &[u8], ts: i64) -> Row {
 
 fn make_mutation(id: [u8; 16], key: &str, value: &[u8], ts: i64) -> Mutation {
     Mutation {
+        layout: None,
         mutation_id: id,
         keyspace: "ks".to_string(),
         table: "tbl".to_string(),

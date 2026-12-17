@@ -7,7 +7,8 @@ use ferrosa_cluster::{
     write_path::{PartitionResultStream, WritePath},
 };
 use ferrosa_common::DecoratedKey;
-use ferrosa_sstable::types::{Partition, Row};
+use ferrosa_sstable::types::Partition;
+use ferrosa_storage::column_layout::PlannedRow;
 use ferrosa_storage::write_set_stage::StagedWriteSet;
 use ferrosa_storage::{Mutation, TableId};
 use std::sync::Arc;
@@ -51,7 +52,7 @@ pub trait GraphWrite: Send + Sync {
         &self,
         table_id: &TableId,
         key: &DecoratedKey,
-        row: Arc<Row>,
+        row: PlannedRow,
         timestamp: i64,
         cl: ConsistencyLevel,
         strategy: &ReplicationStrategy,
@@ -124,7 +125,7 @@ impl GraphWrite for WritePath {
         &self,
         table_id: &TableId,
         key: &DecoratedKey,
-        row: Arc<Row>,
+        row: PlannedRow,
         timestamp: i64,
         cl: ConsistencyLevel,
         strategy: &ReplicationStrategy,
@@ -201,7 +202,7 @@ impl<T: GraphWrite + ?Sized> GraphWrite for Arc<T> {
         &self,
         table_id: &TableId,
         key: &DecoratedKey,
-        row: Arc<Row>,
+        row: PlannedRow,
         timestamp: i64,
         cl: ConsistencyLevel,
         strategy: &ReplicationStrategy,

@@ -15,12 +15,14 @@ use ferrosa_net::codec::Lane;
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::PeerManager;
 use ferrosa_sstable::types::Row;
+use ferrosa_storage::column_layout::ColumnLayout;
 use ferrosa_storage::engine::StorageEngine;
 use ferrosa_storage::{Mutation, TableId};
 
 use crate::consistency::ConsistencyLevel;
 use crate::error::{ClusterError, Result};
 use crate::pair::PairRole;
+use crate::row_layout;
 
 /// Coordinates writes in pair mode.
 ///
@@ -162,9 +164,16 @@ impl PairCoordinator {
     /// Apply a mutation to local storage.
     pub(crate) fn apply_locally(&self, mutation: &Mutation) -> Result<()> {
         let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        let columns = row_layout::planned_columns(mutation)?;
         for row in &mutation.rows {
             self.storage
-                .write(&table_id, &mutation.key, row.clone(), mutation.timestamp)
+                .write_planned(
+                    &table_id,
+                    &mutation.key,
+                    row.clone(),
+                    mutation.timestamp,
+                    columns,
+                )
                 .map_err(ClusterError::Storage)?;
         }
         self.storage
@@ -194,7 +203,7 @@ impl PairCoordinator {
 
     /// Send a mutation to the peer and wait for ACK.
     pub(crate) async fn replicate_to_peer(&self, mutation: &Mutation) -> Result<()> {
-        let body = encode_mutation(mutation);
+        let body = row_layout::encode_mutation(mutation)?;
         let resp = self
             .peer_manager
             .send_with_timeout(
@@ -220,7 +229,7 @@ impl PairCoordinator {
     /// The primary applies it under its own authority and replicates it back, so the ACK still means
     /// two copies — the secondary never confirms a write on its own.
     async fn forward_to_primary(&self, mutation: &Mutation) -> Result<()> {
-        let body = encode_mutation(mutation);
+        let body = row_layout::encode_mutation(mutation)?;
         let resp = self
             .peer_manager
             .send_with_timeout(
@@ -243,8 +252,36 @@ impl PairCoordinator {
 
     /// Forward a batch to the primary (secondary -> primary) as one RPC.
     async fn forward_batch_to_primary(&self, mutations: &[Mutation], batch_id: Uuid) -> Result<()> {
-        self.replicate_batch_to_peer(encode_batch(batch_id, mutations)?)
+        self.replicate_batch_to_peer(self.encode_batch(batch_id, mutations)?)
             .await
+    }
+
+    /// [`encode_batch`] with each mutation's planned columns after it.
+    fn encode_batch(&self, batch_id: Uuid, mutations: &[Mutation]) -> Result<Bytes> {
+        let frames = mutations.iter().map(row_layout::encode_mutation);
+        encode_frames(batch_id, frames)
+    }
+
+    /// Renumber mutations received from the peer to this node's columns,
+    /// waiting for a schema that is still on its way. All or none: the caller
+    /// gets an error instead of part of a batch.
+    pub(crate) async fn map_received(
+        &self,
+        received: Vec<(Mutation, Option<ColumnLayout>)>,
+    ) -> Result<Vec<Mutation>> {
+        let mut mapped = Vec::with_capacity(received.len());
+        for (mut mutation, sender) in received {
+            row_layout::map_to_local_when_ready(&self.storage, &mut mutation, sender.as_ref())
+                .await
+                .map_err(|e| {
+                    ClusterError::ReplicationFailed(format!(
+                        "a write to {}.{} does not fit this node's schema: {e}",
+                        mutation.keyspace, mutation.table
+                    ))
+                })?;
+            mapped.push(mutation);
+        }
+        Ok(mapped)
     }
 
     /// Coordinate an atomic local batch with RF2 ALL by default.
@@ -319,7 +356,7 @@ impl PairCoordinator {
         }
         // Encode while the batch is still borrowed: the local apply takes it.
         let body = if available > 1 {
-            Some(encode_batch(batch_id, &mutations)?)
+            Some(self.encode_batch(batch_id, &mutations)?)
         } else {
             None
         };
@@ -453,44 +490,46 @@ pub fn decode_mutation(body: &[u8]) -> Result<Mutation> {
 
 /// Encode a batch of mutations with a `batch_id` prefix for atomic pair replication.
 ///
-/// Wire layout: `batch_id:[u8;16] | mutation_count:u32 | (len:u32 | mutation)*`
+/// Wire layout: `batch_id:[u8;16] | mutation_count:u32 | (len:u32 | mutation)*`,
+/// where a mutation may be followed, inside its `len`, by the column layout of
+/// its sender ([`Mutation::append_layout`]).
 pub fn encode_batch(batch_id: Uuid, mutations: &[Mutation]) -> Result<Bytes> {
-    let count = u32::try_from(mutations.len())
+    encode_frames(batch_id, mutations.iter().map(|m| Ok(encode_mutation(m))))
+}
+
+fn encode_frames(
+    batch_id: Uuid,
+    frames: impl ExactSizeIterator<Item = Result<Bytes>>,
+) -> Result<Bytes> {
+    let count = u32::try_from(frames.len())
         .map_err(|_| ClusterError::Internal("batch too large".into()))?;
-
-    // Compute total size: 16 (batch_id) + 4 (count) + sum(4 + serialized_size)
-    let mutations_bytes: usize = mutations.iter().map(|m| 4 + m.serialized_size()).sum();
-    let total = 16 + 4 + mutations_bytes;
-
-    let mut buf = vec![0u8; total];
-    let mut pos = 0;
-
-    // batch_id
-    buf[pos..pos + 16].copy_from_slice(batch_id.as_bytes());
-    pos += 16;
-
-    // mutation_count
-    buf[pos..pos + 4].copy_from_slice(&count.to_be_bytes());
-    pos += 4;
-
-    // mutations: each prefixed with 4-byte length
-    for m in mutations {
-        let size = m.serialized_size();
-        let len = u32::try_from(size)
+    let mut buf = Vec::new();
+    buf.extend_from_slice(batch_id.as_bytes());
+    buf.extend_from_slice(&count.to_be_bytes());
+    for frame in frames {
+        let frame = frame?;
+        let len = u32::try_from(frame.len())
             .map_err(|_| ClusterError::Internal("mutation too large to encode".into()))?;
-        buf[pos..pos + 4].copy_from_slice(&len.to_be_bytes());
-        pos += 4;
-        m.serialize_into(&mut buf[pos..pos + size]);
-        pos += size;
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(&frame);
     }
-
     Ok(Bytes::from(buf))
 }
 
-/// Decode a batch payload encoded by [`encode_batch`].
+/// Decode a batch payload encoded by [`encode_batch`], without its layouts.
 ///
 /// Returns `(batch_id, mutations)`.
 pub fn decode_batch(body: &[u8]) -> Result<(Uuid, Vec<Mutation>)> {
+    let (batch_id, mutations) = decode_batch_with_layouts(body)?;
+    Ok((batch_id, mutations.into_iter().map(|(m, _)| m).collect()))
+}
+
+/// A mutation and the layout its sender used.
+pub(crate) type Received = (Mutation, Option<ColumnLayout>);
+
+/// Decode a batch payload, each mutation with the layout its sender used
+/// (`None` from a build that sends none).
+pub(crate) fn decode_batch_with_layouts(body: &[u8]) -> Result<(Uuid, Vec<Received>)> {
     if body.len() < 20 {
         return Err(ClusterError::Internal("batch payload too short".into()));
     }
@@ -504,7 +543,8 @@ pub fn decode_batch(body: &[u8]) -> Result<(Uuid, Vec<Mutation>)> {
     let count = u32::from_be_bytes([body[16], body[17], body[18], body[19]]) as usize;
     let mut pos = 20;
 
-    let mut mutations = Vec::with_capacity(count);
+    // `count` comes from the wire: each mutation needs at least its length.
+    let mut mutations = Vec::with_capacity(count.min(body.len() / 4));
     for _ in 0..count {
         if pos + 4 > body.len() {
             return Err(ClusterError::Internal(
@@ -519,9 +559,9 @@ pub fn decode_batch(body: &[u8]) -> Result<(Uuid, Vec<Mutation>)> {
                 "batch truncated at mutation body".into(),
             ));
         }
-        let m = Mutation::deserialize_from(&body[pos..pos + len])
+        let decoded = Mutation::deserialize_with_layout(&body[pos..pos + len], None)
             .map_err(|e| ClusterError::Internal(format!("batch mutation decode: {e}")))?;
-        mutations.push(m);
+        mutations.push(decoded);
         pos += len;
     }
 
@@ -537,7 +577,26 @@ mod tests {
     use ferrosa_net::rpc::handler::PeerId;
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 
+    fn test_schema() -> ferrosa_common::schema::TableSchema {
+        ferrosa_common::schema::TableSchema {
+            keyspace: "test_ks".to_string(),
+            table: "test_tbl".to_string(),
+            key_type: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+            clustering_columns: vec![ferrosa_common::schema::ColumnDefinition {
+                name: "ck".to_string(),
+                type_name: "org.apache.cassandra.db.marshal.Int32Type".to_string(),
+            }],
+            static_columns: vec![],
+            regular_columns: vec![ferrosa_common::schema::ColumnDefinition {
+                name: "val".to_string(),
+                type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
+            }],
+            extensions: Default::default(),
+        }
+    }
+
     fn test_mutation() -> Mutation {
+        let columns = ColumnLayout::from_schema(&test_schema()).unwrap();
         let key = DecoratedKey {
             token: Token(42),
             key: PartitionKey::new(vec![1, 2, 3]),
@@ -553,6 +612,7 @@ mod tests {
             primary_key_liveness: LivenessInfo::with_timestamp(1000),
         };
         Mutation {
+            layout: Some(Arc::new(columns)),
             mutation_id: [0x82u8; 16],
             keyspace: "test_ks".to_string(),
             table: "test_tbl".to_string(),
@@ -610,7 +670,6 @@ mod tests {
         store: Option<Arc<dyn object_store::ObjectStore>>,
         background: bool,
     ) -> (PairCoordinator, Uuid) {
-        use ferrosa_common::schema::{ColumnDefinition, TableSchema};
         use ferrosa_storage::{
             CommitLogBatchConfig, CommitLogConfig, CompactionConfig, StorageEngine,
             StorageEngineConfig, SyncStrategyConfig,
@@ -660,21 +719,7 @@ mod tests {
         // Register test_ks.test_tbl so apply_locally succeeds; we want to
         // isolate the replication error path, not storage validation errors.
         storage
-            .register_table(TableSchema {
-                keyspace: "test_ks".to_string(),
-                table: "test_tbl".to_string(),
-                key_type: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
-                clustering_columns: vec![ColumnDefinition {
-                    name: "ck".to_string(),
-                    type_name: "org.apache.cassandra.db.marshal.Int32Type".to_string(),
-                }],
-                static_columns: vec![],
-                regular_columns: vec![ColumnDefinition {
-                    name: "val".to_string(),
-                    type_name: "org.apache.cassandra.db.marshal.UTF8Type".to_string(),
-                }],
-                extensions: Default::default(),
-            })
+            .register_table(test_schema())
             .expect("register table");
 
         let local_id = Uuid::new_v4();

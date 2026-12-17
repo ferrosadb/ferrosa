@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use ferrosa_common::key::DecoratedKey;
 use ferrosa_sstable::types::{Partition, Row};
+use ferrosa_storage::column_layout::PlannedRow;
 use ferrosa_storage::engine::StorageEngine;
 use ferrosa_storage::{Mutation, TableId};
 use futures::{Stream, StreamExt};
@@ -337,6 +338,22 @@ fn bounded_partition_stream(
 /// cluster: read timeout ..."), so neither drivers' retry policies nor
 /// ferrosa-memory's transient-error classifier recognised them (outage
 /// 2026-10-10, t_43f70b3a). Everything else keeps its message form.
+/// A failed pair batch. A refused schema keeps its kind, so the client is told
+/// to retry.
+fn pair_error_to_common(err: ClusterError) -> ferrosa_common::Error {
+    match err.into_kind() {
+        crate::error::ClusterErrorKind::Storage(error)
+            if matches!(
+                error.kind(),
+                ferrosa_common::ErrorKind::SchemaChanged { .. }
+            ) =>
+        {
+            error
+        }
+        other => ferrosa_common::Error::InvalidData(format!("pair: {other}")),
+    }
+}
+
 fn cluster_error_to_common(err: ClusterError) -> ferrosa_common::Error {
     match err.into_kind() {
         crate::error::ClusterErrorKind::ReadTimeout {
@@ -371,6 +388,15 @@ fn cluster_error_to_common(err: ClusterError) -> ferrosa_common::Error {
         crate::error::ClusterErrorKind::Overloaded(msg) => {
             ferrosa_common::Error::InvalidData(format!("overloaded: {msg}"))
         }
+        // The caller must be able to tell "retry, nothing was written".
+        crate::error::ClusterErrorKind::Storage(error)
+            if matches!(
+                error.kind(),
+                ferrosa_common::ErrorKind::SchemaChanged { .. }
+            ) =>
+        {
+            error
+        }
         other => ferrosa_common::Error::InvalidData(format!("cluster: {other}")),
     }
 }
@@ -392,7 +418,7 @@ fn decode_staged(
     batch: &ferrosa_storage::write_set_stage::StagedWriteSet,
     index: usize,
 ) -> ferrosa_common::Result<Mutation> {
-    Mutation::deserialize_from(batch.entry(index)?).map_err(|e| {
+    Mutation::deserialize_planned(batch.entry(index)?).map_err(|e| {
         ferrosa_common::Error::InvalidData(format!(
             "staged write-set entry {index} is not a decodable mutation frame: {e}"
         ))
@@ -535,6 +561,14 @@ impl WritePath {
         }
     }
 
+    /// The engine on this node, whether or not it may take writes now.
+    pub(crate) fn local_engine(&self) -> Option<&StorageEngine> {
+        match self {
+            Self::DegradedPair(coordinator) => Some(coordinator.local_storage()),
+            other => other.admission_storage(),
+        }
+    }
+
     async fn await_write_admission(&self, table_id: &TableId) -> ferrosa_common::Result<()> {
         if let Some(storage) = self.admission_storage() {
             storage.await_write_admission(table_id).await?;
@@ -579,6 +613,9 @@ impl WritePath {
         cl: ConsistencyLevel,
         rf: usize,
     ) -> ferrosa_common::Result<()> {
+        for mutation in &mutations {
+            crate::row_layout::planned_columns(mutation).map_err(cluster_error_to_common)?;
+        }
         if let Some(storage) = self.admission_storage() {
             for mutation in &mutations {
                 let table_id = TableId::new(&mutation.keyspace, &mutation.table);
@@ -597,7 +634,7 @@ impl WritePath {
                 let committed = coordinator
                     .coordinate_batch_returning(mutations, uuid::Uuid::new_v4(), cl, rf)
                     .await
-                    .map_err(|e| ferrosa_common::Error::InvalidData(format!("pair: {e}")))?;
+                    .map_err(pair_error_to_common)?;
                 for mutation in &committed {
                     if let Some((bus, event)) = committed_cdc_event(
                         coordinator.local_storage(),
@@ -690,7 +727,7 @@ impl WritePath {
                     coordinator
                         .coordinate_write_with(&mutation, cl, rf)
                         .await
-                        .map_err(|e| ferrosa_common::Error::InvalidData(format!("pair: {e}")))?;
+                        .map_err(pair_error_to_common)?;
                     if let Some((bus, event)) = committed_cdc_event(
                         coordinator.local_storage(),
                         &TableId::new(&mutation.keyspace, &mutation.table),
@@ -1550,24 +1587,23 @@ impl WritePath {
     /// the marker reaches nodes outside the reserved key's RF replica set. It
     /// fails loud if any serving node does not acknowledge — an unconfirmed
     /// truncate is a lie, so there is no quorum degrade and no hint fallback.
-    pub async fn write_all_serving_nodes(
-        &self,
-        table_id: &TableId,
-        key: &DecoratedKey,
-        rows: Vec<Arc<Row>>,
-        timestamp: i64,
-    ) -> ferrosa_common::Result<()> {
+    pub async fn write_all_serving_nodes(&self, marker: Mutation) -> ferrosa_common::Result<()> {
+        let columns = crate::row_layout::planned_columns(&marker)
+            .map_err(cluster_error_to_common)?
+            .clone();
+        let table_id = &TableId::new(&marker.keyspace, &marker.table);
+        let (key, rows, timestamp) = (&marker.key, marker.rows, marker.timestamp);
         match self {
             Self::Direct(engine) => {
                 for row in rows {
-                    engine.write(table_id, key, row, timestamp)?;
+                    engine.write_planned(table_id, key, row, timestamp, &columns)?;
                 }
                 Ok(())
             }
             Self::Pair(coordinator) | Self::DegradedPair(coordinator) => {
                 let engine = coordinator.local_storage();
                 for row in rows {
-                    engine.write(table_id, key, row, timestamp)?;
+                    engine.write_planned(table_id, key, row, timestamp, &columns)?;
                 }
                 Ok(())
             }
@@ -1577,7 +1613,7 @@ impl WritePath {
                         .coordinate_all_serving_write(
                             table_id,
                             key,
-                            row,
+                            PlannedRow::new(row, Arc::clone(&columns)),
                             timestamp,
                             ConsistencyLevel::All,
                         )
@@ -1707,11 +1743,16 @@ impl crate::accord::AllServingMarkerWriter for WritePathAllServingMarkerWriter {
     async fn write_marker_to_all_serving_nodes(&self, mutation_bytes: &[u8]) -> Result<(), String> {
         // Fail loud on garbage: a marker we cannot decode cannot be replicated,
         // and reporting success would truncate nothing while claiming to.
-        let mutation = Mutation::deserialize_from(mutation_bytes).map_err(|e| e.to_string())?;
-        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
-        self.write_path
-            .load()
-            .write_all_serving_nodes(&table_id, &mutation.key, mutation.rows, mutation.timestamp)
+        let (mut mutation, sender) =
+            Mutation::deserialize_with_layout(mutation_bytes, None).map_err(|e| e.to_string())?;
+        let write_path = self.write_path.load_full();
+        let storage = write_path
+            .local_engine()
+            .ok_or("this node has no storage to number the marker's columns by")?;
+        crate::row_layout::map_to_local(storage, &mut mutation, sender.as_ref())
+            .map_err(|e| e.to_string())?;
+        write_path
+            .write_all_serving_nodes(mutation)
             .await
             .map_err(|error| error.to_string())
     }
@@ -1815,7 +1856,7 @@ mod tests {
             &wp,
             &table_id,
             &key,
-            Arc::new(row),
+            crate::row_layout::planned_now(&storage, &table_id, Arc::new(row)),
             1000,
             ConsistencyLevel::One,
             &strategy,

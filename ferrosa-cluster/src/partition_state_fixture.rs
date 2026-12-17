@@ -53,6 +53,10 @@ pub(crate) fn schema() -> TableSchema {
     }
 }
 
+pub(crate) fn layout() -> ferrosa_storage::column_layout::ColumnLayout {
+    ferrosa_storage::column_layout::ColumnLayout::from_schema(&schema()).unwrap()
+}
+
 pub(crate) fn storage(dir: &std::path::Path) -> Arc<StorageEngine> {
     use ferrosa_storage::{CommitLogConfig, CompactionConfig, StorageEngineConfig};
     let config = StorageEngineConfig {

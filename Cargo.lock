@@ -2377,6 +2377,7 @@ version = "0.42.0"
 dependencies = [
  "allocation-counter",
  "arc-swap",
+ "bincode",
  "bytes",
  "bytestring",
  "criterion",
@@ -2384,6 +2385,7 @@ dependencies = [
  "crossbeam-queue",
  "crossbeam-utils",
  "ferrosa-jsonb",
+ "imbl",
  "num-bigint 0.4.6",
  "proptest",
  "serde",

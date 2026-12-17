@@ -29,6 +29,7 @@ pub(super) fn v2_config(dir: &Path, segment_size: usize) -> CommitLogConfig {
 pub(super) fn mutation(table: &str, n: u32) -> Mutation {
     let ts = 1_765_500_000_000_000 + i64::from(n);
     Mutation {
+        layout: None,
         mutation_id: {
             let mut id = [0x5Au8; 16];
             id[..4].copy_from_slice(&n.to_le_bytes());

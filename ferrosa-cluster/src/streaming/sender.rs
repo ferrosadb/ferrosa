@@ -20,6 +20,8 @@ use ferrosa_net::codec::Lane;
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::PeerManager;
 
+use ferrosa_storage::column_layout::ColumnLayout;
+
 use crate::error::{ClusterError, Result};
 
 use super::{
@@ -52,6 +54,12 @@ pub struct SstableSendRequest<'a> {
 
 /// Stateless namespace for outbound streaming operations.
 pub struct StreamSender;
+
+/// Rows of one table and the column layout that numbers their cells.
+pub struct NumberedRows<'a> {
+    pub layout: &'a ColumnLayout,
+    pub mutations: Vec<StreamedMutation>,
+}
 
 /// Check the receiver's `StreamEnd` reply and return the mutations it applied.
 ///
@@ -90,13 +98,14 @@ pub(crate) fn verify_stream_end_reply(reply: &Message, session_id: u64, sent: u6
 }
 
 impl StreamSender {
-    /// Send `mutations` to `peer_id` as a streaming session.
+    /// Send `rows` to `peer_id` as a streaming session.
     ///
     /// Steps:
     /// 1. Send `StreamStart` announcing the session.
     /// 2. Partition mutations into chunks and send `StreamChunk` for each.
     /// 3. Compute a CRC32 across all mutations in order.
-    /// 4. Send `StreamEnd` with the total count and checksum.
+    /// 4. Send `StreamEnd` with the total count and checksum, then the rows'
+    ///    column layout.
     ///
     /// Returns the number of mutations the receiver applied, once its
     /// `StreamEnd` reply says the count and checksum matched and the session
@@ -105,7 +114,7 @@ impl StreamSender {
     /// `ClusterError`: callers that change membership must not treat an
     /// unverified stream as moved data (P0-2).
     pub async fn send_stream(
-        mutations: Vec<StreamedMutation>,
+        rows: NumberedRows<'_>,
         peer_manager: &PeerManager,
         peer_id: Uuid,
         session_id: u64,
@@ -113,6 +122,7 @@ impl StreamSender {
         source_node: u64,
         config: &StreamConfig,
     ) -> Result<u64> {
+        let NumberedRows { layout, mutations } = rows;
         let estimated_bytes: u64 = mutations
             .iter()
             .map(|m| bincode::serialized_size(m).unwrap_or(0))
@@ -171,16 +181,12 @@ impl StreamSender {
             total_mutations,
             checksum,
         };
-        let end_bytes = bincode::serialize(&end).map_err(|e| {
+        let end_bytes = crate::row_layout::encode_with_layout(&end, layout).map_err(|e| {
             ClusterError::Internal(format!("stream: failed to serialise StreamEnd: {e}"))
         })?;
 
         let reply = peer_manager
-            .send(
-                peer_id,
-                Message::StreamEnd(Bytes::from(end_bytes)),
-                Lane::Bulk,
-            )
+            .send(peer_id, Message::StreamEnd(end_bytes), Lane::Bulk)
             .await
             .map_err(ClusterError::Net)?;
         let applied = verify_stream_end_reply(&reply, session_id, total_mutations)?;

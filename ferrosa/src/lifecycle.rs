@@ -2,8 +2,8 @@
 //! Correctness: Correct when a panic on any thread, every fatal exit and every
 //! orderly exit write a final line synchronously to the log file and stderr,
 //! after the non-blocking log buffer has been flushed.
-//! Last revised: 2026-10-10
-//! Last changed: Added (outage 2026-10-10, F3/D4).
+//! Last revised: 2026-12-16
+//! Last changed: A log backlog is written in batches, so an exit drains it on a busy host.
 //!
 //! On 2026-10-10 node2 and node3 died with no final log line. The tracing
 //! writer is `tracing_appender::non_blocking`: lines queue in memory for a
@@ -46,16 +46,56 @@ static LINE_WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
 /// The non-blocking writer's count of lines dropped because its buffer was full.
 static LINES_DROPPED: OnceLock<ErrorCounter> = OnceLock::new();
 
-/// The writer thread's end: counts every line it finishes, so an exit can
-/// wait until everything queued before it has reached the file.
+/// Bytes of whole lines the writer thread gathers into one write.
+const LOG_BATCH_BYTES: usize = 64 * 1024;
+
+/// The writer thread's end: gathers queued lines into batches and counts every
+/// line it finishes, so an exit can wait until everything queued before it has
+/// reached the file.
+///
+/// The writer thread flushes whenever its queue is empty, so a quiet log still
+/// writes each line at once; only a backlog is batched. A batch holds whole
+/// lines, so a rotation between two batches never splits one.
 pub struct CountingWriter<W> {
     inner: W,
     delay: Option<Duration>,
+    batch: Vec<u8>,
+    /// Lines in `batch`: accepted from the queue, not yet written.
+    batched_lines: u64,
+}
+
+impl<W: Write> CountingWriter<W> {
+    fn new(inner: W, delay: Option<Duration>) -> Self {
+        Self {
+            inner,
+            delay,
+            batch: Vec::with_capacity(LOG_BATCH_BYTES),
+            batched_lines: 0,
+        }
+    }
+
+    /// Write the batch. A failed batch is counted as failed lines and dropped:
+    /// part of it may be in the file already, so writing it again would
+    /// duplicate lines, and keeping it would grow without bound.
+    fn write_batch(&mut self) -> std::io::Result<()> {
+        if self.batched_lines == 0 {
+            return Ok(());
+        }
+        let written = self.inner.write_all(&self.batch);
+        if written.is_err() {
+            LINE_WRITE_ERRORS.fetch_add(self.batched_lines, Ordering::Relaxed);
+        }
+        LINES_DONE.fetch_add(self.batched_lines, Ordering::Release);
+        self.batch.clear();
+        self.batched_lines = 0;
+        written
+    }
 }
 
 impl<W: Write> Write for CountingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.write(buf)
+        self.write_all(buf)?;
+        Ok(buf.len())
     }
 
     /// The writer thread calls this once per queued line.
@@ -63,15 +103,16 @@ impl<W: Write> Write for CountingWriter<W> {
         if let Some(delay) = self.delay.take() {
             std::thread::sleep(delay);
         }
-        let written = self.inner.write_all(buf);
-        if written.is_err() {
-            LINE_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
-        }
-        LINES_DONE.fetch_add(1, Ordering::Release);
+        let full = self.batch.len() + buf.len() > LOG_BATCH_BYTES;
+        let written = if full { self.write_batch() } else { Ok(()) };
+        // Taken even when the batch before it failed: this line is not lost.
+        self.batch.extend_from_slice(buf);
+        self.batched_lines += 1;
         written
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        self.write_batch()?;
         self.inner.flush()
     }
 }
@@ -111,10 +152,7 @@ pub fn non_blocking<W: Write + Send + 'static>(writer: W) -> (CountingQueue, Wor
             Ok(us) => Duration::from_micros(us),
             Err(e) => panic!("{TEST_LOG_WRITE_DELAY_ENV}={us:?}: {e}"),
         });
-    let (inner, guard) = tracing_appender::non_blocking(CountingWriter {
-        inner: writer,
-        delay,
-    });
+    let (inner, guard) = tracing_appender::non_blocking(CountingWriter::new(writer, delay));
     // One writer per process; a second call keeps the first counter.
     let _ = LINES_DROPPED.set(inner.error_counter());
     (CountingQueue { inner }, guard)
@@ -399,6 +437,76 @@ mod tests {
                  log drain: 1 lines failed to write"
             )
         );
+    }
+
+    /// Records each call that would be one `write` system call on a file.
+    #[derive(Clone, Default)]
+    struct Calls(std::sync::Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl Write for Calls {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("calls").push(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A backlog must reach the file in batches. One system call per line let a
+    /// busy host write only 6,008 of 20,000 queued lines in the 30 s an exit
+    /// waits for the drain, and the rest were lost.
+    #[test]
+    fn a_backlog_is_written_in_batches_and_in_order() {
+        let calls = Calls::default();
+        let mut writer = CountingWriter::new(calls.clone(), None);
+        let lines: Vec<String> = (0..20_000)
+            .map(|n| format!("buffered line {n}\n"))
+            .collect();
+        for line in &lines {
+            writer.write_all(line.as_bytes()).expect("queue a line");
+        }
+        writer.flush().expect("flush");
+
+        let calls = calls.0.lock().expect("calls");
+        assert_eq!(calls.concat(), lines.concat().into_bytes());
+        assert!(
+            calls.iter().all(|call| call.ends_with(b"\n")),
+            "a rotation between two writes must not split a line"
+        );
+        assert!(calls.len() <= 20, "{} writes for 20,000 lines", calls.len());
+    }
+
+    /// Fails its first write, then works.
+    struct FailsOnce(bool, Calls);
+
+    impl Write for FailsOnce {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if std::mem::take(&mut self.0) {
+                return Err(std::io::Error::other("injected"));
+            }
+            self.1.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The line that found the batch full is kept when writing that batch fails.
+    #[test]
+    fn a_failed_batch_is_reported_and_does_not_take_the_next_line_with_it() {
+        let calls = Calls::default();
+        let mut writer = CountingWriter::new(FailsOnce(true, calls.clone()), None);
+        writer
+            .write_all(&vec![b'a'; LOG_BATCH_BYTES])
+            .expect("fits the batch");
+        writer
+            .write_all(b"next\n")
+            .expect_err("the failed batch is reported");
+        writer.flush().expect("flush");
+        assert_eq!(*calls.0.lock().expect("calls"), [b"next\n".to_vec()]);
     }
 
     #[test]

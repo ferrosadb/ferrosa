@@ -8,10 +8,11 @@
 //! type-safe wrappers that prevent mixing up the two ballot roles in the
 //! Paxos-like accept/promise protocol.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
+
+use crate::accord_deps::DepSet;
 
 // ---------------------------------------------------------------------------
 // Timestamp
@@ -390,8 +391,9 @@ pub struct TxnState {
     pub t: Timestamp,
     /// Highest `t` witnessed for this txn.
     pub t_max: Timestamp,
-    /// Dependency set.
-    pub deps: HashSet<TxnId>,
+    /// Dependency set. Shares its storage with other transactions' sets; the
+    /// encoding is that of a `HashSet<TxnId>`.
+    pub deps: DepSet,
 
     pub phase: TxnPhase,
 
@@ -412,7 +414,7 @@ impl TxnState {
             t0,
             t: t0,
             t_max: t0,
-            deps: HashSet::new(),
+            deps: DepSet::new(),
             phase: TxnPhase::PreAccepted,
             max_ballot_seen: PromisedBallot::default(),
             accepted_ballot: AcceptedBallot::default(),
@@ -432,7 +434,7 @@ impl TxnState {
     }
 
     /// Accept at a ballot. Updates BOTH `accepted_ballot` and `max_ballot_seen`.
-    pub fn accept(&mut self, ballot: AcceptedBallot, t: Timestamp, deps: HashSet<TxnId>) {
+    pub fn accept(&mut self, ballot: AcceptedBallot, t: Timestamp, deps: impl Into<DepSet>) {
         // Update max_ballot_seen to at least match accepted ballot
         let bn = (ballot.0).0;
         if bn > (self.max_ballot_seen.0).0 {
@@ -443,7 +445,7 @@ impl TxnState {
         if t > self.t_max {
             self.t_max = t;
         }
-        self.deps = deps;
+        self.deps = deps.into();
         if TxnPhase::Accepted.rank() > self.phase.rank() {
             self.phase = TxnPhase::Accepted;
         }
@@ -451,12 +453,12 @@ impl TxnState {
     }
 
     /// Transition to `PreAccepted` phase (only if not already past it).
-    pub fn pre_accept(&mut self, t: Timestamp, deps: HashSet<TxnId>) {
+    pub fn pre_accept(&mut self, t: Timestamp, deps: impl Into<DepSet>) {
         self.t = t;
         if t > self.t_max {
             self.t_max = t;
         }
-        self.deps = deps;
+        self.deps = deps.into();
         // PreAccepted is rank 0 — only set if current phase isn't already beyond it.
         if TxnPhase::PreAccepted.rank() > self.phase.rank() {
             self.phase = TxnPhase::PreAccepted;
@@ -465,12 +467,12 @@ impl TxnState {
     }
 
     /// Transition to `Committed` phase.
-    pub fn commit(&mut self, t: Timestamp, deps: HashSet<TxnId>) {
+    pub fn commit(&mut self, t: Timestamp, deps: impl Into<DepSet>) {
         self.t = t;
         if t > self.t_max {
             self.t_max = t;
         }
-        self.deps = deps;
+        self.deps = deps.into();
         if TxnPhase::Committed.rank() > self.phase.rank() {
             self.phase = TxnPhase::Committed;
         }
@@ -507,6 +509,7 @@ mod tests {
     use super::*;
     use std::any::TypeId;
     use std::collections::hash_map::DefaultHasher;
+    use std::collections::HashSet;
     use std::hash::{Hash, Hasher};
 
     // -----------------------------------------------------------------------

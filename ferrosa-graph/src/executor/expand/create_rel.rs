@@ -129,13 +129,14 @@ pub(crate) async fn create_relationship(
         deletion: DeletionTime::LIVE,
         primary_key_liveness: LivenessInfo::with_timestamp(timestamp),
     };
+    let row = PlannedRow::new(Arc::new(row), ColumnLayout::for_table(&meta)?);
     let strategy = graph_replication_strategy(Some(schema), &edge.keyspace)?;
     let adjacency = explicit_adjacency_for(Some(schema), &table_id, &key, &row, timestamp);
     write_path
         .write(
             &table_id,
             &key,
-            Arc::new(row),
+            row,
             timestamp,
             graph_write_consistency(),
             &strategy,

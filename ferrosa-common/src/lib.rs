@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod accord;
+pub mod accord_deps;
 pub mod cancel;
 pub mod cell;
 pub mod cell_bytes;
@@ -47,6 +48,8 @@ pub mod timeuuid;
 pub mod token;
 pub mod tunable;
 
+#[cfg(any(test, feature = "test-generators"))]
+pub mod property_check;
 #[cfg(feature = "test-generators")]
 pub mod test_generators;
 

@@ -37,7 +37,7 @@ mod tests {
     ) -> TxnState {
         let mut state = TxnState::new(txn_id, t0);
         state.t = t;
-        state.deps = deps;
+        state.deps = deps.into();
         state.accepted_ballot = AcceptedBallot(accepted_ballot);
         state.max_ballot_seen = PromisedBallot(accepted_ballot);
         if accepted_ballot != BallotNumber::default() {
@@ -898,7 +898,7 @@ mod tests {
         assert_eq!(
             decision,
             Some(RecoveryDecision::Commit {
-                deps: HashSet::new(),
+                deps: Default::default(),
                 timestamp: t,
             })
         );

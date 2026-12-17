@@ -1137,7 +1137,10 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   query, so a stable row is never dropped from `fts_match` (BUG-F-007 /
   t_0455c0a1). Before this, compaction wrote no sidecar and the fallback ran
   on every query for the life of every compacted SSTable — 7–13 s per replica
-  on a live cluster, past the coordinator's 3 s Bulk-lane budget (FMEA ST-58). Memory is
+  on a live cluster, past the coordinator's 3 s Bulk-lane budget (FMEA ST-58).
+  A sidecar counts as covering its SSTable only once the query has read it:
+  an unreadable one is logged, its SSTable scanned for that query, and the
+  sidecar rebuilt (`plan_unreadable_fulltext_sidecars`, FMEA ST-147). Memory is
   bounded (t_ee98faa0 layer 2 — a broad `fts_match` used to OOM every
   replica): `limit` is the QUERY-derived `LIMIT k` pushed down by the
   coordinator (never a server cap) and bounds every per-source working set to
@@ -1480,6 +1483,25 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   therefore holds no thread. A run told to yield its slot at a budget
   boundary returns the same way and is re-admitted by the supervisor; no
   producer waits on its thread for anything.
+
+## Column layouts (t_91e466cd)
+
+Cell ordinals only mean something beside the column list they index, and
+`ALTER TABLE` changes that list. `column_layout::ColumnLayout` is the list of
+one schema version: names, kinds and type hashes, with a byte encoding. It maps
+rows from one list to another by name and never by position.
+
+- `StorageEngine::column_layout` returns a table's current layout, cached beside
+  its schema. `read_with_layout` runs a read and returns the layout it ran
+  under, repeating it if an ALTER lands in between.
+- `Mutation::serialize_with_layout_into` and `deserialize_with_layout` put a
+  layout after a mutation's rows. Older decoders stop at the last row.
+- A batchlog entry keeps the layout of each mutation.
+- A read renumbers a memtable that an ALTER sealed, until its SSTable is
+  installed. Readers take the schema from the view they read, not the store's.
+- The commit log stores none: an ALTER flushes the table first.
+
+How nodes use it: `ferrosa-cluster/specs/row-column-layout.md`.
 
 ## Standalone clustering range deletions
 

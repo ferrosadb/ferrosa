@@ -2411,6 +2411,7 @@ mod tests {
     /// Helper to create a simple mutation for testing.
     fn simple_mutation() -> Mutation {
         Mutation {
+            layout: None,
             mutation_id: [0x12u8; 16],
             keyspace: "test_ks".to_string(),
             table: "test_table".to_string(),
@@ -2747,6 +2748,7 @@ mod tests {
     /// Helper to create a mutation targeting a different table.
     fn mutation_for_table(keyspace: &str, table: &str) -> Mutation {
         Mutation {
+            layout: None,
             mutation_id: [0x13u8; 16],
             keyspace: keyspace.to_string(),
             table: table.to_string(),

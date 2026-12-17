@@ -86,7 +86,7 @@ async fn local_replica_write_runs_inline_under_periodic_sync() {
         &storage,
         &test_table(),
         &key,
-        Arc::new(test_row()),
+        crate::row_layout::planned_now(&storage, &test_table(), Arc::new(test_row())),
         1000,
         "test",
     );
@@ -141,7 +141,7 @@ async fn late_observer_completion_is_handed_off_before_local_ack() {
             callback_thread: Arc::clone(&callback_thread), panic_on_write,
         }));
         let runtime_thread = std::thread::current().id();
-        let outcome = write_local_replica(&storage, &test_table(), &test_key(), Arc::new(test_row()), 1000, "late-observer-test");
+        let outcome = write_local_replica(&storage, &test_table(), &test_key(), crate::row_layout::planned_now(&storage, &test_table(), Arc::new(test_row())), 1000, "late-observer-test");
         let LocalReplicaWrite::HandedOff(join) = outcome else {
             panic!("late observer dispatch must complete off the runtime worker");
         };
@@ -169,7 +169,7 @@ async fn late_observer_completion_survives_dropped_local_handle() {
         checks: std::sync::atomic::AtomicUsize::new(0), calls: Arc::clone(&calls),
         callback_thread: Arc::new(std::sync::Mutex::new(None)), panic_on_write: false,
     }));
-    let LocalReplicaWrite::HandedOff(join) = write_local_replica(&storage, &test_table(), &test_key(), Arc::new(test_row()), 1000, "drop-test") else {
+    let LocalReplicaWrite::HandedOff(join) = write_local_replica(&storage, &test_table(), &test_key(), crate::row_layout::planned_now(&storage, &test_table(), Arc::new(test_row())), 1000, "drop-test") else {
         panic!("late observer completion must be detached");
     };
     drop(join); // drop before the detached task first reaches pool admission
@@ -194,7 +194,7 @@ async fn local_replica_write_goes_to_a_blocking_thread_under_batch_sync() {
         &storage,
         &test_table(),
         &key,
-        Arc::new(test_row()),
+        crate::row_layout::planned_now(&storage, &test_table(), Arc::new(test_row())),
         1000,
         "test",
     );
@@ -221,7 +221,7 @@ async fn failed_local_write_is_a_failed_replica_on_both_paths() {
             &storage,
             &test_table(),
             &key,
-            Arc::new(test_row()),
+            crate::row_layout::planned_now(&storage, &test_table(), Arc::new(test_row())),
             1000,
             "test",
         );
@@ -233,8 +233,14 @@ async fn failed_local_write_is_a_failed_replica_on_both_paths() {
             "{name}: a failed local write must be a failed replica"
         );
 
-        let result = single_node_coordinator(storage)
-            .coordinate_write(&test_table(), &key, Arc::new(test_row()), 1000)
+        let coordinator = single_node_coordinator(storage);
+        let row = crate::row_layout::planned_now(
+            &coordinator.storage,
+            &test_table(),
+            Arc::new(test_row()),
+        );
+        let result = coordinator
+            .coordinate_write(&test_table(), &key, row, 1000)
             .await;
         assert!(
             matches!(
@@ -261,7 +267,7 @@ async fn one_is_acknowledged_by_the_local_write_alone_on_both_paths() {
             coordinator_with_dead_remotes(dir.path(), storage.clone(), ConsistencyLevel::One).await;
 
         coordinator
-            .coordinate_write(&test_table(), &key, Arc::new(test_row()), 1000)
+            .coordinate_write(&test_table(), &key, crate::row_layout::planned_now(&coordinator.storage, &test_table(), Arc::new(test_row())), 1000)
             .await
             .unwrap_or_else(|e| panic!("{name}: ONE needs only the local replica, got {e:?}"));
 
@@ -282,7 +288,7 @@ async fn quorum_is_not_acknowledged_by_the_local_write_alone_on_both_paths() {
             coordinator_with_dead_remotes(dir.path(), storage, ConsistencyLevel::Quorum).await;
 
         let result = coordinator
-            .coordinate_write(&test_table(), &test_key(), Arc::new(test_row()), 1000)
+            .coordinate_write(&test_table(), &test_key(), crate::row_layout::planned_now(&coordinator.storage, &test_table(), Arc::new(test_row())), 1000)
             .await;
 
         assert!(
@@ -323,7 +329,7 @@ async fn write_semaphore_gates_the_inline_local_write() {
         let key = key.clone();
         tokio::spawn(async move {
             coordinator
-                .coordinate_write(&test_table(), &key, Arc::new(test_row()), 1000)
+                .coordinate_write(&test_table(), &key, crate::row_layout::planned_now(&coordinator.storage, &test_table(), Arc::new(test_row())), 1000)
                 .await
         })
     };

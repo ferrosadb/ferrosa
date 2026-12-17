@@ -16,7 +16,10 @@ use ferrosa_common::accord::{Timestamp, TxnId, TxnPhase};
 use ferrosa_net::message::Message;
 use ferrosa_net::rpc::handler::{PeerId, RpcHandler};
 
-use super::state_machine::{execute_apply_durability, AccordStateMachine, ApplyStep, SmResponse};
+use super::state_machine::{
+    execute_apply_durability, execute_apply_retry, AccordStateMachine, ApplyStep, SmResponse,
+};
+use super::wait_log::Bounded;
 use super::wire::{
     AcceptOkPayload, AcceptPayload, ApplyOkPayload, ApplyPayload, ApplyV2Payload, CommitOkPayload,
     CommitPayload, PreAcceptOkPayload, PreAcceptPayload, PreAcceptV2Payload, ReadVoteOkPayload,
@@ -250,6 +253,16 @@ where
     }
 }
 
+/// Offer every committed write-set storage refused to it again, off the state lock
+/// for the durable part. Returns how many transactions it brought to `Applied`.
+pub(crate) async fn retry_refused_applies(state: &AccordState) -> Option<usize> {
+    let Some(work) = on_state_machine(state, |sm| sm.begin_apply_retry()).await? else {
+        return Some(0);
+    };
+    let outcome = run_blocking(move || execute_apply_retry(work)).await?;
+    on_state_machine(state, move |sm| sm.finish_apply_retry(outcome)).await
+}
+
 /// Block until every conflicting transaction ordered before `t` (`t0 < t`) has
 /// reached `Applied` on the replica behind `state`.
 ///
@@ -282,8 +295,8 @@ where
 /// Every reset requires a completed resolution or a forward phase advance. The
 /// dependency set can only be added to by a transaction with an even-earlier
 /// `t0`, and every dependency is either `Committed` (its execution timestamp is
-/// locked in the commit log, so the engine's idempotent Apply retry drives it to
-/// `Applied`) or is finalized out of the set by the protocol; the set therefore
+/// locked in the commit log, and once its write-set is here the engine keeps it
+/// until it is `Applied`; a write-set that never arrives is CL-109's residual) or is finalized out of the set by the protocol; the set therefore
 /// drains. A wait that is *not* draining has, by construction, no reset source,
 /// so the backstop fires within `timeout`. The only way to wait indefinitely is
 /// for the engine to keep resolving unrelated work forever while never resolving
@@ -368,15 +381,20 @@ pub(crate) async fn await_conflicting_deps_applied_within(
             // Committed-but-unapplied txn look the same from the log, and they
             // need different fixes.
             let owned_key = key.to_vec();
-            let stuck =
-                on_state_machine(state, move |sm| sm.pending_conflicts_detail(&owned_key, &t))
-                    .await;
-            tracing::error!(
-                pending = ?stuck,
-                "accord: ReadVote dep-wait stalled for {:?} with the dependency set and the \
-                 apply watermark both frozen — abstaining (fail-loud)",
-                timeout
-            );
+            let report = on_state_machine(state, move |sm| {
+                let suppressed = sm.wait_log_throttles().read_stall.permit()?;
+                Some((suppressed, sm.pending_conflicts_detail(&owned_key, &t)))
+            })
+            .await;
+            if let Some(Some((suppressed, pending))) = report {
+                tracing::error!(
+                    ?pending,
+                    suppressed_since_last_report = suppressed,
+                    "accord: ReadVote dep-wait stalled for {:?} with the dependency set and the \
+                     apply watermark both frozen — abstaining (fail-loud)",
+                    timeout
+                );
+            }
             return false;
         }
 
@@ -455,17 +473,23 @@ pub(crate) async fn await_txn_applied_within(
             // Name the poison (see `AccordStateMachine::dep_detail`): a dep this
             // replica never registered needs a different fix from one that is
             // registered here but stuck.
-            let detail = on_state_machine(state, move |sm| sm.dep_detail(&txn_id)).await;
-            let phase = Some(phase);
-            tracing::error!(
-                txn_id = ?txn_id,
-                ?phase,
-                dependency_count,
-                result_bytes,
-                deps = ?detail,
-                "accord: Apply timed out after {:?} waiting for ordered dependencies — refusing ApplyOK",
-                timeout
-            );
+            let report = on_state_machine(state, move |sm| {
+                let suppressed = sm.wait_log_throttles().apply_timeout.permit()?;
+                Some((suppressed, sm.dep_detail(&txn_id)))
+            })
+            .await;
+            if let Some(Some((suppressed, detail))) = report {
+                tracing::error!(
+                    txn_id = ?txn_id,
+                    ?phase,
+                    dependency_count,
+                    result_bytes,
+                    deps = ?Bounded(&detail),
+                    suppressed_since_last_report = suppressed,
+                    "accord: Apply timed out after {:?} waiting for ordered dependencies — refusing ApplyOK",
+                    timeout
+                );
+            }
             return false;
         }
 
@@ -752,7 +776,9 @@ impl RpcHandler for AccordHandler {
                 // - Otherwise → row does not exist → condition holds.
                 //
                 // A full production implementation would read actual storage.
-                if let Ok(vote_req) = bincode::deserialize::<ReadVotePayload>(&b) {
+                if let Ok((vote_req, layout)) =
+                    crate::row_layout::decode_with_layout::<ReadVotePayload>(&b)
+                {
                     use crate::accord::wire::ReadPredicate;
 
                     // DEP-WAIT (linearizability): before evaluating the IF
@@ -799,45 +825,52 @@ impl RpcHandler for AccordHandler {
                     }
 
                     let txn_id = vote_req.txn_id;
-                    let (condition_holds, current_row) =
-                        on_state_machine(&self.state, move |sm| match &vote_req.predicate {
-                            // Refused above; unreachable here. Answer "does not
-                            // hold" rather than panic on the serving path.
-                            ReadPredicate::NotExists => (false, vec![]),
-                            // Unconditional transaction: no IF to evaluate, always
-                            // holds. Defensive — the coordinator skips the read-vote
-                            // for `Always`, so this arm is not normally reached.
-                            ReadPredicate::Always => (true, vec![]),
-                            ReadPredicate::SnapshotBarrier => (true, vec![]),
-                            // Generic IF col=val: the replica does the read-at-`t`
-                            // and returns the row bytes; the coordinator (which owns
-                            // the table schema) evaluates the predicate via the
-                            // injected gate wrapping `eval_if_conditions` and GATES the
-                            // Apply on it. The replica reports `condition_holds=true`
-                            // as a neutral value — the coordinator's evaluation is
-                            // authoritative.
-                            //
-                            // Linearizability of THIS read rests on three guarantees:
-                            // (1) the dep-wait above blocked until every conflicting
-                            //     dep `t0 < t` Applied locally, so the engine's state
-                            //     is the row as-of-`t`;
-                            // (2) the coordinator requires F+1 *identical* row bytes
-                            //     (`agreed_row`) before evaluating the predicate and
-                            //     fails loud on divergence — so the gate verdict is
-                            //     never taken on a non-quorum / skewed read; and
-                            // (3) `EngineStorageReader::read_row_at` bounds cells to
-                            //     `ts <= t.time` (as-of-`t`).
-                            ReadPredicate::ReadRow { .. }
-                            | ReadPredicate::ReadClusteringRow { .. } => {
-                                let read = vote_req
-                                    .predicate
-                                    .row_read()
-                                    .expect("a row-reading predicate names its row");
-                                let row = sm.read_row_bytes_at(read, &vote_req.key, vote_req.t);
-                                (true, row.unwrap_or_default())
-                            }
-                        })
-                        .await?;
+                    if vote_req.predicate.row_read().is_some() && layout.is_none() {
+                        crate::row_layout::note_without_layout();
+                    }
+                    let vote = on_state_machine(&self.state, move |sm| match &vote_req.predicate {
+                        // Refused above; unreachable here. Answer "does not
+                        // hold" rather than panic on the serving path.
+                        ReadPredicate::NotExists => Some((false, vec![])),
+                        // Unconditional transaction: no IF to evaluate, always
+                        // holds. Defensive — the coordinator skips the read-vote
+                        // for `Always`, so this arm is not normally reached.
+                        ReadPredicate::Always => Some((true, vec![])),
+                        ReadPredicate::SnapshotBarrier => Some((true, vec![])),
+                        // Generic IF col=val: the replica does the read-at-`t`
+                        // and returns the row bytes; the coordinator (which owns
+                        // the table schema) evaluates the predicate via the
+                        // injected gate wrapping `eval_if_conditions` and GATES the
+                        // Apply on it. The replica reports `condition_holds=true`
+                        // as a neutral value — the coordinator's evaluation is
+                        // authoritative.
+                        //
+                        // Linearizability of THIS read rests on three guarantees:
+                        // (1) the dep-wait above blocked until every conflicting
+                        //     dep `t0 < t` Applied locally, so the engine's state
+                        //     is the row as-of-`t`;
+                        // (2) the coordinator requires F+1 *identical* row bytes
+                        //     (`agreed_row`) before evaluating the predicate and
+                        //     fails loud on divergence — so the gate verdict is
+                        //     never taken on a non-quorum / skewed read; and
+                        // (3) `EngineStorageReader::read_row_at` bounds cells to
+                        //     `ts <= t.time` (as-of-`t`).
+                        ReadPredicate::ReadRow { .. } | ReadPredicate::ReadClusteringRow { .. } => {
+                            let read = vote_req
+                                .predicate
+                                .row_read()
+                                .expect("a row-reading predicate names its row")
+                                .in_layout(layout.as_ref());
+                            // A failed read is not an absent row: no vote.
+                            sm.read_row_bytes_at(read, &vote_req.key, vote_req.t)
+                                .ok()
+                                .map(|row| (true, row.unwrap_or_default()))
+                        }
+                    })
+                    .await?;
+                    let Some((condition_holds, current_row)) = vote else {
+                        return Some(Message::AccordReadOK(Bytes::new()));
+                    };
                     let ok = ReadVoteOkPayload {
                         txn_id,
                         from: self.local_node_id,
@@ -1105,6 +1138,71 @@ mod tests {
             applied,
             "an engine completing unrelated resolutions is alive; the wait must not abstain"
         );
+    }
+
+    /// Records every event's fields as one string.
+    #[derive(Clone, Default)]
+    struct CapturedEvents(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for CapturedEvents {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Every read that meets a stuck backlog reports the same stall. The report
+    /// must stay small however long the backlog is, and must not repeat for each
+    /// read: a live node logged 6 MB per read, 270 GB in eleven hours (t_243e5110).
+    #[tokio::test]
+    async fn a_stalled_backlog_logs_one_bounded_line_not_one_list_per_read() {
+        let sm = AccordStateMachine::new(1, std::sync::Arc::new(MockSyncWriter::new()));
+        let state: AccordState = std::sync::Arc::new(parking_lot::Mutex::new(sm));
+        let key = b"backlog-key";
+        for t in 1000..1500 {
+            commit_on(&state, key, TxnId::new(1, ts(t)), t, t, vec![]);
+        }
+
+        let log = CapturedEvents::default();
+        let guard = tracing::subscriber::set_default(log.clone());
+        for _ in 0..3 {
+            let bound = std::time::Duration::from_millis(20);
+            assert!(
+                !await_conflicting_deps_applied_within(&state, key, ts(10_000), bound).await,
+                "setup: the backlog must stall the read"
+            );
+        }
+        drop(guard);
+
+        let events = log.0.lock().unwrap();
+        let stalls: Vec<&String> = events
+            .iter()
+            .filter(|line| line.contains("dep-wait stalled"))
+            .collect();
+        assert_eq!(stalls.len(), 1, "one report per interval: {stalls:?}");
+        assert!(stalls[0].contains("total: 500"), "{}", stalls[0]);
+        assert!(stalls[0].len() < 2_000, "{} bytes", stalls[0].len());
     }
 
     /// The BACKSTOP: if neither the dependency set (or its phases) nor the engine

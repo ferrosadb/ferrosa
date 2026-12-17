@@ -655,7 +655,7 @@ mod tests {
             &self,
             table_id: &TableId,
             key: &DecoratedKey,
-            row: std::sync::Arc<ferrosa_sstable::types::Row>,
+            row: ferrosa_storage::column_layout::PlannedRow,
             timestamp: i64,
             cl: ferrosa_cluster::consistency::ConsistencyLevel,
             strategy: &ferrosa_cluster::ring::strategy::ReplicationStrategy,
