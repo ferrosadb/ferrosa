@@ -146,6 +146,7 @@ fn permission_for_statement(stmt: &Statement) -> Permission {
         // time), so this is a conservative safety net for a direct check.
         Statement::Unwind { write: Some(_), .. } => Permission::Modify,
         Statement::Match { .. }
+        | Statement::WithChain { .. }
         | Statement::MatchWith { .. }
         | Statement::MatchWithOptional { .. }
         | Statement::Unwind { .. }
@@ -324,6 +325,11 @@ pub fn validate(
         // inner subquery), which validates the outer and inner statements
         // separately. A `CallSubquery` reaching whole-statement validation is an
         // internal invariant violation — fail loud.
+        Statement::WithChain { .. } => {
+            return Err(GraphError::Validation(
+                "WITH chain requires engine orchestration".into(),
+            ))
+        }
         Statement::CallSubquery { .. } => {
             return Err(GraphError::Validation(
                 "CALL {} subquery must be orchestrated by the engine before validation".to_string(),

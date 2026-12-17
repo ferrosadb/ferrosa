@@ -210,6 +210,15 @@ impl Namer {
                 list,
                 body: body.into_iter().map(|s| self.statement(s)).collect(),
             },
+            Statement::WithChain {
+                source,
+                stages,
+                return_clause,
+            } => Statement::WithChain {
+                source: self.boxed(source),
+                stages,
+                return_clause,
+            },
             Statement::CallSubquery {
                 outer,
                 imports,

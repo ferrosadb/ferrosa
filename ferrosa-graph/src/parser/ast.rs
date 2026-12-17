@@ -294,6 +294,12 @@ pub enum Statement {
         with_pipeline: WithPipeline,
         return_clause: ReturnClause,
     },
+    /// A read-only match followed by consecutive WITH stages.
+    WithChain {
+        source: Box<Statement>,
+        stages: Vec<WithPipeline>,
+        return_clause: ReturnClause,
+    },
     /// Top-level scalar projection: `RETURN expr [, ...]`.
     Return {
         return_clause: ReturnClause,

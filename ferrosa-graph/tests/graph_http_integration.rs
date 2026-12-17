@@ -2396,7 +2396,7 @@ async fn aggregate_distinct_deduplicates_inputs_per_group() {
     assert_eq!(rows.len(), 1);
     let row = rows[0].as_array().expect("aggregate row");
     assert_eq!(row[0], serde_json::json!(2));
-    assert_eq!(row[1], serde_json::json!(30.0));
+    assert_eq!(row[1], serde_json::json!(30));
     assert_eq!(row[2], serde_json::json!(15.0));
     let mut collected = row[3]
         .as_array()

@@ -505,6 +505,25 @@ impl<'input> Parser<'input> {
         })
     }
 
+    fn connected_path(paths: Vec<Pattern>, span: Span) -> ParseResult<Vec<Pattern>> {
+        let unsupported = || ParseError::new("expected consecutive connected path segments", span);
+        let mut segments = paths.into_iter();
+        let Some(Pattern::Path(mut parts)) = segments.next() else {
+            return Err(unsupported());
+        };
+        for segment in segments {
+            let Pattern::Path(tail) = segment else {
+                return Err(unsupported());
+            };
+            if !matches!((parts.last(),tail.first()),(Some(Pattern::Node{var:Some(a),..}),Some(Pattern::Node{var:Some(b),label:None,props})) if a==b && props.is_empty())
+            {
+                return Err(unsupported());
+            }
+            parts.extend(tail.into_iter().skip(1));
+        }
+        Ok(parts)
+    }
+
     // Preserve the WITH projection (including its global ordering and limit)
     // as the driving input to a correlated read. The final RETURN belongs
     // outside that loop, just like a trailing RETURN after CALL.
@@ -520,20 +539,7 @@ impl<'input> Parser<'input> {
         if pipeline.where_clause.is_some() {
             return Err(unsupported());
         }
-        let mut segments = self.parse_pattern_list()?.into_iter();
-        let Some(Pattern::Path(mut parts)) = segments.next() else {
-            return Err(unsupported());
-        };
-        for segment in segments {
-            let Pattern::Path(tail) = segment else {
-                return Err(unsupported());
-            };
-            if !matches!((parts.last(),tail.first()),(Some(Pattern::Node{var:Some(a),..}),Some(Pattern::Node{var:Some(b),label:None,props})) if a==b && props.is_empty())
-            {
-                return Err(unsupported());
-            }
-            parts.extend(tail.into_iter().skip(1));
-        }
+        let parts = Self::connected_path(self.parse_pattern_list()?, span)?;
         let Some(Pattern::Node {
             var: Some(root),
             label: None,
@@ -647,6 +653,25 @@ impl<'input> Parser<'input> {
             }
             TokenKind::Keyword(Keyword::With) => {
                 let with_pipeline = self.parse_with_pipeline()?;
+                if self.lexer.peek()?.kind == TokenKind::Keyword(Keyword::With) && path.is_none() {
+                    let mut stages = vec![with_pipeline];
+                    while self.lexer.peek()?.kind == TokenKind::Keyword(Keyword::With) {
+                        stages.push(self.parse_with_pipeline()?);
+                    }
+                    if pattern.len() > 1 {
+                        pattern = vec![Pattern::Path(Self::connected_path(pattern, tok.span)?)];
+                    }
+                    let source = Statement::Match {
+                        pattern,
+                        where_clause,
+                        return_clause: stages[0].clause.clone(),
+                    };
+                    return Ok(Statement::WithChain {
+                        source: Box::new(source),
+                        stages,
+                        return_clause: self.parse_return_clause()?,
+                    });
+                }
                 if self.lexer.peek()?.kind == TokenKind::Keyword(Keyword::Match) && path.is_none() {
                     return self.parse_following_match(pattern, where_clause, with_pipeline);
                 }
@@ -1575,28 +1600,52 @@ impl<'input> Parser<'input> {
                 args: vec![left, self.parse_addition()?],
             });
         }
-        let tok = self.lexer.peek()?;
-        let op = match &tok.kind {
-            TokenKind::Eq => Some(CompareOp::Eq),
-            TokenKind::Neq => Some(CompareOp::Neq),
-            TokenKind::Lt => Some(CompareOp::Lt),
-            TokenKind::Gt => Some(CompareOp::Gt),
-            TokenKind::LtEq => Some(CompareOp::LtEq),
-            TokenKind::GtEq => Some(CompareOp::GtEq),
-            _ => None,
+        let Some(op) = self.comparison_operator()? else {
+            return Ok(left);
         };
-
-        if let Some(op) = op {
-            self.lexer.next_token()?;
-            let right = self.parse_addition()?;
-            Ok(Expr::Comparison {
+        let right = self.parse_addition()?;
+        let Some(next) = self.comparison_operator()? else {
+            return Ok(Expr::Comparison {
                 left: Box::new(left),
                 op,
                 right: Box::new(right),
-            })
-        } else {
-            Ok(left)
+            });
+        };
+        // Reuse only a direct binding or property. Re-evaluating a volatile
+        // expression twice would change its meaning.
+        if !matches!(right, Expr::Property { .. } | Expr::Var(_)) {
+            return Err(ParseError::new(
+                "expected a variable or property between comparisons",
+                self.lexer.peek()?.span,
+            ));
         }
+        let last = self.parse_addition()?;
+        Ok(Expr::And(
+            Box::new(Expr::Comparison {
+                left: Box::new(left),
+                op,
+                right: Box::new(right.clone()),
+            }),
+            Box::new(Expr::Comparison {
+                left: Box::new(right),
+                op: next,
+                right: Box::new(last),
+            }),
+        ))
+    }
+
+    fn comparison_operator(&mut self) -> ParseResult<Option<CompareOp>> {
+        let op = match self.lexer.peek()?.kind {
+            TokenKind::Eq => CompareOp::Eq,
+            TokenKind::Neq => CompareOp::Neq,
+            TokenKind::Lt => CompareOp::Lt,
+            TokenKind::Gt => CompareOp::Gt,
+            TokenKind::LtEq => CompareOp::LtEq,
+            TokenKind::GtEq => CompareOp::GtEq,
+            _ => return Ok(None),
+        };
+        self.lexer.next_token()?;
+        Ok(Some(op))
     }
 
     fn parse_addition(&mut self) -> ParseResult<Expr> {

@@ -492,6 +492,9 @@ pub fn plan(logical: LogicalPlan) -> Result<PhysicalPlan> {
         )),
         // CALL {} subqueries are orchestrated by the engine; a `CallSubquery`
         // reaching the planner is an internal invariant violation — fail loud.
+        Statement::WithChain { .. } => Err(GraphError::Validation(
+            "WITH chain requires engine orchestration".into(),
+        )),
         Statement::CallSubquery { .. } => Err(GraphError::Validation(
             "CALL {} subquery must be orchestrated by the engine before planning".to_string(),
         )),

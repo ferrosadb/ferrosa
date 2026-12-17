@@ -282,6 +282,7 @@ fn statement_writes(statement: &Statement) -> bool {
         Statement::Unwind { write, .. } => write.as_deref().is_some_and(statement_writes),
         Statement::Union { arms, .. } => arms.iter().any(statement_writes),
         Statement::Foreach { body, .. } => body.iter().any(statement_writes),
+        Statement::WithChain { source, .. } => statement_writes(source),
         Statement::CallSubquery { outer, inner, .. } => {
             statement_writes(outer) || statement_writes(inner)
         }
@@ -385,6 +386,18 @@ fn statement_requires_adjacency(statement: &Statement) -> bool {
         } => {
             pattern.iter().any(pattern_requires_adjacency)
                 || where_clause.as_ref().is_some_and(expr_requires_adjacency)
+                || return_clause_requires_adjacency(return_clause)
+        }
+        Statement::WithChain {
+            source,
+            stages,
+            return_clause,
+        } => {
+            statement_requires_adjacency(source)
+                || stages.iter().any(|w| {
+                    return_clause_requires_adjacency(&w.clause)
+                        || w.where_clause.as_ref().is_some_and(expr_requires_adjacency)
+                })
                 || return_clause_requires_adjacency(return_clause)
         }
         Statement::MatchWith {
@@ -1935,6 +1948,31 @@ impl GraphEngine {
                 }
             }
         }
+        if let Statement::WithChain {
+            source,
+            stages,
+            return_clause,
+        } = statement
+        {
+            use futures::TryStreamExt as _;
+            let (mut cols, mut rows, stats) =
+                self.execute_statement_streaming(*source, request).await?;
+            for (i, stage) in stages.iter().enumerate() {
+                let next = stages.get(i + 1).map_or(&return_clause, |s| &s.clause);
+                let mut trailing = TrailingReturn::new(next, &self.config)?;
+                while let Some(row) = rows.try_next().await? {
+                    let binding = cols.iter().cloned().zip(row).collect();
+                    if let Some(filter) = &stage.where_clause {
+                        if eval_expr(filter, &binding)? != Value::Bool(true) {
+                            continue;
+                        }
+                    }
+                    trailing.feed(&binding)?;
+                }
+                (cols, rows) = trailing.finish(&self.config)?;
+            }
+            return Ok((cols, rows, stats));
+        }
         if let Statement::Foreach { var, list, body } = statement {
             let result = self.execute_foreach(&var, &list, &body, request).await?;
             return Ok(buffered_as_stream(result));
@@ -3472,6 +3510,26 @@ fn bind_statement_params(
                 .map(|stmt| bind_statement_params(stmt, params))
                 .collect::<Result<Vec<_>>>()?,
         },
+        Statement::WithChain {
+            source,
+            stages,
+            return_clause,
+        } => Statement::WithChain {
+            source: Box::new(bind_statement_params(*source, params)?),
+            stages: stages
+                .into_iter()
+                .map(|s| {
+                    Ok(WithPipeline {
+                        clause: bind_return_clause_params(s.clause, params)?,
+                        where_clause: s
+                            .where_clause
+                            .map(|e| bind_expr_params(e, params))
+                            .transpose()?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            return_clause: bind_return_clause_params(return_clause, params)?,
+        },
         Statement::CallSubquery {
             outer,
             imports,
@@ -3589,6 +3647,7 @@ fn statement_is_returning(stmt: &Statement) -> bool {
         | Statement::MatchWithOptional { .. }
         | Statement::Unwind { .. }
         | Statement::Return { .. }
+        | Statement::WithChain { .. }
         | Statement::Union { .. } => true,
         Statement::Create { return_clause, .. } => return_clause.is_some(),
         Statement::Merge { return_clause, .. } => return_clause.is_some(),

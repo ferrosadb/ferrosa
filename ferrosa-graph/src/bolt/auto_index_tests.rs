@@ -1604,3 +1604,20 @@ async fn distinct_reachable_vertices_drive_filtered_following_matches() {
         );
     }
 }
+
+#[tokio::test]
+async fn successive_with_clauses_filter_grouped_ranges_after_distinct() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Event {id:1,category:1,time:10})",
+        "CREATE (n:Event {id:2,category:1,time:19})",
+        "CREATE (n:Event {id:3,category:2,time:9})",
+        "CREATE (n:Event {id:4,category:2,time:20})",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q="MATCH (e:Event) WITH DISTINCT e.category AS cat,e WITH cat, CASE WHEN 20 > e.time >= 10 THEN 1 ELSE 0 END AS accepted WITH cat,sum(accepted) AS hits WHERE hits > 0 RETURN cat,hits ORDER BY hits DESC";
+    use PackValue::Int;
+    assert_eq!(f.query(&mut c, q).await, vec![vec![Int(1), Int(2)]]);
+}
