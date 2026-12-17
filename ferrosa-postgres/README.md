@@ -1472,3 +1472,11 @@ escapes and fragmented rows use the owned decoder. Resident COPY batches borrow
 immutable mutations across commit passes. Once the staging budget is exceeded the
 prefix spills in order. Explicit transactions retain serialized staging. MVCC shares
 key values and publishes the commit epoch once per table incarnation.
+
+## Immutable row images
+
+An INSERT binds each input column on first use and reuses the column maps across rows.
+Explicit NULL values overwrite earlier slots. Trigger images take ownership when
+needed. Local MVCC shares the immutable write-set root with an empty point-read set
+and retains prior reads otherwise. The COPY allocation test counts only the requesting
+thread.

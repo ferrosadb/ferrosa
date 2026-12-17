@@ -238,7 +238,7 @@ pub struct PgWrite(pub(crate) Mutation, pub(crate) uuid::Uuid);
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct RowKey {
-    pub(crate) table: String,
+    pub(crate) table: Arc<str>,
     pub(crate) table_id: uuid::Uuid,
     pub(crate) key: Arc<[Value]>,
 }
@@ -256,7 +256,7 @@ pub(crate) struct RowChange {
 // Immutable HAMT paths and row payloads are structurally shared. A snapshot
 // owns its root through the registry; expiry drops ownership without a sweep.
 type SharedRow = Arc<Option<Row>>;
-type RelationId = (String, uuid::Uuid);
+type RelationId = (Arc<str>, uuid::Uuid);
 type TableRows<V> = PersistentMap<RelationId, PersistentMap<Arc<[Value]>, V>>;
 type LocalRows = TableRows<LocalVersion>;
 type ClusterRows = TableRows<OrdMap<Timestamp, SharedRow>>;
@@ -532,7 +532,7 @@ impl MvccManager {
             let retired: Vec<_> = state
                 .keys
                 .keys()
-                .filter(|(name, old_id)| name == table && *old_id != id)
+                .filter(|(name, old_id)| name.as_ref() == table && *old_id != id)
                 .cloned()
                 .collect();
             for relation in retired {
@@ -762,7 +762,7 @@ impl MvccManager {
         let state = self.state.load();
         !state
             .table_epochs
-            .get(&(table.to_owned(), id))
+            .get(&(Arc::from(table), id))
             .is_some_and(|seq| *seq > snapshot.read_ts)
             && !state
                 .reservations
@@ -779,7 +779,7 @@ impl MvccManager {
         self.state
             .load()
             .table_epochs
-            .get(&(table.to_owned(), id))
+            .get(&(Arc::from(table), id))
             .is_some_and(|seq| *seq > snapshot.read_ts)
     }
 
@@ -832,7 +832,7 @@ impl MvccManager {
         MvccTableView {
             state: self.state.clone(),
             snapshot: snapshot.clone(),
-            table: (table.to_owned(), table_id),
+            table: (Arc::from(table), table_id),
             schema: self.schema.get().cloned(),
             schema_key: self.schema.get().and_then(|schema| {
                 schema
@@ -872,13 +872,23 @@ impl MvccManager {
         apply: impl FnOnce() -> Result<(), ferrosa_common::Error>,
     ) -> Result<u64, MvccCommitError> {
         let id = self.next_reservation.fetch_add(1, Ordering::Relaxed);
+        // Consecutive rows from a COPY batch share one relation name.
+        let mut last_table: Option<Arc<str>> = None;
         let prepared: Vec<_> = changes
             .into_iter()
             .map(|change| {
+                let table = match &last_table {
+                    Some(name) if name.as_ref() == change.table => name.clone(),
+                    _ => {
+                        let name: Arc<str> = change.table.into();
+                        last_table = Some(name.clone());
+                        name
+                    }
+                };
                 let owned_key: Arc<[Value]> = change.key.into();
                 (
                     RowKey {
-                        table: change.table.clone(),
+                        table,
                         table_id: change.table_id,
                         key: owned_key.clone(),
                     },
@@ -893,11 +903,16 @@ impl MvccManager {
         for (key, ..) in &prepared {
             relations.insert((&key.table, key.table_id));
         }
-        if !prepared.is_empty() {
+        // Construct the immutable write set once outside CAS retries. A fresh
+        // autocommit snapshot can share that HAMT root for its point reads.
+        let writes: PersistentSet<_> = prepared.iter().map(|(key, ..)| key.clone()).collect();
+        if !writes.is_empty() {
             update(&self.state, |state| {
                 if let Some(active) = state.active_snapshots.get_mut(&snapshot.id) {
-                    for (key, ..) in &prepared {
-                        active.reads.insert(key.clone());
+                    if active.reads.is_empty() {
+                        active.reads = writes.clone();
+                    } else {
+                        active.reads.extend(writes.iter().cloned());
                     }
                 }
             });
@@ -905,13 +920,13 @@ impl MvccManager {
         update(&self.state, |state| {
             validate_snapshot(state, snapshot, read_tables)?;
             let request = Reservation {
-                writes: prepared.iter().map(|(key, ..)| key.clone()).collect(),
+                writes: writes.clone(),
                 reads: state.active_snapshots[&snapshot.id].reads.clone(),
                 tables: read_tables
                     .iter()
                     .map(|name| {
                         (
-                            name.clone(),
+                            Arc::from(name.as_str()),
                             state.active_snapshots[&snapshot.id]
                                 .relations
                                 .get(name)
@@ -1212,7 +1227,7 @@ fn cluster_images(changes: Vec<RowChange>) -> Vec<ClusterImage> {
         .into_iter()
         .map(|c| {
             (
-                (c.table, c.table_id),
+                (Arc::from(c.table), c.table_id),
                 Arc::from(c.key),
                 Arc::new(c.before),
                 Arc::new(c.after),
@@ -1422,7 +1437,7 @@ fn validate_snapshot(
             state
                 .table_epochs
                 .get(&(
-                    table.clone(),
+                    Arc::from(table.as_str()),
                     active.relations.get(table).copied().unwrap_or_default(),
                 ))
                 .is_some_and(|epoch| *epoch > snapshot.read_ts)
@@ -1430,10 +1445,10 @@ fn validate_snapshot(
         || state.reservations.values().any(|other| {
             other.writes.iter().any(|row| {
                 active.reads.contains(row)
-                    || (tables.contains(&row.table)
+                    || (tables.contains(row.table.as_ref())
                         && active
                             .relations
-                            .get(&row.table)
+                            .get(row.table.as_ref())
                             .copied()
                             .unwrap_or_default()
                             == row.table_id)
@@ -1546,13 +1561,28 @@ pub(crate) enum MvccCommitError {
 thread_local! { pub(crate) static PUBLICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
 
+    #[test]
+    fn copy_cost_reservation_clone_does_not_allocate() {
+        let key = RowKey {
+            table: "public.accounts".into(),
+            table_id: uuid::Uuid::nil(),
+            key: vec![Value::Int(1)].into(),
+        };
+        assert_eq!(
+            allocation_probe::count(|| {
+                std::hint::black_box(key.clone());
+            }),
+            0
+        );
+    }
+
     // Count only allocations made by the current test thread. Other tests and
     // background runtimes must not affect this allocation regression.
-    pub(super) mod allocation_probe {
+    pub(crate) mod allocation_probe {
         use std::alloc::{GlobalAlloc, Layout, System};
         use std::cell::Cell;
 

@@ -156,19 +156,33 @@ impl TxnWriteSet {
             self.unowned_tables
                 .insert((format!("{}.{}", mutation.keyspace, mutation.table), write.1));
         }
-        let name = (mutation.keyspace.clone(), mutation.table.clone());
-        if self
-            .incarnations
-            .get(&name)
-            .is_some_and(|id| *id != write.1)
-        {
-            return Err(Error::InvalidData(
-                "transaction spans different table incarnations".into(),
-            ));
+        // A COPY statement normally addresses one relation. Use borrowed
+        // names for this case, still checking its incarnation on every write.
+        let same_relation = self.incarnations.len() == 1
+            && self
+                .incarnations
+                .iter()
+                .next()
+                .is_some_and(|((ks, table), id)| {
+                    ks == &mutation.keyspace && table == &mutation.table && *id == write.1
+                });
+        if !same_relation {
+            let name = (mutation.keyspace.clone(), mutation.table.clone());
+            #[cfg(test)]
+            RELATION_NAMES.set(RELATION_NAMES.get() + 1);
+            if self
+                .incarnations
+                .get(&name)
+                .is_some_and(|id| *id != write.1)
+            {
+                return Err(Error::InvalidData(
+                    "transaction spans different table incarnations".into(),
+                ));
+            }
+            self.incarnations.insert(name, write.1);
+            self.tables
+                .insert(format!("{}.{}", mutation.keyspace, mutation.table));
         }
-        self.incarnations.insert(name, write.1);
-        self.tables
-            .insert(format!("{}.{}", mutation.keyspace, mutation.table));
         let token = mutation.key.token.0;
         if self.copy_tokens.is_some() && !self.stage.spilled_to_disk() {
             self.stage_copy(mutation)?;
@@ -534,3 +548,6 @@ mod ownership_tests {
 thread_local! {
     pub(crate) static PENDING_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(test)]
+thread_local! { pub(crate) static RELATION_NAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }

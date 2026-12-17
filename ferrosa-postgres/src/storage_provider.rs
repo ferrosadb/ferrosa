@@ -1345,23 +1345,26 @@ where
         if ferrosa_storage::table_tombstone::is_table_tombstone_key(&mutation.key) {
             continue;
         }
-        let pk_parts = ferrosa_row_bridge::decode_pk(&mutation.key, codec.pk.len());
+
         for mutation_row in &mutation.rows {
             let ck_parts =
                 ferrosa_row_bridge::decode_clustering(&mutation_row.clustering, codec.ck.len());
             let mut key = Vec::with_capacity(codec.pk.len() + codec.ck.len());
             let mut values = vec![Value::Null; codec.names.len()];
-            for (index, part) in codec.pk.iter().zip(pk_parts.iter()) {
+            for (index, part) in codec.pk.iter().zip(ferrosa_row_bridge::row::pk_components(
+                &mutation.key,
+                codec.pk.len(),
+            )) {
                 let cql = ferrosa_row_bridge::decode_value(&codec.types[*index], part)
                     .map_err(|error| error.to_string())?;
-                let value = cql_to_value(&cql)?;
+                let value = decoded_cell_value(Some(cql))?;
                 key.push(value.clone());
                 values[*index] = value;
             }
             for (index, part) in codec.ck.iter().zip(ck_parts.iter()) {
                 let cql = ferrosa_row_bridge::decode_value(&codec.types[*index], part)
                     .map_err(|error| error.to_string())?;
-                let value = cql_to_value(&cql)?;
+                let value = decoded_cell_value(Some(cql))?;
                 key.push(value.clone());
                 values[*index] = value;
             }
@@ -1408,10 +1411,12 @@ where
                 };
                 values[table_index] = match &cell.value {
                     Some(bytes) => {
-                        let cql =
-                            ferrosa_row_bridge::decode_value(&codec.types[table_index], bytes)
-                                .map_err(|error| error.to_string())?;
-                        cql_to_value(&cql)?
+                        let cql = ferrosa_row_bridge::codec::decode_value_owned(
+                            &codec.types[table_index],
+                            bytes.clone(),
+                        )
+                        .map_err(|error| error.to_string())?;
+                        decoded_cell_value(Some(cql))?
                     }
                     None => Value::Null,
                 };

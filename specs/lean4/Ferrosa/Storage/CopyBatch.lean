@@ -68,4 +68,27 @@ theorem same_effects (admit valid : α → Bool) (xs : List α) (durable : Bool)
     effects (xs.all admit && xs.all valid) durable xs := by
   rw [preflight]
 
+/-- A fresh snapshot can reuse the immutable write set. For a snapshot that
+already observed keys, the union must preserve all earlier observations. -/
+def register (seen written : α → Prop) : α → Prop := fun k => seen k ∨ written k
+
+theorem share_fresh_root (written : α → Prop) :
+    register (fun _ => False) written = written := by
+  funext k
+  simp [register]
+
+theorem retain_observations (seen written : α → Prop) (k : α) (h : seen k) :
+    register seen written k := Or.inl h
+
+/-- Reusing a fixed statement shape agrees with constructing a fresh map
+when every supplied/defaulted slot is overwritten, including SQL NULL. -/
+theorem overwrite_slots (shape : α → Bool) (old row : α → Option β)
+    (fixed : ∀ k, shape k = false → old k = none) :
+    (fun k => if shape k then row k else old k) =
+    (fun k => if shape k then row k else none) := by
+  funext k
+  cases h : shape k with
+  | false => simp [fixed k h]
+  | true => rfl
+
 end Ferrosa.CopyBatch

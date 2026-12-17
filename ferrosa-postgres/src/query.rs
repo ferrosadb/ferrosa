@@ -3667,24 +3667,39 @@ pub(crate) async fn execute_insert(
 
     // D13: the column names every trigger image of this statement shares.
     let column_names = crate::procedural::triggers::column_names(meta);
+    // Supplied columns and compiled defaults are fixed for this statement.
+    // Every slot is overwritten on every row, including explicit NULLs.
+    // A trigger may take the SQL image, in which case the next row repopulates it.
+    let mut col_values = HashMap::with_capacity(columns.len());
+    let mut sql_values = HashMap::with_capacity(columns.len());
+    let mut targets = Vec::with_capacity(columns.len());
+    let has_fk = !crate::pg_fk::recorded(meta).is_empty();
+    let mut regular_cells = Vec::with_capacity(columns.len());
+    let mut pk_values = Vec::with_capacity(meta.partition_key.len());
+    let mut ck_values = Vec::with_capacity(meta.clustering_key.len());
+    #[cfg(test)]
+    MAP_ALLOCATIONS.set(
+        MAP_ALLOCATIONS.get()
+            + usize::from(col_values.capacity() != 0)
+            + usize::from(sql_values.capacity() != 0),
+    );
     for row_index in 0..ins.rows.len() {
-        // Resolve THIS row's named columns (per CQL type), substituting bound params;
-        // collect regular/static cells by storage index, the CQL values by name for key
-        // ordering, and the SQL values by name for RETURNING.
-        //
-        // These MUST be built per row. Declaring them outside the loop lets
-        // `regular_cells` accumulate every earlier row's cells, so row 2 carries row
-        // 1's values as well — a row-count assertion does not catch that, which is
-        // exactly how the first attempt shipped a defect.
-        let mut col_values: HashMap<String, CqlValue> = HashMap::new();
-        let mut sql_values: HashMap<String, SqlValue> = HashMap::new();
-        let mut regular_cells: Vec<(u16, CqlValue)> = Vec::new();
+        regular_cells.clear();
+        pk_values.clear();
+        ck_values.clear();
         for (i, col_name) in columns.iter().enumerate() {
-            let (col_meta, sql_value, value) = match resolve_dml_value(
+            // Bind lazily in input order, preserving which error wins on row one.
+            if targets.len() == i {
+                let target = match bind_dml_column(meta, schema, ks, &ins.table.table, col_name) {
+                    Ok(target) => target,
+                    Err(error) => return vec![error],
+                };
+                targets.push((target, meta.storage_column_index(col_name)));
+            }
+            let (target, storage_index) = &targets[i];
+            let (_, sql_value, value) = match resolve_bound_dml_value(
                 meta,
                 schema,
-                ks,
-                &ins.table.table,
                 col_name,
                 &ins.rows[row_index][i],
                 ParamCtx {
@@ -3692,15 +3707,11 @@ pub(crate) async fn execute_insert(
                     params,
                     jsonb_limits,
                 },
+                target,
             ) {
                 Ok(r) => r,
                 Err(msg) => return vec![msg],
             };
-            if matches!(col_meta.kind, ColumnKind::Regular | ColumnKind::Static) {
-                if let Some(idx) = meta.storage_column_index(col_name) {
-                    regular_cells.push((idx, value.clone()));
-                }
-            }
             // RETURNING reports the value as stored (a `timestamp` cell keeps
             // milliseconds), not as supplied; NULL stays NULL.
             let stored = if sql_value.is_null() {
@@ -3711,8 +3722,16 @@ pub(crate) async fn execute_insert(
                     Err(e) => return vec![error_response("XX000", &e)],
                 }
             };
-            col_values.insert(col_name.clone(), value);
-            sql_values.insert(col_name.clone(), stored);
+            if let Some(idx) = storage_index {
+                // Only foreign-key validation also needs regular cells by name.
+                if has_fk {
+                    crate::insert_defaults::set_slot(&mut col_values, col_name, value.clone());
+                }
+                regular_cells.push((*idx, value));
+            } else {
+                crate::insert_defaults::set_slot(&mut col_values, col_name, value);
+            }
+            crate::insert_defaults::set_slot(&mut sql_values, col_name, stored);
         }
         // Fill the omitted columns BEFORE the constraint check judges the row.
         let mut fill = crate::insert_defaults::RowFill {
@@ -3725,17 +3744,9 @@ pub(crate) async fn execute_insert(
         }
         // Every NOT NULL column must have been given a non-NULL value (Lean
         // `Ferrosa.Sql.Constraint.admitted_writes_preserve_constraints`).
-        let typed: Result<HashMap<String, SqlValue>, BackendMessage> = col_values
-            .iter()
-            .map(|(name, value)| {
-                crate::storage_provider::cql_to_value(value)
-                    .map(|v| (name.clone(), v)) // the check row needs its own key
-                    .map_err(|e| error_response("XX000", &e))
-            })
-            .collect();
-        if let Err(violation) =
-            typed.and_then(|row| crate::pg_constraint::check_row(schema, meta, &row))
-        {
+        // Both explicit fields and defaults already hold the storage-normalized
+        // SQL value. Check the same image that RETURNING and triggers observe.
+        if let Err(violation) = crate::pg_constraint::check_row(schema, meta, &sql_values) {
             return vec![violation];
         }
 
@@ -3744,17 +3755,18 @@ pub(crate) async fn execute_insert(
         // the read set a serializable COMMIT validates — a concurrent parent delete bumps the
         // parent's table epoch and fails that commit (`mvcc::validate_snapshot`). A NULL
         // referencing value satisfies MATCH SIMPLE and is skipped, as in PostgreSQL.
-        if let Err((code, message)) =
-            crate::pg_fk::check_child_row(engine, schema, meta, &col_values)
-        {
-            return vec![error_response(&code, &message)];
+        if has_fk {
+            if let Err((code, message)) =
+                crate::pg_fk::check_child_row(engine, schema, meta, &col_values)
+            {
+                return vec![error_response(&code, &message)];
+            }
         }
 
         // Partition-key and clustering values in key order — all required for INSERT.
-        let mut pk_values = Vec::with_capacity(meta.partition_key.len());
         for name in &meta.partition_key {
-            match col_values.get(name) {
-                Some(v) => pk_values.push(v.clone()),
+            match col_values.get_mut(name) {
+                Some(v) => pk_values.push(std::mem::replace(v, CqlValue::Null)),
                 // The synthetic key is ferrosa's own: the client never supplies it, because
                 // it is filtered out of `SELECT *` and of the column list it was given. Mint
                 // one for this row instead of demanding a column the user cannot see.
@@ -3769,10 +3781,9 @@ pub(crate) async fn execute_insert(
                 }
             }
         }
-        let mut ck_values = Vec::new();
         for (name, _order) in &meta.clustering_key {
-            match col_values.get(name) {
-                Some(v) => ck_values.push(v.clone()),
+            match col_values.get_mut(name) {
+                Some(v) => ck_values.push(std::mem::replace(v, CqlValue::Null)),
                 None => {
                     return vec![error_response(
                         "23502",
@@ -3891,7 +3902,10 @@ pub(crate) async fn execute_insert(
                 keyspace: ks.to_string(),
                 table: ins.table.table.clone(), // the event outlives the borrowed statement
                 op: crate::procedural::triggers::RowOp::Insert,
-                new: crate::procedural::triggers::shared_image(&column_names, sql_values)?,
+                new: crate::procedural::triggers::shared_image(
+                    &column_names,
+                    std::mem::take(&mut sql_values),
+                )?,
                 old: None,
             })
         }) {
@@ -4020,11 +4034,11 @@ fn refuse_duplicate_key(
         .chain(row.ck)
         .map(|v| crate::storage_provider::cql_to_value(v).map_err(|e| error_response("22000", &e)))
         .collect::<Result<Vec<_>, _>>()?;
-    let repeated = !claimed.insert(key.clone());
-    if !repeated {
+    if !claimed.contains(&key) {
         let existing =
             read_current_row_for_update(engine, schema, ks, &meta.name, row.pk, row.ck, txn, None)?;
         if existing.is_none() {
+            claimed.insert(key);
             return Ok(());
         }
     }
@@ -4696,21 +4710,56 @@ fn resolve_dml_value<'a>(
     sv: &ScalarValue,
     bound: ParamCtx<'_>,
 ) -> Result<(&'a ferrosa_schema::ColumnMetadata, SqlValue, CqlValue), BackendMessage> {
+    let column = bind_dml_column(meta, schema, ks, table, col_name)?;
+    resolve_bound_dml_value(meta, schema, col_name, sv, bound, &column)
+}
+
+struct DmlColumn<'a> {
+    meta: &'a ferrosa_schema::ColumnMetadata,
+    ty: CqlType,
+    is_enum: bool,
+}
+
+fn bind_dml_column<'a>(
+    meta: &'a ferrosa_schema::TableMetadata,
+    schema: &Schema,
+    ks: &str,
+    table: &str,
+    col_name: &str,
+) -> Result<DmlColumn<'a>, BackendMessage> {
     let col_meta = meta.columns.get(col_name).ok_or_else(|| {
         error_response(
             "42703",
             &format!("column \"{col_name}\" of relation \"{table}\" does not exist"),
         )
     })?;
+    #[cfg(test)]
+    COLUMN_RESOLUTIONS.set(COLUMN_RESOLUTIONS.get() + 1);
     let cql_type =
         ferrosa_row_bridge::parse_cql_type_in_keyspace(&col_meta.column_type, ks, schema)
             .map_err(|e| error_response("42704", &e.to_string()))?;
+    Ok(DmlColumn {
+        meta: col_meta,
+        ty: cql_type,
+        is_enum: crate::pg_enum::column_enum(meta, col_name).is_some(),
+    })
+}
+
+fn resolve_bound_dml_value<'a>(
+    meta: &ferrosa_schema::TableMetadata,
+    schema: &Schema,
+    col_name: &str,
+    sv: &ScalarValue,
+    bound: ParamCtx<'_>,
+    column: &DmlColumn<'a>,
+) -> Result<(&'a ferrosa_schema::ColumnMetadata, SqlValue, CqlValue), BackendMessage> {
+    let col_meta = column.meta;
     let sql_value = substitute_param(sv, bound.params, bound.timestamp_micros)?;
     crate::pg_constraint::check_column_value(meta, col_name, &sql_value)?;
-    if crate::pg_enum::column_enum(meta, col_name).is_some() {
+    if column.is_enum {
         crate::pg_enum::check_value(&schema.snapshot(), meta, col_name, &sql_value)?;
     }
-    let value = column_value_to_cql(meta, col_name, &sql_value, &cql_type, bound.jsonb_limits)?;
+    let value = column_value_to_cql(meta, col_name, &sql_value, &column.ty, bound.jsonb_limits)?;
     // `char(n)` is fixed width: pad here, at the ONE point every DML value is
     // resolved, so a written value and a compared literal are the same value and
     // `WHERE c = 'ab'` finds the stored `'ab  '` (t_32ad6b5f). Padding on read only
@@ -10104,6 +10153,38 @@ mod txn_buffer_tests {
     }
 
     #[tokio::test]
+    async fn copy_cost_mvcc_text_shares_storage_cell() {
+        let (_dir, engine, schema) = new_engine_and_schema().await;
+        let key =
+            ferrosa_row_bridge::build_decorated_key(&[CqlValue::Text("key".into())], &[]).unwrap();
+        let row = Arc::new(ferrosa_row_bridge::build_row(
+            &[(0, CqlValue::Text("payload".repeat(512).into()))],
+            &[],
+            1,
+            None,
+        ));
+        let owner = row.cells[0].1.value.as_ref().unwrap().clone();
+        let batch = vec![Mutation::new(
+            "public".into(),
+            "kv".into(),
+            key,
+            vec![row],
+            1,
+        )];
+        let changes = prepare_row_changes_from_source(&engine, &schema, &batch).unwrap();
+        let SqlValue::Text(value) = &changes[0].after.as_ref().unwrap().0[1] else {
+            panic!("missing text")
+        };
+        assert_eq!(value.as_bytes(), owner.as_slice());
+        assert_eq!(
+            value.as_ptr(),
+            owner.as_slice().as_ptr(),
+            "MVCC copied stored payload"
+        );
+        engine.shutdown().unwrap();
+    }
+
+    #[tokio::test]
     async fn copy_cost_image_builder_releases_each_source_row_before_the_next() {
         use ferrosa_common::Result as StorageResult;
         struct Replay;
@@ -12877,3 +12958,9 @@ mod timestamp_regression {
         );
     }
 }
+
+#[cfg(test)]
+thread_local! { pub(crate) static MAP_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+thread_local! {pub(crate) static COLUMN_RESOLUTIONS:std::cell::Cell<usize>=const { std::cell::Cell::new(0) };}

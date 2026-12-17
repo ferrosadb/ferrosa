@@ -1444,7 +1444,7 @@ fn point_read_row_key(
         return None;
     }
     Some(crate::mvcc::RowKey {
-        table: format!("{keyspace}.{}", select.from.table),
+        table: format!("{keyspace}.{}", select.from.table).into(),
         table_id: table.id,
         key: vec![column_value.clone()].into(),
     })

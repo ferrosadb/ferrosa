@@ -774,6 +774,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn copy_cost_column_maps_bounded_per_statement() {
+        let counts = copy_counts(&crate::query::MAP_ALLOCATIONS).await;
+        assert_eq!(counts, [2, 2, 2]);
+    }
+
+    #[test]
+    fn copy_cost_allocation_profile() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_dir, ctx) = rt.block_on(make_ctx());
+        for n in [1, 64, 1000] {
+            let payload = (0..n)
+                .map(|i| format!("profile{n}_{i}\n"))
+                .collect::<String>();
+            let messages = [copy_data(payload.as_bytes()), frame(b'c', &[])];
+            let total = crate::mvcc::tests::allocation_probe::count(|| {
+                let (_, response) =
+                    rt.block_on(run_copy(&ctx, "COPY kv (k) FROM STDIN", &messages));
+                assert!(response.contains(&format!("COPY {n}")));
+            });
+            eprintln!("COPY rows={n} allocs={total}");
+            // The original key-only path took about 80 allocations per row.
+            // Allow variation in persistent map shape and runtime setup.
+            if n == 1000 {
+                assert!(total < 65_000, "COPY request-thread allocations: {total}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_cost_one_staged_relation_name() {
+        let counts = copy_counts(&crate::txn_write_set::RELATION_NAMES).await;
+        assert_eq!(counts, [1, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn copy_cost_column_types_resolved_once() {
+        let counts = copy_counts(&crate::query::COLUMN_RESOLUTIONS).await;
+        assert_eq!(counts, [1, 1, 1]);
+    }
+
     async fn copy_counts(
         measure: &'static std::thread::LocalKey<std::cell::Cell<usize>>,
     ) -> Vec<usize> {

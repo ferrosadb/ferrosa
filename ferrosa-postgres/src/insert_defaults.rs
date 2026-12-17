@@ -53,6 +53,15 @@ pub(crate) struct FillCtx<'a> {
     pub(crate) jsonb_limits: &'a ferrosa_jsonb::Limits,
 }
 
+/// Allocate the name only on first use. Every subsequent row replaces the value.
+pub(crate) fn set_slot<V>(slots: &mut HashMap<String, V>, name: &str, value: V) {
+    if let Some(slot) = slots.get_mut(name) {
+        *slot = value;
+    } else {
+        slots.insert(name.to_owned(), value);
+    }
+}
+
 impl InsertDefaults {
     /// Compile the fill of every column of `meta` that `supplied` omits.
     ///
@@ -112,10 +121,6 @@ impl InsertDefaults {
         row: &mut RowFill<'_>,
     ) -> Result<(), BackendMessage> {
         for (column, fill) in &mut self.fills {
-            debug_assert!(
-                !row.col_values.contains_key(column),
-                "a supplied column is never filled"
-            );
             let value = match fill {
                 Fill::Reserved(ids) => SqlValue::Int(
                     ids.next()
@@ -146,8 +151,8 @@ impl InsertDefaults {
             // RETURNING reports the value as stored.
             let stored = crate::storage_provider::cql_to_value(&cql)
                 .map_err(|e| error_response("XX000", &e))?;
-            row.col_values.insert(column.clone(), cql);
-            row.sql_values.insert(column.clone(), stored);
+            set_slot(row.col_values, column, cql);
+            set_slot(row.sql_values, column, stored);
         }
         Ok(())
     }
