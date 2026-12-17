@@ -272,22 +272,40 @@ UPDATE users SET name = 'bob' WHERE id = 1 IF name = 'alice';
 -- DELETE with IF condition
 DELETE FROM users WHERE id = 1 IF name = 'bob';
 
--- A conditional member in a BATCH is REFUSED, not applied
+-- A conditional BATCH on one partition: every member is written, or none
 BEGIN BATCH
-  INSERT INTO users (id, name) VALUES (1, 'alice') IF NOT EXISTS;
-  INSERT INTO profiles (id, bio) VALUES (1, 'hello') IF NOT EXISTS;
+  UPDATE docs SET rev = 8 WHERE space = 'a' AND item = 'root' IF rev = 7;
+  INSERT INTO docs (space, item, body) VALUES ('a', 'audit-8', 'who') IF NOT EXISTS;
 APPLY BATCH;
--- ERROR 0x2200: IF conditions are not supported in a BATCH statement: the statement
--- was rejected and nothing was written (issue the conditional statement on its own instead)
 ```
 
 Single-statement LWT via the Accord consensus protocol. `INSERT … IF NOT EXISTS`, `IF` conditions on `UPDATE`/`DELETE` are routed through `AccordCoordinator` when `SERIAL` or `LOCAL_SERIAL` consistency is requested, and return an `[applied]` boolean column indicating whether the operation was performed.
 
-**Batch CAS is NOT implemented.** A `BATCH` — text form or protocol opcode 0x0D — that carries any conditional member is refused with `CqlError::ConditionalUnsupported` and writes nothing. This is deliberate: a batch path that cannot evaluate a condition must not apply its mutations unconditionally. Both spellings reach the same `route_batch`, so the refusal is identical whichever way the client sends it.
+**Conditional batches.** A `BATCH` — text form or protocol opcode 0x0D — with any conditional member is decided whole: all conditions are evaluated on one read of the partition, and either every member is written or none is. The reply is one `[applied]` row; when a condition failed it also carries that row's current values, for the first failed condition in statement order. Every member must write the same partition of the same table. A wider batch is refused (0x2200) and writes nothing, as are `USING TIMESTAMP` and a `COUNTER` batch. Two members that write the same cell resolve as in Cassandra: one timestamp, larger value wins. In a cluster the batch is one Accord transaction; a standalone node decides it under the partition lock.
+
+**Write deadlines.**
+
+```sql
+INSERT INTO t (k, v) VALUES (1, 'a') IF NOT EXISTS USING DEADLINE 1797379200000;
+UPDATE t USING TTL 60 AND DEADLINE ? SET v = 'b' WHERE k = 1 IF v = 'a';
+DELETE FROM t USING DEADLINE ? WHERE k = 1 IF v = 'b';
+BEGIN BATCH USING DEADLINE ? ... APPLY BATCH;
+```
+
+`USING DEADLINE <bigint>` bounds when a conditional statement or batch may take effect. The value is milliseconds since the Unix epoch and may be bound (column name `[deadline]`, type `bigint`). It is the last option of a `USING` clause. `deadline` is not a reserved word.
+
+- The write applies only if its agreed execution time is before the deadline, and a quorum committed it while each of those replicas' clocks, plus the configured uncertainty, were still before the deadline. A late delivery, a duplicate or a replay obeys the same rule.
+- A missed deadline writes nothing and answers `[applied] = false`, `[deadline_exceeded] = true`. The `[deadline_exceeded]` column follows `[applied]` on every reply to a statement with a deadline, and never appears on a statement without one.
+- The deadline must leave room for the uncertainty: with the default 500 ms, a deadline less than 500 ms away is already missed.
+- A batch is bounded by the earliest of its own deadline and its members'. A driver batch (opcode 0x0D) has no batch-level clause, so put the deadline on a conditional member.
+- Refused with an invalid request, writing nothing: a deadline on an unconditional statement or batch, inside a transaction, or that is null, unset, zero, negative or out of range. Also refused while any node of the cluster runs a build that does not know deadlines. Pair mode has no Accord and refuses every conditional statement.
+- A coordinator timeout is an unknown result, as for any conditional write. Once the deadline has passed the write can no longer commit, though one that committed in time may still be on its way to the replicas. To learn the outcome then, send another conditional statement on the partition (for example the same one with a new deadline): it waits for anything still being applied. A `SERIAL` `SELECT` waits only for writes the replica it reads from has seen, so it can miss a commit that is still on its way there.
+- `FERROSA_LWT_DEADLINE_CLOCK_UNCERTAINTY_MS` (default 500) is how far a replica's clock may be behind true time. With replication factor 3 one replica may be further behind without harm; if two are, a write can commit late by as much as they are. Keep nodes on NTP, and raise the setting if their offsets can exceed it.
+- A standalone node compares its own clock under the partition lock, just before it writes. It does not check again once the write is logged.
 
 A batch's atomicity obligation is per type: a `LOGGED` batch applies all of its members or none (one atomic commit-log group on a single node, the batchlog protocol on a cluster), while `UNLOGGED` carries no atomicity guarantee, as in Cassandra.
 
-Ferrosa's formal contract for this is [`specs/lean4/Ferrosa/Cql/Batch.lean`](../lean4/Ferrosa/Cql/Batch.lean): `step` is the specification, `a_conditional_batch_is_never_acked` and `a_logged_batch_answers_the_failure_iff_a_member_was_rejected` are the obligations, and `one_batch_one_verdict` proves the two spellings cannot disagree. Batch CAS itself is a red item in that module's ledger.
+Ferrosa's formal contract for this is [`specs/lean4/Ferrosa/Cql/Batch.lean`](../lean4/Ferrosa/Cql/Batch.lean): `step` is the specification, `an_applied_conditional_batch_had_every_condition_hold`, `a_conditional_batch_is_never_acked_blind` and `a_logged_batch_answers_the_failure_iff_a_member_was_rejected` are the obligations, and `one_batch_one_verdict` proves the two spellings cannot disagree. Batch CAS over several partitions is a red item in that module's ledger.
 
 **Counter Operations:**
 

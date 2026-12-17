@@ -251,7 +251,7 @@ fn scan_quoted_ident(b: &[u8], open: usize) -> Option<usize> {
 /// behind an `Arc` and executed per hit via the router's BORROWED fast-insert
 /// path (`route_prepared_insert_fast`) with the hit's decoded values — so a hit
 /// materializes no owned `InsertStatement` and clones nothing but an `Arc`
-/// refcount. `USING TIMESTAMP`/`TTL` are dropped (verification rejects them).
+/// refcount. A `USING` clause is never present (verification rejects it).
 fn skeleton_of(ins: &InsertStatement) -> InsertStatement {
     InsertStatement {
         keyspace: ins.keyspace.clone(),
@@ -260,6 +260,7 @@ fn skeleton_of(ins: &InsertStatement) -> InsertStatement {
         values: vec![Term::BindMarker(None); ins.values.len()],
         if_not_exists: ins.if_not_exists,
         using_timestamp: None,
+        using_deadline: None,
         using_ttl: None,
     }
 }
@@ -286,7 +287,7 @@ fn is_maskable_scalar(t: &Term) -> bool {
 /// This is the safety spine: a skeleton is trusted for fast-path binding ONLY
 /// after this returns `Some` for the first (cache-miss) query that produced it.
 /// It returns `None` (→ never cache, always full-parse) unless ALL hold:
-/// - no `USING TIMESTAMP`/`USING TTL` (their literal would be masked but is not
+/// - no `USING TIMESTAMP`/`TTL`/`DEADLINE` (their literal would be masked but is not
 ///   in `values`, so it cannot be reconstructed by position);
 /// - every value is a maskable scalar literal (so masked-count == value-count);
 /// - the masked-span count equals the value count; and
@@ -300,7 +301,7 @@ pub fn verify_insert(
     ins: &InsertStatement,
     normalized: &Normalized,
 ) -> Option<InsertStatement> {
-    if ins.using_timestamp.is_some() || ins.using_ttl.is_some() {
+    if ins.using_timestamp.is_some() || ins.using_ttl.is_some() || ins.using_deadline.is_some() {
         return None;
     }
     // Require an explicit column list matching the value arity. Rejects the

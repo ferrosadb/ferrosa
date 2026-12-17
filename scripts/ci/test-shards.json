@@ -177,6 +177,7 @@
     "learner_lifecycle": 2,
     "listener_tls": 1,
     "live_infra_contract": 3,
+    "lwt_deadline_wire": 3,
     "lwt_not_applied_columns_wire": 2,
     "m1_join_live": 2,
     "membership_atomicity": 3,

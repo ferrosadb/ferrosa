@@ -2670,6 +2670,7 @@ async fn handle_batch(
         batch_type,
         statements,
         using_timestamp: None,
+        using_deadline: None,
     };
     match crate::router::route(state, &ctx, crate::ast::Statement::Batch(batch)).await {
         Ok(RouteResult::SetKeyspace(ks, _)) => {
@@ -2842,6 +2843,7 @@ pub(crate) fn analyze_prepared_columns(
             if matches!(i.using_ttl, Some(Term::BindMarker(_))) {
                 bound_columns.push(("[ttl]".into(), CqlType::Int));
             }
+            push_deadline_spec(&i.using_deadline, &mut bound_columns);
         }
         Statement::Update(u) => {
             // UPDATE syntactic order: USING TIMESTAMP/TTL, then SET, then WHERE, then IF.
@@ -2851,6 +2853,7 @@ pub(crate) fn analyze_prepared_columns(
             if matches!(u.using_ttl, Some(Term::BindMarker(_))) {
                 bound_columns.push(("[ttl]".into(), CqlType::Int));
             }
+            push_deadline_spec(&u.using_deadline, &mut bound_columns);
             // Bind markers in SET assignments
             for assignment in &u.assignments {
                 match assignment {
@@ -2917,6 +2920,7 @@ pub(crate) fn analyze_prepared_columns(
             if matches!(d.using_timestamp, Some(Term::BindMarker(_))) {
                 bound_columns.push(("[timestamp]".into(), CqlType::Bigint));
             }
+            push_deadline_spec(&d.using_deadline, &mut bound_columns);
             // Bind markers in WHERE clauses
             for wc in &d.where_clauses {
                 if matches!(wc.value, Term::BindMarker(_)) {
@@ -2925,11 +2929,38 @@ pub(crate) fn analyze_prepared_columns(
                     }
                 }
             }
+            // Bind markers in IF conditions (LWT)
+            for cond in &d.if_conditions {
+                if matches!(cond.value, Term::BindMarker(_)) {
+                    if let Some(cql_type) = resolve(&cond.column) {
+                        bound_columns.push((cond.column.clone(), cql_type));
+                    }
+                }
+            }
+        }
+        Statement::Batch(b) => {
+            // The batch's own clause first, then each member in its own order.
+            // Every member is on this one table (see `extract_keyspace_table`).
+            if matches!(b.using_timestamp, Some(Term::BindMarker(_))) {
+                bound_columns.push(("[timestamp]".into(), CqlType::Bigint));
+            }
+            push_deadline_spec(&b.using_deadline, &mut bound_columns);
+            for member in &b.statements {
+                bound_columns
+                    .extend(analyze_prepared_columns(member, table_ks, table_name, state).0);
+            }
         }
         _ => {}
     }
 
     (bound_columns, Vec::new())
+}
+
+/// `USING DEADLINE ?` binds epoch milliseconds under a synthetic name.
+fn push_deadline_spec(deadline: &Option<Term>, bound_columns: &mut ColumnSpec) {
+    if matches!(deadline, Some(Term::BindMarker(_))) {
+        bound_columns.push(("[deadline]".into(), CqlType::Bigint));
+    }
 }
 
 /// Return SELECT column names whose terms are bind markers, in the same order
@@ -3153,6 +3184,7 @@ fn delete_element_bind_spec(column: &str, cql_type: CqlType) -> (String, CqlType
 
 fn count_bind_markers(stmt: &Statement) -> usize {
     let is_bind = |t: &Term| matches!(t, Term::BindMarker(_));
+    let clause = |t: &Option<Term>| usize::from(t.as_ref().is_some_and(is_bind));
     match transaction_scoped_inner(stmt) {
         Statement::Select(s) => {
             let where_count = s
@@ -3185,7 +3217,7 @@ fn count_bind_markers(stmt: &Statement) -> usize {
                 .filter(|t| is_bind(t))
                 .map_or(0, |_| 1);
             let ttl = i.using_ttl.as_ref().filter(|t| is_bind(t)).map_or(0, |_| 1);
-            values + ts + ttl
+            values + ts + ttl + clause(&i.using_deadline)
         }
         Statement::Update(u) => {
             // UPDATE syntactic order: USING TIMESTAMP/TTL, then SET, then WHERE, then IF.
@@ -3211,7 +3243,7 @@ fn count_bind_markers(stmt: &Statement) -> usize {
                 .filter(|wc| is_bind(&wc.value))
                 .count();
             let if_count = u.if_conditions.iter().filter(|c| is_bind(&c.value)).count();
-            ts + ttl + set_count + where_count + if_count
+            ts + ttl + clause(&u.using_deadline) + set_count + where_count + if_count
         }
         Statement::Delete(d) => {
             // DELETE syntactic order: selection (`m[?]`), USING TIMESTAMP,
@@ -3232,7 +3264,11 @@ fn count_bind_markers(stmt: &Statement) -> usize {
                 .filter(|wc| is_bind(&wc.value))
                 .count();
             let if_count = d.if_conditions.iter().filter(|c| is_bind(&c.value)).count();
-            selection + ts + where_count + if_count
+            selection + ts + clause(&d.using_deadline) + where_count + if_count
+        }
+        Statement::Batch(b) => {
+            let members: usize = b.statements.iter().map(count_bind_markers).sum();
+            clause(&b.using_timestamp) + clause(&b.using_deadline) + members
         }
         _ => 0,
     }
@@ -3813,7 +3849,8 @@ fn absent_value(len: i32, frame: &str) -> Result<Option<Term>, CqlError> {
 ///
 /// An unset INSERT value or SET assignment is not a write: it is dropped, so
 /// the stored cell is left as it was (Cassandra 5.0 behaviour). An unset
-/// `USING TIMESTAMP`/`TTL` means the clause is absent. Anywhere else (a key
+/// `USING TIMESTAMP`/`TTL` means the clause is absent. An unset `USING DEADLINE`
+/// stays in the statement and is refused when it is routed. Anywhere else (a key
 /// or other WHERE restriction, an IF condition, a map key, a SELECT) "not
 /// set" has no meaning and the statement is refused naming the column.
 ///
@@ -3827,6 +3864,14 @@ pub(crate) fn apply_unset_values(statement: Statement) -> Result<Statement, CqlE
             txn_id,
             inner: Box::new(apply_unset_values(*inner)?),
         }),
+        Statement::Batch(mut batch) => {
+            clear_unset_clause(&mut batch.using_timestamp);
+            batch.statements = std::mem::take(&mut batch.statements)
+                .into_iter()
+                .map(apply_unset_values)
+                .collect::<Result<_, _>>()?;
+            Ok(Statement::Batch(batch))
+        }
         other => {
             refuse_unset_in(&other)?;
             Ok(other)
@@ -3935,6 +3980,9 @@ pub(crate) fn substitute_in_statement(
             if let Some(t) = i.using_ttl.as_mut() {
                 substitute_in_term(t, terms, idx);
             }
+            if let Some(t) = i.using_deadline.as_mut() {
+                substitute_in_term(t, terms, idx);
+            }
             Statement::Insert(i)
         }
         Statement::Update(u) => {
@@ -3944,6 +3992,9 @@ pub(crate) fn substitute_in_statement(
                 substitute_in_term(t, terms, idx);
             }
             if let Some(t) = u.using_ttl.as_mut() {
+                substitute_in_term(t, terms, idx);
+            }
+            if let Some(t) = u.using_deadline.as_mut() {
                 substitute_in_term(t, terms, idx);
             }
             for assignment in &mut u.assignments {
@@ -3978,6 +4029,9 @@ pub(crate) fn substitute_in_statement(
             if let Some(t) = d.using_timestamp.as_mut() {
                 substitute_in_term(t, terms, idx);
             }
+            if let Some(t) = d.using_deadline.as_mut() {
+                substitute_in_term(t, terms, idx);
+            }
             for wc in &mut d.where_clauses {
                 substitute_in_term(&mut wc.value, terms, idx);
             }
@@ -3985,6 +4039,27 @@ pub(crate) fn substitute_in_statement(
                 substitute_in_term(&mut cond.value, terms, idx);
             }
             Statement::Delete(d)
+        }
+        // The batch's own clause first, then each member in its own order.
+        Statement::Batch(b) => {
+            let mut using_timestamp = b.using_timestamp.clone();
+            let mut using_deadline = b.using_deadline.clone();
+            for t in [&mut using_timestamp, &mut using_deadline]
+                .into_iter()
+                .flatten()
+            {
+                substitute_in_term(t, terms, idx);
+            }
+            Statement::Batch(crate::ast::BatchStatement {
+                batch_type: b.batch_type,
+                statements: b
+                    .statements
+                    .iter()
+                    .map(|member| substitute_in_statement(member, terms, idx))
+                    .collect(),
+                using_timestamp,
+                using_deadline,
+            })
         }
         // The wrapper carries no markers of its own (the id is a literal), so
         // the values bind into the scoped statement in its own marker order.
@@ -4059,6 +4134,18 @@ fn extract_keyspace_table(
             d.keyspace.clone().unwrap_or_else(|| default_ks.clone()),
             d.table.clone(),
         ),
+        // PREPARE reports one table. A batch over several has none to report,
+        // so its markers stay unresolved and PREPARE refuses it.
+        Statement::Batch(b) => {
+            let mut tables = b
+                .statements
+                .iter()
+                .map(|member| extract_keyspace_table(member, current_keyspace));
+            match tables.next() {
+                Some(first) if tables.all(|other| other == first) => first,
+                _ => (default_ks, String::new()),
+            }
+        }
         _ => (default_ks, String::new()),
     }
 }

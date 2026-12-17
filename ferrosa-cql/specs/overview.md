@@ -133,15 +133,24 @@ and applies through `SessionCore`'s write path / `StorageEngine`. LWT statements
 (`IF <cond>`/`IF EXISTS`/`IF NOT EXISTS`) take `local_lwt::lock_partition`, read the
 row, evaluate with `accord_router::eval_if_conditions`, and write only if it holds,
 replying `[applied]` (+ current values). A conditional inside a transaction block
-or any BATCH is rejected with `CqlError::ConditionalUnsupported`. A void/applied
-RESULT frame is encoded back.
+is rejected with `CqlError::ConditionalUnsupported`. A BATCH with a conditional
+member goes to `router::conditional_batch`: it must write one partition, which is
+read once and written in one mutation, through Accord in a cluster and under
+`lock_partition` standalone. A void/applied RESULT frame is encoded back.
+
+**Write deadlines.** `router::deadline::statement_deadline` runs at the top of
+`route()` and gives every later path the statement's `WriteDeadline`, or refuses
+the statement. In a cluster the deadline goes to the Accord driver
+(`ferrosa_cluster::accord::deadline`), after a check that every known peer
+advertises `CAP_ACCORD_DEADLINE`; standalone it is compared with the clock under
+the partition lock, after the read and right before the write.
 
 **One `route_batch`, two spellings.** Both `BEGIN BATCH … APPLY BATCH` and the
 protocol BATCH (opcode 0x0D) build an `ast::BatchStatement` and route it as
 `Statement::Batch`. `connection::handle_batch` decodes the members (and maps the
 type byte through `batch_type_from_wire`, refusing an unknown one), then hands the
 whole batch to `router::route_batch`; it does NOT route members one by one. That is
-what makes the conditional refusal, the size cap, the per-member authorization and
+what makes the conditional verdict, the size cap, the per-member authorization and
 LOGGED atomicity identical for a text client and a driver — before this, the opcode
 path applied a conditional batch's unconditional members and answered void, and
 dropped the batch type (CQL-32, t_70b83093). The contract is formalised in
@@ -274,6 +283,9 @@ See [data-flow.md](data-flow.md) for the sequence diagrams.
 5a. **A condition is never dropped.** Every write path either evaluates its `IF`
    clause atomically or rejects the statement (`ConditionalUnsupported`) before
    writing; none applies a conditional statement unconditionally (t_cd5142b5).
+5b. **A deadline is never dropped.** A statement with `USING DEADLINE` is either
+   bounded by it or refused; unset and null bindings are refused, not treated as
+   "no deadline".
 6. **16-byte TimeUUID from `now()`.** `eval_now()` guarantees a 16-byte encoding —
    a short one wedges TimeUUID-clustered tables at flush.
 

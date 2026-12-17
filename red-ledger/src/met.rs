@@ -493,17 +493,17 @@ pub const METS: &[Met] = &[
         claim_kind: ClaimKind::Design,
     },
     Met {
-        name: "cql_batch__a_batch_whose_member_carries_if_is_refused_by_name_on_the_text_form_and_on_the_opcode",
+        name: "cql_batch__a_conditional_batch_is_never_acked_blind_whatever_its_shape_and_conditions",
         module: "Ferrosa.Cql.Batch",
-        claim: "a BATCH whose member carries IF is refused by name, on the text form and on the opcode",
-        proof: "Batch.the_contract_refuses_a_conditional_batch_by_name",
+        claim: "a conditional BATCH is never acked blind, whatever its shape and conditions",
+        proof: "Batch.a_conditional_batch_is_never_acked_blind",
         claim_kind: ClaimKind::Design,
     },
     Met {
-        name: "cql_batch__a_conditional_batch_is_never_acked_whatever_its_condition_would_have_said",
+        name: "cql_batch__a_conditional_batch_that_spans_partitions_is_refused_by_name_on_the_text_form_and_the_opcode",
         module: "Ferrosa.Cql.Batch",
-        claim: "a conditional BATCH is never acked, whatever its condition would have said",
-        proof: "Batch.a_conditional_batch_is_never_acked",
+        claim: "a conditional BATCH that spans partitions is refused by name, on the text form and the opcode",
+        proof: "Batch.the_contract_refuses_a_wide_conditional_batch_by_name",
         claim_kind: ClaimKind::Design,
     },
     Met {
@@ -511,6 +511,13 @@ pub const METS: &[Met] = &[
         module: "Ferrosa.Cql.Batch",
         claim: "a LOGGED BATCH applies all of its members or none",
         proof: "Batch.a_logged_batch_answers_the_failure_iff_a_member_was_rejected",
+        claim_kind: ClaimKind::Design,
+    },
+    Met {
+        name: "cql_batch__batch_cas_on_one_partition_a_conditional_batch_applies_whole_or_not_at_all_and_returns_applied",
+        module: "Ferrosa.Cql.Batch",
+        claim: "Batch CAS on one partition: a conditional BATCH applies whole or not at all and returns [applied]",
+        proof: "Batch.an_applied_conditional_batch_had_every_condition_hold",
         claim_kind: ClaimKind::Design,
     },
     Met {

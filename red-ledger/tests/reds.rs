@@ -71,7 +71,7 @@ fn red_and_met_tables_are_disjoint() {
 fn met_count_is_pinned() {
     assert_eq!(
         METS.len(),
-        410,
+        411,
         "the number of discharged claims changed; update this pin and say why"
     );
 }
