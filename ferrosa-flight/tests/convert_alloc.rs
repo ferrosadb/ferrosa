@@ -5,51 +5,18 @@
 //! This isolated fixture bounds allocations to row/iterator vectors and checks
 //! every payload pointer; it does not measure Arrow decoding or Flight throughput.
 //!
-//! The process-wide allocator is armed only inside this binary's single test.
+//! Allocations are counted on the measuring thread alone: the transpose runs there.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
+use ferrosa_alloc_count::thread_allocations;
 use ferrosa_common::CqlValue;
 
-struct CountingAllocator;
-
-static ARMED: AtomicBool = AtomicBool::new(false);
-static ALLOC_EVENTS: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if ARMED.load(Ordering::Relaxed) {
-            ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        }
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if ARMED.load(Ordering::Relaxed) {
-            ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        }
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if ARMED.load(Ordering::Relaxed) {
-            ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        }
-        unsafe { System.alloc_zeroed(layout) }
-    }
-}
-
 #[global_allocator]
-static GLOBAL: CountingAllocator = CountingAllocator;
+static GLOBAL: ferrosa_alloc_count::CountingAllocator = ferrosa_alloc_count::CountingAllocator;
 
 fn measure<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    ARMED.store(true, Ordering::SeqCst);
-    let before = ALLOC_EVENTS.load(Ordering::SeqCst);
+    let before = thread_allocations();
     let out = f();
-    let delta = ALLOC_EVENTS.load(Ordering::SeqCst) - before;
-    ARMED.store(false, Ordering::SeqCst);
+    let delta = thread_allocations() - before;
     (out, delta)
 }
 

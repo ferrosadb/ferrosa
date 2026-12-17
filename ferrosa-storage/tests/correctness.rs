@@ -1,11 +1,11 @@
 //! Correctness tests for T-022: commit log replay idempotency + batch atomicity.
 //!
 //! C6.1  — Commit log replay is idempotent after kill (no duplicate rows).
-//! C6.2  — Transactions execute in dependency order under partition (Accord).
+//! C6.2  — Transactions execute in dependency order under partition (Accord):
+//!         `dep_wait_ordering_under_partition` in ferrosa-cluster/tests/accord_apply_order.rs.
 //! C6.3  — CQL BATCH is all-or-nothing under kill-coordinator.
 //!
-//! The C6.1 unit tests run without a live cluster.  The C6.2 / C6.3 integration
-//! tests panic with setup instructions when cluster infrastructure is not available.
+//! None of these needs a cluster.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -209,41 +209,7 @@ fn commitlog_legacy_zero_id_always_replayed() {
 }
 
 // ---------------------------------------------------------------------------
-// C6.2 integration test (ignored — requires Accord cluster)
-// ---------------------------------------------------------------------------
-
-/// Transaction T1 that depends on T2 never applies before T2's effects are
-/// visible.  This invariant requires a live Accord cluster to verify.
-///
-/// Requires a live Accord cluster. Set FERROSA_TEST_CLUSTER_NODES to run.
-///
-/// Without a live cluster this test prints a skip notice and returns cleanly.
-/// It does NOT panic — only the actual ordering assertion requires the cluster.
-#[tokio::test]
-async fn dep_wait_ordering_under_partition() {
-    if std::env::var("FERROSA_TEST_CLUSTER_NODES").is_err()
-        && std::env::var("FERROSA_TEST_FIRECRACKER").is_err()
-    {
-        // Skip gracefully rather than panic — the #[ignore] gate above handles
-        // the no-cluster case; this guard is defence-in-depth.
-        eprintln!(
-            "skip: dep_wait_ordering_under_partition requires a live Accord cluster — \
-             set FERROSA_TEST_CLUSTER_NODES or run scripts/lima-fc-cluster-up.sh \
-             and set FERROSA_TEST_FIRECRACKER=1"
-        );
-        return;
-    }
-    // Cluster is available: the full dependency-order test would go here,
-    // driving two concurrent clients against the CQL endpoint, injecting a
-    // partition between T1's coordinator and T2's replica, and asserting via
-    // Jepsen history analysis that T2's effects are always visible before T1
-    // applies.  Full implementation lives in ferrosa-jepsen; this stub
-    // provides p0-09 CI visibility.
-    eprintln!("cluster env detected — dep_wait_ordering is exercised by ferrosa-jepsen");
-}
-
-// ---------------------------------------------------------------------------
-// C6.3 integration test (ignored — requires live cluster)
+// C6.3 storage-layer batch atomicity
 // ---------------------------------------------------------------------------
 
 /// C6.3 storage-layer batch atomicity: a group of 3 mutations with the same

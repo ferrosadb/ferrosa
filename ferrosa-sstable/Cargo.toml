@@ -65,6 +65,8 @@ loom = ["dep:loom"]
 fuzzing = []
 
 [dev-dependencies]
+# Per-thread allocation counter for the tests that bound allocations.
+ferrosa-alloc-count = { path = "../tools/alloc-count" }
 criterion = "0.5"
 # Enables `ferrosa_common::test_generators` (shared CellValue/DecoratedKey
 # proptest strategies) for the T-035 writer oracle's Partition/Row

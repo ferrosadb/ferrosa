@@ -3911,35 +3911,63 @@ impl StorageEngine {
     /// exactly one caller to run `statvfs` per ~1s window; everyone else reads
     /// the last cached value. On `statvfs` error we log and return the cached
     /// value rather than clobbering it (fail-visible, not fail-silent).
-    fn disk_free_bytes_cached(&self) -> u64 {
+    ///
+    /// Before the first measurement there is no value to serve, so each caller
+    /// measures for itself. `None` means free space has never been measured and
+    /// could not be now; it is not zero.
+    fn disk_free_bytes_cached(&self) -> Option<u64> {
         let now_ms = reference_instant().elapsed().as_millis() as u64;
         let last = self.disk_free_checked_at_ms.load(Ordering::Acquire);
-        let stale = last == u64::MAX || now_ms.saturating_sub(last) >= 1000;
-        if stale
+        if last == u64::MAX {
+            return self.measure_disk_free(Some(now_ms));
+        }
+        if now_ms.saturating_sub(last) >= 1000
             && self
                 .disk_free_checked_at_ms
                 .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            match fs2::available_space(&self.config.data_dir) {
-                Ok(available) => {
-                    self.cached_disk_free_bytes
-                        .store(available, Ordering::Release);
-                    if available < self.local_disk_eviction_low_water_bytes() {
-                        self.request_s3_sync();
-                    }
-                    return available;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        path = %self.config.data_dir.display(),
-                        error = %e,
-                        "statvfs failed during disk-free refresh; serving cached value"
-                    );
-                }
+            if let Some(available) = self.measure_disk_free(None) {
+                return Some(available);
             }
         }
-        self.cached_disk_free_bytes.load(Ordering::Acquire)
+        Some(self.cached_disk_free_bytes.load(Ordering::Acquire))
+    }
+
+    /// Run `statvfs` and cache the result. `first_at_ms` marks the cache as
+    /// measured, after the value is in place: a caller that sees the mark must
+    /// never read the initial 0.
+    fn measure_disk_free(&self, first_at_ms: Option<u64>) -> Option<u64> {
+        match fs2::available_space(&self.config.data_dir) {
+            Ok(available) => {
+                self.cached_disk_free_bytes
+                    .store(available, Ordering::Release);
+                if let Some(now_ms) = first_at_ms {
+                    self.disk_free_checked_at_ms
+                        .store(now_ms, Ordering::Release);
+                }
+                if available < self.local_disk_eviction_low_water_bytes() {
+                    self.request_s3_sync();
+                }
+                Some(available)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %self.config.data_dir.display(),
+                    error = %e,
+                    measured_before = first_at_ms.is_none(),
+                    "statvfs failed during disk-free refresh"
+                );
+                None
+            }
+        }
+    }
+
+    fn disk_free_unmeasured(&self) -> ferrosa_common::Error {
+        ferrosa_common::Error::InvalidData(format!(
+            "local disk free space could not be measured: path={}",
+            self.config.data_dir.display()
+        ))
     }
 
     /// Test-only override of the disk-free cache. Marks the cache fresh so the
@@ -3960,7 +3988,9 @@ impl StorageEngine {
             return Ok(());
         }
 
-        let available = self.disk_free_bytes_cached();
+        let available = self
+            .disk_free_bytes_cached()
+            .ok_or_else(|| self.disk_free_unmeasured())?;
         if available < reserve {
             // Cancellation requests reclamation; it does not prove space has
             // already been freed. Keep admission closed until the reserve recovers.
@@ -6542,6 +6572,21 @@ impl StorageEngine {
         self.remove_time_series_consolidator(table_id);
         self.install_time_series_consolidator(table_id.clone(), time_series_handle);
         Ok(())
+    }
+
+    /// Whether `table_id` was dropped here and no table of that name exists now.
+    ///
+    /// A table this node never had is not "dropped": only the durable drop
+    /// record answers yes. An unreadable record is an error, never a guess.
+    pub fn table_was_dropped(&self, table_id: &TableId) -> ferrosa_common::Result<bool> {
+        if self.table_schema(table_id).is_some() {
+            return Ok(false);
+        }
+        let drops = crate::table_drops::load(&self.config.data_dir)?;
+        Ok(drops.contains_key(&crate::table_drops::ledger_key(
+            table_id.keyspace(),
+            table_id.table(),
+        )))
     }
 
     /// Unregisters a table from the storage engine.
@@ -15022,7 +15067,9 @@ impl StorageEngine {
         }
 
         let input_bytes = inputs.iter().map(|input| input.size_bytes).sum::<u64>();
-        let available_bytes = self.disk_free_bytes_cached();
+        let available_bytes = self
+            .disk_free_bytes_cached()
+            .ok_or_else(|| self.disk_free_unmeasured())?;
         let required_bytes = incremental_compaction_disk_reservation(
             input_bytes,
             self.config.local_disk_free_reserve_bytes,
@@ -17132,7 +17179,9 @@ impl StorageEngine {
             .candidates
             .iter()
             .fold(0u64, |acc, c| acc.saturating_add(c.size));
-        let mut free = self.disk_free_bytes_cached();
+        let mut free = self
+            .disk_free_bytes_cached()
+            .ok_or_else(|| self.disk_free_unmeasured())?;
         let mut restored = 0usize;
         for (dir_name, gens) in evicted {
             let Some((keyspace, table)) = dir_name.split_once('.') else {
@@ -34647,6 +34696,60 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(engine.sstable_count(&tid), 0);
+    }
+
+    /// A new node refused its first 64 inserts with `available=0` and 1.6 TB
+    /// free: one caller was still measuring and the others read the cache's
+    /// initial 0.
+    #[test]
+    fn the_first_concurrent_writes_are_admitted_on_a_disk_with_room() {
+        const WRITERS: usize = 32;
+        // The window is as long as one statvfs, so give it several new engines.
+        for _ in 0..40 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = StorageEngineConfig::test_config(dir.path());
+            config.local_disk_free_reserve_bytes = 1;
+            let engine = StorageEngine::new(config, None).unwrap();
+            let start = std::sync::Barrier::new(WRITERS);
+            std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..WRITERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            engine.check_write_admission()
+                        })
+                    })
+                    .collect();
+                for writer in writers {
+                    writer.join().unwrap().unwrap();
+                }
+            });
+        }
+    }
+
+    /// Free space that cannot be measured is not a full disk: the write is
+    /// refused for that reason, and no running compaction is cancelled for it.
+    #[tokio::test]
+    async fn unmeasurable_free_space_is_not_reported_as_a_full_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, _store, _prefix, _tid) = make_engine_with_pending_compaction(&dir).await;
+        let result = engine.compaction_executor.poll_results().pop().unwrap();
+        engine.config.local_disk_free_reserve_bytes = 1;
+        engine.config.data_dir = dir.path().join("gone");
+        engine
+            .disk_free_checked_at_ms
+            .store(u64::MAX, Ordering::Release);
+
+        let refused = engine.check_write_admission().unwrap_err().to_string();
+
+        assert!(!result.cancel.is_cancelled(), "cancelled a compaction");
+        assert!(refused.contains("could not be measured"), "{refused}");
+        assert!(!refused.contains("available=0"), "{refused}");
+        crate::compaction::executor::remove_staged_output_components(
+            &result.output.path,
+            &result.output.id,
+        );
+        engine.compaction_executor.release_task_inputs(&result.task);
     }
 
     #[tokio::test]
