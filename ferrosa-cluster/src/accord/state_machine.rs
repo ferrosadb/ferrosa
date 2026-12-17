@@ -867,7 +867,7 @@ impl AccordStateMachine {
         // Sorted once here, not hashed: `DepSet` is ordered.
         let mut deps: Vec<TxnId> = Vec::new();
         for key in keys {
-            deps.extend(self.conflict_index.deps_before_t0(key, &t0));
+            deps.extend(self.conflict_index.iter_before_t0(key, t0));
         }
         deps.sort_unstable();
         deps.dedup();
