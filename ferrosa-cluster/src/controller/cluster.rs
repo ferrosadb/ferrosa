@@ -2491,6 +2491,7 @@ impl ModeController {
                 ));
                 let mut ticks = 0u64;
                 let mut applies_stalled = false;
+                let mut commits_overdue = false;
                 loop {
                     // Stop promptly on shutdown instead of being force-aborted.
                     tokio::select! {
@@ -2613,6 +2614,29 @@ impl ModeController {
                             None => {}
                         }
                         applies_stalled = stalled.is_some();
+
+                        // An Apply kept for a Commit that has not arrived. Same
+                        // rhythm: one line a minute, and one when it clears.
+                        let overdue =
+                            crate::accord::handlers::on_state_machine(&accord_state, |sm| {
+                                sm.overdue_early_applies_default()
+                            })
+                            .await
+                            .flatten();
+                        match &overdue {
+                            Some(overdue) => tracing::error!(
+                                total = overdue.total,
+                                oldest = ?overdue.oldest,
+                                waited = ?overdue.waited,
+                                "maintenance: Accord write-sets arrived here but their Commit has \
+                                 not; they are kept until it does"
+                            ),
+                            None if commits_overdue => tracing::info!(
+                                "maintenance: no Accord write-set is waiting for its Commit"
+                            ),
+                            None => {}
+                        }
+                        commits_overdue = overdue.is_some();
 
                         // Log table-level memory stats.
                         let table_count = storage.table_count();

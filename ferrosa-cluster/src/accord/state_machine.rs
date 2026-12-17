@@ -142,6 +142,14 @@ pub struct AccordStateMachine {
     /// a txn already persisting is a no-op here, and the caller's
     /// `await_txn_applied` then waits for the first one to finish.
     applying: HashSet<TxnId>,
+    /// Write-sets whose Apply was processed before their Commit.
+    ///
+    /// The RPC server runs each inbound Accord message on its own task, so an Apply
+    /// can reach this replica's state before the Accept and Commit sent ahead of it.
+    /// The coordinator returns at quorum and does not send it again, so the rows are
+    /// kept here until the Commit fixes the execution timestamp and dependencies
+    /// (see [`Self::take_early_apply`]).
+    early_applies: HashMap<TxnId, EarlyApply>,
     /// Optional storage read seam for the generic-`IF` linearizable read-at-`t`
     /// (Gap 4). `None` keeps the conflict-index existence path used by
     /// `INSERT IF NOT EXISTS`. Production wires an engine-backed reader via
@@ -319,6 +327,24 @@ pub fn execute_apply_retry(work: ApplyRetryWork) -> ApplyRetryOutcome {
     }
 }
 
+/// A write-set whose Apply was processed before its Commit.
+struct EarlyApply {
+    since: std::time::Instant,
+    writes: Vec<Vec<u8>>,
+}
+
+/// Write-sets still waiting for a Commit that has not arrived (see
+/// [`AccordStateMachine::overdue_early_applies`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverdueEarlyApplies {
+    /// How many write-sets have waited at least the reporting bound.
+    pub total: usize,
+    /// The one that has waited longest.
+    pub oldest: TxnId,
+    /// How long it has waited.
+    pub waited: std::time::Duration,
+}
+
 /// The in-memory decision the apply path makes before any durable work.
 ///
 /// Shared by the synchronous borrowed entry point
@@ -402,6 +428,7 @@ impl AccordStateMachine {
             apply_engine: Arc::new(DepWaitApplier::new(Arc::new(NoopStorageApplier::new()))),
             apply_gate: Arc::new(parking_lot::Mutex::new(())),
             applying: HashSet::new(),
+            early_applies: HashMap::new(),
             reader: None,
             applied_notify: Arc::new(Notify::new()),
             wait_log_throttles: WaitLogThrottles::default(),
@@ -433,6 +460,7 @@ impl AccordStateMachine {
             apply_engine: Arc::new(DepWaitApplier::new(applier)),
             apply_gate: Arc::new(parking_lot::Mutex::new(())),
             applying: HashSet::new(),
+            early_applies: HashMap::new(),
             reader: None,
             applied_notify: Arc::new(Notify::new()),
             wait_log_throttles: WaitLogThrottles::default(),
@@ -467,6 +495,7 @@ impl AccordStateMachine {
             apply_engine: Arc::new(DepWaitApplier::new(applier)),
             apply_gate: Arc::new(parking_lot::Mutex::new(())),
             applying: HashSet::new(),
+            early_applies: HashMap::new(),
             reader: Some(reader),
             applied_notify: Arc::new(Notify::new()),
             wait_log_throttles: WaitLogThrottles::default(),
@@ -1434,8 +1463,28 @@ impl AccordStateMachine {
     /// duplicate Apply then sees the reservation and does nothing, which preserves
     /// the "exactly one `Applied` marker per txn" contract the state lock used to
     /// give.
+    ///
+    /// A real write whose Commit has not been processed here yet is kept, not
+    /// applied: until Commit this replica knows at most a proposed timestamp and a
+    /// partial dependency set.
     pub fn begin_apply_owned(&mut self, txn_id: TxnId, writes: Vec<Vec<u8>>) -> ApplyStep {
         let no_write = writes.iter().all(|write| write.is_empty());
+        if no_write {
+            // The coordinator decided the transaction writes nothing.
+            self.early_applies.remove(&txn_id);
+        } else if self.awaits_commit(&txn_id) {
+            tracing::debug!(
+                ?txn_id,
+                "accord: Apply arrived before its Commit; keeping it"
+            );
+            self.early_applies
+                .entry(txn_id)
+                .or_insert_with(|| EarlyApply {
+                    since: std::time::Instant::now(),
+                    writes,
+                });
+            return ApplyStep::Done(SmResponse::None);
+        }
         match self.plan_apply(txn_id, no_write) {
             ApplyDecision::Done(resp) => ApplyStep::Done(resp),
             ApplyDecision::FinalizeWithoutState | ApplyDecision::NoWriteFinalize => {
@@ -1460,6 +1509,61 @@ impl AccordStateMachine {
                 }))
             }
         }
+    }
+
+    /// Whether this replica has yet to process the Commit of `txn_id`.
+    fn awaits_commit(&self, txn_id: &TxnId) -> bool {
+        match self.txn_states.get(txn_id) {
+            Some(state) => state.phase.rank() < TxnPhase::Committed.rank(),
+            None => !self.finalized.was_applied(txn_id),
+        }
+    }
+
+    /// Whether an Apply for `txn_id` is kept until its Commit.
+    pub fn holds_early_apply(&self, txn_id: &TxnId) -> bool {
+        self.early_applies.contains_key(txn_id)
+    }
+
+    /// Hand back the write-set kept for `txn_id`, once its Commit is durable here.
+    /// `None` while the Commit is still outstanding (or its log write failed), so
+    /// the rows stay kept for the next Commit delivery.
+    pub fn take_early_apply(&mut self, txn_id: &TxnId) -> Option<Vec<Vec<u8>>> {
+        if self.awaits_commit(txn_id) {
+            return None;
+        }
+        self.early_applies.remove(txn_id).map(|early| early.writes)
+    }
+
+    /// The write-sets that have waited `max_age` or longer for their Commit. They
+    /// are kept, not dropped: each is a committed write this replica cannot place
+    /// until it learns the Commit.
+    pub fn overdue_early_applies(
+        &self,
+        max_age: std::time::Duration,
+    ) -> Option<OverdueEarlyApplies> {
+        let mut overdue: Option<OverdueEarlyApplies> = None;
+        for (txn_id, early) in &self.early_applies {
+            let waited = early.since.elapsed();
+            if waited < max_age {
+                continue;
+            }
+            let report = overdue.get_or_insert(OverdueEarlyApplies {
+                total: 0,
+                oldest: *txn_id,
+                waited,
+            });
+            report.total += 1;
+            if waited > report.waited {
+                report.oldest = *txn_id;
+                report.waited = waited;
+            }
+        }
+        overdue
+    }
+
+    /// [`Self::overdue_early_applies`] with the configured stall bound.
+    pub fn overdue_early_applies_default(&self) -> Option<OverdueEarlyApplies> {
+        self.overdue_early_applies(self.apply_engine.stall_bound())
     }
 
     /// Phase 3 of the **lock-free** inbound apply: under the state lock, mark the
