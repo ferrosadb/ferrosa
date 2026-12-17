@@ -5794,4 +5794,110 @@ mod tests {
             "expected a loud validation error, got {err:?}"
         );
     }
+
+    /// A vertex table keyed by `(pk, ck)`, one text clustering column.
+    fn register_item_vertex_table(schema: &Schema, storage: &StorageEngine) {
+        use ferrosa_schema::{
+            ClusteringOrder, ColumnKind, ColumnMetadata, TableFlag, TableMetadata, TableParams,
+        };
+        let column = |name: &str, kind, column_type: &str, position| ColumnMetadata {
+            name: name.to_string(),
+            kind,
+            position,
+            column_type: column_type.to_string(),
+            clustering_order: if kind == ColumnKind::Clustering {
+                ClusteringOrder::Asc
+            } else {
+                ClusteringOrder::None
+            },
+            mask: None,
+            char_width: None,
+        };
+        schema
+            .create_keyspace_internal(ferrosa_schema::KeyspaceMetadata {
+                name: "g".to_string(),
+                durable_writes: true,
+                replication: ferrosa_schema::ReplicationParams {
+                    strategy: "SimpleStrategy".to_string(),
+                    options: HashMap::from([("replication_factor".to_string(), "1".to_string())]),
+                },
+            })
+            .unwrap();
+        let columns = [
+            column("pk", ColumnKind::PartitionKey, "int", 0),
+            column("ck", ColumnKind::Clustering, "text", 0),
+            column("v", ColumnKind::Regular, "text", -1),
+        ];
+        let table = TableMetadata {
+            keyspace: "g".to_string(),
+            name: "item".to_string(),
+            id: uuid::Uuid::new_v4(),
+            columns: columns.into_iter().map(|c| (c.name.clone(), c)).collect(),
+            partition_key: vec!["pk".to_string()],
+            clustering_key: vec![("ck".to_string(), ClusteringOrder::Asc)],
+            params: TableParams::default(),
+            flags: HashSet::from([TableFlag::Compound]),
+            extensions: HashMap::from([
+                ("graph.type".to_string(), "vertex".to_string()),
+                ("graph.label".to_string(), "Item".to_string()),
+            ]),
+            is_system: false,
+        };
+        storage.register_table(table.to_storage_schema()).unwrap();
+        schema.create_table_internal(table).unwrap();
+    }
+
+    /// With one text clustering column, `''` encodes to no clustering bytes,
+    /// which storage reads as the partition (t_2f8f982c). A CREATE or MERGE of
+    /// such a vertex is refused naming the column, and the partition's other
+    /// vertices stay.
+    #[tokio::test]
+    async fn a_vertex_with_an_empty_lone_clustering_value_is_refused_by_name() {
+        let schema = Arc::new(test_schema());
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(test_storage_engine(dir.path()));
+        register_item_vertex_table(&schema, &storage);
+        let engine = GraphEngine::new(
+            Arc::clone(&schema),
+            Arc::clone(&storage),
+            Arc::new(arc_swap::ArcSwap::from_pointee(
+                ferrosa_cluster::write_path::WritePath::direct(Arc::clone(&storage)),
+            )),
+            GraphEngineConfig::default(),
+            std::time::Duration::ZERO,
+        );
+        let auth = superuser_auth();
+        let run = |query: &'static str| engine.execute(query, "g", &auth);
+        run("CREATE (:Item {pk: 1, ck: 'a', v: 'x'})")
+            .await
+            .unwrap();
+        run("CREATE (:Item {pk: 1, ck: 'b', v: 'x'})")
+            .await
+            .unwrap();
+
+        let mut wrong = Vec::new();
+        let statements = [
+            "CREATE (:Item {pk: 1, ck: '', v: 'y'})",
+            "CREATE (:Item {pk: 1, ck: ''})",
+            "MERGE (:Item {pk: 1, ck: ''})",
+            "MERGE (n:Item {pk: 1, ck: ''}) SET n.v = 'y'",
+        ];
+        for query in statements {
+            match run(query).await {
+                Ok(_) => wrong.push(format!("{query}: accepted")),
+                Err(e) if !e.to_string().contains("'ck'") => {
+                    wrong.push(format!("{query}: does not name ck: {e}"))
+                }
+                Err(_) => {}
+            }
+        }
+        let left = run("MATCH (n:Item {pk: 1}) RETURN n.ck, n.v")
+            .await
+            .unwrap();
+        let left: Vec<String> = left.rows.iter().map(|r| format!("{r:?}")).collect();
+        if left.len() != 2 {
+            wrong.push(format!("rows of partition 1 afterwards: {left:?}"));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }
