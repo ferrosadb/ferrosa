@@ -1663,6 +1663,9 @@ struct FulltextSidecarJob<R: ReadAt> {
     /// The same pooled reader the read path uses, so the build opens the
     /// SSTable exactly as a query would.
     reader: Arc<SSTableReader<R>>,
+    /// Write the sidecar even if a file is already there: the one on disk
+    /// could not be read.
+    replace: bool,
 }
 
 /// What a [`FulltextSidecarBuild`] did.
@@ -1824,10 +1827,11 @@ impl<F: FlushTarget> FulltextSidecarBuild<F> {
             };
             // Checked under the claim: a build that finished between this
             // plan and the claim has left its file.
-            if job
-                .dir
-                .join(fti_sidecar_file_name(&job.gen, &job.index_name))
-                .is_file()
+            if !job.replace
+                && job
+                    .dir
+                    .join(fti_sidecar_file_name(&job.gen, &job.index_name))
+                    .is_file()
             {
                 outcome.already_present += 1;
                 continue;
@@ -1841,7 +1845,8 @@ impl<F: FlushTarget> FulltextSidecarBuild<F> {
                         index = %job.index_name,
                         doc_count,
                         elapsed_ms = start.elapsed().as_millis() as u64,
-                        "fts: built FTI sidecar for a live SSTable that had none; \
+                        replaced_unreadable = job.replace,
+                        "fts: built FTI sidecar for a live SSTable that had no readable one; \
                          queries no longer tokenize it in full"
                     );
                 }
@@ -2772,7 +2777,7 @@ fn deliver_or_pause(
     }
 }
 
-/// A producer [`spawn_resumable_range_scan`] can run, stop and resume: one
+/// A producer `spawn_resumable_range_scan` can run, stop and resume: one
 /// run produces until it finishes or must stop, and never waits.
 trait PausableScan: Send + 'static {
     fn run(
@@ -3284,7 +3289,7 @@ fn spawn_resumable_range_scan<S: PausableScan>(
     spawn_resumable_range_scan_with_admission(tx, scan, ScanAdmission::default())
 }
 
-/// [`spawn_resumable_range_scan`], recording each admission into `admission` so
+/// `spawn_resumable_range_scan`, recording each admission into `admission` so
 /// a consumer can tell queue wait from a wedged walk (t_4b7d9c72).
 fn spawn_resumable_range_scan_with_admission<S: PausableScan>(
     tx: tokio::sync::mpsc::Sender<Result<Arc<Partition>>>,
@@ -4121,7 +4126,7 @@ type SidecarEntryRef<'a> = (&'a [u8], RowPositionRef<'a>);
 /// One whole sidecar's entries, in `(key, row)` order.
 type SidecarEntrySource<'a> = Box<dyn Iterator<Item = SidecarEntryRef<'a>> + 'a>;
 
-/// Something a k-way merge of index postings orders by a [`PostingOrder`]:
+/// Something a k-way merge of index postings orders by a [`PostingOrder`](crate::index::PostingOrder):
 /// a row position, or a whole `(index key, row)` sidecar entry. Postings are
 /// not `Ord` themselves, because their order needs the table's clustering
 /// types (t_81752c74).
@@ -11522,6 +11527,28 @@ impl<F: FlushTarget> TableStore<F> {
     /// Empty for targets that do not persist sidecars (in-memory), where the
     /// fallback scan remains the only way to search SSTable rows.
     pub fn plan_missing_fulltext_sidecars(&self, index_name: &str) -> FulltextSidecarBuild<F> {
+        self.plan_fulltext_sidecars(index_name, false, |desc| {
+            self.existing_fti_sidecar(desc, index_name).is_none()
+        })
+    }
+
+    /// Plan a replacement for the `index_name` sidecar of each live SSTable in
+    /// `gens`, whose sidecar a query could not read. The file on disk is
+    /// overwritten by rename, so a query reading it meanwhile is unaffected.
+    pub fn plan_unreadable_fulltext_sidecars(
+        &self,
+        index_name: &str,
+        gens: &std::collections::HashSet<String>,
+    ) -> FulltextSidecarBuild<F> {
+        self.plan_fulltext_sidecars(index_name, true, |desc| gens.contains(&desc.gen))
+    }
+
+    fn plan_fulltext_sidecars(
+        &self,
+        index_name: &str,
+        replace: bool,
+        needs_build: impl Fn(&SstableDescriptor) -> bool,
+    ) -> FulltextSidecarBuild<F> {
         let mut plan = self.empty_fulltext_sidecar_build();
         if !self.flush_target.persists_fti_sidecars() {
             return plan;
@@ -11536,9 +11563,7 @@ impl<F: FlushTarget> TableStore<F> {
         };
         let guard = self.view.load();
         for desc in guard.sstables.iter() {
-            if self.is_sstable_quarantined(&desc.gen)
-                || self.existing_fti_sidecar(desc, index_name).is_some()
-            {
+            if self.is_sstable_quarantined(&desc.gen) || !needs_build(desc) {
                 continue;
             }
             // An SSTable that cannot be opened is left to the fallback scan,
@@ -11564,6 +11589,7 @@ impl<F: FlushTarget> TableStore<F> {
                 index_name: index_name.to_string(),
                 column_position: *column_position,
                 reader,
+                replace,
             });
         }
         plan
@@ -11592,6 +11618,7 @@ impl<F: FlushTarget> TableStore<F> {
                 index_name: index_name.clone(),
                 column_position: *column_position,
                 reader: Arc::clone(reader),
+                replace: false,
             })
             .collect();
         plan
