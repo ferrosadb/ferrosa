@@ -113,6 +113,16 @@ resolution beyond the serialization header, or cluster routing.
   path-less cell on a complex column, with `Error::InvalidData` naming the
   column, partition key and row, instead of panicking the calling thread
   (FMEA ST-17).
+- **Range read of a partition** (`reader/range_read.rs`) —
+  `read_admitted_partition_range` returns the rows between two clustering
+  positions (`ferrosa_common::RowRange`), first to last or last to first, up to
+  a row limit, and says whether the range may hold more. It enters the partition
+  at the range's first row through the row index (`trie/seek.rs`) and stops at
+  the first row outside it, so 20 rows cost the same bytes in a partition of
+  1,000 rows as in one of 10,000. Partitions without a row index, Cassandra row
+  indexes and version 1 files that need re-sorting are decoded from their first
+  row. `ferrosa-storage` does not call it yet (t_321e923b).
+
 - **Trie index** — on-disk trie walker + builder (`trie/`) backing the partition
   index (Partitions.db) and the row index (Rows.db) for wide clustered
   partitions.

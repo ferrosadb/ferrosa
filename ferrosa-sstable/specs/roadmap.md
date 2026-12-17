@@ -28,8 +28,8 @@ Sourced from in-code deferral notes (`data.rs`, `writer.rs`), the FMEA gaps
   columns as an explicit error to any consuming crate that needs them.
 - **Walk Cassandra's row-index trie for clustering seeks.** Point reads of
   row-indexed Cassandra partitions landed 2026-12-15 (t_de515fd2:
-  `RowIndexFormat::Cassandra`). `get_clustering_row` and
-  `get_partition_limited_rows_from` still scan a Cassandra partition from its
+  `RowIndexFormat::Cassandra`). `get_clustering_row`,
+  `get_partition_limited_rows_from` and `read_admitted_partition_range` still scan a Cassandra partition from its
   start: its trie maps block separators to blocks (payload: block offset plus
   an optional open-marker deletion flag), so seeking needs a floor lookup and
   that payload decoder, not ferrosa's exact row lookup (forge t_e6e98962).
