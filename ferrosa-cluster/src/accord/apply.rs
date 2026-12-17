@@ -4939,8 +4939,8 @@ mod engine_applier_tests {
     // (CdcPublishingApplier -> CommittedToCluster). Subscribers on each node
     // measure write->deliver latency, PROVING delivery is event-driven push:
     //   * delivery is dominated by the commit cost, with NO poll-interval floor;
-    //   * after a long idle gap a single committed write is delivered
-    //     immediately — a poll-based CDC would be bounded by its interval.
+    //   * a committed write's event is already queued when its apply returns;
+    //     a poll-based CDC would deliver it at a later tick.
     //
     // (A fully network-formed cluster latency number additionally needs the
     // live-infra cluster harness; this models the replica apply + CDC fan-out,
@@ -5010,32 +5010,18 @@ mod engine_applier_tests {
             &mut b_committed_ns,
         );
 
-        // --- Push-vs-poll discriminator: idle, then ONE committed write. A
-        //     poll-based CDC would deliver no sooner than its next tick; a push
-        //     bus delivers as soon as the apply commits. ---
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        // --- Push-vs-poll discriminator: the apply itself delivers the event, so
+        //     it is already in the subscriber's queue when the apply returns. A
+        //     poll-based CDC would deliver it at some later tick. No clock: a slow
+        //     disk makes the apply slow, not the delivery late. ---
         let t = accord_ts(900_000);
         let m = encoded_mutation(make_key("idle"), b"x", 900_000, t, vec![]);
-        let t0 = std::time::Instant::now();
         applier_b
             .apply(txn(2, 900_000), m)
             .expect("post-idle apply");
         let ev = sub_b_committed
-            .recv()
-            .await
-            .expect("post-idle CommittedToCluster delivered");
-        let idle_deliver = t0.elapsed();
-        eprintln!("after 250ms idle, CommittedToCluster delivered in {idle_deliver:?}");
+            .try_recv()
+            .expect("the committed event is queued before the apply returns");
         assert_eq!(ev.accord_ts, Some(t));
-        // Load-robust bound: the measured number (printed above) is the real
-        // proof — it is dominated by the commit fsync (~ms), NOT a poll interval.
-        // A poll-based CDC (e.g. a segment-reader on a multi-second checkpoint
-        // interval) could not deliver this fast regardless of CPU contention.
-        assert!(
-            idle_deliver < std::time::Duration::from_secs(1),
-            "real-time push CDC must deliver promptly after the commit \
-             (got {idle_deliver:?}); a poll-based stream would be bounded by its \
-             poll interval regardless of the idle gap"
-        );
     }
 }
