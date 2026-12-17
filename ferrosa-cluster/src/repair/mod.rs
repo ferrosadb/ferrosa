@@ -31,7 +31,7 @@ pub use coordinator::{
     InitiatedRepair, RepairCoordinator, SessionExecutor, SessionResult, SessionStats,
 };
 pub use executor::{
-    InMemoryRepairStore, LocalRepairExecutor, RepairStore, StorageEngineRepairStore,
+    InMemoryRepairStore, LocalRepairExecutor, RepairChunk, RepairStore, StorageEngineRepairStore,
 };
 pub use merkle::MerkleTree;
 pub use rpc::{RemoteRepairStore, RepairApplyHandler, RepairFetchHandler, RepairMerkleHandler};
@@ -44,6 +44,7 @@ pub use trigger::{ClusterRepairTrigger, ExecutorProvider};
 use std::sync::Arc;
 
 use ferrosa_sstable::types::Partition;
+use ferrosa_storage::column_layout::ColumnLayout;
 use ferrosa_storage::engine::StorageEngine;
 use ferrosa_storage::TableId;
 
@@ -179,6 +180,24 @@ pub fn build_tree_for_range(
         .map_err(crate::error::ClusterError::Storage)?;
     tree.compute_root();
     Ok(tree)
+}
+
+/// A Merkle tree and the column layout its leaves were hashed under; `None`
+/// when the store cannot say (an older build).
+pub type LabelledTree = (MerkleTree, Option<Arc<ColumnLayout>>);
+
+/// [`build_tree_for_range`] and the layout it was hashed under. An ALTER during
+/// the walk starts it again.
+pub fn build_labelled_tree(
+    storage: &StorageEngine,
+    table_id: &TableId,
+    range_start: i64,
+    range_end: i64,
+) -> ferrosa_common::Result<(MerkleTree, Arc<ColumnLayout>)> {
+    storage.read_with_layout(table_id, || {
+        build_tree_for_range(storage, table_id, range_start, range_end)
+            .map_err(|e| ferrosa_common::Error::InvalidData(format!("merkle build: {e}")))
+    })
 }
 
 /// The reconcile-direction decision for a single partition during anti-entropy

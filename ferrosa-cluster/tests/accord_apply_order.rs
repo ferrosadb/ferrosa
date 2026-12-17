@@ -13,13 +13,12 @@
 //! Last revised: 2026-12-17
 //! Last changed: first version.
 
-// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
-#![allow(clippy::result_large_err)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use ferrosa_cluster::accord::apply::{ApplyError, ApplyErrorInfo, ApplyMutation, StorageApplier};
+use ferrosa_cluster::accord::apply::{
+    ApplyError, ApplyErrorInfo, ApplyMutation, MutationView, StorageApplier,
+};
 use ferrosa_cluster::accord::state_machine::{
     execute_apply_durability, execute_apply_retry, AccordStateMachine, ApplyStep,
 };
@@ -65,6 +64,8 @@ impl Refuses {
 #[derive(Default)]
 struct Storage {
     refuses: parking_lot::Mutex<Refuses>,
+    /// This node has not learned a column yet, which is why it refuses.
+    lacks_column: parking_lot::Mutex<bool>,
     written: parking_lot::Mutex<Vec<usize>>,
     repeats: parking_lot::Mutex<Vec<usize>>,
 }
@@ -84,6 +85,10 @@ impl StorageApplier for Storage {
             written.push(index(&txn_id));
         }
         Ok(())
+    }
+
+    fn awaiting_schema(&self, _mutations: &[MutationView<'_>]) -> Option<String> {
+        (*self.lacks_column.lock()).then(|| "a column this node does not have yet".to_string())
     }
 }
 
@@ -502,16 +507,30 @@ fn step(n: usize) -> impl proptest::strategy::Strategy<Value = Step> {
     ]
 }
 
-proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(3_000))]
+/// Nothing sends an Apply again, so a write-set that arrives before its column
+/// does must be kept, whether or not it also waits for another transaction.
+#[test]
+fn a_write_that_arrives_before_its_column_and_its_dependency_is_not_lost() {
+    let mut replica = chain();
+    *replica.storage.lacks_column.lock() = true;
+    replica.step(Step::Refuse(Refuses::Only(B)));
+    replica.step(Step::ApplyAcrossPrune(B));
+    replica.step(Step::Apply(A));
+    assert_eq!(replica.written(), [A], "B still lacks its column");
+    *replica.storage.lacks_column.lock() = false;
+    replica.step(Step::Refuse(Refuses::Nothing));
+    replica.step(Step::Retry);
+    assert_eq!(replica.written(), [A, B]);
+    replica.finish();
+}
 
-    /// Any dependency lists (a transaction may name one proposed after it, as a
-    /// quorum's merged list can), any interleaving.
-    #[test]
-    fn a_replica_writes_exactly_what_the_full_dependency_lists_allow(
-        edges in proptest::collection::vec(proptest::collection::vec(0usize..8, 0..8), 8),
-        steps in proptest::collection::vec(step(8), 1..60),
-    ) {
+/// Any dependency lists (a transaction may name one proposed after it, as a
+/// quorum's merged list can), any interleaving.
+#[test]
+fn a_replica_writes_exactly_what_the_full_dependency_lists_allow() {
+    use proptest::collection::vec;
+    let histories = (vec(vec(0usize..8, 0..8), 8), vec(step(8), 1..60));
+    ferrosa_common::property_check::check(3_000, &histories, |(edges, steps)| {
         let deps: Vec<Vec<usize>> = edges
             .into_iter()
             .enumerate()
@@ -522,5 +541,5 @@ proptest::proptest! {
             replica.step(step);
         }
         replica.finish();
-    }
+    });
 }

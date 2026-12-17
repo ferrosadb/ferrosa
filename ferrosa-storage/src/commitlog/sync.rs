@@ -1609,6 +1609,7 @@ mod tests {
     /// Helper to create a simple mutation for testing.
     fn simple_mutation() -> Mutation {
         Mutation {
+            layout: None,
             mutation_id: [0x10u8; 16],
             keyspace: "test_ks".to_string(),
             table: "test_table".to_string(),

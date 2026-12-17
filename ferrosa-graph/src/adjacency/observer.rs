@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use ferrosa_schema::Schema;
+use ferrosa_storage::column_layout::{ColumnLayout, PlannedRow};
 use ferrosa_storage::{Mutation, ObserverMode, TableId, WriteObserver};
 
 use crate::adjacency::schema::{adjacency_keyspace_name, DIRECTION_IN, DIRECTION_OUT};
@@ -84,24 +85,27 @@ pub(crate) fn derive_adjacency_into(
     // Two entries per live edge row, so reserve exactly once instead of growing.
     out.reserve(mutation.rows.len() * 2);
     for row in &mutation.rows {
-        edges.derive_row_into(&mutation.key, row, mutation.timestamp, out);
+        let columns = mutation.layout.as_deref();
+        edges.derive_row_into(&mutation.key, row, columns, mutation.timestamp, out);
     }
 }
 
 /// Derive index entries from one borrowed physical row without copying its
-/// unrelated cell payloads into a temporary edge mutation.
+/// unrelated cell payloads into a temporary edge mutation. `columns` is what a
+/// row about to be written was planned under, and `None` for a row just read.
 pub(crate) fn derive_adjacency_row_mutations(
     schema: &Schema,
     table: &TableId,
     key: &ferrosa_common::DecoratedKey,
     row: &ferrosa_sstable::types::Row,
+    columns: Option<&ColumnLayout>,
     timestamp: i64,
 ) -> Vec<Mutation> {
     let mut out = Vec::new();
     let snap = schema.schema_ref().load();
     if let Some(edges) = EdgeTable::resolve(&snap, table) {
         out.reserve(2);
-        edges.derive_row_into(key, row, timestamp, &mut out);
+        edges.derive_row_into(key, row, columns, timestamp, &mut out);
     }
     out
 }
@@ -149,16 +153,16 @@ impl<'m> EdgeTable<'m> {
         &self,
         partition_key: &ferrosa_common::DecoratedKey,
         row: &ferrosa_sstable::types::Row,
+        columns: Option<&ColumnLayout>,
         timestamp: i64,
         out: &mut Vec<Mutation>,
     ) {
         let pk = partition_key.key.as_bytes();
-        let Some(source_id) = extract_graph_column_bytes(self.meta, pk, row, self.source_col)
-        else {
+        let value = |column| extract_graph_column_bytes(self.meta, pk, row, columns, column);
+        let Some(source_id) = value(self.source_col) else {
             return;
         };
-        let Some(target_id) = extract_graph_column_bytes(self.meta, pk, row, self.target_col)
-        else {
+        let Some(target_id) = value(self.target_col) else {
             return;
         };
         let deleted = crate::adjacency::schema::row_is_deleted(row);
@@ -252,12 +256,29 @@ fn adjacency_mutation(
         vec![Arc::new(row)],
         timestamp,
     )
+    .planned_under(&adjacency_columns())
+}
+
+/// The columns [`adjacency_row`] numbers its cells by. The adjacency table is
+/// fixed in code, so one layout serves every keyspace.
+pub(crate) fn adjacency_columns() -> Arc<ColumnLayout> {
+    static COLUMNS: std::sync::LazyLock<Arc<ColumnLayout>> = std::sync::LazyLock::new(|| {
+        ColumnLayout::for_table(&crate::adjacency::schema::adjacency_table_metadata(""))
+            .expect("the fixed adjacency columns fit a layout")
+    });
+    Arc::clone(&COLUMNS)
+}
+
+/// A derived adjacency row, ready to write.
+pub(crate) fn planned_adjacency_row(row: Arc<ferrosa_sstable::types::Row>) -> PlannedRow {
+    PlannedRow::new(row, adjacency_columns())
 }
 
 fn extract_graph_column_bytes(
     meta: &ferrosa_schema::metadata::table::TableMetadata,
     partition_key: &[u8],
     row: &ferrosa_sstable::types::Row,
+    columns: Option<&ColumnLayout>,
     column_name: &str,
 ) -> Option<ferrosa_common::CellBytes> {
     let column = meta.columns.get(column_name)?;
@@ -281,24 +302,12 @@ fn extract_graph_column_bytes(
         }
         ferrosa_schema::metadata::column::ColumnKind::Regular
         | ferrosa_schema::metadata::column::ColumnKind::Static => {
-            let mut regular_idx = 0u16;
-            for meta_col in meta.columns.values() {
-                match meta_col.kind {
-                    ferrosa_schema::metadata::column::ColumnKind::Regular
-                    | ferrosa_schema::metadata::column::ColumnKind::Static => {
-                        if meta_col.name == column_name {
-                            return row
-                                .cells
-                                .iter()
-                                .find(|(idx, _)| *idx == regular_idx)
-                                .and_then(|(_, cell)| cell.value.clone());
-                        }
-                        regular_idx += 1;
-                    }
-                    _ => {}
-                }
-            }
-            None
+            let ordinal = match columns {
+                Some(columns) => columns.ordinal(column_name)?,
+                None => meta.storage_column_index(column_name)?,
+            };
+            let (_, cell) = row.cells.iter().find(|(at, _)| *at == ordinal)?;
+            cell.value.clone()
         }
     }
 }
@@ -354,6 +363,44 @@ fn decode_clustering_components(clustering: &[u8], count: usize) -> Option<Vec<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An edge's source or target may be a regular column, declared in any
+    /// order. Its cell is found by the column's storage ordinal, under the
+    /// columns the row was planned with.
+    #[test]
+    fn a_regular_endpoint_column_is_found_by_its_own_ordinal() {
+        use ferrosa_schema::metadata::column::ColumnMetadata;
+        use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+        let with = |names: &[&str]| {
+            let mut meta = crate::adjacency::schema::adjacency_table_metadata("ks");
+            for name in names {
+                let mut column: ColumnMetadata = meta.columns["edge_table"].clone();
+                column.name = name.to_string();
+                meta.columns.insert(name.to_string(), column);
+            }
+            meta
+        };
+        let cell = |v: &str| ferrosa_common::CellValue::live(v.as_bytes().to_vec(), 1);
+        // Declared after `edge_table`, stored before it.
+        let before = with(&["b_source"]);
+        let stored = Row {
+            clustering: vec![],
+            cells: vec![(0, cell("the source")), (1, cell("the table"))],
+            deletion: DeletionTime::LIVE,
+            primary_key_liveness: LivenessInfo::with_timestamp(1),
+        };
+        let read = |meta, columns| {
+            extract_graph_column_bytes(meta, b"v", &stored, columns, "b_source")
+                .map(|bytes| bytes.to_vec())
+        };
+        let source = Some(b"the source".to_vec());
+        assert_eq!(read(&before, None), source);
+
+        // The registry has the ALTER; the row was planned before it.
+        let after = with(&["b_source", "a_new"]);
+        let planned = ColumnLayout::for_table(&before).unwrap();
+        assert_eq!(read(&after, Some(&planned)), source);
+    }
 
     #[test]
     fn make_adjacency_mutation_out() {

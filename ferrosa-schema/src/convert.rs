@@ -182,6 +182,26 @@ impl TableMetadata {
         }
     }
 
+    /// The static and the regular columns as the storage layer numbers them:
+    /// statics then regulars, each in Cassandra's column-name order. The
+    /// numbers [`Self::storage_column_index`] hands out are positions here.
+    pub fn storage_columns(&self) -> (Vec<ColumnDefinition>, Vec<ColumnDefinition>) {
+        let of_kind = |kind: ColumnKind| {
+            let mut columns: Vec<_> = self.columns.values().filter(|c| c.kind == kind).collect();
+            columns.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+            columns
+                .into_iter()
+                .map(|c| ColumnDefinition {
+                    name: c.name.clone(),
+                    type_name: udt_layout(self, c)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| cql_to_marshal_type(&c.column_type)),
+                })
+                .collect()
+        };
+        (of_kind(ColumnKind::Static), of_kind(ColumnKind::Regular))
+    }
+
     /// Convert this table metadata to a `TableSchema` suitable for the storage layer.
     ///
     /// Maps partition key columns to a single `key_type` (or `CompositeType` for
@@ -224,39 +244,7 @@ impl TableMetadata {
             })
             .collect();
 
-        // Collect and sort static columns by Cassandra's column-name comparator.
-        let mut static_cols: Vec<_> = self
-            .columns
-            .values()
-            .filter(|c| c.kind == ColumnKind::Static)
-            .collect();
-        static_cols.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-        let static_columns: Vec<ColumnDefinition> = static_cols
-            .iter()
-            .map(|c| ColumnDefinition {
-                name: c.name.clone(),
-                type_name: udt_layout(self, c)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| cql_to_marshal_type(&c.column_type)),
-            })
-            .collect();
-
-        // Collect and sort regular columns by Cassandra's column-name comparator.
-        let mut regulars: Vec<_> = self
-            .columns
-            .values()
-            .filter(|c| c.kind == ColumnKind::Regular)
-            .collect();
-        regulars.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-        let regular_columns: Vec<ColumnDefinition> = regulars
-            .iter()
-            .map(|c| ColumnDefinition {
-                name: c.name.clone(),
-                type_name: udt_layout(self, c)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| cql_to_marshal_type(&c.column_type)),
-            })
-            .collect();
+        let (static_columns, regular_columns) = self.storage_columns();
 
         // Merge table options into extensions so the storage layer can
         // configure components without depending on schema metadata types.

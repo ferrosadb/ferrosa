@@ -174,9 +174,6 @@ impl<'de> serde::Deserialize<'de> for DepSet {
 
 #[cfg(test)]
 mod tests {
-    // test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
-    #![allow(clippy::result_large_err)]
-
     use super::*;
     use crate::accord::Timestamp;
     use proptest::prelude::*;
@@ -212,13 +209,12 @@ mod tests {
         ]
     }
 
-    proptest! {
-        /// Every list in a random history expands to exactly the set it was built
-        /// from, and building later ones never changes an earlier one.
-        #[test]
-        fn a_shared_list_is_exactly_the_original_set(
-            steps in proptest::collection::vec(step(), 1..120),
-        ) {
+    /// Every list in a random history expands to exactly the set it was built
+    /// from, and building later ones never changes an earlier one.
+    #[test]
+    fn a_shared_list_is_exactly_the_original_set() {
+        let histories = proptest::collection::vec(step(), 1..120);
+        crate::property_check::check(256, &histories, |steps| {
             let mut model: HashSet<u64> = HashSet::new();
             let mut next = 1_000u64;
             let mut history: Vec<(DepSet, HashSet<TxnId>)> = Vec::new();
@@ -237,27 +233,26 @@ mod tests {
                     Step::Prune(ids) => model.retain(|m| !ids.contains(m)),
                     Step::Unrelated(ids) => model = ids.into_iter().collect(),
                 }
-                let wanted: Vec<TxnId> =
-                    model.iter().copied().chain(repeated).map(id).collect();
+                let wanted: Vec<TxnId> = model.iter().copied().chain(repeated).map(id).collect();
                 let bases = history.iter().rev().take(2).map(|(built, _)| built);
                 let built = DepSet::sharing(wanted, bases);
                 history.push((built, set(&model)));
             }
             for (built, want) in &history {
-                prop_assert_eq!(built.len(), want.len());
+                assert_eq!(built.len(), want.len());
                 let got: HashSet<TxnId> = built.iter().copied().collect();
-                prop_assert_eq!(&got, want);
+                assert_eq!(&got, want);
                 for probe in (0..400).chain(1_000..next) {
-                    prop_assert_eq!(built.contains(&id(probe)), want.contains(&id(probe)));
+                    assert_eq!(built.contains(&id(probe)), want.contains(&id(probe)));
                 }
                 let bytes = bincode::serialize(built).unwrap();
                 let old: HashSet<TxnId> = bincode::deserialize(&bytes).unwrap();
-                prop_assert_eq!(&old, want, "decoded as the old type");
+                assert_eq!(&old, want, "decoded as the old type");
                 let back: DepSet =
                     bincode::deserialize(&bincode::serialize(want).unwrap()).unwrap();
-                prop_assert_eq!(&back, built, "encoded by the old type");
+                assert_eq!(&back, built, "encoded by the old type");
             }
-        }
+        });
     }
 
     /// Far past any depth a chain of differences could be followed: each list is

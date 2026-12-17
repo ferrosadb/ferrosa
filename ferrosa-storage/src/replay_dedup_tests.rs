@@ -65,6 +65,7 @@ fn row(value: &[u8], ts: i64) -> Row {
 /// A one-row mutation with the id under test.
 fn mutation(pk: &str, value: &[u8], ts: i64, mutation_id: [u8; 16]) -> Mutation {
     Mutation {
+        layout: None,
         mutation_id,
         keyspace: KEYSPACE.to_string(),
         table: TABLE.to_string(),

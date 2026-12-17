@@ -347,8 +347,8 @@ only an `Arc<WriteSetSpill>` plus indices; `DepWaitApplier::parked_residency` re
 the resident-vs-staged split, and a large park must show `resident_payload_bytes == 0`
 (see `parked_write_sets_spill_so_residency_is_bounded_not_proportional_to_payload`, with
 its negative control `control_resident_parks_grow_with_the_payload_when_staging_is_disabled`).
-An unresolvable park is additionally reclaimed by time (see the apply-phase section
-below); the `ApplyMutation::data` doc carries a compiling doctest showing the Arc-owns
+A park is never dropped for its age (CL-109, see the apply-phase section below);
+the `ApplyMutation::data` doc carries a compiling doctest showing the Arc-owns
 -and-borrows-inside shape.
 
 **Version skew.** A peer that did not advertise `CAP_ACCORD_APPLY_REGION` receives
@@ -856,6 +856,28 @@ build; the codec's own cost is its delta against `none`.
   are `[cluster]` keys in `ferrosa.toml` (env `FERROSA_WRITE_CONCURRENCY_LIMIT`,
   `FERROSA_POST_QUORUM_DRAIN_LIMIT`); a malformed value refuses startup.
 
+### Rows between nodes name their columns (t_91e466cd)
+
+A cell travels as `(ordinal, value)`, and `ALTER TABLE` changes the ordinals.
+Every message that carries rows now ends with the sender's column layout, and
+the receiver matches columns by name, kind and type (`src/row_layout.rs`):
+
+- Reads are answered in the requester's layout, digests included.
+- Writes, hints, batches, Accord applies, repair and row streams are mapped to
+  the receiver's columns. A value for a column the receiver lacks is never
+  dropped: it waits up to 5 s for the ALTER, then goes unacknowledged.
+- A message without a layout comes from an older build and is read by position,
+  as before. Rows between an old and a new node are therefore still unprotected
+  while their ALTER states differ.
+
+Metrics: `ferrosa_row_layout_missing_total` (old senders),
+`ferrosa_row_layout_refused_total` and the omitted and dropped cell counts in
+`src/row_layout.rs`.
+
+A restarting node no longer takes a table back to the older schema in its Raft
+snapshot (`src/raft/schema_floor.rs`). Design and what is not covered:
+[specs/row-column-layout.md](specs/row-column-layout.md).
+
 ### No hard bounds on streamed data (cap census)
 
 There is no hard bound on the SIZE of data the engine accepts or returns: a cap that
@@ -882,7 +904,7 @@ spilling_to_the_staging_file_applies_every_mutation, resident_buffer_knob_is_tun
 
 **Kept, and why** — each cannot affect data completeness: `accord` `APPLY_FANOUT_WINDOW`
 (bounds resident Apply *frames*, not their size — CL-53); `accord/apply.rs`
-`DEFAULT_PARKED_APPLY_RECLAIM_SECS` (a TIME bound; parked write-sets already spill, CL-55);
+`DEFAULT_PARKED_APPLY_RECLAIM_SECS` (decides when a stalled park is REPORTED; it drops nothing, CL-109);
 `repair` fetch/apply chunk sizes (mid-stream chunks carrying a resume cursor, every batch
 sent; the apply queue is moved into its wire chunks, never cloned — CL-84); `hints/` per-peer byte budget (`ClusterError::Overloaded` — loud backpressure,
 never a silent drop); `MAX_CONNECTED_PEERS` / `MAX_PENDING_JOINS` / `MAX_SEEN_INVITE_INITIATORS`

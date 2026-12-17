@@ -31,6 +31,7 @@ use ferrosa_net::peer::PeerManager;
 use ferrosa_net::rpc::handler::{PeerId, RpcHandler};
 use ferrosa_net::task_pool::TaskPool;
 use ferrosa_sstable::types::Partition;
+use ferrosa_storage::column_layout::{ColumnLayout, LayoutMapping, UnknownColumn};
 use ferrosa_storage::TableId;
 
 use super::stream_producer::ChunkSink;
@@ -157,6 +158,16 @@ pub trait StreamRangeReader: Send + Sync {
             "this reader does not know the clustering order of {table_id}"
         )))
     }
+
+    /// The columns this reader's cell ordinals stand for now. Opening a range
+    /// fixes the layout of the whole stream; an index walk reads each row
+    /// under the layout of that moment. A reader that cannot say refuses a
+    /// request that names the requester's layout.
+    fn column_layout(&self, table_id: &TableId) -> ferrosa_common::Result<Arc<ColumnLayout>> {
+        Err(ferrosa_common::Error::InvalidData(format!(
+            "this reader does not know the column layout of {table_id}"
+        )))
+    }
 }
 
 impl StreamRangeReader for Arc<ferrosa_storage::StorageEngine> {
@@ -169,6 +180,10 @@ impl StreamRangeReader for Arc<ferrosa_storage::StorageEngine> {
                 "no local schema for {table_id}: cannot order its clustering keys"
             ))
         })
+    }
+
+    fn column_layout(&self, table_id: &TableId) -> ferrosa_common::Result<Arc<ColumnLayout>> {
+        ferrosa_storage::StorageEngine::column_layout(self.as_ref(), table_id)
     }
 
     fn range_iter<'a>(
@@ -279,7 +294,7 @@ pub async fn handle_stream_request_with_cancel<R, S>(
     pump_stream_request(
         req,
         None,
-        RequesterRowOrder::Typed,
+        RequesterRowOrder::Typed.into(),
         reader,
         sink,
         chunk_size,
@@ -313,15 +328,33 @@ impl RequesterRowOrder {
     }
 }
 
-/// [`handle_stream_request_with_cancel`] for a requester that merges in
-/// `row_order`. A range read for a [`RequesterRowOrder::RawBytes`] requester
+/// How a requester reads the rows it is sent.
+pub struct StreamRequester {
+    pub row_order: RequesterRowOrder,
+    /// The columns its ordinals stand for, in the request's projection and in
+    /// the rows it receives. `None`: a build that does not say, which is sent
+    /// this node's ordinals (t_91e466cd).
+    pub layout: Option<ColumnLayout>,
+}
+
+impl From<RequesterRowOrder> for StreamRequester {
+    fn from(row_order: RequesterRowOrder) -> Self {
+        Self {
+            row_order,
+            layout: None,
+        }
+    }
+}
+
+/// [`handle_stream_request_with_cancel`] for a requester that merges in its
+/// own row order. A range read for a [`RequesterRowOrder::RawBytes`] requester
 /// streams each partition in raw byte order, resumes by raw bytes, and ends
 /// with a truncated `Done` (the requester fails the read) when a partition
 /// spans fragments out of byte order, rather than hand it rows it would
 /// duplicate. Index walks stream as they are (t_b81c9e34).
 pub async fn handle_stream_request_for_requester<R, S>(
     req: RangeReadStreamRequestPayload,
-    row_order: RequesterRowOrder,
+    requester: impl Into<StreamRequester>,
     reader: Arc<R>,
     sink: &S,
     chunk_size: usize,
@@ -330,7 +363,16 @@ pub async fn handle_stream_request_for_requester<R, S>(
     R: StreamRangeReader + 'static,
     S: ChunkSink,
 {
-    pump_stream_request(req, None, row_order, reader, sink, chunk_size, cancel).await;
+    pump_stream_request(
+        req,
+        None,
+        requester.into(),
+        reader,
+        sink,
+        chunk_size,
+        cancel,
+    )
+    .await;
 }
 
 /// Put one fragment's rows in raw byte order for a requester that merges in
@@ -375,6 +417,7 @@ fn hex_prefix(bytes: &[u8]) -> String {
 /// previous window delivered.
 pub async fn handle_keyed_index_stream_request_with_cancel<R, S>(
     keyed: IndexReadInPartitionStreamRequestPayload,
+    layout: Option<ColumnLayout>,
     reader: Arc<R>,
     sink: &S,
     chunk_size: usize,
@@ -420,7 +463,10 @@ pub async fn handle_keyed_index_stream_request_with_cancel<R, S>(
     pump_stream_request(
         req,
         Some(partition_key),
-        RequesterRowOrder::Typed,
+        StreamRequester {
+            row_order: RequesterRowOrder::Typed,
+            layout,
+        },
         reader,
         sink,
         chunk_size,
@@ -429,13 +475,77 @@ pub async fn handle_keyed_index_stream_request_with_cancel<R, S>(
     .await;
 }
 
-/// The producer behind every stream request: open the source `req` names —
-/// scoped to `keyed_partition` for a keyed index read — and pump it out in
-/// bounded, windowed chunk frames.
+/// How one attempt to serve a stream numbers its columns.
+struct StreamLayout {
+    /// This node's layout when the attempt began; `None` when the requester
+    /// named none and nothing is renumbered.
+    own: Option<Arc<ColumnLayout>>,
+    /// The projection, in this node's ordinals.
+    projection: Option<Vec<u16>>,
+    /// From this node's ordinals to the requester's.
+    rows: LayoutMapping,
+}
+
+impl StreamLayout {
+    fn plan<R: StreamRangeReader>(
+        reader: &R,
+        table_id: &TableId,
+        req: &RangeReadStreamRequestPayload,
+        requester: Option<&ColumnLayout>,
+    ) -> Result<Self, String> {
+        let Some(theirs) = requester else {
+            return Ok(Self {
+                own: None,
+                projection: req.projected_regular_ordinals.clone(),
+                rows: crate::row_layout::mapping(None, None),
+            });
+        };
+        let own = reader.column_layout(table_id).map_err(|e| e.to_string())?;
+        let projection = match &req.projected_regular_ordinals {
+            Some(wanted) => Some(
+                theirs
+                    .mapping_to(&own)
+                    .map_projection(wanted)
+                    .map_err(|e| format!("projection: {e}"))?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            projection,
+            rows: crate::row_layout::mapping(Some(&own), Some(theirs)),
+            own: Some(own),
+        })
+    }
+
+    /// Whether this node still numbers its columns as it did at the start.
+    fn is_current<R: StreamRangeReader>(&self, reader: &R, table_id: &TableId) -> bool {
+        self.own.as_ref().is_none_or(|own| {
+            reader
+                .column_layout(table_id)
+                .is_ok_and(|now| Arc::ptr_eq(&now, own) || now == *own)
+        })
+    }
+}
+
+/// How one attempt to serve a stream ended.
+#[derive(PartialEq, Eq)]
+enum Pumped {
+    /// The request was answered, refused or abandoned.
+    Ended,
+    /// This node's columns changed before any row was sent: start over.
+    LayoutChanged,
+}
+
+/// Attempts before a stream whose table keeps being altered is refused.
+const LAYOUT_ATTEMPTS: usize = 5;
+
+/// The producer behind every stream request. Starts over, up to
+/// [`LAYOUT_ATTEMPTS`] times, when an ALTER on this node changes what its
+/// ordinals mean before the first row goes out.
 async fn pump_stream_request<R, S>(
     req: RangeReadStreamRequestPayload,
     keyed_partition: Option<Vec<u8>>,
-    row_order: RequesterRowOrder,
+    requester: StreamRequester,
     reader: Arc<R>,
     sink: &S,
     chunk_size: usize,
@@ -444,12 +554,53 @@ async fn pump_stream_request<R, S>(
     R: StreamRangeReader + 'static,
     S: ChunkSink,
 {
+    for _ in 0..LAYOUT_ATTEMPTS {
+        let pumped = pump_stream_once(
+            &req,
+            keyed_partition.as_deref(),
+            &requester,
+            &reader,
+            sink,
+            chunk_size,
+            &cancel,
+        )
+        .await;
+        if pumped == Pumped::Ended {
+            return;
+        }
+    }
+    tracing::warn!(
+        request_id = req.request_id,
+        keyspace = req.keyspace,
+        table = req.table,
+        "stream request: refused: the table's columns changed during each of \
+         {LAYOUT_ATTEMPTS} attempts"
+    );
+    send_truncated_done(&req, sink, &cancel).await;
+}
+
+/// Open the source `req` names — scoped to `keyed_partition` for a keyed index
+/// read — and pump it out in bounded, windowed chunk frames.
+async fn pump_stream_once<R, S>(
+    req: &RangeReadStreamRequestPayload,
+    keyed_partition: Option<&[u8]>,
+    requester: &StreamRequester,
+    reader: &Arc<R>,
+    sink: &S,
+    chunk_size: usize,
+    cancel: &CancellationToken,
+) -> Pumped
+where
+    R: StreamRangeReader + 'static,
+    S: ChunkSink,
+{
     assert!(chunk_size >= 1, "chunk_size must be >= 1");
 
     // A range read for a requester that merges in raw byte order gets each
     // partition in that order (t_f8252859); index walks are left as they are.
-    let raw_bytes = (row_order == RequesterRowOrder::RawBytes && req.index_name.is_none())
-        .then(|| ferrosa_common::ClusteringComparator::from_types(["blob"]));
+    let raw_bytes = (requester.row_order == RequesterRowOrder::RawBytes
+        && req.index_name.is_none())
+    .then(|| ferrosa_common::ClusteringComparator::from_types(["blob"]));
 
     let table_id = TableId::new(&req.keyspace, &req.table);
 
@@ -475,9 +626,25 @@ async fn pump_stream_request<R, S>(
         _ => None,
     };
 
+    let layout =
+        match StreamLayout::plan(reader.as_ref(), &table_id, req, requester.layout.as_ref()) {
+            Ok(layout) => layout,
+            Err(why) => {
+                crate::row_layout::note_refused();
+                tracing::warn!(
+                    request_id = req.request_id,
+                    keyspace = req.keyspace,
+                    table = req.table,
+                    "stream request: cannot answer in the requester's columns: {why}"
+                );
+                send_truncated_done(req, sink, cancel).await;
+                return Pumped::Ended;
+            }
+        };
+
     // Open the lazy partition stream. Errors here are open-time
     // (table not found, etc.) — emit a truncated Done and bail.
-    let stream_result = match (&req.index_name, &req.index_key, &keyed_partition) {
+    let stream_result = match (&req.index_name, &req.index_key, keyed_partition) {
         (Some(index_name), Some(index_key), Some(partition_key)) => reader.index_partition_iter(
             &table_id,
             index_name,
@@ -488,11 +655,9 @@ async fn pump_stream_request<R, S>(
         (Some(index_name), Some(index_key), None) => {
             reader.index_iter(&table_id, index_name, index_key, index_after.as_ref())
         }
-        (None, None, None) => reader.range_iter(
-            &table_id,
-            req.projected_regular_ordinals.as_deref(),
-            start_key.as_ref(),
-        ),
+        (None, None, None) => {
+            reader.range_iter(&table_id, layout.projection.as_deref(), start_key.as_ref())
+        }
         _ => Err(ferrosa_common::Error::InvalidData(
             "streaming index request must include both index_name and index_key".into(),
         )),
@@ -512,8 +677,8 @@ async fn pump_stream_request<R, S>(
                     table = req.table,
                     "stream request: resume refused: {e}"
                 );
-                send_truncated_done(&req, sink, &cancel).await;
-                return;
+                send_truncated_done(req, sink, cancel).await;
+                return Pumped::Ended;
             }
         },
         _ => None,
@@ -527,10 +692,16 @@ async fn pump_stream_request<R, S>(
                 table = req.table,
                 "stream request: open failed: {e}"
             );
-            send_truncated_done(&req, sink, &cancel).await;
-            return;
+            send_truncated_done(req, sink, cancel).await;
+            return Pumped::Ended;
         }
     };
+    if !layout.is_current(reader.as_ref(), &table_id) {
+        return Pumped::LayoutChanged;
+    }
+    // An index walk reads each row when it reaches it, so its layout can change
+    // under the walk; a range was fixed when it opened.
+    let recheck_layout = req.index_name.is_some();
 
     // Heartbeat ticker. Each tick that fires when the partition
     // stream is slow to yield emits a RangeReadStreamHeartbeat so
@@ -582,15 +753,49 @@ async fn pump_stream_request<R, S>(
                     total_chunks_emitted,
                     "stream request: cancelled"
                 );
-                return;
+                return Pumped::Ended;
             }
             next = stream.next() => match next {
                 Some(Ok(partition)) => {
                     items_pulled = items_pulled.saturating_add(1);
-                    let mut partition = match resume_filter_rows(partition, &start_key, &req, resume_order.as_ref()) {
+                    if recheck_layout && !layout.is_current(reader.as_ref(), &table_id) {
+                        if last_pos.is_none() {
+                            return Pumped::LayoutChanged;
+                        }
+                        // Which columns this row uses is unknown. Drop it and
+                        // end the window after the last good one: the
+                        // requester's next window reads it again.
+                        stream_failed = max_chunks == 0;
+                        window_exhausted = !stream_failed;
+                        tracing::info!(
+                            request_id = req.request_id,
+                            keyspace = req.keyspace,
+                            table = req.table,
+                            resumable = window_exhausted,
+                            "stream request: the columns changed during an index walk"
+                        );
+                        break 'pull;
+                    }
+                    let mut partition = match resume_filter_rows(partition, &start_key, req, resume_order.as_ref()) {
                         Some(p) => p,
                         None => continue,
                     };
+                    match layout.rows.map_partition(&mut partition, UnknownColumn::Omit) {
+                        Ok(omitted) => crate::row_layout::note_omitted(omitted),
+                        Err(why) => {
+                            crate::row_layout::note_refused();
+                            tracing::warn!(
+                                request_id = req.request_id,
+                                keyspace = req.keyspace,
+                                table = req.table,
+                                "stream request: cannot answer in the requester's columns: {why}"
+                            );
+                            batch.clear();
+                            total_chunks_emitted = 0;
+                            stream_failed = true;
+                            break 'pull;
+                        }
+                    }
                     if let Some(bytes) = raw_bytes.as_ref() {
                         if let Err(why) = order_fragment_as_raw_bytes(&mut partition, bytes, last_pos.as_ref()) {
                             tracing::warn!(
@@ -625,8 +830,8 @@ async fn pump_stream_request<R, S>(
                     if batch.len() >= chunk_size || batch_rows >= row_chunk_cap {
                         // A send that is not accepted ends the request here:
                         // returning drops `stream`, which unparks the producer.
-                        if !emit_chunk(&req, &mut batch, chunk_seq, sink, &cancel).await {
-                            return;
+                        if !emit_chunk(req, &mut batch, chunk_seq, sink, cancel).await {
+                            return Pumped::Ended;
                         }
                         batch_rows = 0;
                         chunk_seq = chunk_seq.saturating_add(1);
@@ -688,8 +893,8 @@ async fn pump_stream_request<R, S>(
                 let bytes = bincode::serialize(&hb)
                     .expect("RangeReadStreamHeartbeatPayload serialization is infallible");
                 let heartbeat = Message::RangeReadStreamHeartbeat(Bytes::from(bytes));
-                if !send_bounded(sink, heartbeat, req.request_id, "range read", &cancel).await {
-                    return;
+                if !send_bounded(sink, heartbeat, req.request_id, "range read", cancel).await {
+                    return Pumped::Ended;
                 }
             }
         }
@@ -700,8 +905,8 @@ async fn pump_stream_request<R, S>(
 
     // Flush any final partial batch.
     if !stream_failed && !batch.is_empty() {
-        if !emit_chunk(&req, &mut batch, chunk_seq, sink, &cancel).await {
-            return;
+        if !emit_chunk(req, &mut batch, chunk_seq, sink, cancel).await {
+            return Pumped::Ended;
         }
         total_chunks_emitted = total_chunks_emitted.saturating_add(1);
     }
@@ -732,9 +937,10 @@ async fn pump_stream_request<R, S>(
         Message::RangeReadStreamDone(Bytes::from(bytes)),
         req.request_id,
         "range read",
-        &cancel,
+        cancel,
     )
     .await;
+    Pumped::Ended
 }
 
 /// Apply the within-partition resume filter (t_a0f922a3 mode 1): when the
@@ -1071,17 +1277,18 @@ where
     /// It shares this handler's cancellation map, so the coordinator's
     /// `RangeReadStreamCancel` for the request stops it like any stream.
     fn spawn_keyed_index_stream(&self, from: PeerId, bytes: &Bytes) {
-        let keyed: IndexReadInPartitionStreamRequestPayload = match bincode::deserialize(bytes) {
-            Ok(keyed) => keyed,
-            Err(e) => {
-                // No request id to answer under: the requester's idle
-                // watchdog fails its read.
-                tracing::warn!(
-                    "RangeReadStreamRequestHandler: keyed index request decode failed: {e}"
-                );
-                return;
-            }
-        };
+        let (keyed, layout): (IndexReadInPartitionStreamRequestPayload, _) =
+            match crate::row_layout::decode_with_layout(bytes) {
+                Ok(decoded) => decoded,
+                Err(e) => {
+                    // No request id to answer under: the requester's idle
+                    // watchdog fails its read.
+                    tracing::warn!(
+                        "RangeReadStreamRequestHandler: keyed index request decode failed: {e}"
+                    );
+                    return;
+                }
+            };
         let sink = self.sink_factory.for_peer(from, keyed.request_id);
         let reader = self.reader.clone();
         let chunk_size = self.chunk_size;
@@ -1090,8 +1297,10 @@ where
         let cancellations = self.cancellations.clone();
         TaskPool::current("keyed-index-stream-request").spawn(async move {
             let request_id = keyed.request_id;
-            handle_keyed_index_stream_request_with_cancel(keyed, reader, &sink, chunk_size, token)
-                .await;
+            handle_keyed_index_stream_request_with_cancel(
+                keyed, layout, reader, &sink, chunk_size, token,
+            )
+            .await;
             cancellations.remove(&request_id);
         });
     }
@@ -1126,16 +1335,20 @@ where
             _ => return None,
         };
 
-        let req: RangeReadStreamRequestPayload = match bincode::deserialize(&bytes) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("RangeReadStreamRequestHandler: decode failed: {e}");
-                return None;
-            }
-        };
+        let (req, layout): (RangeReadStreamRequestPayload, _) =
+            match crate::row_layout::decode_with_layout(&bytes) {
+                Ok(decoded) => decoded,
+                Err(e) => {
+                    tracing::warn!("RangeReadStreamRequestHandler: decode failed: {e}");
+                    return None;
+                }
+            };
 
         let sink = self.sink_factory.for_peer(from, req.request_id);
-        let row_order = self.sink_factory.requester_row_order(from).await;
+        let requester = StreamRequester {
+            row_order: self.sink_factory.requester_row_order(from).await,
+            layout,
+        };
         let reader = self.reader.clone();
         let chunk_size = self.chunk_size;
         let token = CancellationToken::new();
@@ -1144,7 +1357,7 @@ where
 
         TaskPool::current("range-stream-request").spawn(async move {
             let request_id = req.request_id;
-            handle_stream_request_for_requester(req, row_order, reader, &sink, chunk_size, token)
+            handle_stream_request_for_requester(req, requester, reader, &sink, chunk_size, token)
                 .await;
             cancellations.remove(&request_id);
         });

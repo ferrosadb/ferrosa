@@ -10635,29 +10635,12 @@ impl StorageEngine {
                         );
                         continue;
                     }
-                    // Durability: go through commit log.
-                    if let Err(e) = self.commit_log.append(&dm) {
-                        tracing::error!(%e, "observer: commit log append failed");
-                        continue;
-                    }
-                    let dtid = TableId::new(&dm.keyspace, &dm.table);
-                    let tables = self.tables.load();
-                    if let Some(state) = tables.get(&dtid) {
-                        for row in &dm.rows {
-                            if let Err(e) = state.store.write(&dm.key, row.clone()) {
-                                tracing::error!(
-                                    %e,
-                                    keyspace = %dm.keyspace,
-                                    table = %dm.table,
-                                    "observer: memtable write failed for derived mutation"
-                                );
-                            }
-                        }
-                    } else {
+                    if let Err(e) = self.store_derived_mutation(&dm) {
                         tracing::error!(
+                            %e,
                             keyspace = %dm.keyspace,
                             table = %dm.table,
-                            "observer: target table not registered; derived mutation dropped"
+                            "observer: derived mutation not stored"
                         );
                     }
                 }
@@ -10822,6 +10805,37 @@ impl StorageEngine {
             .load()
             .get(table_id)
             .map(|s| TableSchema::clone(&s.schema()))
+    }
+
+    /// The columns `table_id`'s cell ordinals stand for right now. An error when
+    /// the engine does not serve the table.
+    pub fn column_layout(
+        &self,
+        table_id: &TableId,
+    ) -> ferrosa_common::Result<Arc<crate::column_layout::ColumnLayout>> {
+        self.require_table(table_id)?.store.column_layout()
+    }
+
+    /// Run `read` and say which layout its ordinals use. `read` must fix the
+    /// schema it reads under before it returns (a point read does, and so does
+    /// opening a scan). An ALTER during `read` makes that unknown, so it runs
+    /// again; after a few tries this is an error, never a guess.
+    pub fn read_with_layout<T>(
+        &self,
+        table_id: &TableId,
+        mut read: impl FnMut() -> ferrosa_common::Result<T>,
+    ) -> ferrosa_common::Result<(T, Arc<crate::column_layout::ColumnLayout>)> {
+        const ATTEMPTS: usize = 5;
+        for _ in 0..ATTEMPTS {
+            let before = self.column_layout(table_id)?;
+            let value = read()?;
+            if self.column_layout(table_id)? == before {
+                return Ok((value, before));
+            }
+        }
+        Err(ferrosa_common::Error::InvalidData(format!(
+            "{table_id}: the columns changed during each of {ATTEMPTS} attempts to read it"
+        )))
     }
 
     /// The clustering order of `table_id`'s rows (t_8f93be9a): how storage
@@ -11128,10 +11142,8 @@ impl StorageEngine {
             );
 
             let _admitted = self.admit_plain_write(table_id, &mutation.key, timestamp)?;
-            // Append to commit log.
-            let cl_pos = self.commit_log.append(&mutation)?;
-
-            // Write to memtable and track commit log position (scoped read lock).
+            // Append to the commit log, then write to the memtable, in one
+            // admission: an ALTER cannot change the columns in between.
             {
                 let tables = self.tables.load();
                 let state = tables.get(table_id).ok_or_else(|| {
@@ -11139,7 +11151,10 @@ impl StorageEngine {
                         "table not registered: {table_id}"
                     ))
                 })?;
-                state.store.write(&mutation.key, row)?;
+                let memtable = state.store.admit()?;
+                let cl_pos = self.commit_log.append(&mutation)?;
+                state.store.write_to(&memtable, &mutation.key, row)?;
+                drop(memtable);
                 state.last_commit_log_position.record(cl_pos);
                 if state
                     .first_unflushed_write_at_nanos
@@ -11280,6 +11295,36 @@ impl StorageEngine {
             })?;
         }
 
+        // Enter every target's memtable and hold them all until the last row
+        // is in. No ALTER can change a target's columns meanwhile, so the rows
+        // are logged and stored under the same numbers. Every row must fit its
+        // table's columns before the first append, or nothing is written.
+        let tables = self.tables.load();
+        let mut memtables = HashMap::new();
+        let mut columns = HashMap::new();
+        source.for_each_mutation(&mut |m| {
+            let table_id = TableId::new(&m.keyspace, &m.table);
+            if !columns.contains_key(&table_id) {
+                let state = tables.get(&table_id).ok_or_else(|| {
+                    ferrosa_common::Error::InvalidFormat(format!(
+                        "table not registered: {table_id}"
+                    ))
+                })?;
+                let memtable = state.store.admit()?;
+                columns.insert(table_id.clone(), state.store.admitted_layout(&memtable)?);
+                memtables.insert(table_id.clone(), memtable);
+            }
+            let fitted = write::renumbered(m, &columns[&table_id])?;
+            // The transaction record was encoded from the rows as planned.
+            if record.is_some() && matches!(fitted, std::borrow::Cow::Owned(_)) {
+                return Err(ferrosa_common::ErrorKind::SchemaChanged {
+                    table: format!("{}.{}", m.keyspace, m.table),
+                    detail: "an ALTER renumbered a column of this atomic batch".into(),
+                }
+                .into());
+            }
+            Ok(())
+        })?;
         // Phase 1: Append all mutations to the commit log, tracking positions.
         // Sync health must not refuse an append partway (that would leave a
         // torn prefix); the force_sync below is this batch's durability.
@@ -11304,8 +11349,8 @@ impl StorageEngine {
             }
         } else {
             source.for_each_mutation(&mut |m| {
-                let cl_pos = self.commit_log.append_for_explicit_sync(m)?;
-                let table_id = TableId::new(&m.keyspace, &m.table);
+                let (table_id, m) = write::fit_batch_entry(&columns, m)?;
+                let cl_pos = self.commit_log.append_for_explicit_sync(&m)?;
                 positions.insert(table_id, cl_pos);
                 Ok(())
             })?;
@@ -11324,14 +11369,15 @@ impl StorageEngine {
         self.commit_log.force_sync()?;
 
         // Phase 2: Apply to memtables and update commit log positions.
-        let tables = self.tables.load();
         source.for_each_mutation(&mut |m| {
-            let table_id = TableId::new(&m.keyspace, &m.table);
+            let (table_id, m) = write::fit_batch_entry(&columns, m)?;
             let state = tables.get(&table_id).ok_or_else(|| {
                 ferrosa_common::Error::InvalidFormat(format!("table not registered: {table_id}"))
             })?;
             for row in &m.rows {
-                state.store.write(&m.key, row.clone())?;
+                state
+                    .store
+                    .write_to(&memtables[&table_id], &m.key, row.clone())?;
             }
             if let Some(&cl_pos) = positions.get(&table_id) {
                 state.last_commit_log_position.record(cl_pos);
@@ -11352,16 +11398,18 @@ impl StorageEngine {
             self.request_flush_if_needed(state);
             Ok(())
         })?;
+        // Left before the observers run: one may flush a target.
+        drop(memtables);
         drop(tables);
 
         // Phase 3: Notify observers, in the same order the log was appended.
         source.for_each_mutation(&mut |m| {
-            let table_id = TableId::new(&m.keyspace, &m.table);
+            let (table_id, m) = write::fit_batch_entry(&columns, m)?;
             if record.is_some() {
-                self.commit_log.publish_transaction_mutation(m);
+                self.commit_log.publish_transaction_mutation(&m);
             }
-            self.dispatch_sync_observers(&table_id, m);
-            self.dispatch_async_observers(&table_id, || m.clone());
+            self.dispatch_sync_observers(&table_id, &m);
+            self.dispatch_async_observers(&table_id, || m.clone().into_owned());
             Ok(())
         })?;
 
@@ -25108,6 +25156,7 @@ mod tests {
                 return;
             }
             out.push(Mutation {
+                layout: None,
                 mutation_id: [0x5a; 16],
                 keyspace: self.derived_table.keyspace.clone(),
                 table: self.derived_table.table.clone(),
@@ -32433,6 +32482,7 @@ mod tests {
 
         let mutations = vec![
             Mutation {
+                layout: None,
                 mutation_id: [0xA1u8; 16],
                 keyspace: "ks".to_string(),
                 table: "tbl_a".to_string(),
@@ -32449,6 +32499,7 @@ mod tests {
                 timestamp: 100,
             },
             Mutation {
+                layout: None,
                 mutation_id: [0xA2u8; 16],
                 keyspace: "ks".to_string(),
                 table: "tbl_b".to_string(),
@@ -32514,6 +32565,7 @@ mod tests {
     fn stream_mutation(table: &str, pk: &[u8], value: &[u8], ts: i64) -> Mutation {
         use ferrosa_common::Token;
         Mutation {
+            layout: None,
             mutation_id: [0x5Au8; 16],
             keyspace: "ks".to_string(),
             table: table.to_string(),

@@ -19,6 +19,7 @@ pub mod accord;
 mod alter_flush_schema_tests;
 pub mod batchlog;
 pub mod cache;
+pub mod column_layout;
 pub mod commitlog;
 pub mod compaction;
 pub mod count;

@@ -944,6 +944,7 @@ async fn hints_for_a_live_replica_are_delivered_without_a_recovery_event() {
         key: PartitionKey::new(b"k".to_vec()),
     };
     let mutation = Mutation {
+        layout: None,
         mutation_id: [0x77u8; 16],
         keyspace: "hint_ks".to_string(),
         table: "hint_tbl".to_string(),

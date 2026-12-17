@@ -26,12 +26,13 @@ use ferrosa_schema::{
     AuthMethod, DeploymentMode as SchemaDeploymentMode, LogAuditSink, PasswordHasher,
     PasswordPolicy, RateLimitConfig, Schema, SchemaConfig,
 };
+use ferrosa_storage::column_layout::ColumnLayout;
 use ferrosa_storage::engine::StorageEngine;
 use ferrosa_storage::TableId;
 
 use async_trait::async_trait;
 use ferrosa_cluster::controller::data_movement::{
-    bootstrap_verified, decommission_verified, PartitionStreamer,
+    bootstrap_verified, decommission_verified, PartitionStreamer, TableScan,
 };
 use ferrosa_cluster::raft::{uuid_to_node_id, NodeInfo, NodeState, RaftCommand, RaftOp};
 use ferrosa_cluster::repair::coordinator::promote_joining_members;
@@ -203,6 +204,22 @@ fn partition(token: i64, key: &[u8]) -> Partition {
     }
 }
 
+fn one_column() -> ColumnLayout {
+    ColumnLayout::from_schema(&ferrosa_common::schema::TableSchema {
+        keyspace: "ks".into(),
+        table: "t".into(),
+        key_type: "org.apache.cassandra.db.marshal.BytesType".into(),
+        clustering_columns: vec![],
+        static_columns: vec![],
+        regular_columns: vec![ferrosa_common::schema::ColumnDefinition {
+            name: "v".into(),
+            type_name: "org.apache.cassandra.db.marshal.BytesType".into(),
+        }],
+        extensions: Default::default(),
+    })
+    .unwrap()
+}
+
 struct Streamer {
     fail: bool,
 }
@@ -213,6 +230,7 @@ impl PartitionStreamer for Streamer {
         &self,
         _target: u64,
         _table: &TableId,
+        _layout: &ColumnLayout,
         partitions: Vec<Partition>,
     ) -> Result<u64, String> {
         if self.fail {
@@ -278,7 +296,14 @@ async fn a_failed_decommission_stream_leaves_the_node_committed_as_leaving() {
         },
     )];
     let scan = |_: &TableId| {
-        futures::stream::iter(vec![Ok(partition(50, b"a")), Ok(partition(60, b"b"))]).boxed()
+        Ok(TableScan {
+            layout: Arc::new(one_column()),
+            partitions: futures::stream::iter(vec![
+                Ok(partition(50, b"a")),
+                Ok(partition(60, b"b")),
+            ])
+            .boxed(),
+        })
     };
 
     let err = decommission_verified(

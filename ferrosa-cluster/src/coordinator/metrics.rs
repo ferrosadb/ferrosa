@@ -287,6 +287,7 @@ pub fn render_prometheus() -> String {
     let mut out = render_replica_write_counters();
     out.push_str(&render_local_write_paths());
     out.push_str(&render_local_read_paths());
+    out.push_str(&crate::row_layout::render_prometheus());
     out
 }
 

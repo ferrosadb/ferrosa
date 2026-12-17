@@ -46,6 +46,7 @@ use ferrosa_sql::{
     InsertStmt, MapCatalog, OnConflict, QueryResult, Returning, Row, ScalarExpr, ScalarItem,
     ScalarValue, SelectStmt, SetExpr, Statement, Term, UpdateStmt, Value as SqlValue,
 };
+use ferrosa_storage::column_layout::ColumnLayout;
 use ferrosa_storage::{Mutation, StorageEngine};
 
 use crate::messages::{BackendMessage, FieldDescription};
@@ -2601,7 +2602,8 @@ pub(crate) async fn execute_truncate(
             ferrosa_storage::table_tombstone::table_tombstone_key(),
             vec![Arc::new(marker)],
             marked_for_delete_at,
-        );
+        )
+        .planned_under(&ColumnLayout::of_no_columns());
         if let Err(messages) = apply_or_buffer_silent(
             engine,
             schema,
@@ -3040,13 +3042,18 @@ impl<'a> AccordWriteSetBuilder<'a> {
 
         while let Some(mutation) = chunk.pop_front() {
             let table = self.table_keys.key_for(&mutation.keyspace, &mutation.table);
-            // Reuse the ONE buffer: `clear` + `resize` to this mutation's exact
-            // `serialized_size` writes exactly what a fresh zeroed buffer would, so a
+            // Reuse the ONE buffer: it is cleared and resized to this mutation's exact
+            // size, which writes exactly what a fresh zeroed buffer would, so a
             // previous (larger) mutation's tail can never leak into this frame.
-            self.bytes.clear();
-            self.bytes.resize(mutation.serialized_size(), 0);
+            //
+            // The columns travel with the rows: the frame goes to replicas that may
+            // not have applied the same ALTERs.
+            let columns = engine.column_layout(&ferrosa_storage::TableId::new(
+                &mutation.keyspace,
+                &mutation.table,
+            ))?;
             let serialize_started = self.profile.then(std::time::Instant::now);
-            mutation.serialize_into(&mut self.bytes);
+            mutation.serialize_with_layout_into(&columns, &mut self.bytes);
             if let Some(started) = serialize_started {
                 self.serialize_ns +=
                     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -3727,6 +3734,10 @@ pub(crate) async fn execute_insert(
         jsonb_limits,
     };
 
+    let columns_planned = match planned_columns(meta) {
+        Ok(columns) => columns,
+        Err(msg) => return vec![msg],
+    };
     // D13: the column names every trigger image of this statement shares.
     let column_names = crate::procedural::triggers::column_names(meta);
     for row_index in 0..ins.rows.len() {
@@ -3944,7 +3955,8 @@ pub(crate) async fn execute_insert(
                 key,
                 vec![Arc::new(row)],
                 timestamp,
-            ),
+            )
+            .planned_under(&columns_planned),
             meta.id,
         ));
         // D13: a table with triggers queues this row's event for the statement's end.
@@ -5187,7 +5199,8 @@ fn build_update_mutation(
         key,
         vec![Arc::new(row)],
         timestamp,
-    );
+    )
+    .planned_under(&planned_columns(meta)?);
     Ok((mutation, assigned_sql))
 }
 
@@ -5681,7 +5694,16 @@ pub(crate) fn build_delete_mutation(
         key,
         vec![Arc::new(row)],
         timestamp,
-    ))
+    )
+    .planned_under(&ColumnLayout::of_no_columns()))
+}
+
+/// The columns a statement numbers its cells by, from the metadata it took the
+/// numbers from.
+pub(crate) fn planned_columns(
+    meta: &ferrosa_schema::TableMetadata,
+) -> Result<Arc<ColumnLayout>, BackendMessage> {
+    ColumnLayout::for_table(meta).map_err(|error| write_error_response(&error))
 }
 
 /// Write ONE resolved-row `DELETE`; `Err` carries the error response(s) to send.
@@ -10192,7 +10214,8 @@ mod txn_buffer_tests {
                         key.clone(),
                         vec![Arc::new(row)],
                         1,
-                    ),
+                    )
+                    .planned_under(&planned_columns(meta).unwrap()),
                     meta.id,
                 ))
                 .unwrap();
@@ -10239,7 +10262,8 @@ mod txn_buffer_tests {
         let key =
             ferrosa_row_bridge::build_decorated_key(&[CqlValue::Text("x".into())], &[]).unwrap();
         let dummy = PgWrite(
-            Mutation::new("public".into(), "kv".into(), key, vec![], 0),
+            Mutation::new("public".into(), "kv".into(), key, vec![], 0)
+                .planned_under(&ColumnLayout::of_no_columns()),
             schema.snapshot().tables[&("public".into(), "kv".into())].id,
         );
         for _ in 0..OLD_PG_WRITE_CAP {
@@ -10400,7 +10424,8 @@ mod txn_buffer_tests {
         let key =
             ferrosa_row_bridge::build_decorated_key(&[CqlValue::Text("x".into())], &[]).unwrap();
         let dummy = PgWrite(
-            Mutation::new("public".into(), "kv".into(), key, vec![], 0),
+            Mutation::new("public".into(), "kv".into(), key, vec![], 0)
+                .planned_under(&ColumnLayout::of_no_columns()),
             schema.snapshot().tables[&("public".into(), "kv".into())].id,
         );
         let mut buffer = TxnWriteSet::default();

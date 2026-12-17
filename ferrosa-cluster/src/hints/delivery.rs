@@ -7,8 +7,10 @@
 //! # Protocol
 //!
 //! Hints were stored by the coordinator as the full encoded mutation bytes
-//! (the same payload sent over the wire by `coordinate_write`), so they can be
-//! forwarded directly without any re-encoding.
+//! (the same payload sent over the wire by `coordinate_write`), with the column
+//! layout it had then. They are forwarded as stored unless the table's columns
+//! have changed here since, which renumbers them (`row_layout`). A hint
+//! stored by a build without layouts is forwarded as it is.
 //!
 //! # Failure handling
 //!
@@ -39,6 +41,7 @@ use ferrosa_storage::{StorageEngine, TableId};
 
 use super::segment::HintRecord;
 use super::{HintConfig, HintStore};
+use crate::row_layout::rebase_stored;
 
 // ---------------------------------------------------------------------------
 // HintDeliveryTask
@@ -143,7 +146,7 @@ impl HintDeliveryTask {
         peer_id: Uuid,
         hint_store: Arc<HintStore>,
         peer_manager: Arc<PeerManager>,
-        storage: &StorageEngine,
+        storage: Arc<StorageEngine>,
         config: &HintConfig,
     ) {
         let drain = match hint_store.drain(peer_id) {
@@ -159,7 +162,7 @@ impl HintDeliveryTask {
         // approach is left for a future optimisation (iterator-based chunked send).
         let mut iter = drain.peekable();
         let mut delivered = 0usize;
-        let mut dropped_tables = DroppedTables::new(storage);
+        let mut dropped_tables = DroppedTables::new(&storage);
 
         loop {
             // Collect one batch.
@@ -177,11 +180,23 @@ impl HintDeliveryTask {
                 if dropped_tables.discard(peer_id, hint) {
                     continue;
                 }
-                // The `row` field stores the full encoded mutation bytes written
-                // by `coordinate_write` via `encode_mutation`.  Send them
-                // verbatim as a `MutationForward` — the receiver already has a
-                // `MutationForwardHandler` that decodes and applies the mutation.
-                let body = Bytes::from(hint.row.clone());
+                // The `row` field stores the encoded mutation the coordinator
+                // forwarded, with the column layout it had then. A column
+                // dropped since is taken out here: the peer would refuse it
+                // for good and block every later hint.
+                let body = match rebase_stored(&storage, &Bytes::from(hint.row.clone())) {
+                    Ok(body) => body,
+                    Err(reason) => {
+                        tracing::error!(
+                            %peer_id,
+                            delivered,
+                            %reason,
+                            "hint delivery: a stored hint cannot be matched to its table; \
+                             stopping, the hint stays on disk"
+                        );
+                        return;
+                    }
+                };
                 match peer_manager
                     .send(peer_id, Message::MutationForward(body), Lane::Data)
                     .await
@@ -466,7 +481,7 @@ mod tests {
             delivery_interval_ms: 0,
             ..HintConfig::default()
         };
-        HintDeliveryTask::run(peer, store.clone(), peers, &local, &config).await;
+        HintDeliveryTask::run(peer, store.clone(), peers, local.clone(), &config).await;
 
         let kept = ferrosa_storage::TableId::new("ks", "kept");
         let key = one_row_mutation("kept").key;

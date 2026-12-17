@@ -513,6 +513,7 @@ impl<'a> DetachBatch<'a> {
                         &table,
                         &partition.key,
                         row,
+                        None,
                         self.timestamp,
                     );
                     for entry in derived {
@@ -556,6 +557,7 @@ impl<'a> DetachBatch<'a> {
                         &table,
                         &partition.key,
                         row,
+                        None,
                         restore_at,
                     );
                     if !entries.iter().any(|e| group.names(e.key.key.as_bytes())) {
@@ -569,8 +571,10 @@ impl<'a> DetachBatch<'a> {
                     for entry in entries {
                         // The record owns its encoded entry: it may outlive
                         // this loop in a sorted run on disk.
-                        let mut payload = vec![0u8; entry.serialized_size()];
-                        entry.serialize_into(&mut payload);
+                        let mut payload = Vec::new();
+                        entry
+                            .serialize_planned_into(&mut payload)
+                            .map_err(GraphError::Storage)?;
                         let record = entry_record(&entry, &source, PROTECTOR, self.seq, payload)?;
                         self.spill.record(record)?;
                     }
@@ -634,9 +638,9 @@ fn stage_distinct_edges(
             Some(record.clustering.clone()),
             timestamp,
         );
-        buf.clear();
-        buf.resize(tombstone.serialized_size(), 0);
-        tombstone.serialize_into(&mut buf);
+        tombstone
+            .serialize_planned_into(&mut buf)
+            .map_err(GraphError::Storage)?;
         stage.append(&buf).map_err(GraphError::Storage)?;
         staged += 1;
         previous = Some(record);
@@ -742,9 +746,9 @@ impl EntryDecision {
             Some(self.first.clustering),
             timestamp,
         );
-        buf.clear();
-        buf.resize(tombstone.serialized_size(), 0);
-        tombstone.serialize_into(buf);
+        tombstone
+            .serialize_planned_into(buf)
+            .map_err(GraphError::Storage)?;
         stage.append(buf).map_err(GraphError::Storage)
     }
 }
