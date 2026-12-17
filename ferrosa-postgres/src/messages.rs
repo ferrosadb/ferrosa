@@ -98,6 +98,8 @@ pub enum BackendMessage {
     ParameterStatus { name: String, value: String },
     /// `E` — an error response; `fields` are `(field-type byte, value)` pairs.
     ErrorResponse { fields: Vec<(u8, String)> },
+    /// Non-fatal diagnostic.
+    NoticeResponse { fields: Vec<(u8, String)> },
     /// `T` — describes the columns of a result set (one per query).
     RowDescription { fields: Vec<FieldDescription> },
     /// `D` — one data row; each column is `Some(bytes)` (text format) or `None`
@@ -149,6 +151,7 @@ impl BackendMessage {
             BackendMessage::BackendKeyData { .. } => b'K',
             BackendMessage::ParameterStatus { .. } => b'S',
             BackendMessage::ErrorResponse { .. } => b'E',
+            BackendMessage::NoticeResponse { .. } => b'N',
             BackendMessage::RowDescription { .. } => b'T',
             BackendMessage::DataRow { .. } => b'D',
             BackendMessage::CopyInResponse { .. } => b'G',
@@ -195,7 +198,8 @@ impl BackendMessage {
                 put_cstring(body, name);
                 put_cstring(body, value);
             }
-            BackendMessage::ErrorResponse { fields } => {
+            BackendMessage::NoticeResponse { fields }
+            | BackendMessage::ErrorResponse { fields } => {
                 for (field_type, value) in fields {
                     body.put_u8(*field_type);
                     put_cstring(body, value);

@@ -1036,12 +1036,132 @@ impl PendingRows {
 /// Bolt structure tag for a Node (Neo4j's `Node` signature).
 const BOLT_NODE_TAG: u8 = 0x4E;
 
+/// Bolt 4 uses signed integer identities. Use the same stable mapping for
+/// a vertex and for the endpoints of projected relationships.
+fn bolt_entity_id(key: &str) -> PackValue {
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&blake3::hash(key.as_bytes()).as_bytes()[..8]);
+    PackValue::Int(i64::from_be_bytes(bytes) & i64::MAX)
+}
+
+/// Bolt paths carry unique nodes, unbound relationships and a signed
+/// relationship index followed by the next node index for every step.
+fn pack_path(value: &serde_json::Value) -> Option<PackValue> {
+    let nodes = value["nodes"].as_array()?;
+    let rels = value["relationships"].as_array()?;
+    if nodes.len() != rels.len() + 1 {
+        return None;
+    }
+    let mut unique = Vec::new();
+    let mut indices = std::collections::HashMap::new();
+    let mut relationships = Vec::new();
+    let mut steps = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let id = node["_id"].as_str()?;
+        let index = *indices.entry(id).or_insert_with(|| {
+            unique.push(json_to_pack_value(node.clone()));
+            (unique.len() - 1) as i64
+        });
+        if i == 0 {
+            continue;
+        }
+        let edge = &rels[i - 1];
+        let PackValue::Structure {
+            tag: 0x52,
+            mut fields,
+        } = json_to_pack_value(edge.clone())
+        else {
+            return None;
+        };
+        fields.drain(1..3);
+        relationships.push(PackValue::Structure { tag: 0x72, fields });
+        let forward = edge["_src"] == nodes[i - 1]["_id"];
+        steps.push(PackValue::Int(if forward { i as i64 } else { -(i as i64) }));
+        steps.push(PackValue::Int(index));
+    }
+    Some(PackValue::Structure {
+        tag: 0x50,
+        fields: vec![
+            PackValue::List(unique),
+            PackValue::List(relationships),
+            PackValue::List(steps),
+        ],
+    })
+}
+
 fn json_to_pack_value(v: serde_json::Value) -> PackValue {
     // A projected vertex carries `__ferrosa_labels` (from `row_to_json`, where the
     // relation's declared label is known). Send it as a Bolt NODE — id, labels,
     // properties — so a driver can use it as a node, and so the storage-internal keys
     // are not exposed as properties (t_e8dd505a).
     if let serde_json::Value::Object(obj) = &v {
+        if let Some(kind) = obj.get("__ferrosa_value").and_then(|v| v.as_str()) {
+            if kind == "path" {
+                if let Some(path) = pack_path(&v) {
+                    return path;
+                }
+            }
+            let fields = |names: &[&str]| {
+                names
+                    .iter()
+                    .map(|k| {
+                        obj.get(*k)
+                            .cloned()
+                            .map(json_to_pack_value)
+                            .unwrap_or(PackValue::Null)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let typed = match kind {
+                "date" => Some((0x44, fields(&["epochDays"]))),
+                "localtime" => Some((0x74, fields(&["nanos"]))),
+                "point" => Some((0x58, fields(&["srid", "x", "y"]))),
+                "duration" => Some((0x45, {
+                    let mut parts = fields(&["months", "days"]);
+                    parts.extend([PackValue::Int(0), PackValue::Int(0)]);
+                    parts
+                })),
+                "datetime" => Some((0x46, {
+                    let mut parts = fields(&["epochSeconds", "nanosecond", "offsetSeconds"]);
+                    if let [PackValue::Int(seconds), _, PackValue::Int(offset)] =
+                        parts.as_mut_slice()
+                    {
+                        *seconds = seconds.saturating_add(*offset);
+                    }
+                    parts
+                })),
+                _ => None,
+            };
+            if let Some((tag, fields)) = typed {
+                return PackValue::Structure { tag, fields };
+            }
+        }
+        if let (Some(endpoints), Some(src), Some(dst), Some(kind)) = (
+            obj.get("__ferrosa_endpoints").and_then(|v| v.as_array()),
+            obj.get("_src").and_then(|v| v.as_str()),
+            obj.get("_dst").and_then(|v| v.as_str()),
+            obj.get("_type").and_then(|v| v.as_str()),
+        ) {
+            let props = obj
+                .iter()
+                .filter(|(key, _)| {
+                    !key.starts_with("__ferrosa")
+                        && !matches!(key.as_str(), "_src" | "_dst" | "_type" | "_id")
+                        && !endpoints.iter().any(|v| v.as_str() == Some(key.as_str()))
+                })
+                .map(|(k, v)| (k.clone(), json_to_pack_value(v.clone())))
+                .collect();
+            return PackValue::Structure {
+                tag: 0x52,
+                fields: vec![
+                    bolt_entity_id(&format!("{src}:{kind}:{dst}")),
+                    bolt_entity_id(src),
+                    bolt_entity_id(dst),
+                    PackValue::String(kind.into()),
+                    PackValue::Map(props),
+                ],
+            };
+        }
         if let Some(serde_json::Value::Array(_)) = obj.get("__ferrosa_labels") {
             let labels = obj
                 .get("__ferrosa_labels")
@@ -1059,10 +1179,10 @@ fn json_to_pack_value(v: serde_json::Value) -> PackValue {
             return PackValue::Structure {
                 tag: BOLT_NODE_TAG,
                 fields: vec![
-                    // Bolt's Node id is an integer element id. Ferrosa has no dense
-                    // id, so this carries 0 and the identity is the `_id`/`__ferrosa_key`
-                    // string; a driver's element_id is not something this server mints.
-                    PackValue::Int(0),
+                    obj.get("_id")
+                        .and_then(|id| id.as_str())
+                        .map(bolt_entity_id)
+                        .unwrap_or(PackValue::Int(0)),
                     PackValue::List(labels),
                     PackValue::Map(props),
                 ],
@@ -1111,6 +1231,56 @@ fn error_code(err: &GraphError) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn projected_path_uses_unbound_relationships_and_signed_indices() {
+        let value = serde_json::json!({"__ferrosa_value":"path","nodes":[{"_id":"a","__ferrosa_labels":["P"]},{"_id":"b","__ferrosa_labels":["P"]}],
+        "relationships":[{"_src":"b","_dst":"a","_type":"K","__ferrosa_endpoints":[]}]});
+        let PackValue::Structure { tag: 0x50, fields } = json_to_pack_value(value) else {
+            panic!("expected path")
+        };
+        assert_eq!(
+            fields[2],
+            PackValue::List(vec![PackValue::Int(-1), PackValue::Int(1)])
+        );
+        assert!(
+            matches!(&fields[1],PackValue::List(edges) if matches!(edges[0],PackValue::Structure{tag:0x72,..}))
+        );
+    }
+    #[test]
+    fn native_temporal_and_spatial_tags() {
+        for (value, expected) in [
+            (
+                serde_json::json!({"__ferrosa_value":"date","epochDays":19782}),
+                0x44,
+            ),
+            (
+                serde_json::json!({"__ferrosa_value":"localtime","nanos":10}),
+                0x74,
+            ),
+            (
+                serde_json::json!({"__ferrosa_value":"point","srid":4326,"x":10.0,"y":20.0}),
+                0x58,
+            ),
+        ] {
+            assert!(
+                matches!(json_to_pack_value(value),PackValue::Structure{tag,..} if tag==expected)
+            );
+        }
+    }
+    #[test]
+    fn projected_relationship_is_a_bolt_relationship() {
+        let value = serde_json::json!({"_src":"aa","_dst":"bb","_type":"KNOWS","_id":"aa","__ferrosa_key":"aa","__ferrosa_endpoints":["src_id","dst_id"],"src_id":"a","dst_id":"b","weight":2});
+        let PackValue::Structure { tag, fields } = json_to_pack_value(value) else {
+            panic!("missing relationship tag")
+        };
+        assert_eq!(tag, 0x52);
+        assert_eq!(fields.len(), 5);
+        assert_eq!(fields[3], PackValue::String("KNOWS".to_string()));
+        assert_eq!(
+            fields[4],
+            PackValue::Map(vec![("weight".to_string(), PackValue::Int(2))])
+        );
+    }
 
     /// PULL and DISCARD share one contract: consume at most `n` records from
     /// the pending result and report whether any remain. They differ only in

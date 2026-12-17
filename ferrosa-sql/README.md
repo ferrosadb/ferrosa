@@ -420,3 +420,49 @@ Eligible unfiltered, single-table `COUNT(*)` calls the optional `TableProvider::
 ## Immutable scalar scan values
 
 `Value::Text` is immutable `ferrosa_common::SharedText`; `Value::Bytea` is immutable `CellBytes`. Clone and repeated projection share payload backing. Comparisons, ordering, hashing and JSON spill representation retain value semantics, with legacy string/byte-array fixtures. Construct owned strings and vectors with `.into()` to transfer their buffers. Mutable string/byte transformations create new values explicitly. The direct dependency on ferrosa-common supplies these shared value types.
+
+## Predicates, ordering and scalar expressions
+
+Text predicates support `LIKE` and `NOT LIKE` with percent, underscore and the default backslash escape. Underscore matches one Unicode scalar. Explicit `NULLS FIRST` and `NULLS LAST` apply independently to each sort key. A column may be named `by`.
+
+The scalar evaluator supports decimal rounding and division, ceiling, floor, square root, power, `split_part`, `version()`, `to_jsonb` and `jsonb_build_object`. The general query path also supports comma joins, cross joins, `generate_series` and `date_trunc`.
+
+The two-argument integer `generate_series` source yields rows lazily, including the upper bound. A NULL bound or descending range yields no rows. Downstream sorts and joins can still buffer input.
+
+## PostgreSQL SELECT coverage
+
+The general SELECT path supports aliased non-lateral derived tables, FULL and
+RIGHT joins, matching-type UNION, UNION ALL, EXCEPT and INTERSECT, and linear
+recursive UNION ALL queries with a single seed row. Scalar subqueries inherit
+the first projected name. Scalar expressions include Unicode substring and
+position, trim, replace, concat, date subtraction and day offsets, scientific
+notation, one-based array subscripts, array length, cardinality, scalar append
+and jsonb containment. A single UNNEST without FROM can produce rows.
+
+Plain projections support row_number, rank, one-row lag and running sum over
+column keys with the default RANGE frame. A single ungrouped aggregate may
+use FILTER. Ungrouped string_agg with a literal delimiter, bool_and and bool_or
+can share one input ordering and one output row. Combined string output is
+limited to 16 MiB. Unsupported grouped and mixed aggregate shapes return errors.
+
+CREATE TABLE maps serial and serial4 to a non-null integer with a generated
+default. The standalone PostgreSQL listener allocates its values. Bigserial
+continues to map to a generated bigint. Smallserial remains unsupported.
+
+The CREATE INDEX parser accepts one HNSW vector key with an explicit cosine,
+inner product or L2 operator class. It rejects nondefault build parameters,
+partial HNSW indexes and unsupported operator classes.
+
+### Built-in extension syntax
+
+`CREATE EXTENSION [IF NOT EXISTS] vector` parses as a typed statement.
+Unquoted names fold to lowercase. Quoted names must match exactly.
+The PostgreSQL listener handles privileges and persistence. Other names,
+extension options, ALTER EXTENSION and DROP EXTENSION are unsupported.
+
+## Single-list IVFFlat
+
+The IVFFlat grammar requires one vector_l2_ops key and one explicit
+`WITH (lists=1)` clause. The listener can request a full-precision single-list
+scan for an ascending L2 distance with a literal LIMIT. Other vector operators
+continue to use the exact SQL expression evaluator.

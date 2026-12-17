@@ -124,6 +124,27 @@ pub fn term_into_cql_value(
     }
 }
 
+/// Keep the signed mantissa and decimal scale separate. An exponent never
+/// expands into a power of ten or an exponent-sized allocation.
+fn exact_decimal(text: &str) -> Result<CqlValue, CqlError> {
+    let invalid = || CqlError::Invalid("invalid decimal or scale out of range".into());
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i64>().map_err(|_| invalid())?),
+        None => (text, 0),
+    };
+    let fractional = mantissa.split_once('.').map_or(0, |(_, f)| f.len());
+    let scale = i64::try_from(fractional)
+        .ok()
+        .and_then(|n| n.checked_sub(exponent))
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(invalid)?;
+    let unscaled = mantissa
+        .replace('.', "")
+        .parse::<BigInt>()
+        .map_err(|_| invalid())?;
+    Ok(CqlValue::Decimal { scale, unscaled })
+}
+
 /// Convert a parser-level [`Term`] to a wire-level [`CqlValue`], coercing
 /// according to the target column's [`CqlType`].
 ///
@@ -195,6 +216,35 @@ pub fn term_to_cql_value(term: &Term, target: &CqlType) -> Result<CqlValue, CqlE
             ))),
         },
 
+        Term::LargeInteger(text) => match target {
+            CqlType::Varint => text
+                .parse()
+                .map(CqlValue::Varint)
+                .map_err(|_| CqlError::Invalid("invalid varint".into())),
+            CqlType::Decimal => text
+                .parse()
+                .map(|unscaled| CqlValue::Decimal { unscaled, scale: 0 })
+                .map_err(|_| CqlError::Invalid("invalid decimal".into())),
+            CqlType::Float | CqlType::Double => {
+                let n = text
+                    .parse()
+                    .map_err(|_| CqlError::Invalid("invalid floating-point number".into()))?;
+                term_to_cql_value(&Term::FloatLiteral(n), target)
+            }
+            CqlType::Bigint if text == "-9223372036854775808" => Ok(CqlValue::Bigint(i64::MIN)),
+            _ => Err(CqlError::Invalid(format!(
+                "integer out of range for {target:?}"
+            ))),
+        },
+        Term::ExactFloat(text) => {
+            if matches!(target, CqlType::Decimal) {
+                return exact_decimal(text);
+            }
+            let f = text
+                .parse()
+                .map_err(|_| CqlError::Invalid("invalid float".into()))?;
+            term_to_cql_value(&Term::FloatLiteral(f), target)
+        }
         Term::FloatLiteral(f) => match target {
             CqlType::Float => {
                 let f32_val = *f as f32;
@@ -204,24 +254,7 @@ pub fn term_to_cql_value(term: &Term, target: &CqlType) -> Result<CqlValue, CqlE
                 Ok(CqlValue::Float(f32_val.to_bits()))
             }
             CqlType::Double => Ok(CqlValue::Double(f.to_bits())),
-            CqlType::Decimal => {
-                // Convert float literal to decimal via string roundtrip to preserve
-                // user-visible precision (avoids binary floating-point artifacts).
-                let s = format!("{}", f);
-                let (unscaled, scale) = if let Some(dot_pos) = s.find('.') {
-                    let decimals = &s[dot_pos + 1..];
-                    let scale = decimals.len() as i32;
-                    let digits: String = s.chars().filter(|c| *c != '.').collect();
-                    let unscaled = digits
-                        .parse::<i128>()
-                        .map(BigInt::from)
-                        .unwrap_or_else(|_| BigInt::from(0));
-                    (unscaled, scale)
-                } else {
-                    (BigInt::from(*f as i64), 0)
-                };
-                Ok(CqlValue::Decimal { scale, unscaled })
-            }
+            CqlType::Decimal => exact_decimal(&f.to_string()),
             CqlType::Ascii
             | CqlType::Bigint
             | CqlType::Blob
@@ -475,6 +508,9 @@ pub fn term_to_cql_value(term: &Term, target: &CqlType) -> Result<CqlValue, CqlE
                 for item in items {
                     let f: f32 = match item {
                         Term::FloatLiteral(f) => *f as f32,
+                        Term::ExactFloat(text) => text
+                            .parse::<f32>()
+                            .map_err(|_| CqlError::Invalid("invalid vector element".into()))?,
                         Term::IntegerLiteral(n) => *n as f32,
                         _ => {
                             return Err(CqlError::Invalid(
@@ -521,7 +557,12 @@ pub fn term_to_cql_value(term: &Term, target: &CqlType) -> Result<CqlValue, CqlE
                     .iter()
                     .map(|item| term_to_cql_value(item, elem_type))
                     .collect();
-                Ok(CqlValue::Set(converted?))
+                // Frozen sets are encoded inline (including UDT fields).
+                // Their wire order follows the element comparator.
+                let mut values = converted?;
+                values.sort_unstable();
+                values.dedup();
+                Ok(CqlValue::Set(values))
             }
             CqlType::Ascii
             | CqlType::Bigint
@@ -2132,6 +2173,24 @@ mod tests {
     // --- build_decorated_key tests ---
 
     #[test]
+    fn oracle_large_integer_has_no_float_round_trip() {
+        for raw in [
+            "123456789012345678901234567890",
+            "-123456789012345678901234567890",
+        ] {
+            let term = crate::parser::parse_term(raw).unwrap();
+            assert_eq!(
+                term_to_cql_value(&term, &CqlType::Varint).unwrap(),
+                CqlValue::Varint(raw.parse().unwrap())
+            );
+            assert_eq!(
+                term_to_cql_value(&term, &CqlType::Double).unwrap(),
+                CqlValue::Double(raw.parse::<f64>().unwrap().to_bits())
+            );
+        }
+    }
+
+    #[test]
     fn build_decorated_key_single() {
         let key = build_decorated_key(&[CqlValue::Int(42)], &[CqlType::Int]).unwrap();
         assert_eq!(key.key.as_bytes(), &42i32.to_be_bytes());
@@ -3002,6 +3061,45 @@ mod tests {
     fn term_int_to_double() {
         let val = term_to_cql_value(&Term::IntegerLiteral(42), &CqlType::Double).unwrap();
         assert_eq!(val, CqlValue::Double(42.0f64.to_bits()));
+    }
+
+    #[test]
+    fn decimal_text_retains_digits_scale_and_exponent_in_parser_and_cache() {
+        use crate::param_cache::{Literal, LiteralKind};
+        for (text, digits, scale) in [
+            ("12345.678901234567890", "12345678901234567890", 15),
+            ("-0.012300", "-12300", 6),
+            ("1.200e+6", "1200", -3),
+            ("0.0000", "0", 4),
+            (
+                "1234567890123456789012345678901234567890123.45",
+                "123456789012345678901234567890123456789012345",
+                2,
+            ),
+            ("4.50e-300", "450", 302),
+        ] {
+            let expected = CqlValue::Decimal {
+                unscaled: digits.parse().unwrap(),
+                scale,
+            };
+            let term = crate::parser::parse_term(text).unwrap();
+            assert_eq!(
+                term_to_cql_value(&term, &CqlType::Decimal).unwrap(),
+                expected,
+                "{text}"
+            );
+            if !text.starts_with('-') {
+                let span = Literal {
+                    start: 0,
+                    end: text.len(),
+                    kind: LiteralKind::Numeric,
+                };
+                assert_eq!(span.to_term(text).unwrap(), term);
+            }
+        }
+        assert!(crate::parser::parse_term("1.0e-2147483648")
+            .and_then(|term| term_to_cql_value(&term, &CqlType::Decimal))
+            .is_err());
     }
 
     #[test]

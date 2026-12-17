@@ -104,6 +104,13 @@ Sourced from the FMEA gaps ([fmea.md](fmea.md)), the code review (no in-source
 
 ## Implemented since the last revision
 
+- **Cypher result handling (2026-12-15).** Project changed properties and
+  relationship types from writes, count deleted bindings, group before
+  filtering WITH results, and expose native Bolt path, calendar and point
+  values. See [projection and traversal](overview.md#projection-and-traversal)
+  for the execution details and [projection limits](fmea.md#projection-limits)
+  for the remaining restrictions.
+
 - **MERGE endpoint identity (2026-10-24).** Schema-on-write UUID fallback keys
   use 16 bytes, and each relationship is scheduled after both endpoint nodes
   bind. Tests cover new relationships, explicit UUID destinations, existing

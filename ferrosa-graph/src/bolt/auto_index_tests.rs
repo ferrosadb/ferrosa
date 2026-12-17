@@ -1184,3 +1184,471 @@ async fn bolt_existing_index_finds_old_rows_after_a_new_column_sorts_before_it()
         vec![vec![PackValue::Int(1), PackValue::String("kept".into())]]
     );
 }
+
+#[tokio::test]
+async fn ldbc_vertex_membership_is_a_set_not_duplicate_rows() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Message:Post {id: 1, title: 'A'})",
+        "CREATE (n:Comment:Message {id: 2, title: 'B'})",
+        "CREATE (n:Message {id: 3, title: 'C'})",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    for (labels, count) in [
+        ("Message", 3),
+        ("Post", 1),
+        ("Comment", 1),
+        ("Post:Message", 1),
+        ("Message:Comment", 1),
+        ("Post:Comment", 0),
+    ] {
+        let q = format!("MATCH (n:{labels}) RETURN count(n)");
+        assert_eq!(
+            f.query(&mut c, &q).await,
+            vec![vec![PackValue::Int(count)]],
+            "{q}"
+        );
+    }
+    let mut rows = f.query(&mut c, "MATCH (n:Message) RETURN n.id").await;
+    rows.sort_by_key(|r| format!("{r:?}"));
+    assert_eq!(
+        rows,
+        vec![
+            vec![PackValue::Int(1)],
+            vec![PackValue::Int(2)],
+            vec![PackValue::Int(3)]
+        ]
+    );
+    assert_eq!(
+        f.query(&mut c, "MATCH (n:Post {id:1}) RETURN n.title")
+            .await,
+        vec![vec![PackValue::String("A".into())]]
+    );
+}
+
+#[tokio::test]
+async fn ldbc_import_verifies_nodes_and_relationships() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for query in [
+        "UNWIND [{id: 1, email: ['a','b']}] AS r CREATE (n:Person {id:r.id,email:r.email}) WITH count(*) AS loaded WHERE loaded = 1 RETURN loaded",
+        "UNWIND [{id: 2}] AS r CREATE (n:Message:Post {id:r.id}) WITH count(*) AS loaded WHERE loaded = 1 RETURN loaded",
+        "UNWIND [{src:2,dst:1}] AS r MATCH (a:Post {id:r.src}), (b:Person {id:r.dst}) CREATE (a)-[:HAS_CREATOR]->(b) WITH count(*) AS loaded WHERE loaded = 1 RETURN loaded",
+        "MATCH (p:Post)-[:HAS_CREATOR]->(a:Person) RETURN a.id",
+    ] {
+        assert_eq!(f.query(&mut c,query).await,vec![vec![PackValue::Int(1)]],"{query}");
+    }
+    assert_eq!(
+        f.query(&mut c, "MATCH (n:Person {id:1}) RETURN n.email")
+            .await,
+        vec![vec![PackValue::List(vec![
+            PackValue::String("a".into()),
+            PackValue::String("b".into())
+        ])]]
+    );
+    assert_eq!(
+        f.query(
+            &mut c,
+            "UNWIND [] AS r CREATE (n:Person {id:r.id}) WITH count(*) AS loaded RETURN loaded"
+        )
+        .await,
+        vec![vec![PackValue::Int(0)]]
+    );
+    let missing="UNWIND [{src:2,dst:9}] AS r MATCH (a:Post {id:r.src}), (b:Person {id:r.dst}) CREATE (a)-[:HAS_CREATOR]->(b) WITH count(*) AS loaded WHERE loaded = 1 RETURN loaded";
+    assert!(f.query(&mut c, missing).await.is_empty());
+}
+
+#[tokio::test]
+async fn ldbc_reply_of_preserves_each_endpoint_and_type() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Comment:Message {id:1})",
+        "CREATE (n:Comment:Message {id:2})",
+        "CREATE (n:Post:Message {id:3})",
+        "MATCH (a:Comment {id:1}), (b:Comment {id:2}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Comment {id:2}), (b:Post {id:3}) CREATE (a)-[:REPLY_OF]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    for (dst, id) in [("Post", 3), ("Comment", 2)] {
+        let q = format!("MATCH (a:Comment)-[r:REPLY_OF]->(b:{dst}) RETURN b.id, type(r)");
+        assert_eq!(
+            f.query(&mut c, &q).await,
+            vec![vec![
+                PackValue::Int(id),
+                PackValue::String("REPLY_OF".into())
+            ]]
+        );
+    }
+}
+
+#[tokio::test]
+async fn ldbc_place_binds_the_actual_endpoint_before_writing() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Place:City {id:1})",
+        "CREATE (n:Place:Country {id:2})",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q="UNWIND [{src:1,dst:2}] AS r MATCH (a:Place {id:r.src}), (b:Place {id:r.dst}) CREATE (a)-[:IS_PART_OF]->(b) WITH count(*) AS loaded WHERE loaded = 1 RETURN loaded";
+    assert_eq!(f.query(&mut c, q).await, vec![vec![PackValue::Int(1)]]);
+    assert_eq!(
+        f.query(
+            &mut c,
+            "MATCH (a:City)-[:IS_PART_OF]->(b:Country) RETURN b.id"
+        )
+        .await,
+        vec![vec![PackValue::Int(2)]]
+    );
+}
+
+#[tokio::test]
+async fn shared_vertex_label_traverses_all_concrete_creator_edges() {
+    let mut f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Message:Comment {id:1})",
+        "CREATE (n:Message:Post {id:2})",
+        "CREATE (n:Person {id:3, name:'Anne'})",
+        "CREATE (n:Person {id:4, name:'Ben'})",
+        "MATCH (a:Comment {id:1}), (b:Person {id:4}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Post {id:2}), (b:Person {id:3}) CREATE (a)-[:HAS_CREATOR]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    // Reopen just the graph engine. The first traversal must complete
+    // local adjacency catch-up even when it fans out over physical labels.
+    f.engine = Arc::new(f.seed_engine());
+    assert!(!f.engine.adjacency_heal_completed_for_test("bolt_auto"));
+    let mut c = f.connection();
+    let q = "MATCH (m:Message {id:2})-[:HAS_CREATOR]->(p:Person) RETURN p.id, p.name";
+    assert_eq!(
+        f.query(&mut c, q).await,
+        vec![vec![PackValue::Int(3), PackValue::String("Anne".into())]]
+    );
+    assert!(f.engine.adjacency_heal_completed_for_test("bolt_auto"));
+    let q = "MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message) RETURN p.id, m.id ORDER BY p.id";
+    assert_eq!(
+        f.query(&mut c, q).await,
+        vec![
+            vec![PackValue::Int(3), PackValue::Int(2)],
+            vec![PackValue::Int(4), PackValue::Int(1)]
+        ]
+    );
+}
+
+#[tokio::test]
+async fn optional_reply_binds_message_and_existing_reply_author() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Message:Comment {id:1})",
+        "CREATE (n:Message:Post {id:2})",
+        "CREATE (n:Message:Comment {id:6})",
+        "CREATE (n:Person {id:3})",
+        "CREATE (n:Person {id:4})",
+        "CREATE (n:Person {id:5})",
+        "MATCH (a:Comment {id:1}), (b:Post {id:2}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Comment {id:6}), (b:Post {id:2}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Comment {id:1}), (b:Person {id:4}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Comment {id:6}), (b:Person {id:5}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Post {id:2}), (b:Person {id:3}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Person {id:4}), (b:Person {id:3}) CREATE (a)-[:KNOWS]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q = "MATCH (m:Message {id:2})<-[:REPLY_OF]-(c:Comment)-[:HAS_CREATOR]->(p:Person)
+        OPTIONAL MATCH (m)-[:HAS_CREATOR]->(a:Person)-[r:KNOWS]-(p)
+        RETURN c.id, p.id, CASE WHEN r IS NULL THEN false ELSE true END AS knows ORDER BY c.id";
+    assert_eq!(
+        f.query(&mut c, q).await,
+        vec![
+            vec![PackValue::Int(1), PackValue::Int(4), PackValue::Bool(true)],
+            vec![PackValue::Int(6), PackValue::Int(5), PackValue::Bool(false)],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn incoming_shared_label_hops_order_across_concrete_tables() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Message:Comment {id:1, ts:10})",
+        "CREATE (n:Message:Post {id:2, ts:20})",
+        "CREATE (n:Person {id:3})",
+        "CREATE (n:Person {id:4})",
+        "MATCH (a:Comment {id:1}), (b:Person {id:4}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Post {id:2}), (b:Person {id:4}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Person {id:4}), (b:Person {id:3}) CREATE (a)-[:KNOWS]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q = "MATCH (:Person {id:3})-[:KNOWS]-(f:Person)<-[:HAS_CREATOR]-(m:Message)
+        WHERE m.ts < 30 RETURN f.id, m.id, m.ts AS ts ORDER BY ts DESC, toInteger(m.id) LIMIT 2";
+    assert_eq!(
+        f.query(&mut c, q).await,
+        vec![
+            vec![PackValue::Int(4), PackValue::Int(2), PackValue::Int(20)],
+            vec![PackValue::Int(4), PackValue::Int(1), PackValue::Int(10)],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn anonymous_shared_vertex_joins_only_compatible_reply_paths() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Message:Post {id:2})",
+        "CREATE (n:Message:Comment {id:1})",
+        "CREATE (n:Message:Comment {id:3})",
+        "CREATE (n:Person {id:4})",
+        "CREATE (n:Person {id:5})",
+        "MATCH (a:Comment {id:1}), (b:Post {id:2}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Comment {id:3}), (b:Comment {id:1}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Post {id:2}), (b:Person {id:4}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Comment {id:1}), (b:Person {id:4}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Comment {id:3}), (b:Person {id:5}) CREATE (a)-[:HAS_CREATOR]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q="MATCH (s:Person {id:4})<-[:HAS_CREATOR]-(:Message)<-[:REPLY_OF]-(c:Comment)-[:HAS_CREATOR]->(p:Person) RETURN c.id, p.id ORDER BY c.id";
+    assert_eq!(
+        f.query(&mut c, q).await,
+        vec![
+            vec![PackValue::Int(1), PackValue::Int(4)],
+            vec![PackValue::Int(3), PackValue::Int(5)],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn shortest_path_honors_both_prebound_endpoints_in_case() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Person {id:1})",
+        "CREATE (n:Person {id:2})",
+        "CREATE (n:Person {id:3})",
+        "CREATE (n:Person {id:4})",
+        "MATCH (a:Person {id:2}), (b:Person {id:1}) CREATE (a)-[:KNOWS]->(b)",
+        "MATCH (a:Person {id:2}), (b:Person {id:3}) CREATE (a)-[:KNOWS]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q = "MATCH (a:Person {id:1}), (b:Person {id:3}), path = shortestPath((a)-[:KNOWS*]-(b))
+        RETURN CASE path IS NULL WHEN true THEN -1 ELSE length(path) END AS distance";
+    assert_eq!(f.query(&mut c, q).await, vec![vec![PackValue::Int(2)]]);
+    assert!(f.query(&mut c, &q.replace("id:3", "id:4")).await.is_empty());
+}
+
+#[tokio::test]
+async fn shared_path_budget_refuses_before_running_any_arm() {
+    let mut f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Message:Comment {id:1})",
+        "CREATE (n:Message:Post {id:2})",
+        "CREATE (n:Person {id:3})",
+        "MATCH (a:Comment {id:1}), (b:Person {id:3}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Post {id:2}), (b:Person {id:3}) CREATE (a)-[:HAS_CREATOR]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    f.engine = Arc::new(GraphEngine::new_with_coordinator(
+        f.schema.clone(),
+        f.storage.clone(),
+        f.path.clone(),
+        crate::executor::expand::GraphEngineConfig {
+            max_fan_out_per_hop: 1,
+            ..Default::default()
+        },
+        std::time::Duration::ZERO,
+        f.coordinator.clone(),
+    ));
+    let result = f
+        .engine
+        .execute(
+            "MATCH (m:Message)-[:HAS_CREATOR]->(p:Person) RETURN m.id",
+            "bolt_auto",
+            &Fixture::auth(),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(GraphError::ResourceLimit(_))),
+        "{result:?}"
+    );
+    assert!(!f.engine.adjacency_heal_completed_for_test("bolt_auto"));
+}
+
+#[tokio::test]
+async fn unbound_optional_source_cannot_alias_the_last_required_vertex() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Person {id:1})",
+        "CREATE (n:Person {id:2})",
+        "MATCH (a:Person {id:1}), (b:Person {id:2}) CREATE (a)-[:KNOWS]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    // The optional path is disconnected. It has a match at (1)->(2),
+    // even though the last required vertex (2) has no outgoing edges.
+    let result=f.engine.execute("MATCH (a:Person {id:1})-[:KNOWS]->(b:Person) OPTIONAL MATCH (other:Person)-[:KNOWS]->(d:Person) RETURN d.id","bolt_auto",&Fixture::auth()).await;
+    match result {
+        Ok(r) => assert_eq!(r.rows, vec![vec![serde_json::json!(2)]]),
+        Err(GraphError::Validation(msg)) => {
+            assert!(msg.contains("unbound OPTIONAL MATCH source"), "{msg}")
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[tokio::test]
+async fn variable_reply_prefix_keeps_the_tail_and_zero_length_endpoint() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Message:Post {id:2})",
+        "CREATE (n:Message:Comment {id:1})",
+        "CREATE (n:Message:Comment {id:3})",
+        "CREATE (n:Forum {id:4})",
+        "CREATE (n:Person {id:5})",
+        "MATCH (a:Comment {id:1}), (b:Post {id:2}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Comment {id:3}), (b:Comment {id:1}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Forum {id:4}), (b:Post {id:2}) CREATE (a)-[:CONTAINER_OF]->(b)",
+        "MATCH (a:Forum {id:4}), (b:Person {id:5}) CREATE (a)-[:HAS_MODERATOR]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q="MATCH (m:Message {id:3})-[:REPLY_OF*0..]->(p:Post)<-[:CONTAINER_OF]-(f:Forum)-[:HAS_MODERATOR]->(mod:Person) RETURN m.id,p.id,f.id,mod.id";
+    for id in [3, 2, 1] {
+        assert_eq!(
+            f.query(&mut c, &q.replace("id:3", &format!("id:{id}")))
+                .await,
+            vec![vec![
+                PackValue::Int(id),
+                PackValue::Int(2),
+                PackValue::Int(4),
+                PackValue::Int(5)
+            ]]
+        );
+    }
+    assert!(f
+        .query(&mut c, &q.replace("*0..", "*0..1"))
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn with_top_messages_correlates_second_match_by_vertex() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Person {id:1})",
+        "CREATE (n:Person {id:2})",
+        "CREATE (n:Message:Post {id:3})",
+        "CREATE (n:Message:Post {id:4})",
+        "CREATE (n:Message:Comment {id:5})",
+        "CREATE (n:Message:Comment {id:6})",
+        "MATCH (a:Post {id:3}), (b:Person {id:1}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Post {id:4}), (b:Person {id:2}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Comment {id:5}), (b:Person {id:1}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Comment {id:6}), (b:Person {id:1}) CREATE (a)-[:HAS_CREATOR]->(b)",
+        "MATCH (a:Comment {id:5}), (b:Post {id:4}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Comment {id:6}), (b:Post {id:3}) CREATE (a)-[:REPLY_OF]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q="MATCH (:Person {id:1})<-[:HAS_CREATOR]-(m) WITH m, m.id AS mid ORDER BY mid ASC LIMIT 2 MATCH (m)-[:REPLY_OF*0..]->(p:Post), (p)-[:HAS_CREATOR]->(author) RETURN mid,p.id,author.id ORDER BY mid DESC";
+    use PackValue::Int;
+    assert_eq!(
+        f.query(&mut c, q).await,
+        vec![vec![Int(5), Int(4), Int(2)], vec![Int(3), Int(3), Int(1)]]
+    );
+}
+
+#[tokio::test]
+async fn distinct_reachable_vertices_drive_filtered_following_matches() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Person {id:1})",
+        "CREATE (n:Person {id:2})",
+        "CREATE (n:Person {id:3})",
+        "CREATE (n:Company {id:4})",
+        "CREATE (n:Country {id:5})",
+        "MATCH (a:Person {id:1}), (b:Person {id:2}) CREATE (a)-[:KNOWS]->(b)",
+        "MATCH (a:Person {id:2}), (b:Person {id:3}) CREATE (a)-[:KNOWS]->(b)",
+        "MATCH (a:Person {id:3}), (b:Company {id:4}) CREATE (a)-[:WORK_AT {year:2010}]->(b)",
+        "MATCH (a:Person {id:2}), (b:Company {id:4}) CREATE (a)-[:WORK_AT {year:2019}]->(b)",
+        "MATCH (a:Company {id:4}), (b:Country {id:5}) CREATE (a)-[:IN]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    for pipeline in [
+        "WITH DISTINCT b",
+        "WITH collect(distinct b) AS bs UNWIND bs AS b",
+    ] {
+        let q=format!("MATCH (a:Person {{id:1}})-[:KNOWS*1..2]-(b:Person) WHERE NOT (a=b) {pipeline} MATCH (b)-[w:WORK_AT]->(c:Company)-[:IN]->(:Country {{id:5}}) WHERE w.year < 2013 RETURN b.id,c.id,w.year");
+        use PackValue::Int;
+        assert_eq!(
+            f.query(&mut c, &q).await,
+            vec![vec![Int(3), Int(4), Int(2010)]]
+        );
+    }
+}
+
+#[tokio::test]
+async fn successive_with_clauses_filter_grouped_ranges_after_distinct() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Event {id:1,category:1,time:10})",
+        "CREATE (n:Event {id:2,category:1,time:19})",
+        "CREATE (n:Event {id:3,category:2,time:9})",
+        "CREATE (n:Event {id:4,category:2,time:20})",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q="MATCH (e:Event) WITH DISTINCT e.category AS cat,e WITH cat, CASE WHEN 20 > e.time >= 10 THEN 1 ELSE 0 END AS accepted WITH cat,sum(accepted) AS hits WHERE hits > 0 RETURN cat,hits ORDER BY hits DESC";
+    use PackValue::Int;
+    assert_eq!(f.query(&mut c, q).await, vec![vec![Int(1), Int(2)]]);
+}
+
+#[tokio::test]
+async fn latest_per_group_uses_bound_endpoints_for_relationship_test() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Person {id:1})",
+        "CREATE (n:Person {id:2})",
+        "CREATE (n:Person {id:3})",
+        "MATCH (a:Person {id:1}),(b:Person {id:2}) CREATE (a)-[:KNOWS]->(b)",
+        "MATCH (a:Person {id:3}),(b:Person {id:2}) CREATE (a)-[:KNOWS]->(b)",
+        "MATCH (a:Person {id:1}),(b:Person {id:2}) CREATE (a)-[:LIKES {time:10}]->(b)",
+        "MATCH (a:Person {id:1}),(b:Person {id:3}) CREATE (a)-[:LIKES {time:20}]->(b)",
+        "MATCH (a:Person {id:2}),(b:Person {id:1}) CREATE (a)-[:LIKES {time:30}]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q="MATCH (p:Person)-[l:LIKES]->(m:Person) WITH p,m,l.time AS t ORDER BY t DESC WITH p,m,head(collect({msg:m,time:t})) AS latest RETURN p.id,latest.msg.id,not((p)-[:KNOWS]-(m)) AS isNew ORDER BY p.id";
+    use PackValue::{Bool, Int};
+    let r = f.query(&mut c, q).await;
+    assert_eq!(r.len(), 3);
+    assert!(r.contains(&vec![Int(1), Int(3), Bool(true)]));
+    assert!(r.contains(&vec![Int(2), Int(1), Bool(false)]));
+    let q="MATCH (p:Person)-[l:LIKES]->(m:Person) WITH p,m,l.time AS t ORDER BY t DESC WITH p,head(collect({msg:m,time:t})) AS latest RETURN p.id,latest.msg.id ORDER BY p.id";
+    assert_eq!(
+        f.query(&mut c, q).await,
+        vec![vec![Int(1), Int(3)], vec![Int(2), Int(1)]]
+    );
+    let incoming = "MATCH (m:Person {id:1})<-[l:LIKES]-(p:Person) RETURN l.time";
+    assert_eq!(f.query(&mut c, incoming).await, vec![vec![Int(30)]]);
+}

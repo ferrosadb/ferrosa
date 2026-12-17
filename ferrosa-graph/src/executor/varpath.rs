@@ -250,25 +250,29 @@ pub async fn execute_var_length_streaming(
         .as_ref()
         .map(|edge_table| TableId::new(&edge_table.keyspace, &edge_table.table));
 
-    // Track all visited vertex keys (as bytes) for cycle detection (FMEA F2).
-    // We mark frontier vertices as visited before expanding them, so the
-    // initial seed keys are added here.
+    // A positive-length directed cycle can return its source once. Mark
+    // that source on first traversal, not on seed insertion. Subsequent
+    // discoveries remain bounded by the same visited set. For undirected
+    // hops this would also admit an invalid immediate edge reversal.
     let mut visited: HashSet<Vec<u8>> = HashSet::new();
-
-    // Current frontier — the vertices at the current BFS depth.
     let mut frontier: Vec<DecoratedKey> = seed_keys;
-
-    // Mark initial frontier (anchors) as visited for cycle detection.
-    for key in &frontier {
-        visited.insert(key.key.as_bytes().to_vec());
+    if min_hops != 1 || frontier.len() != 1 || matches!(hop.direction, Direction::Both) {
+        for key in &frontier {
+            visited.insert(key.key.as_bytes().to_vec());
+        }
     }
 
     // Collect result vertices: all vertices reachable at depths [min_hops, max_hops].
+    let shortest=return_clause.items.iter().any(|item|matches!(&item.expr,crate::parser::Expr::Function{name,..} if name==" shortest_length"));
+    let mut result_depths = Vec::new();
     let mut result_keys: Vec<DecoratedKey> = Vec::new();
 
     // If min_hops is 0, include the anchor vertices in the result.
     if min_hops == 0 {
         result_keys.extend(frontier.clone());
+        if shortest {
+            result_depths.resize(result_keys.len(), 0);
+        }
     }
 
     for depth in 1..=max_hops {
@@ -406,6 +410,9 @@ pub async fn execute_var_length_streaming(
         // Collect result vertices if we are at or past min_hops.
         if depth >= min_hops {
             result_keys.extend(next_frontier.clone());
+            if shortest {
+                result_depths.resize(result_keys.len(), depth);
+            }
         }
 
         // If the frontier is empty, BFS is complete (no more vertices to explore).
@@ -437,6 +444,36 @@ pub async fn execute_var_length_streaming(
     // Determine the variable name for result binding.
     let result_var = hop.var.as_deref().unwrap_or(anchor_var);
 
+    let result_meta = if let Some(vt) = &hop.vertex_table {
+        table_metadata_for(schema, &vt.keyspace, &vt.table)
+    } else {
+        anchor_meta
+    };
+    // The BFS emits each reachable key once, so a distinct endpoint
+    // count can use the frontier size without reading every vertex.
+    use crate::parser::Expr;
+    if hop.target_props.is_empty()
+        && return_clause.items.len() == 1
+        && return_clause.order_by.is_empty()
+    {
+        if let Expr::Function { name, args } = &return_clause.items[0].expr {
+            if name.eq_ignore_ascii_case("count")
+                && matches!(args.as_slice(),[Expr::Distinct(inner)] if matches!(inner.as_ref(),Expr::Var(v) if v==result_var))
+            {
+                let rows = if return_clause.limit == Some(0) {
+                    vec![]
+                } else {
+                    vec![vec![serde_json::json!(result_keys.len())]]
+                };
+                stats.execution_ms = start.elapsed().as_millis() as u64;
+                return Ok((
+                    columns,
+                    crate::executor::stream::stream_from_rows(rows),
+                    stats,
+                ));
+            }
+        }
+    }
     // No `max_result_rows` break here: it SILENTLY TRUNCATED the result — no
     // error, no flag — so a client could not tell a partial answer from a
     // complete one. Removed with the same reasoning as the expand path
@@ -455,12 +492,16 @@ pub async fn execute_var_length_streaming(
         "graph_varpath_order_by",
         OrderSemantics::ProjectedColumns,
     )?;
-    for key in &result_keys {
+    for (index, key) in result_keys.iter().enumerate() {
         let partition = write_path.read(&proj_table_id, key).await?;
         let hex_id = hex::encode(key.key.as_bytes());
 
         let row_json = if let Some(ref part) = partition {
-            eval::partition_to_json(part, &hex_id, &proj_col_names)
+            if let (Some(meta), Some(row)) = (result_meta.as_ref(), part.rows.first()) {
+                row_to_json(meta, part, row)
+            } else {
+                eval::partition_to_json(part, &hex_id, &proj_col_names)
+            }
         } else {
             serde_json::Value::String(hex_id.clone())
         };
@@ -491,6 +532,26 @@ pub async fn execute_var_length_streaming(
             bindings.insert(anchor_var.to_string(), row_json);
         }
 
+        if shortest {
+            bindings.insert(
+                " path_depth".into(),
+                serde_json::json!(result_depths[index]),
+            );
+            let row = return_clause
+                .items
+                .iter()
+                .map(|item| match &item.expr {
+                    Expr::Function { name, args }
+                        if name == " shortest_length" && args.len() == 1 =>
+                    {
+                        eval::eval_expr(&args[0], &bindings)
+                    }
+                    e => eval::eval_expr(e, &bindings),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            acc.push(row, &bindings)?;
+            break;
+        }
         let row = super::expand::eval_return_items(&return_clause.items, &bindings)?;
         acc.push(row, &bindings)?;
     }
@@ -683,6 +744,7 @@ mod tests {
 
     fn make_hop(var: &str) -> Hop {
         Hop {
+            source_var: None,
             var: Some(var.to_string()),
             rel_var: None,
             edge_label: Some("KNOWS".to_string()),
@@ -702,6 +764,7 @@ mod tests {
                 alias: None,
             }],
             order_by: vec![],
+            skip: 0,
             limit: None,
         }
     }
@@ -892,9 +955,8 @@ mod tests {
         .await
         .unwrap();
 
-        // A->B at depth 1, B->C at depth 2, C->A at depth 3 is cycle (A visited).
-        // Result should have B and C (2 vertices).
-        assert_eq!(result.rows.len(), 2);
+        // C->A closes a legal directed cycle. A appears once at depth 3.
+        assert_eq!(result.rows.len(), 3);
     }
 
     /// `RETURN b AS who ORDER BY b DESC` over a var-length path.
@@ -940,6 +1002,7 @@ mod tests {
                 expr: Expr::Var("b".to_string()),
                 direction: crate::parser::SortDir::Desc,
             }],
+            skip: 0,
             limit: None,
         };
         let plan = crate::planner::physical::PhysicalPlan::ExpandVarLength {

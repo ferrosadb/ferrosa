@@ -32,6 +32,8 @@ UBUNTU_2204 = "mirror.gcr.io/library/ubuntu@sha256:0a9887931b0e38af2e3487ed39e29
 
 CI_UBUNTU_2204 = UBUNTU_2204.replace("docker.io/", "mirror.gcr.io/", 1)
 
+CI_UBUNTU_2204 = UBUNTU_2204.replace("docker.io/", "mirror.gcr.io/", 1)
+
 
 def code(job):
     return "\n".join(l for l in job.split("\n") if not l.lstrip().startswith("#"))

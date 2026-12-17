@@ -205,3 +205,19 @@ System-schema metadata uses the immutable shared text/blob variants of the commo
 ### Canonical permission JSON
 
 System-table grant projection sorts permission names before JSON encoding. The array representation remains compatible with older rows, while its bytes depend on the permission set rather than hash iteration order. This canonical encoding does not replace projection ordering or conflict resolution.
+
+### Standalone PostgreSQL extension registration
+
+SchemaSnapshot includes an optional vector_extension record. Older JSON
+snapshots default to an empty registry. The standalone PostgreSQL listener
+uses register_vector_extension to persist its registration under the schema
+writer lock before publication. A persistence failure leaves the current
+snapshot unchanged.
+
+## Native UDT fields
+
+The CQL CREATE TABLE and ALTER TABLE ADD paths persist the resolved
+UserType layout for non-frozen UDT columns under the reserved
+`ferrosa.udt.layout.` prefix. Conversion checks the declared type and column
+name before using this layout in the SSTable header. The CQL type name
+stays unchanged. Columns without a layout keep their prior storage encoding.

@@ -196,7 +196,7 @@ where
     let mut failure: Option<BackendMessage> = None;
     // Autocommit staging buffer. Unused inside a transaction: there the rows go into the session's
     // write-set instead (see the module docs), so this stays empty and the flush below is skipped.
-    let mut buffer = TxnWriteSet::default();
+    let mut buffer = TxnWriteSet::copy_batch();
 
     loop {
         match codec::read_frontend(frames) {
@@ -565,7 +565,7 @@ async fn flush(ctx: &QueryContext, buffer: &mut TxnWriteSet) -> Result<(), Backe
     }
     // Consume the staging as the streaming write-set source the commit path reads, so the
     // autocommit apply never re-materializes the batch.
-    let staged = std::mem::take(buffer)
+    let staged = std::mem::replace(buffer, TxnWriteSet::copy_batch())
         .into_staged()
         .map_err(|error| query::write_error_response(&error))?;
     match query::commit_mutations(
@@ -772,6 +772,62 @@ mod tests {
         assert!(text.contains("COPY 3"), "the reported count: {text:?}");
         for key in ["a", "b", "c"] {
             assert_eq!(row_count(&ctx, key).await, 1, "row {key} must be persisted");
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_distinct_keys_never_redecode_the_staged_prefix() {
+        use crate::txn_write_set::PENDING_DECODED;
+        let (_dir, ctx) = make_ctx().await;
+        let mut counts = Vec::new();
+        for n in [16, 32, 64] {
+            let mut frames: Vec<_> = (0..n)
+                .map(|i| copy_data(format!("key{n}_{i}\n").as_bytes()))
+                .collect();
+            frames.push(frame(b'c', &[]));
+            PENDING_DECODED.set(0);
+            let (_, text) = run_copy(&ctx, "COPY kv (k) FROM STDIN", &frames).await;
+            assert!(text.contains(&format!("COPY {n}")), "{text:?}");
+            counts.push(PENDING_DECODED.get());
+            for i in 0..n {
+                assert_eq!(row_count(&ctx, &format!("key{n}_{i}")).await, 1);
+            }
+        }
+        assert_eq!(counts, [0, 0, 0]);
+    }
+
+    // Regression guards for the existing WAL batching and duplicate semantics.
+    #[tokio::test]
+    async fn copy_commits_full_batch_and_tail_and_rejects_repeated_keys() {
+        let (_dir, ctx) = make_ctx().await;
+        let sql = "COPY kv (k) FROM STDIN";
+        let keys = (0..=FLUSH_EVERY)
+            .map(|i| format!("row{i}\n"))
+            .collect::<String>();
+        let seq = ctx.mvcc.current_commit_seq();
+        let (_, reply) = run_copy(&ctx, sql, &[copy_data(keys.as_bytes()), frame(b'c', &[])]).await;
+        assert!(
+            reply.contains(&format!("COPY {}", FLUSH_EVERY + 1)),
+            "{reply:?}"
+        );
+        assert_eq!(ctx.mvcc.current_commit_seq() - seq, 2);
+        for i in [0, FLUSH_EVERY - 1, FLUSH_EVERY] {
+            assert_eq!(row_count(&ctx, &format!("row{i}")).await, 1);
+        }
+        for repeated in ["fresh", "row0"] {
+            let (_, reply) = run_copy(
+                &ctx,
+                sql,
+                &[
+                    copy_data(b"fresh\n"),
+                    copy_data(format!("{repeated}\n").as_bytes()),
+                    frame(b'c', &[]),
+                ],
+            )
+            .await;
+            assert!(reply.contains("23505"), "{reply:?}");
+            assert_eq!(row_count(&ctx, "fresh").await, 0);
+            assert_eq!(row_count(&ctx, "row0").await, 1);
         }
     }
 

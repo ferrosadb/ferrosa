@@ -438,7 +438,10 @@ latest change have not yet been measured.
   - **Transactional.** Inside a `BEGIN` the rows BUFFER into the transaction's write-set
     (the seam `INSERT` and `TRUNCATE` share), become visible at `COMMIT` and are discarded
     by `ROLLBACK` — the old `25001` refusal is gone. Autocommit instead stages the rows and
-    applies them in bounded `FLUSH_EVERY` batches. Either staging structure is a
+    applies them in bounded `FLUSH_EVERY` batches. Each autocommit batch tracks
+    partition tokens so a new key can skip replaying the pending write set.
+    A possible match takes the full duplicate check. Each batch uses the atomic
+    WAL commit path with a durability barrier before publication. Either staging structure is a
     threshold-bounded, spilling write-set: a write-set past
     `FERROSA_WRITE_SET_SPILL_THRESHOLD_BYTES` SPILLS rather than growing front-end memory,
     and there is deliberately **no** capacity refusal — a COPY is never declined for being
@@ -1018,15 +1021,22 @@ ferrosa has no range types — because Postgrex's type bootstrap `LEFT JOIN`s it
 ### `bigserial` (D15; `serial_id`, `pg_default`, Lean `Ferrosa.Sql.Serial`)
 
 A `bigserial`/`serial8` column is a `bigint` (implicitly `NOT NULL`) marked
-`pg.column_serial.<col>` = `bigserial`; an INSERT that omits it gets a server-generated id
-from `serial_id::next_id` (applied by the INSERT path, W2). The id is
+`pg.column_serial.<col>` = `bigserial`. Newly created standalone tables also
+store a sequence UUID in `pg.bigserial_sequence.<col>`. Omitted IDs start at
+one and use the durable counter described below, with an int8 ceiling.
+Existing tables without that sequence and replicated tables retain D15.
+Their omitted values come from `serial_id::next_id`. The id is
 `millis << 22 | node << 12 | seq` (41/10/12 bits since 2025-01-01): unique across nodes
 with distinct node tags, never repeated on one node (the sequence borrows the next
 millisecond instead of waiting, and never goes back when the clock does), positive,
 **not dense and not ordered across nodes**. The node tag is `FERROSA_PG_SERIAL_NODE_TAG`
 (0–1023, the operator assigns distinct tags); unset, a random tag is used and a WARN says
-cross-node uniqueness is then probabilistic. `serial`/`smallserial` cannot hold an id and
-are `0A000`; `CREATE SEQUENCE`, `nextval`, `setval`, `currval` and `lastval` are `0A000`
+cross-node uniqueness is then probabilistic. A standalone `serial` or `serial4` column instead
+uses a per-column int4 counter. Its data directory file `pg-serial-<uuid>.json`
+must be backed up alongside the schema. Omitted INSERT values reserve a durable
+range before the write, so rollback or failure may leave gaps. Missing counters
+fail closed. The allocator does not support pair or cluster operation.
+`smallserial` is `0A000`; `CREATE SEQUENCE`, `nextval`, `setval`, `currval` and `lastval` are `0A000`
 (through the general planner; a no-`FROM` `SELECT nextval(…)` still fails at parse in the
 narrow scalar grammar, a W1 item). Column DEFAULTs are recorded as
 `pg.column_default.<col>` (canonical SQL text) — the shared format of `pg_default`.
@@ -1080,7 +1090,7 @@ Ferrosa secondary indexes cover one column. A **single-column, non-partial, asce
 `btree`/`hash` index** is a real secondary index (built through `DdlPath`; on pair/cluster
 index creation is still refused, the existing `t_9fba4678` readiness gap). A **composite,
 partial (`WHERE`), `DESC` or `USING gin` index is accepted and recorded but builds nothing
-and is never used for planning** — those queries scan. Every index is recorded as
+and is never used for planning** — those queries scan. Each of these indexes is recorded as
 `pg.index.<name>` (JSON) on its table; names are unique per schema (`42P07`), `IF NOT
 EXISTS` is idempotent, `DROP INDEX [IF EXISTS]` removes the record and any physical index,
 a key/foreign-key index cannot be dropped (`0A000`), a missing one is `42704`. `UNIQUE`,
@@ -1241,7 +1251,7 @@ starts, apply/publication finish coherently. Connection loss around commit can l
 the client uncertain about the outcome.
 
 Positive `SET`/`RESET`/`SHOW lock_timeout` support is separate (`t_cc11529a`);
-SET/RESET remain explicitly unsupported. Native CancelRequest keys/routing and a
+SET and RESET currently apply only to application_name. Native CancelRequest keys/routing and a
 bounded reader for EOF/Terminate during execution remain separate (`t_b254fd86`,
 FMEA PG-8). Future-drop tests do not establish wire cancellation.
 Synchronous bulk staging (COPY) acquires ownership at commit and retains conservative
@@ -1405,3 +1415,48 @@ keyed by Accord's execute timestamp; every node's apply observer (the same
 `PostgresMvccApplyObserver` the MVCC layer registers) publishes applied batches to its local
 hub in execute-timestamp order. Delivery is then at most once per node and in Accord commit
 order everywhere; a node that restarts resumes from its last published timestamp.
+
+## Session settings and vectors
+
+Use `SHOW` to inspect the parameters advertised at connection startup. Only `application_name` accepts `SET` and `RESET`. Reset restores the startup value. Changes inside a transaction are local to that connection and roll back on abort.
+
+The PostgreSQL adapter maps `vector(n)` to a fixed-width float vector in storage. It accepts bracketed text and reports results over the text interface. Native pgvector binary OIDs remain outside this path.
+
+Standalone administrators can register the built-in capability with
+`CREATE EXTENSION [IF NOT EXISTS] vector`. This installs no code. Native
+vector columns also work before registration. The engine data directory
+identifies the database across connection aliases. Back up
+`pg-vector-extension.json` with the schema. The catalog records the original
+owner, public namespace and Ferrosa compatibility version `ferrosa-1`.
+Inspect `pg_extension` and `pg_available_extensions` for installed state.
+Plain duplicate creation returns 42710. Conditional duplicates preserve
+the original identity and emit a notice. Other extension names, options,
+updates and drops are unsupported.
+
+On standalone nodes, `CREATE INDEX ... USING hnsw (embedding vector_cosine_ops)`
+builds a physical HNSW index on a regular float vector with 1 to 2000 dimensions.
+The supported operator classes are `vector_cosine_ops`, `vector_ip_ops` and
+`vector_l2_ops`. The only supported build settings are `m=16` and
+`ef_construction=64`. PostgreSQL DDL uses the `ferrosa-index` vector type in
+physical index metadata. Both `pg_class` and `pg_index` expose these indexes.
+The SQL distance expression path still evaluates exact results. This DDL does
+not switch the SQL planner to approximate search.
+
+An INSERT without a column list binds VALUES to declared columns in order, skipping synthetic keys. Trailing columns follow the same defaults as an explicit partial column list.
+
+## Information schema
+
+The listener exposes a subset of information_schema.tables and
+information_schema.columns from live schema metadata. It reports schema and
+table names, base-table type, column names, ordinal positions, SQL type names
+and nullability. System columns are omitted. Type names follow the PostgreSQL
+mapping of the stored type, which can lose distinctions between DDL aliases.
+
+## Single-list IVFFlat
+
+Standalone nodes accept `CREATE INDEX ix ON items USING ivfflat (v vector_l2_ops) WITH (lists=1)`.
+Simple column projections with ascending L2 distance and a literal LIMIT can
+use a single stable flushed generation and score its full-precision postings.
+The executor orders the selected rows again using the original SQL expression.
+Filters, joins, overlays, historical images and incomplete coverage use ordinary
+SQL scans. Multi-list training, probes and replicated index DDL are unsupported.

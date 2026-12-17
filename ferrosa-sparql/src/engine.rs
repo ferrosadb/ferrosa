@@ -573,9 +573,26 @@ fn steps_may_bind_rdf12(steps: &[planner::PlanStep]) -> bool {
     use planner::PlanStep;
     steps.iter().any(|step| match step {
         PlanStep::Extend { expression, .. } => expression_may_be_rdf12(expression),
-        PlanStep::Join { left, right } => steps_may_bind_rdf12(left) || steps_may_bind_rdf12(right),
-        PlanStep::Count { input, .. } => steps_may_bind_rdf12(input),
-        PlanStep::Triple(_) | PlanStep::Filter(_) => false,
+        PlanStep::Values(rows) => rows
+            .iter()
+            .any(|row| row.values().any(|v| v.requires_json12())),
+        PlanStep::Optional(input, _) | PlanStep::Minus(input) | PlanStep::Exists(input, _) => {
+            steps_may_bind_rdf12(input)
+        }
+        PlanStep::Union(left, right) | PlanStep::Join { left, right } => {
+            steps_may_bind_rdf12(left) || steps_may_bind_rdf12(right)
+        }
+        PlanStep::Count {
+            input, aggregates, ..
+        } => {
+            steps_may_bind_rdf12(input)
+                || aggregates.iter().any(|(_, spec)| {
+                    spec.expression
+                        .as_ref()
+                        .is_some_and(expression_may_be_rdf12)
+                })
+        }
+        PlanStep::ProjectOrdered { .. } | PlanStep::Triple(_) | PlanStep::Filter(_) => false,
     })
 }
 

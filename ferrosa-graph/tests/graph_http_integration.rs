@@ -2396,7 +2396,7 @@ async fn aggregate_distinct_deduplicates_inputs_per_group() {
     assert_eq!(rows.len(), 1);
     let row = rows[0].as_array().expect("aggregate row");
     assert_eq!(row[0], serde_json::json!(2));
-    assert_eq!(row[1], serde_json::json!(30.0));
+    assert_eq!(row[1], serde_json::json!(30));
     assert_eq!(row[2], serde_json::json!(15.0));
     let mut collected = row[3]
         .as_array()
@@ -2706,7 +2706,7 @@ async fn relationship_type_alternatives_match_any_listed_type() {
 }
 
 #[tokio::test]
-async fn multi_label_node_patterns_return_explicit_boundary_error() {
+async fn multi_label_match_requires_every_label() {
     let (schema, storage, _dir) = setup();
     create_social_graph_schema(&schema);
     register_social_tables_with_storage(&storage);
@@ -2723,15 +2723,9 @@ async fn multi_label_node_patterns_return_explicit_boundary_error() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::OK);
     let body = response_json(resp).await;
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("multi-label node patterns are not yet supported"),
-        "unexpected error: {body:?}"
-    );
+    assert_eq!(body["rows"], serde_json::json!([]));
 }
 
 #[tokio::test]
@@ -3123,6 +3117,23 @@ async fn http_query_missing_param_returns_validation_error() {
 }
 
 #[tokio::test]
+async fn http_standalone_with_projects_one_initial_binding() {
+    let (schema, storage, _dir) = setup();
+    create_social_graph_schema(&schema);
+    register_social_tables_with_storage(&storage);
+    let request = json_request(
+        "POST",
+        "/graph/query",
+        Some(serde_json::json!({"query":"WITH 1 AS x RETURN x","keyspace":"social"})),
+    );
+    let response = build_app(schema, storage).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    assert_eq!(body["columns"], serde_json::json!(["x"]));
+    assert_eq!(body["rows"], serde_json::json!([[1]]));
+}
+
+#[tokio::test]
 async fn http_unsupported_cypher_clauses_return_explicit_400() {
     let (schema, storage, _dir) = setup();
     create_social_graph_schema(&schema);
@@ -3134,16 +3145,11 @@ async fn http_unsupported_cypher_clauses_return_explicit_400() {
             "unsupported statement keyword: Keyword(Optional)",
         ),
         (
-            "WITH 1 AS x RETURN x",
-            "unsupported Cypher clause: Keyword(With)",
-        ),
-        (
             "MATCH (n) RETURN n WITH n RETURN n",
             "unsupported Cypher clause: Keyword(With)",
         ),
         (
-            // Bare top-level CALL (stored procedure) is still unsupported; only the
-            // `CALL {}` subquery form (which requires a driving query) is supported.
+            // Catalog calls currently require YIELD and RETURN.
             "CALL db.labels()",
             "unsupported Cypher clause: Keyword(Call)",
         ),

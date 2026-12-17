@@ -199,3 +199,18 @@ fn a_non_jsonb_left_operand_is_refused() {
         other => panic!("int has no ->: {other:?}"),
     }
 }
+
+#[test]
+fn containment_and_numeric_member_cast() {
+    assert_eq!(
+        select(
+            r#"SELECT doc @> '{"result":{"k":1.0}}', (doc->'result'->'k')::int, doc @> '{"result":[null,1]}' FROM d ORDER BY id"#
+        ),
+        vec![
+            vec![Value::Bool(true), Value::Int(1), Value::Bool(false)],
+            vec![Value::Bool(false), Value::Null, Value::Bool(true)],
+            vec![Value::Bool(false), Value::Null, Value::Bool(false)],
+            vec![Value::Null, Value::Null, Value::Null],
+        ]
+    );
+}

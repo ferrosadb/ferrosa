@@ -535,3 +535,10 @@ by maximum score per doc key, sorts score descending with a doc-key tie-break,
 and applies the global LIMIT. Peers that do not advertise the capability fail
 cleanly instead of receiving an unknown message type. The legacy key-only
 `fulltext_search` API and streaming path remain available.
+
+### Standalone PostgreSQL extension registration
+
+Pair and Raft schema projections initialize vector_extension to None.
+The PostgreSQL built-in registration belongs to a standalone database and
+does not change the peer wire format. Pair and cluster nodes cannot install
+the extension through their DDL paths.

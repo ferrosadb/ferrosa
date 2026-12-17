@@ -385,6 +385,7 @@ fn plain_query(
     Query {
         sources,
         filter,
+        windows: Vec::new(),
         mode: Mode::Plain { project },
         columns,
         hidden: 0,

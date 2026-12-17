@@ -800,3 +800,49 @@ aborts startup naming the variable (`tunables::validate_env`).
 | `write_batch_yields` | `FERROSA_CQL_WRITE_BATCH_YIELDS` | 1 | times a response batch lets its worker's queued handlers run before flushing, while other requests on the connection are in flight; `0` flushes as soon as the channel is empty (`0..=64`) |
 | `read_chunk_bytes` | `FERROSA_CQL_READ_CHUNK_BYTES` | 32768 | room a read buffer is refilled to (`1024..=16777216`) |
 | `min_read_room_bytes` | `FERROSA_CQL_MIN_READ_ROOM_BYTES` | a quarter of the chunk | least room offered to a read (at most the chunk) |
+
+## Cell metadata and list paths
+
+Keyed reads obtain WRITETIME and TTL from live cells. List updates by index
+resolve a live element path before writing. List subtraction tombstones all
+matching paths, including duplicates. These operations require a partition
+read. Append and prepend generate paths directly.
+
+### Vector search and numeric literals
+
+A float vector SAI index takes an explicit `similarity_function` of
+`euclidean`, `cosine` or `dot_product`. ANN OF uses the same metric for
+candidate retrieval and final ranking. If several metrics index one column,
+ANN OF reports the ambiguity. Specify a single metric for a CQL ANN column.
+
+Decimal literals retain significant digits and trailing scale through parsing
+and cached statement binding. The decimal exponent adjusts the signed scale
+without expanding a power of ten.
+
+## CQL mutation and metadata support
+
+Standalone whole-row DELETE supports a complete partition key, optional
+clustering equality prefix and scalar bounds on the next clustering column.
+The timestamp suppresses older and equal writes even after restart. Column,
+transactional and conditional slices are refused. Archive and snapshot
+restrictions apply to the local range journal.
+
+Conditional UPDATE batches require distinct full row keys in one partition
+and one table. Integer arithmetic transactions validate all reads before
+committing the write set. A failed condition or stale read aborts the set.
+ScyllaDB Rust Driver 1.10 or newer receives native vector schema names during
+metadata discovery. Unknown clients and older versions retain blob metadata.
+
+## Native UDT fields
+
+CQL supports `UPDATE places SET address.zip = ? WHERE id = ?` on
+non-frozen UDT columns created or added with the field layout. A prepared
+marker takes the declared field type. Each assignment writes a timestamped
+cell with a two-byte position. Other fields need no read or rewrite. A null
+value deletes that field. Whole-value writes shadow older fields. Frozen
+values still require whole-value replacement. Duplicate fields and mixtures
+of a whole column and its fields are rejected before the write.
+
+UDTs are schema types. The WASM function runtime does not participate.
+Legacy whole-value columns without the field layout require migration
+before partial updates. No automatic migration runs at startup.

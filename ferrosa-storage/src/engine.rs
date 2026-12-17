@@ -2891,10 +2891,48 @@ pub fn resolve_vector_index_method(
     match options.get("method").map(String::as_str) {
         None | Some("hnsw") => Ok(VectorIndexMethod::Hnsw),
         Some("hvq") => Ok(VectorIndexMethod::QuantizedIvf),
+        Some("ivfflat") if options.get("lists").is_some_and(|s| s == "1") => {
+            Ok(VectorIndexMethod::IvfFlat)
+        }
+        Some("ivfflat") => Err(ferrosa_common::Error::InvalidFormat(
+            "IVFFlat needs lists=1".into(),
+        )),
         Some(other) => Err(ferrosa_common::Error::InvalidFormat(format!(
-            "unknown vector index method '{other}' (expected 'hnsw' or 'hvq')"
+            "unknown vector index method '{other}' (expected 'hnsw', 'ivfflat' or 'hvq')"
         ))),
     }
+}
+
+/// Resolve the persisted metric identically at creation, replica apply and restart.
+/// Missing options preserve historical L2. HVQ only supports L2 artifacts.
+pub fn resolve_vector_metric(
+    options: &HashMap<String, String>,
+) -> ferrosa_common::Result<ferrosa_index::DistanceMetric> {
+    use ferrosa_index::DistanceMetric;
+    let value = options
+        .get("similarity_function")
+        .map_or("euclidean", String::as_str);
+    let metric = if value.eq_ignore_ascii_case("euclidean") || value.eq_ignore_ascii_case("l2") {
+        DistanceMetric::L2
+    } else if value.eq_ignore_ascii_case("cosine") {
+        DistanceMetric::Cosine
+    } else if value.eq_ignore_ascii_case("dot_product")
+        || value.eq_ignore_ascii_case("inner_product")
+    {
+        DistanceMetric::InnerProduct
+    } else {
+        return Err(ferrosa_common::Error::InvalidFormat(format!(
+            "unknown vector similarity_function '{value}'"
+        )));
+    };
+    if metric != DistanceMetric::L2
+        && resolve_vector_index_method(options)? != VectorIndexMethod::Hnsw
+    {
+        return Err(ferrosa_common::Error::InvalidFormat(
+            "IVF requires euclidean similarity".into(),
+        ));
+    }
+    Ok(metric)
 }
 
 /// Partition-key column NAMES per table, in key order, for
@@ -6092,6 +6130,7 @@ impl StorageEngine {
         // table's rows.
         if crate::table_drops::is_pending_sweep(&config.data_dir, &schema.keyspace, &schema.table)?
         {
+            crate::range_tombstone::remove_mirror(config, &table_id)?;
             if table_dir.exists() {
                 std::fs::remove_dir_all(&table_dir).map_err(|e| {
                     ferrosa_common::Error::InvalidFormat(format!(
@@ -6169,6 +6208,19 @@ impl StorageEngine {
         // collide in the pool key space. The pool already holds the (bounded)
         // set of readers validated last during the transient startup loop above,
         // keyed by this same `table_id`, so they remain cache-warm.
+        store
+            .range_deletions
+            .load(store.flush_dir(), &store.clustering_order())?;
+        if let Some(dir) = crate::range_tombstone::mirror_path(config, &table_id) {
+            let order = store.clustering_order();
+            Arc::get_mut(&mut store.range_deletions)
+                .ok_or_else(|| {
+                    ferrosa_common::Error::InvalidData("range registry already published".into())
+                })?
+                .attach_mirror(dir, &order)?;
+        } else if !store.range_deletions.is_empty() && config.object_store.is_some() {
+            return Err(ferrosa_common::Error::InvalidData(format!("cannot open {table_id} with object storage: local clustering range tombstones require standalone mode")));
+        }
         store.attach_reader_pool(reader_pool, table_id.to_string());
         for gen in &index_failures {
             store.mark_index_unavailable(gen);
@@ -6589,6 +6641,7 @@ impl StorageEngine {
     }
 
     fn delete_table_directory(&self, table_id: &TableId) -> ferrosa_common::Result<()> {
+        crate::range_tombstone::remove_mirror(&self.config, table_id)?;
         let table_dir = self
             .config
             .data_dir
@@ -7380,12 +7433,12 @@ impl StorageEngine {
                 return Ok(false);
             };
             let method = resolve_vector_index_method(options)?;
-            self.add_vector_index_with_method(
+            self.add_vector_index_with_options(
                 table_id,
                 index_name,
                 column_position,
                 dimension,
-                method,
+                options,
             )?;
             tracing::info!(
                 keyspace = table_id.keyspace(),
@@ -8242,20 +8295,59 @@ impl StorageEngine {
         dimension: usize,
         method: VectorIndexMethod,
     ) -> ferrosa_common::Result<()> {
+        self.install_vector_index(
+            table_id,
+            dimension,
+            method,
+            VectorIndexConfig {
+                index_name: index_name.to_owned(),
+                column_position,
+                metric: ferrosa_index::DistanceMetric::L2,
+                ef_construction: 64,
+                m: 16,
+            },
+        )
+    }
+
+    /// Register a persisted vector index without losing its similarity function.
+    pub fn add_vector_index_with_options(
+        &self,
+        table_id: &TableId,
+        index_name: &str,
+        column_position: usize,
+        dimension: usize,
+        options: &HashMap<String, String>,
+    ) -> ferrosa_common::Result<()> {
+        self.install_vector_index(
+            table_id,
+            dimension,
+            resolve_vector_index_method(options)?,
+            VectorIndexConfig {
+                index_name: index_name.to_owned(),
+                column_position,
+                metric: resolve_vector_metric(options)?,
+                ef_construction: 64,
+                m: 16,
+            },
+        )
+    }
+
+    fn install_vector_index(
+        &self,
+        table_id: &TableId,
+        dimension: usize,
+        method: VectorIndexMethod,
+        config: VectorIndexConfig,
+    ) -> ferrosa_common::Result<()> {
         let state = self.require_table(table_id)?;
+        let index_name = config.index_name.clone();
         state
             .store
-            .set_vector_index_dimension(index_name, dimension);
-        let config = VectorIndexConfig {
-            index_name: index_name.to_string(),
-            column_position,
-            metric: ferrosa_index::DistanceMetric::L2,
-            ef_construction: 64,
-            m: 16,
-        };
+            .set_vector_index_dimension(&index_name, dimension);
         self.rotate_for_index_ddl(table_id, &state, |store| {
             let outcome = match method {
                 VectorIndexMethod::Hnsw => store.add_vector_index(config)?,
+                VectorIndexMethod::IvfFlat => store.add_vector_index_with_method(config, method)?,
                 VectorIndexMethod::QuantizedIvf => store.add_quantized_vector_index(config)?,
             };
             Ok(((), outcome))
@@ -8264,7 +8356,7 @@ impl StorageEngine {
         // before it existed, compacted without vector sidecars, or a restart
         // after a crashed build) are rebuilt in the background; ANN refuses
         // over the index until they are.
-        self.spawn_vector_repair_if_needed(table_id, index_name);
+        self.spawn_vector_repair_if_needed(table_id, &index_name);
         Ok(())
     }
 
@@ -8617,6 +8709,24 @@ impl StorageEngine {
     ) -> ferrosa_common::Result<VectorIndexMethod> {
         let state = self.require_table(table_id)?;
         Ok(state.store.vector_index_method(index_name))
+    }
+
+    /// Number of scoped postings scored on completed exact one-list scans.
+    pub fn ivfflat_list_visits(&self, table: &TableId) -> ferrosa_common::Result<u64> {
+        Ok(self.require_table(table)?.store.ivfflat_list_visits())
+    }
+
+    /// Exact single-generation SQL candidate set, or None for a normal scan.
+    pub fn exact_ivfflat(
+        &self,
+        table: &TableId,
+        index: &str,
+        query: &[f32],
+        k: usize,
+    ) -> ferrosa_common::Result<Option<Vec<Partition>>> {
+        self.require_table(table)?
+            .store
+            .exact_ivfflat(index, query, k)
     }
 
     /// Run an ANN search on a registered table vector index.
@@ -12192,6 +12302,7 @@ impl StorageEngine {
                 table_id.keyspace(),
                 table_id.table(),
             )?;
+            crate::range_tombstone::remove_mirror(&self.config, table_id)?;
             if let Err(e) = std::fs::remove_dir_all(&table_dir) {
                 tracing::error!(
                     table = %table_id,
@@ -12652,6 +12763,16 @@ impl StorageEngine {
         // Step 2: Record commit log position.
         let position = self.commit_log_position();
 
+        if self
+            .tables
+            .load()
+            .values()
+            .any(|table| !table.store.range_deletions.is_empty())
+        {
+            return Err(ferrosa_common::Error::InvalidData(
+                "snapshot refused: local clustering range tombstones cannot be exported".into(),
+            ));
+        }
         // Step 3: Load the live manifest once it lists what step 1 flushed, and
         // the schema, from S3.
         let manifest = self
@@ -29302,6 +29423,14 @@ mod tests {
 
     /// Persist a vector index on `val` the way the DDL write path does.
     fn persist_vector_index_row(engine: &StorageEngine, name: &str) {
+        persist_vector_index_options(engine, name, std::collections::HashMap::new());
+    }
+
+    fn persist_vector_index_options(
+        engine: &StorageEngine,
+        name: &str,
+        options: std::collections::HashMap<String, String>,
+    ) {
         let meta = ferrosa_schema::metadata::index::IndexMetadata {
             keyspace: "test_ks".to_string(),
             table: "test_table".to_string(),
@@ -29309,7 +29438,7 @@ mod tests {
             index_type: ferrosa_index::IndexType::Vector,
             target_columns: vec!["val".to_string()],
             filter_predicate: None,
-            options: std::collections::HashMap::new(),
+            options,
         };
         let row = ferrosa_schema::system::persistence::index_to_rows(&meta);
         engine
@@ -29371,6 +29500,70 @@ mod tests {
             .into_iter()
             .map(|p| p.key.key.as_bytes().to_vec())
             .collect()
+    }
+
+    #[test]
+    fn vector_metric_survives_reload_and_applies_to_new_writes() {
+        for (metric, winner, method) in [
+            ("cosine", "aligned", "hnsw"),
+            ("dot_product", "largest", "hnsw"),
+            ("euclidean", "nearest", "hnsw"),
+            ("euclidean", "nearest", "ivfflat"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let tid = table_id();
+            {
+                let engine =
+                    StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None).unwrap();
+                engine.register_table(vector_test_schema()).unwrap();
+                engine.register_system_tables().unwrap();
+                let mut options = std::collections::HashMap::from([(
+                    "similarity_function".into(),
+                    metric.into(),
+                )]);
+                if method == "ivfflat" {
+                    options.insert("method".into(), method.into());
+                    options.insert("lists".into(), "1".into());
+                }
+                engine
+                    .add_vector_index_with_options(&tid, "vec_idx", 0, 3, &options)
+                    .unwrap();
+                persist_vector_index_options(&engine, "vec_idx", options);
+                engine
+                    .flush(&TableId::new("system_schema", "indexes"))
+                    .unwrap();
+                engine.shutdown().unwrap();
+            }
+            let engine = reopen_with_indexes(dir.path());
+            for (key, v) in [
+                ("nearest", [1., 0.1, 0.]),
+                ("aligned", [2., 0., 0.]),
+                ("largest", [10., 10., 0.]),
+            ] {
+                engine
+                    .write(&tid, &make_key(key), Arc::new(vector_test_row(&v)), 1000)
+                    .unwrap();
+            }
+            for flush in [false, true] {
+                if flush {
+                    engine.flush(&tid).unwrap();
+                }
+                assert_eq!(
+                    ann_keys(&engine, &[1., 0., 0.], 1),
+                    vec![winner.as_bytes().to_vec()],
+                    "{metric} flush={flush}"
+                );
+            }
+            engine.shutdown().unwrap();
+            drop(engine);
+            let engine = reopen_with_indexes(dir.path());
+            assert_eq!(
+                ann_keys(&engine, &[1., 0., 0.], 1),
+                vec![winner.as_bytes().to_vec()],
+                "{method} {metric} after restart"
+            );
+            engine.shutdown().unwrap();
+        }
     }
 
     /// T4: the set of scopes with a flushed scoped vector sidecar lived only

@@ -11,7 +11,8 @@
 //!   nothing and is never used for planning**: queries that would have used it scan. This is
 //!   stated here and in the README rather than pretended otherwise. Its predicate must parse.
 //!
-//! Every index is recorded on its table as `pg.index.<name>` = a JSON description
+//! vector index uses the physical vector catalog and the storage readiness check.
+//! Every other index is recorded on its table as `pg.index.<name>` = a JSON description
 //! (`""` once dropped). Index names are unique per schema (`42P07`); `IF NOT EXISTS` over an
 //! existing name is a no-op. `DROP INDEX` of a recorded index removes the record (and the
 //! physical index, if built); the indexes behind a primary or foreign key cannot be dropped
@@ -122,6 +123,9 @@ pub(crate) async fn execute_create_index(
             &format!("relation \"{}\" already exists", stmt.name),
         )];
     }
+    if matches!(stmt.method.as_str(), "hnsw" | "ivfflat") {
+        return create_vector_index(executor, keyspace, meta, &stmt).await;
+    }
     let builds = stmt.columns.len() == 1
         && !stmt.columns[0].1
         && stmt.predicate.is_none()
@@ -152,6 +156,72 @@ pub(crate) async fn execute_create_index(
     done("CREATE INDEX")
 }
 
+/// Physical metadata carries ownership and operator class so schema replay,
+/// catalog visibility and DROP all consult the same record.
+pub(crate) fn is_pg_vector_index(index: &ferrosa_schema::IndexMetadata) -> bool {
+    index.index_type == ferrosa_index::IndexType::Vector && index.options.contains_key("pg_opclass")
+}
+
+async fn create_vector_index(
+    executor: &dyn DdlExecutor,
+    ks: &str,
+    meta: &ferrosa_schema::TableMetadata,
+    stmt: &CreateIndexStmt,
+) -> Vec<BackendMessage> {
+    use ferrosa_common::cql_type::CqlType;
+    let [(column, false)] = stmt.columns.as_slice() else {
+        return vec![error_response("0A000", "vector index requires one column")];
+    };
+    let col = &meta.columns[column];
+    if col.kind != ferrosa_schema::ColumnKind::Regular
+        || !matches!(ferrosa_row_bridge::parse_cql_type(&col.column_type),Ok(CqlType::Vector(element,1..=2000)) if *element==CqlType::Float)
+    {
+        return vec![error_response(
+            "42804",
+            "vector index requires a regular vector(float) column of dimension 1 to 2000",
+        )];
+    }
+    let opclass = stmt.vector_opclass.as_deref().unwrap_or_default();
+    let metric = match opclass {
+        "vector_l2_ops" => "euclidean",
+        "vector_cosine_ops" => "cosine",
+        "vector_ip_ops" => "dot_product",
+        _ => {
+            return vec![error_response(
+                "42704",
+                "unknown vector index operator class",
+            )]
+        }
+    };
+    let mut options = HashMap::from([
+        ("method".into(), stmt.method.clone()),
+        ("similarity_function".into(), metric.into()),
+        ("pg_opclass".into(), opclass.into()),
+    ]);
+    if stmt.method == "ivfflat" {
+        options.insert("lists".into(), "1".into());
+    } else {
+        options.insert("m".into(), "16".into());
+        options.insert("ef_construction".into(), "64".into());
+    }
+    let index = ferrosa_schema::IndexMetadata {
+        keyspace: ks.into(),
+        table: meta.name.clone(),
+        name: stmt.name.clone(),
+        index_type: ferrosa_index::IndexType::Vector,
+        target_columns: vec![column.clone()],
+        filter_predicate: None,
+        options,
+    };
+    match executor.create_vector_index(index, meta.id).await {
+        Ok(()) => done("CREATE INDEX"),
+        Err(e) => vec![error_response(
+            "58000",
+            &format!("vector index build failed: {e}"),
+        )],
+    }
+}
+
 /// `DROP INDEX`.
 pub(crate) async fn execute_drop_index(
     env: DdlEnv<'_>,
@@ -161,6 +231,17 @@ pub(crate) async fn execute_drop_index(
     for target in stmt.names {
         let keyspace = target.schema.as_deref().unwrap_or(env.default_schema);
         let name = target.table;
+        if let Some(index) = env
+            .view
+            .indexes
+            .values()
+            .find(|idx| idx.keyspace == keyspace && idx.name == name && is_pg_vector_index(idx))
+        {
+            if let Err(e) = executor.drop_index(keyspace, &index.table, &name).await {
+                return vec![error_response("58000", &format!("DROP INDEX failed: {e}"))];
+            }
+            continue;
+        }
         let Some(table) = owner(&env.view, keyspace, &name) else {
             if physical(&env.view, keyspace, &name).is_some() {
                 return vec![error_response(

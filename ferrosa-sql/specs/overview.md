@@ -139,3 +139,56 @@ Eligible unfiltered, single-table `COUNT(*)` calls the optional `TableProvider::
 ## Immutable scalar scan values
 
 `Value::Text` is immutable `ferrosa_common::SharedText`; `Value::Bytea` is immutable `CellBytes`. Clone and repeated projection share payload backing. Comparisons, ordering, hashing and JSON spill representation retain value semantics, with legacy string/byte-array fixtures. Construct owned strings and vectors with `.into()` to transfer their buffers. Mutable string/byte transformations create new values explicitly. The direct dependency on ferrosa-common supplies these shared value types.
+
+## Predicates, ordering and scalar expressions
+
+The parser binds concatenation before pattern comparison. Negation wraps the comparison to preserve SQL NULL semantics. Evaluation keeps borrowed character iterators for the input, pattern and last wildcard. Both memory and spill sorting use the same comparator for explicit null placement.
+
+Exact vector distance is a scalar operation. Ordering by distance computes a sort key alongside the projection. This path does not implement approximate indexes. Numeric operations on floating-point inputs retain the precision limits of those inputs.
+
+The two-argument integer `generate_series` source yields rows lazily, including the upper bound. A NULL bound or descending range yields no rows. Downstream sorts and joins can still buffer input.
+
+## Set operations and advanced projections
+
+The parser lowers a derived source into a private CTE. Set operations compile
+both input queries against the catalog and require the same column types.
+UNION ALL chains their streams. UNION deduplicates the chain. EXCEPT and
+INTERSECT sort tagged rows in canonical order to compare membership including
+NULLs. A recursive CTE supports a single no-FROM seed and one scalar SELECT
+over the previous row, using a lazy working row. LIMIT can stop the iteration.
+
+RIGHT and FULL joins sort matched right-side sequence numbers and merge them
+against a final replay, preserving unmatched duplicates. Window projection
+sorts on hidden partition and order keys. The default running SUM frame
+replays peers with their shared total. Sorts and replay buffers share the
+statement spill context. Explicit window frames and arbitrary window
+expressions are outside this grammar.
+
+A sole global FILTER is combined with WHERE before aggregation. Ungrouped
+boolean and text aggregates use a separate ordered fold over projected
+arguments and skip SQL NULLs. A 16 MiB combined output limit bounds the
+text held in memory. JSONB containment reads the validated object and array
+views recursively. Subscription and string functions count array elements
+and Unicode characters from one.
+
+Serial column definitions preserve the integer width in ColumnDef. The serial
+flag routes omitted values to the listener's allocator. A serial column cannot
+also declare an explicit DEFAULT or an array type.
+
+CreateIndexStmt carries the explicit vector operator class for HNSW. The
+parser permits m=16 and ef_construction=64 once each. The PostgreSQL adapter
+checks the bound column and passes these fixed builder settings to storage.
+
+### Built-in extension syntax
+
+`CREATE EXTENSION [IF NOT EXISTS] vector` parses as a typed statement.
+Unquoted names fold to lowercase. Quoted names must match exactly.
+The PostgreSQL listener handles privileges and persistence. Other names,
+extension options, ALTER EXTENSION and DROP EXTENSION are unsupported.
+
+## Single-list IVFFlat
+
+The IVFFlat grammar requires one vector_l2_ops key and one explicit
+`WITH (lists=1)` clause. The listener can request a full-precision single-list
+scan for an ascending L2 distance with a literal LIMIT. Other vector operators
+continue to use the exact SQL expression evaluator.
