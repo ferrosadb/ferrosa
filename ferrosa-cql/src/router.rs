@@ -3488,8 +3488,9 @@ fn lwt_gate_verdict(
     check: &crate::lwt_condition::LwtCheck,
     clustering: &[u8],
     agreed_row: Option<&[u8]>,
+    columns: Option<&Arc<ColumnLayout>>,
 ) -> Result<bool, CqlError> {
-    let agreed = decode_agreed_row_to_map(schema, ks, table, clustering, agreed_row)?;
+    let agreed = decode_agreed_row_to_map(schema, ks, table, clustering, agreed_row, columns)?;
     Ok(crate::accord_router::eval_lwt_check(check, agreed).applied)
 }
 
@@ -4507,6 +4508,8 @@ fn stage_dml(
 /// The replica returns every live row of the partition; only the row at
 /// `clustering` (the statement's own row) is decoded.
 ///
+/// `columns` is what the cells are numbered by, when the bytes do not say.
+///
 /// Returns `Ok(None)` when that row is absent at `t`.
 fn decode_agreed_row_to_map(
     schema: &Schema,
@@ -4514,6 +4517,7 @@ fn decode_agreed_row_to_map(
     table: &str,
     clustering: &[u8],
     agreed_row: Option<&[u8]>,
+    columns: Option<&Arc<ColumnLayout>>,
 ) -> Result<Option<HashMap<String, Option<CqlValue>>>, CqlError> {
     use ferrosa_storage::Mutation;
 
@@ -4522,8 +4526,11 @@ fn decode_agreed_row_to_map(
         Some(b) => b,
     };
 
-    let mutation = Mutation::deserialize_planned(bytes)
+    let mut mutation = Mutation::deserialize_planned(bytes)
         .map_err(|e| CqlError::ServerError(format!("failed to decode LWT read-vote row: {e}")))?;
+    if let Some(columns) = columns {
+        mutation.layout = Some(Arc::clone(columns));
+    }
 
     let snap = schema.snapshot();
     let table_meta = snap
@@ -4871,24 +4878,27 @@ async fn route_lwt_via_accord(
         let gate_err: Arc<std::sync::Mutex<Option<CqlError>>> =
             Arc::new(std::sync::Mutex::new(None));
         let gate_err_w = gate_err.clone();
-        let gate = Box::new(move |row: Option<&[u8]>| -> bool {
-            match lwt_gate_verdict(
-                &schema,
-                &gate_ks,
-                &gate_table,
-                &check,
-                &gate_clustering,
-                row,
-            ) {
-                Ok(applied) => applied,
-                Err(e) => {
-                    *gate_err_w.lock().expect("gate_err mutex poisoned") = Some(e);
-                    // Refuse to apply on a decode error (fail closed); the real
-                    // error is surfaced below.
-                    false
+        let gate = Box::new(
+            move |row: Option<&[u8]>, columns: Option<&Arc<ColumnLayout>>| {
+                match lwt_gate_verdict(
+                    &schema,
+                    &gate_ks,
+                    &gate_table,
+                    &check,
+                    &gate_clustering,
+                    row,
+                    columns,
+                ) {
+                    Ok(applied) => applied,
+                    Err(e) => {
+                        *gate_err_w.lock().expect("gate_err mutex poisoned") = Some(e);
+                        // Refuse to apply on a decode error (fail closed); the real
+                        // error is surfaced below.
+                        false
+                    }
                 }
-            }
-        });
+            },
+        );
         driver = driver.with_condition_gate(gate);
         // Stash the error cell so the post-run match can surface a decode failure
         // rather than reporting a bogus [applied]=false.
@@ -5003,7 +5013,10 @@ async fn finish_lwt_via_accord(
             let result = crate::accord_router::encode_lwt_result(&lwt, ks, table, &cond_cols);
             Ok(RouteResult::Result(result))
         }
-        Err(AccordDriverError::ConditionNotMet { current_row }) => {
+        Err(AccordDriverError::ConditionNotMet {
+            current_row,
+            columns,
+        }) => {
             // The IF condition did NOT hold — and the mutation was NOT applied
             // (the driver aborted before the Apply phase). Return [applied]=false
             // with the real current row from the F+1-agreed read-vote.
@@ -5012,8 +5025,14 @@ async fn finish_lwt_via_accord(
             } else {
                 Some(current_row.as_slice())
             };
-            let agreed =
-                decode_agreed_row_to_map(&state.schema, ks, table, clustering, agreed_bytes)?;
+            let agreed = decode_agreed_row_to_map(
+                &state.schema,
+                ks,
+                table,
+                clustering,
+                agreed_bytes,
+                columns.as_ref(),
+            )?;
             let row_exists = agreed.is_some();
             let lwt = crate::accord_router::LwtResult {
                 applied: false,
@@ -41322,6 +41341,7 @@ mod tests {
             &check,
             &write.clustering,
             row.as_deref(),
+            None,
         )
     }
 

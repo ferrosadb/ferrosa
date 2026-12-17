@@ -109,14 +109,14 @@ fn engine_v(engine: &Arc<StorageEngine>, pk: &str) -> Option<i32> {
 }
 
 fn if_v_eq_gate(expected: i32) -> ConditionGate {
-    Box::new(move |row: Option<&[u8]>| match row {
+    Box::new(move |row, _| match row {
         Some(bytes) if !bytes.is_empty() => decode_v(bytes) == Some(expected),
         _ => false,
     })
 }
 
 fn if_not_exists_gate() -> ConditionGate {
-    Box::new(|row: Option<&[u8]>| !matches!(row, Some(bytes) if !bytes.is_empty()))
+    Box::new(|row, _| !matches!(row, Some(bytes) if !bytes.is_empty()))
 }
 
 struct NoopListener;
@@ -337,7 +337,7 @@ async fn a_failed_cas_on_a_legacy_row_reports_its_value() {
         let (a, b, _dirs) = seed_both(seed, "head", 50);
         let (coord, replica) = cluster(a, b).await;
         match lwt(&coord, &replica, "head", 77, if_v_eq_gate(49)).await {
-            Err(AccordDriverError::ConditionNotMet { current_row }) => assert_eq!(
+            Err(AccordDriverError::ConditionNotMet { current_row, .. }) => assert_eq!(
                 decode_v(&current_row),
                 Some(50),
                 "{seed:?}: the current row is the legacy row"
@@ -359,7 +359,7 @@ async fn insert_if_not_exists_on_a_legacy_row_is_refused() {
         let (a, b, _dirs) = seed_both(seed, "row", 50);
         let (coord, replica) = cluster(a, b).await;
         match lwt(&coord, &replica, "row", 1, if_not_exists_gate()).await {
-            Err(AccordDriverError::ConditionNotMet { current_row }) => {
+            Err(AccordDriverError::ConditionNotMet { current_row, .. }) => {
                 assert_eq!(decode_v(&current_row), Some(50), "{seed:?}")
             }
             other => panic!("{seed:?}: IF NOT EXISTS on a legacy row must not apply: {other:?}"),

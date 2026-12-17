@@ -317,8 +317,13 @@ fn decoded_accord_read(f: &Fixture) -> (HashMap<String, Option<CqlValue>>, Vec<S
         .unwrap()
         .expect("the row exists");
     let schema = &f.state.schema;
+    // The coordinator re-encodes the votes to compare them, which leaves the
+    // columns out, and passes them beside the row.
+    let voted = ferrosa_storage::Mutation::deserialize_planned(&bytes).unwrap();
+    let mut agreed = vec![0; voted.serialized_size()];
+    voted.serialize_into(&mut agreed);
     (
-        decode_agreed_row_to_map(schema, "ks", "t", &[], Some(&bytes))
+        decode_agreed_row_to_map(schema, "ks", "t", &[], Some(&agreed), voted.layout.as_ref())
             .unwrap()
             .expect("the row exists"),
         decode_commit_read_json(schema, "ks", "t", &bytes).unwrap(),

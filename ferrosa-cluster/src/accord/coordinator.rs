@@ -531,6 +531,9 @@ pub enum AccordDriverError {
     ConditionNotMet {
         /// Serialized current row from the first dissenting replica.
         current_row: Vec<u8>,
+        /// The columns `current_row` is numbered by, when the read-vote named
+        /// them.
+        columns: Option<Arc<ferrosa_storage::column_layout::ColumnLayout>>,
     },
     /// A PostgreSQL transaction's Accord replicas have observed a newer
     /// conflicting marker timestamp than its captured MVCC snapshot.
@@ -593,9 +596,16 @@ impl std::error::Error for AccordDriverError {}
 
 /// Generic-`IF` condition gate: given the F+1-agreed row bytes at `t`
 /// (`None` if the row was absent), returns `true` iff the IF predicate holds
-/// (the write should apply). Injected by the CQL router; see
+/// (the write should apply). The second argument is the columns the row is
+/// numbered by: the gate's schema can be one `ALTER` away from them, so it
+/// decodes by name. They are passed beside the row because appending them
+/// would copy it. Injected by the CQL router; see
 /// [`AccordCoordinatorDriver::with_condition_gate`].
-pub type ConditionGate = Box<dyn Fn(Option<&[u8]>) -> bool + Send + Sync>;
+pub type ConditionGate = Box<
+    dyn Fn(Option<&[u8]>, Option<&Arc<ferrosa_storage::column_layout::ColumnLayout>>) -> bool
+        + Send
+        + Sync,
+>;
 
 /// What the Apply fan-out observed — the evidence the abandon decision turns on.
 ///
@@ -2682,17 +2692,12 @@ impl AccordCoordinatorDriver {
                 // the linearizable read: a divergent read is non-linearizable and must
                 // abort (fail loud) rather than have the coordinator guess.
                 let received = row_votes.received;
-                let mut agreed_row = row_votes.into_agreed(sq).ok_or_else(|| {
+                let agreed_row = row_votes.into_agreed(sq).ok_or_else(|| {
                     AccordDriverError::Network(format!(
                         "generic IF read-vote lacked F+1 ({sq}) agreement on the row at t \
                          (got {received} reads) — refusing a non-linearizable LWT"
                     ))
                 })?;
-                // The replicas answered in these columns. The gate's schema can be
-                // one ALTER away from them, so it decodes by name.
-                if let (false, Some(layout)) = (agreed_row.is_empty(), &layout) {
-                    agreed_row.extend_from_slice(layout.encoded());
-                }
 
                 // GATE THE WRITE on the IF condition. The coordinator owns the table
                 // schema (via the injected gate, which wraps the canonical
@@ -2706,7 +2711,7 @@ impl AccordCoordinatorDriver {
                 // row bytes, so the gate's verdict is identical everywhere.
                 if let Some(gate) = &self.condition_gate {
                     let current = (!agreed_row.is_empty()).then_some(agreed_row.as_slice());
-                    if !gate(current) {
+                    if !gate(current, layout.as_ref()) {
                         tracing::debug!(
                             txn_id = ?txn_id,
                             "accord: generic IF condition not met — [applied]=false, no Apply"
@@ -2717,6 +2722,7 @@ impl AccordCoordinatorDriver {
                         self.finalize_no_write().await;
                         return Err(AccordDriverError::ConditionNotMet {
                             current_row: agreed_row,
+                            columns: layout,
                         });
                     }
                 }
@@ -2740,6 +2746,7 @@ impl AccordCoordinatorDriver {
                         self.finalize_no_write().await;
                         return Err(AccordDriverError::ConditionNotMet {
                             current_row: dissenting_row,
+                            columns: None,
                         });
                     }
                     ExistenceVoteDecision::QuorumUnavailable => {
@@ -7836,7 +7843,7 @@ mod tests {
             keyspace: "ks".into(),
             table: "t".into(),
         })
-        .with_condition_gate(Box::new(|row| row.is_some_and(|r| !r.is_empty())));
+        .with_condition_gate(Box::new(|row, _| row.is_some_and(|r| !r.is_empty())));
 
         let result = driver.run_transaction().await;
         assert!(
@@ -7913,16 +7920,14 @@ mod tests {
             keyspace: "ks".into(),
             table: "t".into(),
         })
-        .with_condition_gate(Box::new(move |row| {
-            seen.send(row.map(<[u8]>::to_vec)).expect("the test waits");
+        .with_condition_gate(Box::new(move |row, columns| {
+            assert!(row.is_some(), "the row exists");
+            seen.send(columns.cloned()).expect("the test waits");
             true
         }));
 
         driver.run_transaction().await.expect("the gate holds");
-        let at_gate = at_gate.recv().unwrap().expect("the row exists");
-        let voted = ferrosa_storage::Mutation::deserialize_planned(&at_gate).unwrap();
-        assert_eq!(voted.layout, Some(columns));
-        assert_eq!(driver.last_read_row(), Some(&at_gate[..]));
+        assert_eq!(at_gate.recv().unwrap(), Some(columns));
     }
 
     /// The same for `INSERT IF NOT EXISTS`: a non-replica coordinator's local
