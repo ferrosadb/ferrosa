@@ -737,6 +737,9 @@ pub struct FerrosStateMachine {
     ring_observer: Option<Arc<ArcSwap<Option<Arc<TokenRing>>>>>,
     /// What the applied state holds, readable after openraft owns this machine.
     replicated_schema: Arc<ArcSwap<super::replicated_schema::ReplicatedSchema>>,
+    /// The member this node seeded into its own state and the group has not
+    /// admitted yet. See [`Self::await_own_admission`].
+    unadmitted_seed: Arc<ArcSwap<Option<u64>>>,
     /// Optional system table writer for persisting DDL/auth mutations.
     system_writer: Option<SystemTableWriter>,
     /// Optional on-disk snapshot file for restart recovery.
@@ -830,6 +833,7 @@ impl FerrosStateMachine {
             ring: self.ring.clone(),
             ring_observer: self.ring_observer.clone(),
             replicated_schema: Arc::clone(&self.replicated_schema),
+            unadmitted_seed: Arc::clone(&self.unadmitted_seed),
             system_writer: self.system_writer.clone(),
             snapshot_path: self.snapshot_path.clone(),
             durable_applied: self.durable_applied.clone(),
@@ -1001,6 +1005,7 @@ impl FerrosStateMachine {
             ring: None,
             ring_observer: None,
             replicated_schema: Arc::default(),
+            unadmitted_seed: Arc::default(),
             system_writer: None,
             snapshot_path: None,
             durable_applied: None,
@@ -1201,6 +1206,7 @@ impl FerrosStateMachine {
             ring: None,
             ring_observer: None,
             replicated_schema: Arc::default(),
+            unadmitted_seed: Arc::default(),
             system_writer,
             snapshot_path: None,
             durable_applied: None,
@@ -1288,6 +1294,27 @@ impl FerrosStateMachine {
         self.state.token_map = token_map;
     }
 
+    /// Record that `node_id` is in this state only because this node seeded
+    /// itself there, and hand out the record (CL-78).
+    ///
+    /// The seed is never replicated, so the ring alone cannot tell the node
+    /// that no other member has it. The record holds `node_id` until the group
+    /// admits it: a `JoinNode` for it is applied, or a snapshot of the group's
+    /// state replaces this one.
+    pub(crate) fn await_own_admission(&self, node_id: u64) -> Arc<ArcSwap<Option<u64>>> {
+        debug_assert!(
+            self.state.members.contains_key(&node_id),
+            "only a seeded member can be awaiting its admission"
+        );
+        self.unadmitted_seed.store(Arc::new(Some(node_id)));
+        Arc::clone(&self.unadmitted_seed)
+    }
+
+    /// The same record, for a node whose topology was recovered, not seeded.
+    pub(crate) fn unadmitted_seed(&self) -> Arc<ArcSwap<Option<u64>>> {
+        Arc::clone(&self.unadmitted_seed)
+    }
+
     /// Read-only access to the current cluster state.
     pub fn state(&self) -> &RaftState {
         &self.state
@@ -1342,6 +1369,8 @@ impl FerrosStateMachine {
             ))));
         }
         self.sync_ring();
+        // The whole state, members included, is now the group's.
+        self.unadmitted_seed.store(Arc::new(None));
         self.publish_replicated_schema();
         self.unregister_tables_dropped_by_snapshot(&dropped);
         if let Some((_, applied)) = self
@@ -3028,6 +3057,9 @@ impl FerrosStateMachine {
                         }
                     }
                     self.sync_ring();
+                    if **self.unadmitted_seed.load() == Some(node_id) {
+                        self.unadmitted_seed.store(Arc::new(None));
+                    }
                     // Mark the new node as Building for all existing indexes.
                     for statuses in self.state.index_state_map.values_mut() {
                         statuses.entry(node_id).or_insert(IndexNodeStatus::Building);
@@ -3534,6 +3566,7 @@ impl RaftStateMachine<FerrosRaftConfig> for FerrosStateMachine {
             ring: None,          // snapshot builder doesn't need live ring
             ring_observer: None, // snapshot builder doesn't need observability ring
             replicated_schema: Arc::clone(&self.replicated_schema),
+            unadmitted_seed: Arc::clone(&self.unadmitted_seed),
             system_writer: None, // snapshot builder doesn't need system writer
             snapshot_path: self.snapshot_path.clone(),
             durable_applied: self.durable_applied.clone(),
@@ -6687,6 +6720,70 @@ pub(crate) mod tests {
             .unwrap();
 
         assert!(sm2.state().approved_nodes.contains(&host_id));
+    }
+
+    fn member(host: u128) -> (u64, NodeInfo) {
+        let host_id = uuid::Uuid::from_u128(host);
+        let info = NodeInfo {
+            host_id,
+            addr: "127.0.0.1:7000".into(),
+            data_center: "dc1".into(),
+            rack: "rack1".into(),
+            state: super::super::NodeState::Normal,
+            cql_broadcast: None,
+        };
+        (crate::raft::uuid_to_node_id(host_id), info)
+    }
+
+    fn machine_seeded_with(host: u128) -> FerrosStateMachine {
+        let (id, info) = member(host);
+        let mut sm = FerrosStateMachine::new();
+        sm.seed_topology(BTreeMap::from([(id, info)]), BTreeMap::new());
+        sm
+    }
+
+    /// CL-78: only this node's own `JoinNode` ends its wait. Another member's
+    /// admission says nothing about whether the group has this one.
+    #[tokio::test]
+    async fn a_seeded_node_is_unadmitted_until_its_own_join_is_applied() {
+        let (own_id, own) = member(1);
+        let mut sm = machine_seeded_with(1);
+        let unadmitted = sm.await_own_admission(own_id);
+        assert_eq!(**unadmitted.load(), Some(own_id));
+
+        sm.apply(vec![make_entry(1, 1, RaftOp::JoinNode(member(2).1))])
+            .await
+            .unwrap();
+        assert_eq!(**unadmitted.load(), Some(own_id), "another member joined");
+
+        sm.apply(vec![make_entry(1, 2, RaftOp::JoinNode(own))])
+            .await
+            .unwrap();
+        assert_eq!(**unadmitted.load(), None, "the group has this node now");
+    }
+
+    /// CL-78: an installed snapshot replaces the seed with the group's members.
+    #[tokio::test]
+    async fn a_group_snapshot_replaces_the_local_seed() {
+        let mut leader = FerrosStateMachine::new();
+        leader
+            .apply(vec![make_entry(1, 1, RaftOp::JoinNode(member(2).1))])
+            .await
+            .unwrap();
+        let mut builder = leader.get_snapshot_builder().await;
+        let snapshot = builder.build_snapshot().await.unwrap();
+
+        let (own_id, _) = member(1);
+        let mut sm = machine_seeded_with(1);
+        let unadmitted = sm.await_own_admission(own_id);
+        sm.install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+        assert_eq!(**unadmitted.load(), None);
+        assert!(
+            !sm.state().members.contains_key(&own_id),
+            "the ring itself now shows this node as missing"
+        );
     }
 
     /// CL-107: the object replay decides what to propose from this view, so it

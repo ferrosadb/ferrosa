@@ -351,6 +351,29 @@ The re-drive of a missing FOLLOWER has guard tests
 (`resolve_missing_voters`, `ring_admission`) but no process-level red yet: in
 the reproduction only the leader's own admission was missing.
 
+### A leader could not see that its own admission was lost (closed, 2026-12-16)
+
+The leader proposed its own admission once, if it was already the leader when it
+looked. A node elected just after that look never proposed it, and a proposal
+refused because leadership moved was not repeated. The re-drive did not cover
+it: "missing" was read from the node's own ring, where `seed_topology` had put
+the node itself without replicating it. That leader saw a complete ring, became
+ready and stopped, while every other node waited for it for good. Seen once
+under heavy load in
+`verification_membership_late_initial_five_publish_complete_routing`: five
+voters, one node ready with five replicas, the other four refusing clients with
+four.
+
+The state machine now records that the node's entry is only its own seed
+(`await_own_admission`) until its `JoinNode` is applied or a group snapshot is
+adopted. `voters_awaiting_admission` counts the node as missing until then, so no
+node finishes the wait on its own seed, and whichever node leads re-proposes its
+own admission with the others. Red before the fix:
+`a_leader_whose_own_admission_was_lost_is_still_admitted_everywhere`. Guards:
+`a_seeded_node_is_unadmitted_until_its_own_join_is_applied`,
+`a_group_snapshot_replaces_the_local_seed`,
+`a_node_that_only_seeded_itself_is_still_awaiting_admission`.
+
 **Residual:** a voter that never returns keeps its DC unready with the ERROR
 line above as its only signal. The `Direct` DDL path the election deadline
 installs remains open until the late leader swaps in `Cluster`. DDL accepted in

@@ -55,10 +55,11 @@ The crate-centric map (all crates + the runtime dependency graph) lives at
 
 - **TDD** — every feature/fix follows red-green-refactor (`/tdd`). No code lands
   without a test exercising it.
-- **Hygiene before pushing** — `cargo fmt --check`, `cargo clippy --all-targets`
-  (zero warnings), `cargo test`, and `cargo doc` with `-D warnings`, across the
-  full workspace, must pass locally. Do not push and hope. (CI also requires
-  these — the `main` merge queue gates on them.)
+- **Hygiene before pushing** — `cargo fmt --check` and `cargo clippy --all-targets`
+  (zero warnings) on the workspace, and `cargo test` and `cargo doc` with
+  `-D warnings` on the crates you changed, must pass locally. Do not push and
+  hope. The pre-push hook tests only the changed crates; CI tests the whole
+  workspace, and the `main` merge queue gates on it.
 - **Never commit to `main`** — feature branch + PR. Tag-only releases.
 - **Do not bump the version in a PR** (and never by hand): the release bot
   bumps `main` after every merge. See "Versioning" in

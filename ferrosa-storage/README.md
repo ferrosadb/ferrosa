@@ -156,7 +156,8 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   order; the device sync runs outside it, and durability is published in
   order, so a write that arrives while another sync is in flight waits for
   one device sync, not two. A caller whose entries already sit in a claimed
-  range joins that sync. A failed sync fails its own range, every later
+  range joins that sync and returns when it is done, not when a sync that
+  started meanwhile is (FMEA ST-146). A failed sync fails its own range, every later
   unpublished range and their waiters, and the next flush rewrites the
   bytes (FMEA ST-115). Three sync strategies
   (`Batch`, `Periodic`, `Group`); **default is `Periodic`** → a bounded

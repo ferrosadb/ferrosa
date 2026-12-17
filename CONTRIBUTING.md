@@ -73,6 +73,11 @@ instead of checking the versions being pushed. Network or scan failures stop
 the hook before expensive workspace tests. Refreshing the index also catches
 newly yanked releases that a warm local cache might otherwise miss.
 
+The hook then tests only the crates the push changes (`scripts/changed-crates.py`),
+with CI's flags; CI tests the whole workspace. A change to `Cargo.lock`, the root
+`Cargo.toml` or the toolchain still tests everything. To run it all yourself:
+`bash scripts/pre-push-mirror-ci.sh`.
+
 ## Development Workflow
 
 ### Branching

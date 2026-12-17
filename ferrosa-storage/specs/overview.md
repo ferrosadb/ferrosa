@@ -660,7 +660,10 @@ sync starts its own sync at once and waits for one device flush, not two.
 `last_flushed` is raised to a range's end only under `flight` and only once it
 equals that range's start, so durability is published in order even when a
 later sync finishes first. A caller whose target already lies in a claimed
-range (`planned`) joins it and issues no sync. A failed write or sync bumps
+range (`planned`) joins it and issues no sync. It waits for `planned` as it was
+when it joined, never for a range claimed later: its target can end in the
+empty head slot just past `planned`, and that slot stops counting as covered
+once a later flush moves the head (FMEA ST-146). A failed write or sync bumps
 the flight epoch: every unpublished range and every joined caller fails,
 `planned` rolls back to `last_flushed`, and the next flush rewrites the same
 bytes (they were never durable, so the no-rewrite invariant holds).

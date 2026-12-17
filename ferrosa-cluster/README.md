@@ -1002,8 +1002,10 @@ with `Overloaded`) and its frame-body buffer (tunable, loud `FrameTooLarge`).
   default 30 s) are reported, not obeyed. A missed election deadline degrades
   the node and arms the rejoin, but the wait goes on and a late leader completes
   formation. Ring admission belongs to the Raft leader: it admits itself when
-  elected and, during the initial-topology wait, re-proposes every voter missing
-  from its ring every 2 s. A follower's admission attempt is left to the leader
+  elected and, during the initial-topology wait, re-proposes every voter the
+  group has not admitted every 2 s, itself included: each node's ring starts with
+  its own local seed, which nobody else has, so a node counts itself as missing
+  until its own `JoinNode` is applied. A follower's admission attempt is left to the leader
   (`RingAdmission::LeftToLeader`), never forwarded, because the leader's
   membership-control guard refuses forwarded admissions. Only shutdown ends
   either wait (CL-78).

@@ -156,20 +156,12 @@ impl Node {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn verification_membership_late_initial_five_publish_complete_routing() {
-    let mut nodes = Vec::new();
-    for id in 1..=5u128 {
-        nodes.push(Node::start(Uuid::from_u128(id)).await);
-    }
-    // Dial all peers before explicitly invoking the production transition.
-    // The seed's captured transition view is deliberately the original three;
-    // connected_peers is the complete view the late-initialization loop sees.
-    // auto_join=false prevents reconnect-driven admissions from hiding a
-    // missing authoritative seed topology (formation is explicitly configured).
-    for source in &nodes {
+/// Connect every node to every other before the production transition is
+/// invoked explicitly.
+async fn dial_all(nodes: &[Node]) {
+    for source in nodes {
         let mut connected = Vec::new();
-        for target in &nodes {
+        for target in nodes {
             if source.id == target.id {
                 continue;
             }
@@ -188,6 +180,76 @@ async fn verification_membership_late_initial_five_publish_complete_routing() {
         }
         source.controller.connected_peers.store(Arc::new(connected));
     }
+}
+
+/// CL-78: a leader whose own ring admission was lost must still be admitted.
+///
+/// Each node seeds its own entry into its local ring, and that entry is never
+/// replicated. The proposal that replicates it is made once, at the leader
+/// check, so leadership moving at that moment loses it. The node that then
+/// leads finds itself in its own ring, sees nobody missing, and completes,
+/// while every other node waits for it for good. Here every node drops that
+/// one proposal, so whichever leads is the one nobody else has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_leader_whose_own_admission_was_lost_is_still_admitted_everywhere() {
+    let mut nodes = Vec::new();
+    for id in 1..=3u128 {
+        let node = Node::start_with(Uuid::from_u128(id), 3, false).await;
+        node.controller
+            .lose_own_admission
+            .store(true, std::sync::atomic::Ordering::Release);
+        nodes.push(node);
+    }
+    dial_all(&nodes).await;
+    for node in &nodes {
+        node.transition((**node.controller.connected_peers.load()).clone());
+    }
+    let routes_to = |node: &Node| {
+        node.controller
+            .token_ring()
+            .map_or(0, |ring| ring.replicas(42, 3).len())
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let complete = loop {
+        let complete = nodes
+            .iter()
+            .all(|node| node.controller.accepts_cql_connections() && routes_to(node) == 3);
+        if complete || tokio::time::Instant::now() >= deadline {
+            break complete;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let observed: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            (
+                node.id,
+                node.controller.accepts_cql_connections(),
+                routes_to(node),
+            )
+        })
+        .collect();
+    for node in &nodes {
+        node.controller.shutdown().await;
+        node.server.shutdown(Duration::from_millis(50)).await;
+    }
+    assert!(
+        complete,
+        "every node must route to all three and accept clients (id, accepts, replicas): {observed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn verification_membership_late_initial_five_publish_complete_routing() {
+    let mut nodes = Vec::new();
+    for id in 1..=5u128 {
+        nodes.push(Node::start(Uuid::from_u128(id)).await);
+    }
+    // The seed's captured transition view is deliberately the original three;
+    // connected_peers is the complete view the late-initialization loop sees.
+    // auto_join=false prevents reconnect-driven admissions from hiding a
+    // missing authoritative seed topology (formation is explicitly configured).
+    dial_all(&nodes).await;
     for (i, node) in nodes.iter().enumerate() {
         let mut peers = (**node.controller.connected_peers.load()).clone();
         if i == 4 {

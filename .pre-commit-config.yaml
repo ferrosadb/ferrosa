@@ -87,9 +87,9 @@ repos:
         entry: python3 scripts/semver-bump --check-message
         language: system
 
-      # Pre-push: mirror CI's `cargo test` invocation exactly (see
-      # .github/workflows/ci.yml "Run tests" step). Same workspace,
-      # same exclusions, same --skip list — running a broader suite
+      # Pre-push: CI's `cargo test` flags (see .github/workflows/ci.yml
+      # "Run tests" step) on the crates this push changes; CI runs the whole
+      # workspace. Same exclusions, same --skip list — running a broader suite
       # locally either deadlocks (integration tests that block on a
       # CI-only docker cluster) or fails on infrastructure tests CI
       # explicitly skips, neither of which catches a real bug. The
@@ -112,7 +112,7 @@ repos:
         pass_filenames: false
 
       - id: cargo-test-workspace
-        name: cargo test/nextest --workspace (pre-push, mirrors CI)
+        name: cargo test on the changed crates (pre-push, CI's flags)
         stages: [pre-push]
         entry: bash scripts/pre-push-mirror-ci.sh
         language: system

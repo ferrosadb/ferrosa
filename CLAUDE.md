@@ -128,7 +128,7 @@ update. It warns by default (some changes are genuinely doc-neutral); set
 
 ### CI must pass before pushing
 
-Agents MUST verify that all CI checks will pass locally before pushing to a remote branch or creating a PR. This means running `cargo fmt --check`, `cargo clippy --all-targets`, and `cargo test` across the full workspace — not just the crate you touched. A CI failure that could have been caught locally is a wasted round-trip. Do not push and hope.
+Before pushing, run `cargo fmt --check` and `cargo clippy --all-targets` on the workspace, and `cargo test` on the crates you changed. The pre-push hook does this; do not skip it. CI runs the whole workspace's tests on every PR, so don't run them locally for a push. Do not push and hope.
 
 ## Releases
 

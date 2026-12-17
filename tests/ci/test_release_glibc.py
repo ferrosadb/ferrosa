@@ -28,7 +28,9 @@ RELEASE = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encodi
 RELEASE_ASSET_GLOB = re.compile(r"^ferrosa-.*\.tar\.gz$")
 # Ubuntu 22.04 (glibc 2.35), pinned by digest. Not yet served from
 # downloads.ferrosa.ai like the other build images: forge t_df6a29de.
-UBUNTU_2204 = "docker.io/library/ubuntu@sha256:0a9887931b0e38af2e3487ed39e29436b0535c4f3f52e57745baaf79d1898956"
+UBUNTU_2204 = "mirror.gcr.io/library/ubuntu@sha256:0a9887931b0e38af2e3487ed39e29436b0535c4f3f52e57745baaf79d1898956"
+
+CI_UBUNTU_2204 = UBUNTU_2204.replace("docker.io/", "mirror.gcr.io/", 1)
 
 CI_UBUNTU_2204 = UBUNTU_2204.replace("docker.io/", "mirror.gcr.io/", 1)
 
