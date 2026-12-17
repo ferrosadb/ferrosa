@@ -3,13 +3,13 @@
 //! index over the 16 MiB buffer limit).
 //!
 //! t_bdad08a4: after #743 about 2% of local reads were still handed off as
-//! `index_mapped` with no page-lock refusal behind them. These tests pin two
-//! things:
+//! `index_mapped` with no page-lock refusal behind them. These tests pin that
+//! every inline read refused as `index_mapped` says why, in
+//! `ferrosa_sstable_index_mapped_refusals_total{cause}`.
 //!
-//! 1. Every inline read refused as `index_mapped` says why, in
-//!    `ferrosa_sstable_index_mapped_refusals_total{cause}`.
-//! 2. A generation published by flush (or compaction) has its index pages locked
-//!    before any read can reach it, so its first inline reads are not handed off.
+//! A new generation's index is not locked ahead of its reads (that assumed the
+//! index fits the free budget): its pages lock as reads touch them, and cold
+//! ones are evicted for room, so its first reads may be handed off once.
 //!
 //! Its own process: the buffer limit is a process-wide setting, and the cause
 //! counters are process-wide, so the tests here run one at a time.
@@ -146,14 +146,14 @@ fn refused_reason(engine: &StorageEngine, n: u32) -> Option<ReadRefusal> {
     }
 }
 
-/// With pre-publication warming off, a just-flushed generation's index is cold.
+/// A just-flushed generation's index is cold.
 /// Its first inline read is refused because no read has locked a page of the
 /// mapping yet (opening it locked the footer and root, which does not count);
 /// refused again with no blocking read between, it is a repeat; after the
 /// hand-off's blocking read, the index no longer refuses it. (`first_touch`,
 /// `unlocked` and the lock causes are pinned in ferrosa-sstable's
-/// `index_residency::lock_ahead_tests`: a flush here is split into one
-/// SSTable per core, so which file a second key lands in is host-dependent.)
+/// `index_residency` tests: a flush here is split into one SSTable per core,
+/// so which file a second key lands in is host-dependent.)
 ///
 /// RED as written against the unmodified engine: the refusal happens
 /// (`index_mapped`), but no metric names its cause, so `refusals` panics on
@@ -201,85 +201,4 @@ fn every_index_mapped_refusal_names_its_cause() {
         }),
         []
     );
-}
-
-/// A generation this node just wrote is read inline from its first read: the
-/// flush locks its index pages, within the index budget, before it publishes
-/// the generation. Counted over every partition of the SSTable, read once each
-/// and before any blocking read.
-///
-/// RED as written against an engine that does not lock on publish: every read
-/// is refused `index_mapped` (cause `cold_mapping`, then `first_touch` /
-/// `refused_before`), since nothing has locked a page yet. It fails on the
-/// count of refusals, not on a missing symbol.
-#[test]
-fn the_first_reads_of_a_just_flushed_sstable_run_inline() {
-    first_reads_of_a_just_flushed_sstable_run_inline(SstableFormat::Bti);
-}
-
-/// The same for a table written as fnf. fnf changes only Data.db; the
-/// partition and row indexes are the same mapped files, so publishing locks
-/// them the same way.
-///
-/// RED with the flush's lock-ahead removed (store.rs at b958ce2e2^): every
-/// read is handed off `index_mapped`, as for BTI.
-#[test]
-fn the_first_reads_of_a_just_flushed_fnf_sstable_run_inline() {
-    first_reads_of_a_just_flushed_sstable_run_inline(SstableFormat::Fnf);
-}
-
-/// The format of every Data.db under `dir`, sniffed from its first bytes.
-fn data_file_formats(dir: &std::path::Path) -> Vec<SstableFormat> {
-    let mut formats = Vec::new();
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(next) = pending.pop() {
-        for entry in std::fs::read_dir(&next).expect("read dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.to_string_lossy().ends_with("Data.db") {
-                let bytes = std::fs::read(&path).expect("read Data.db");
-                formats.push(ferrosa_sstable::fnf::sniff_format(&bytes));
-            }
-        }
-    }
-    formats
-}
-
-fn first_reads_of_a_just_flushed_sstable_run_inline(format: SstableFormat) {
-    let _serial = setup();
-    let dir = tempfile::tempdir().unwrap();
-    let engine = engine_writing(dir.path(), format);
-    write_and_flush(&engine);
-    let formats = data_file_formats(dir.path());
-    assert!(
-        !formats.is_empty() && formats.iter().all(|f| *f == format),
-        "the flush must write {format:?} data files; found {formats:?}"
-    );
-
-    let mut handed_off = std::collections::BTreeMap::<&str, u32>::new();
-    let mut inline = Vec::new();
-    let by_cause = counted_during(|| {
-        for n in 0..PARTITIONS {
-            match engine
-                .try_read_inline(&table(), &key(n), SHAPE)
-                .expect("inline read")
-            {
-                InlineRead::Done(partition) => inline.push((n, partition)),
-                InlineRead::NeedsBlockingThread { reason } => {
-                    *handed_off.entry(reason.name()).or_default() += 1;
-                }
-            }
-        }
-    });
-    assert!(
-        handed_off.is_empty() && by_cause.is_empty(),
-        "{PARTITIONS} first reads of a just-flushed SSTable: handed off {handed_off:?}, \
-         index_mapped causes counted {by_cause:?}"
-    );
-    // The inline answers are the blocking path's answers.
-    for (n, partition) in inline {
-        let blocking = engine.read_point(&table(), &key(n), SHAPE).unwrap();
-        assert_eq!(format!("{partition:?}"), format!("{blocking:?}"), "key {n}");
-    }
 }

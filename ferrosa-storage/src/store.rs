@@ -1191,9 +1191,10 @@ pub struct TableStore<F: FlushTarget> {
     /// Disable all immutable deletion memos permanently before quarantine or
     /// recovery; old and current views then use the original uncached probe.
     table_deletion_memo_enabled: std::sync::atomic::AtomicBool,
-    /// Per-table switch for pre-publication warming, on by default; the
-    /// process-wide `FERROSA_SSTABLE_WARM*` settings still apply. Off lets a
-    /// caller (tests of cold reads) keep new generations cold.
+    /// Per-table switch for flush write-through into the resident chunk
+    /// cache, on by default; the process-wide `FERROSA_SSTABLE_WARM` still
+    /// applies. Off lets a caller (tests of cold reads) keep new generations
+    /// cold.
     sstable_warm_enabled: std::sync::atomic::AtomicBool,
     /// Partitions a flush found changed in its frozen memtable after the
     /// snapshot. The sealed write gate makes this impossible; non-zero means
@@ -4318,6 +4319,17 @@ impl<F: FlushTarget> TableStore<F> {
     fn options_for(&self, schema: &TableSchema) -> Result<WriteOptions> {
         let mut options = self.options.clone();
         options.format = crate::engine::sstable_format_for_schema(schema)?;
+        // A flush writes what clients sent through the chunk cache: it is
+        // likely to be read back. `FERROSA_SSTABLE_WARM=false`, or this
+        // table's warm switch, writes it cold.
+        if options.output_cache == ferrosa_sstable::OutputCache::Plain
+            && ferrosa_sstable::resident_cache::warm_config().enabled
+            && self
+                .sstable_warm_enabled
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            options.output_cache = ferrosa_sstable::OutputCache::WriteThrough;
+        }
         Ok(options)
     }
 
@@ -4499,59 +4511,29 @@ impl<F: FlushTarget> TableStore<F> {
         self.missing_sstables.forget(&desc.gen);
     }
 
-    /// Turn pre-publication warming of this table's new generations on or off
-    /// (on by default). Tests of cold reads turn it off.
+    /// `(resident, total)` data chunks of live generation `gen` in its
+    /// resident cache, or `None` when `gen` is not in the view.
+    #[cfg(test)]
+    pub(crate) fn resident_data_chunks_of(&self, gen: &str) -> Option<(usize, usize)> {
+        let view = self.view.load();
+        let desc = view.sstables.iter().find(|desc| desc.gen == gen)?;
+        Some(self.open_reader(desc).ok()?.resident_data_chunks())
+    }
+
+    /// Data chunks of live generation `gen` that reached the resident cache by
+    /// reading its file back, or `None` when `gen` is not in the view.
+    #[cfg(test)]
+    pub(crate) fn data_chunks_loaded_from_file_of(&self, gen: &str) -> Option<u64> {
+        let view = self.view.load();
+        let desc = view.sstables.iter().find(|desc| desc.gen == gen)?;
+        Some(self.open_reader(desc).ok()?.data_chunks_loaded_from_file())
+    }
+
+    /// Turn write-through of this table's flushes into the resident chunk
+    /// cache on or off (on by default). Tests of cold reads turn it off.
     pub fn set_sstable_warm_enabled(&self, enabled: bool) {
         self.sstable_warm_enabled
             .store(enabled, std::sync::atomic::Ordering::Release);
-    }
-
-    /// [`Self::seed_reader`] for a generation this node just wrote (flush or
-    /// compaction), first warming its data chunks into the resident cache
-    /// (t_2aa63e9e step 4), and locking its demand-paged index components from
-    /// free index budget (t_bdad08a4). It runs before the caller's view install, so the
-    /// generation is warm before any read can reach it: its files were
-    /// written with O_DIRECT and are in no cache. Rate-capped, pausing for
-    /// foreground misses, skipped when the file does not fit
-    /// (`FERROSA_SSTABLE_WARM*`). This delays the install by the warm time
-    /// (bounded by `FERROSA_SSTABLE_WARM_MAX_MILLIS`); the generations it
-    /// replaces keep serving meanwhile.
-    fn seed_new_reader(&self, desc: &SstableDescriptor, reader: Arc<SSTableReader<F::Reader>>) {
-        use ferrosa_sstable::resident_cache::{warm_config, WarmOutcome};
-        let config = warm_config();
-        let table_on = self
-            .sstable_warm_enabled
-            .load(std::sync::atomic::Ordering::Acquire);
-        if config.enabled && table_on {
-            // Index pages first: a lookup precedes every data chunk, and a mapped index
-            // nobody has locked hands every inline read of this generation to a blocking
-            // thread (`index_mapped`, cause `cold_mapping`) until reads lock it page by page.
-            // Free index budget only; outcomes are counted in
-            // ferrosa_sstable_index_lock_ahead_total.
-            for outcome in reader.lock_index_ahead().into_iter().flatten() {
-                tracing::debug!(gen = %desc.gen, outcome = outcome.name(), "new SSTable index locked ahead");
-            }
-            let report = reader.warm_resident_cache(&config);
-            match &report.outcome {
-                WarmOutcome::Complete => tracing::debug!(
-                    gen = %desc.gen,
-                    chunks = report.chunks,
-                    elapsed_ms = report.elapsed.as_millis() as u64,
-                    "new SSTable warmed before publication"
-                ),
-                WarmOutcome::Disabled | WarmOutcome::NotCacheable => {}
-                outcome => tracing::warn!(
-                    gen = %desc.gen,
-                    ?outcome,
-                    warmed = report.warmed_chunks,
-                    chunks = report.chunks,
-                    elapsed_ms = report.elapsed.as_millis() as u64,
-                    "new SSTable published without being fully warmed \
-                     (ferrosa_sstable_data_cache_warm_skipped_total / warm_incomplete_total)"
-                ),
-            }
-        }
-        self.seed_reader(desc, reader);
     }
 
     /// Create a `TableStore` with an initial set of SSTable readers already loaded.
@@ -7650,7 +7632,7 @@ impl<F: FlushTarget> TableStore<F> {
         // cache hit, then store only the descriptor in the view.
         let new_desc =
             SstableDescriptor::from_reader(format!("{gen}"), flush_dir.clone(), &new_reader);
-        self.seed_new_reader(&new_desc, new_reader);
+        self.seed_reader(&new_desc, new_reader);
         let new_sidecar_map = Arc::new(sidecar_map);
 
         // Once the SSTable reader is installed, the flushed memtable must leave
@@ -7760,7 +7742,7 @@ impl<F: FlushTarget> TableStore<F> {
             partitions.len() as u64,
         );
         let reader = Arc::new(reader);
-        self.seed_new_reader(&desc, Arc::clone(&reader));
+        self.seed_reader(&desc, Arc::clone(&reader));
 
         // Publish this generation before the next one is written, so a crash
         // between two leaves the completed ones in the view AND on disk, and a
@@ -8112,7 +8094,7 @@ impl<F: FlushTarget> TableStore<F> {
         let mut shard_ids = Vec::with_capacity(published.len());
         for (gen, reader) in &published {
             let desc = SstableDescriptor::from_reader(format!("{gen}"), flush_dir.clone(), reader);
-            self.seed_new_reader(&desc, Arc::clone(reader));
+            self.seed_reader(&desc, Arc::clone(reader));
             shard_sstables.push(desc);
             shard_ids.push((format!("{gen}"), flush_dir.clone()));
         }
@@ -12570,7 +12552,7 @@ impl<F: FlushTarget> TableStore<F> {
         // Build the descriptor for the compacted output and seed its reader
         // into the pool once; the view swap below may derive more than once.
         let out_desc = SstableDescriptor::from_reader(output_id.clone(), output_path.clone(), &add);
-        self.seed_new_reader(&out_desc, add);
+        self.seed_reader(&out_desc, add);
         let output_sidecars = Arc::new(output_sidecars);
         let input_id_set: std::collections::HashSet<&str> =
             input_ids.iter().map(|(id, _)| id.as_str()).collect();

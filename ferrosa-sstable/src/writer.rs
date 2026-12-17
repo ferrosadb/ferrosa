@@ -236,9 +236,10 @@ fn default_compression_chunk_bytes() -> usize {
     })
 }
 
-/// Whether Data.db is written through the page-cache-bypassing
+/// Whether a write that asks to bypass the page cache
+/// ([`OutputCache::Bypass`], compaction output) may do so through
 /// [`DirectWriter`](crate::direct::DirectWriter) (O_DIRECT on Linux, `F_NOCACHE`
-/// on macOS).
+/// on macOS). Flush output never bypasses it.
 ///
 /// ON by default. Turn it off with `FERROSA_SSTABLE_DIRECT_IO=0`, or for every
 /// direct-I/O path at once with `FERROSA_DIRECT_IO=0`; the specific switch wins.
@@ -318,8 +319,8 @@ impl ComponentWriter {
 
 /// Write borrowed component bytes without copying them into another component
 /// buffer. The pump owns a fixed aligned segment and returns logical length.
-fn pump_component_with_sync(path: &Path, bytes: &[u8], sync: bool) -> Result<u64> {
-    let mut writer = ComponentWriter::create(path, sstable_direct_io_enabled())?;
+fn pump_component_with_sync(path: &Path, bytes: &[u8], sync: bool, direct: bool) -> Result<u64> {
+    let mut writer = ComponentWriter::create(path, direct)?;
     writer.write_all(bytes)?;
     if sync {
         writer.finish()
@@ -345,8 +346,8 @@ impl ComponentSink {
         Self::Memory(Vec::new())
     }
 
-    fn file(path: PathBuf) -> Result<Self> {
-        let writer = ComponentWriter::create(&path, sstable_direct_io_enabled())?;
+    fn file(path: PathBuf, direct: bool) -> Result<Self> {
+        let writer = ComponentWriter::create(&path, direct)?;
         Ok(Self::File(Box::new(ComponentFile { writer, path })))
     }
 
@@ -357,9 +358,9 @@ impl ComponentSink {
         }
     }
 
-    fn finish_file_with_sync(self, path: &Path, sync: bool) -> Result<u64> {
+    fn finish_file_with_sync(self, path: &Path, sync: bool, direct: bool) -> Result<u64> {
         match self {
-            Self::Memory(bytes) => pump_component_with_sync(path, &bytes, sync),
+            Self::Memory(bytes) => pump_component_with_sync(path, &bytes, sync, direct),
             Self::File(file) => {
                 if file.path != path {
                     return Err(ferrosa_common::Error::InvalidData(format!(
@@ -627,6 +628,8 @@ struct StreamFinish {
     /// `CRC.db`: `Some` only for uncompressed tables.
     crc_db: Option<ComponentSink>,
     compression_info: Option<CompressionInfoFinish>,
+    /// The chunks admitted to the resident cache as they were written.
+    written: Option<crate::resident_cache::WrittenChunks>,
 }
 
 struct CompressionInfoFinish {
@@ -646,7 +649,45 @@ struct StreamSink {
     /// `Some` only when `compressor` is `None`: `CRC.db` is a property of the
     /// uncompressed Data.db, which a compressed table doesn't have (T-011).
     chunk_crc: Option<ChunkCrc<ComponentSink>>,
+    /// Write-through of an uncompressed file's verified chunks: the chunk
+    /// being filled (one chunk, allocated once) and the cache handle.
+    raw_written: Option<RawWriteThrough>,
     data_path: PathBuf,
+}
+
+/// Cuts an uncompressed `Data.db` stream into `CRC.db`-sized chunks and
+/// admits each to the resident cache as it completes.
+struct RawWriteThrough {
+    written: crate::resident_cache::WrittenChunks,
+    chunk: Vec<u8>,
+    chunk_size: usize,
+    next: usize,
+}
+
+impl RawWriteThrough {
+    fn write(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let n = (self.chunk_size - self.chunk.len()).min(bytes.len());
+            self.chunk.extend_from_slice(&bytes[..n]);
+            bytes = &bytes[n..];
+            if self.chunk.len() == self.chunk_size {
+                self.admit();
+            }
+        }
+    }
+
+    fn admit(&mut self) {
+        self.written.admit(self.next, &self.chunk);
+        self.next += 1;
+        self.chunk.clear();
+    }
+
+    fn finish(mut self) -> crate::resident_cache::WrittenChunks {
+        if !self.chunk.is_empty() {
+            self.admit();
+        }
+        self.written
+    }
 }
 
 impl StreamSink {
@@ -657,7 +698,7 @@ impl StreamSink {
         abort: Arc<dyn AbortSignal>,
     ) -> Result<Self> {
         let pump_config = PumpConfig::from_env();
-        let direct = sstable_direct_io_enabled();
+        let direct = options.direct();
         let (sink, block): (Box<dyn SegmentSink>, usize) = if direct {
             let (sink, block) = FileSink::create(&data_path)?;
             (Box::new(sink), block)
@@ -674,20 +715,31 @@ impl StreamSink {
             abort,
         );
 
-        let (compressor, chunk_crc) = match &options.compression {
+        let written = options.written_chunks();
+        let (compressor, chunk_crc, raw_written) = match &options.compression {
             Some(compression) if !matches!(compression, Compression::None) => {
-                let compressor = ChunkCompressor::open(
+                let mut compressor = ChunkCompressor::open(
                     compression.clone(),
                     options.chunk_size,
                     compression_batch_chunks(),
                     &info_path,
                 )?;
-                (Some(compressor), None)
+                compressor.written = written;
+                (Some(compressor), None, None)
             }
             _ => {
                 let path = data_path.with_file_name(toc::CRC);
-                let crc = ChunkCrc::with_sink(options.chunk_size, ComponentSink::file(path)?)?;
-                (None, Some(crc))
+                let crc = ChunkCrc::with_sink(
+                    options.chunk_size,
+                    ComponentSink::file(path, options.direct())?,
+                )?;
+                let raw_written = written.map(|written| RawWriteThrough {
+                    written,
+                    chunk: Vec::with_capacity(options.chunk_size),
+                    chunk_size: options.chunk_size,
+                    next: 0,
+                });
+                (None, Some(crc), raw_written)
             }
         };
 
@@ -696,6 +748,7 @@ impl StreamSink {
             compressor,
             uncompressed_len: 0,
             chunk_crc,
+            raw_written,
             data_path,
         })
     }
@@ -709,18 +762,26 @@ impl StreamSink {
                 if let Some(chunk_crc) = &mut self.chunk_crc {
                     chunk_crc.update_sink(bytes)?;
                 }
+                if let Some(raw_written) = &mut self.raw_written {
+                    raw_written.write(bytes);
+                }
                 Ok(())
             }
         }
     }
 
     fn finish(mut self, sync: bool) -> Result<StreamFinish> {
-        let compression_info = match self.compressor.take() {
+        let (compression_info, mut written) = match self.compressor.take() {
             Some(compressor) => {
-                Some(compressor.finish(&mut self.pump, self.uncompressed_len, sync)?)
+                let (info, written) =
+                    compressor.finish(&mut self.pump, self.uncompressed_len, sync)?;
+                (Some(info), written)
             }
-            None => None,
+            None => (None, None),
         };
+        if let Some(raw_written) = self.raw_written.take() {
+            written = Some(raw_written.finish());
+        }
         // Captured before `finish()` consumes the pump.
         let digest = self.pump.digest();
         let data_len = if sync {
@@ -735,6 +796,7 @@ impl StreamSink {
             digest,
             crc_db,
             compression_info,
+            written,
         })
     }
 }
@@ -777,6 +839,9 @@ struct ChunkCompressor {
     info_path: PathBuf,
     chunk_count: u32,
     max_compressed_size: usize,
+    /// Write-through: each chunk's uncompressed bytes are admitted to the
+    /// resident cache as it is compressed.
+    written: Option<crate::resident_cache::WrittenChunks>,
 }
 
 impl ChunkCompressor {
@@ -850,6 +915,7 @@ impl ChunkCompressor {
             info_path: info_path.to_path_buf(),
             chunk_count: 0,
             max_compressed_size: 0,
+            written: None,
         })
     }
 
@@ -900,6 +966,9 @@ impl ChunkCompressor {
             data_pump.write_all(payload)?;
             data_pump.write_all(&crc)?;
             self.info_pump.write_all(&(offset as i64).to_be_bytes())?;
+            if let Some(written) = &self.written {
+                written.admit(self.chunk_count as usize, &self.inputs[i][..self.lens[i]]);
+            }
             self.chunk_count += 1;
         }
         self.lens.clear();
@@ -915,7 +984,10 @@ impl ChunkCompressor {
         data_pump: &mut AlignedPump,
         data_length: u64,
         sync: bool,
-    ) -> Result<CompressionInfoFinish> {
+    ) -> Result<(
+        CompressionInfoFinish,
+        Option<crate::resident_cache::WrittenChunks>,
+    )> {
         if self.fill > 0 {
             self.lens.push(self.fill);
             self.fill = 0;
@@ -937,7 +1009,7 @@ impl ChunkCompressor {
             self.info_pump
                 .finish_with_patched_header_deferred_sync(&header)?
         };
-        Ok(CompressionInfoFinish { path, len })
+        Ok((CompressionInfoFinish { path, len }, self.written))
     }
 }
 
@@ -1054,6 +1126,30 @@ pub struct WriteOptions {
     pub verify_output: bool,
     /// Data file format. BTI by default; `fnf` is opt-in per table (ADR-022).
     pub format: crate::fnf::SstableFormat,
+    /// Which caches the new file goes through. [`OutputCache::Plain`] by
+    /// default.
+    pub output_cache: OutputCache,
+}
+
+/// Which caches a new SSTable's bytes go through as it is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputCache {
+    /// Through the OS page cache only. Tools, tests and anything that is not
+    /// serving or maintaining a live table.
+    #[default]
+    Plain,
+    /// Inbound data (a flush): through the page cache, and every data chunk
+    /// is admitted to the process-wide resident chunk cache as the writer
+    /// produces it, so what a client just wrote is read back from memory
+    /// without reading the file. Admission evicts like any other: nothing
+    /// assumes the file fits. `fnf` files are not written through.
+    WriteThrough,
+    /// Background work (compaction): around the OS page cache (`O_DIRECT` on
+    /// Linux, `F_NOCACHE` on macOS) and into no chunk cache, so cleanup never
+    /// pushes data reads are using out of memory.
+    /// `FERROSA_SSTABLE_DIRECT_IO=0` (or `FERROSA_DIRECT_IO=0`) keeps the
+    /// writes in the page cache even here.
+    Bypass,
 }
 
 impl Default for WriteOptions {
@@ -1064,7 +1160,25 @@ impl Default for WriteOptions {
             chunk_size: default_compression_chunk_bytes(),
             verify_output: true,
             format: crate::fnf::SstableFormat::Bti,
+            output_cache: crate::writer::OutputCache::Plain,
         }
+    }
+}
+
+impl WriteOptions {
+    /// Whether this write bypasses the page cache: the caller asked for it
+    /// and the operator has not switched direct I/O off.
+    fn direct(&self) -> bool {
+        self.output_cache == OutputCache::Bypass && sstable_direct_io_enabled()
+    }
+
+    /// The write-through handle for a new file's chunks, when this write asks
+    /// for one and the resident cache is in use.
+    fn written_chunks(&self) -> Option<crate::resident_cache::WrittenChunks> {
+        (self.output_cache == OutputCache::WriteThrough
+            && self.format != crate::fnf::SstableFormat::Fnf)
+            .then(crate::resident_cache::WrittenChunks::open)
+            .flatten()
     }
 }
 
@@ -1108,12 +1222,23 @@ pub struct SSTableOutputFiles {
     pub staging_dir: PathBuf,
     /// A publisher must discharge this deferred writer count gate before promotion.
     required_partition_count: Option<u64>,
+    /// The data chunks written through to the resident cache, for the reader
+    /// that opens the published file ([`OutputCache::WriteThrough`]).
+    written_chunks: Option<crate::resident_cache::WrittenChunks>,
 }
 
 impl SSTableOutputFiles {
     /// Producer count required by an explicitly delegated writer validation gate.
     pub fn required_partition_count(&self) -> Option<u64> {
         self.required_partition_count
+    }
+
+    /// Take the chunks written through to the resident cache, to hand to the
+    /// reader of the published file
+    /// ([`crate::SSTableReader::adopt_written_chunks`]). Dropping them, as a
+    /// refused publication does, evicts them.
+    pub fn take_written_chunks(&mut self) -> Option<crate::resident_cache::WrittenChunks> {
+        self.written_chunks.take()
     }
 
     pub fn total_size_bytes(&self) -> u64 {
@@ -1342,6 +1467,7 @@ impl SSTableWriter {
             .unwrap_or_else(|| PathBuf::from("."));
         std::fs::create_dir_all(&staging_dir)?;
         let bloom = BloomFilter::new(10_000, options.bloom_fp_chance);
+        let direct = options.direct();
         let data_buf = DataSink::stream(
             staging_dir.join("Data.db"),
             staging_dir.join("CompressionInfo.db"),
@@ -1355,10 +1481,14 @@ impl SSTableWriter {
             options,
             header,
             data_buf,
-            row_trie: TrieBuilder::with_sink(ComponentSink::file(staging_dir.join("Rows.db"))?),
+            row_trie: TrieBuilder::with_sink(ComponentSink::file(
+                staging_dir.join("Rows.db"),
+                direct,
+            )?),
             bloom,
             trie_builder: TrieBuilder::with_sink(ComponentSink::file(
                 staging_dir.join("Partitions.db"),
+                direct,
             )?),
             partition_count: 0,
             first_key: None,
@@ -1815,6 +1945,7 @@ impl SSTableWriter {
         let has_compression = self.options.compression.is_some()
             && !matches!(self.options.compression, Some(Compression::None));
         let verify_output = self.options.verify_output;
+        let direct = self.options.direct();
         let header = self.header;
 
         let data_path = staging_dir.join("Data.db");
@@ -1833,11 +1964,12 @@ impl SSTableWriter {
             &last_index_key,
             partition_count,
         )?;
-        let partitions_len = partitions.finish_file_with_sync(&partitions_path, sync_components)?;
+        let partitions_len =
+            partitions.finish_file_with_sync(&partitions_path, sync_components, direct)?;
 
-        let mut filter = ComponentSink::file(filter_path.clone())?;
+        let mut filter = ComponentSink::file(filter_path.clone(), direct)?;
         self.bloom.write_to(&mut filter)?;
-        let filter_len = filter.finish_file_with_sync(&filter_path, sync_components)?;
+        let filter_len = filter.finish_file_with_sync(&filter_path, sync_components, direct)?;
 
         let statistics = Self::build_statistics_db(
             (&header, self.write_time_bounds),
@@ -1851,7 +1983,7 @@ impl SSTableWriter {
             legacy_order,
         );
         let statistics_len =
-            pump_component_with_sync(&statistics_path, &statistics, sync_components)?;
+            pump_component_with_sync(&statistics_path, &statistics, sync_components, direct)?;
 
         // T-038: `DataSink::Stream` already streamed Data.db (and
         // CompressionInfo.db, if compressed) to `data_path`/
@@ -1860,69 +1992,78 @@ impl SSTableWriter {
         // (`StreamFinish`/`CompressionInfoFinish`), never a post-hoc
         // `fs::metadata` guess. `DataSink::Memory` has no such producer-side
         // length yet, so it still stats the file it just finished writing.
-        let (compression_info, compression_info_len, digest, crc_db, data_len) = match self
-            .data_buf
-            .into_store()?
-        {
-            DataStore::Memory(data_buf) => {
-                let artifacts = Self::build_data_db_to_file(data_buf, &self.options, &data_path)?;
-                let compression_info_len = if let Some(info) = artifacts.compression_info.as_ref() {
-                    pump_component_with_sync(&compression_info_path, info, sync_components)?
-                } else {
-                    0
-                };
-                let data_len = std::fs::metadata(&data_path)?.len();
-                (
-                    artifacts
-                        .compression_info
-                        .map(|_| compression_info_path.clone()),
-                    compression_info_len,
-                    artifacts.digest,
-                    artifacts.crc_db.map(ComponentSink::Memory),
-                    data_len,
-                )
-            }
-            DataStore::Stream(stream) => {
-                let artifacts = stream.finish(sync_components)?;
-                debug_assert_eq!(
+        let (compression_info, compression_info_len, digest, crc_db, data_len, written_chunks) =
+            match self.data_buf.into_store()? {
+                DataStore::Memory(data_buf) => {
+                    let artifacts =
+                        Self::build_data_db_to_file(data_buf, &self.options, &data_path)?;
+                    let compression_info_len =
+                        if let Some(info) = artifacts.compression_info.as_ref() {
+                            pump_component_with_sync(
+                                &compression_info_path,
+                                info,
+                                sync_components,
+                                direct,
+                            )?
+                        } else {
+                            0
+                        };
+                    let data_len = std::fs::metadata(&data_path)?.len();
+                    (
+                        artifacts
+                            .compression_info
+                            .map(|_| compression_info_path.clone()),
+                        compression_info_len,
+                        artifacts.digest,
+                        artifacts.crc_db.map(ComponentSink::Memory),
+                        data_len,
+                        None,
+                    )
+                }
+                DataStore::Stream(stream) => {
+                    let artifacts = stream.finish(sync_components)?;
+                    debug_assert_eq!(
                     artifacts.data_path, data_path,
                     "StreamSink was opened at a different Data.db path than finish_to_directory \
                      was called with — every current caller passes the same staging_dir to \
                      new_file_backed and finish_to_directory (T-038 doc comment on \
                      new_file_backed)"
                 );
-                let (compression_info, compression_info_len) = match artifacts.compression_info {
-                    Some(info) => (Some(info.path), info.len),
-                    None => (None, 0),
-                };
-                (
-                    compression_info,
-                    compression_info_len,
-                    artifacts.digest,
-                    artifacts.crc_db,
-                    artifacts.data_len,
-                )
-            }
-        };
+                    let (compression_info, compression_info_len) = match artifacts.compression_info
+                    {
+                        Some(info) => (Some(info.path), info.len),
+                        None => (None, 0),
+                    };
+                    (
+                        compression_info,
+                        compression_info_len,
+                        artifacts.digest,
+                        artifacts.crc_db,
+                        artifacts.data_len,
+                        artifacts.written,
+                    )
+                }
+            };
 
         // Source checksums (T-011, D6): `Digest.crc32` for every table;
         // `CRC.db` only for uncompressed tables.
         let digest_bytes = checksum::format_digest(digest);
-        let digest_len = pump_component_with_sync(&digest_path, &digest_bytes, sync_components)?;
+        let digest_len =
+            pump_component_with_sync(&digest_path, &digest_bytes, sync_components, direct)?;
         let has_crc = crc_db.is_some();
         let crc_len = if let Some(crc_db) = crc_db {
-            crc_db.finish_file_with_sync(&crc_path, sync_components)?
+            crc_db.finish_file_with_sync(&crc_path, sync_components, direct)?
         } else {
             0
         };
 
-        let rows_len = self
-            .row_trie
-            .into_sink()
-            .finish_file_with_sync(&rows_path, sync_components)?;
+        let rows_len =
+            self.row_trie
+                .into_sink()
+                .finish_file_with_sync(&rows_path, sync_components, direct)?;
 
         let toc = Self::build_toc(has_compression);
-        let toc_len = pump_component_with_sync(&toc_path, &toc, sync_components)?;
+        let toc_len = pump_component_with_sync(&toc_path, &toc, sync_components, direct)?;
 
         let output = SSTableOutputFiles {
             data: data_path,
@@ -1945,6 +2086,7 @@ impl SSTableWriter {
             toc_len,
             staging_dir,
             required_partition_count: None,
+            written_chunks,
         };
 
         if verify_output {
@@ -2772,8 +2914,7 @@ impl SSTableWriter {
                 let mut max_compressed_size: usize = 0;
                 let batch_chunks = compression_batch_chunks();
                 let mut batch: Vec<&[u8]> = Vec::with_capacity(batch_chunks);
-                let mut file =
-                    ChecksummedDataDbWriter::create(data_path, sstable_direct_io_enabled(), None)?;
+                let mut file = ChecksummedDataDbWriter::create(data_path, options.direct(), None)?;
 
                 let flush_batch = |batch: &mut Vec<&[u8]>,
                                    file: &mut ChecksummedDataDbWriter,
@@ -2862,7 +3003,7 @@ impl SSTableWriter {
             _ => {
                 let mut file = ChecksummedDataDbWriter::create(
                     data_path,
-                    sstable_direct_io_enabled(),
+                    options.direct(),
                     Some(options.chunk_size),
                 )?;
                 file.write_all(&data_buf)?;
@@ -3583,6 +3724,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let timestamp = 1_000_042i64;
@@ -3644,6 +3786,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         // 100KB value — larger than a typical SSTable chunk.
@@ -3707,6 +3850,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let timestamp = 1_000_042i64;
@@ -3855,6 +3999,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
         let ts = 1_000_042i64;
 
@@ -3984,6 +4129,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         // Create partitions and sort by token order
@@ -4042,6 +4188,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let mut partitions: Vec<Partition> = (0..2000u64)
@@ -4092,6 +4239,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let mut p1 = make_partition(b"p1", &[0, 0, 0, 1], b"v1", 1);
@@ -4143,6 +4291,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let timestamp = 1_000_100i64;
@@ -4287,6 +4436,7 @@ mod tests {
             chunk_size: 4096,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
         let partition = make_partition(
             b"compressed-checksum",
@@ -4325,6 +4475,7 @@ mod tests {
             chunk_size,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -4370,6 +4521,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
         let partition = make_wide_partition(b"wide-index", ROW_INDEX_MIN_ROWS);
         let key = partition.key.clone();
@@ -4412,6 +4564,7 @@ mod tests {
             chunk_size: 64, // Small chunks to test chunking
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         // Create enough data to span multiple chunks
@@ -4485,6 +4638,7 @@ mod tests {
             chunk_size: 64,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let mut partitions: Vec<Partition> = (0..20)
@@ -4540,6 +4694,7 @@ mod tests {
                 chunk_size: 64,
                 verify_output: true,
                 format: Default::default(),
+                output_cache: crate::writer::OutputCache::Plain,
             };
             let mut writer = SSTableWriter::new(options, header.clone());
             for p in &partitions {
@@ -4588,6 +4743,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let row_ts = 1_000_100i64;
@@ -4642,6 +4798,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let row_ts = 1_000_050i64;
@@ -4699,6 +4856,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let timestamp = 1_000_042i64;
@@ -4761,6 +4919,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let timestamp = 1_000_100i64;
@@ -4840,6 +4999,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let dk1 = DecoratedKey::new(PartitionKey::from(b"pk1".as_slice()));
@@ -4977,6 +5137,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
         let partition = Partition {
             key: DecoratedKey::new(PartitionKey::from(b"pk1".as_slice())),
@@ -5047,6 +5208,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
         let partition = Partition {
             key: DecoratedKey::new(PartitionKey::from(b"pk2".as_slice())),
@@ -5129,6 +5291,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
         let mut writer = SSTableWriter::new(options, header);
         // This MUST panic — writing a row with deletion ts < header min
@@ -5173,6 +5336,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let timestamp = 1_000_100i64;
@@ -5251,6 +5415,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let timestamp = 1_000_042i64;
@@ -5319,6 +5484,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         let ts = 1_000_042i64;
@@ -5405,6 +5571,7 @@ mod tests {
             chunk_size: 65536,
             verify_output: true,
             format: Default::default(),
+            output_cache: crate::writer::OutputCache::Plain,
         };
 
         // Composite PK encoding: [u16 len][bytes][0x00] per component.

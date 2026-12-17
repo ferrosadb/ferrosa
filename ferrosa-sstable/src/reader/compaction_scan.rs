@@ -560,6 +560,7 @@ mod tests {
                 chunk_size: 1024,
                 verify_output: false,
                 format,
+                output_cache: crate::writer::OutputCache::Plain,
             },
             header,
         );

@@ -3927,9 +3927,9 @@ mod tests {
         storage.register_table(schema).unwrap();
     }
 
-    /// [`register_test_table`] with pre-publication warming off, for tests
-    /// whose subject is a read of a generation that is not in the resident
-    /// cache (a just-flushed generation is otherwise warm before it serves).
+    /// [`register_test_table`] with flush write-through off, for tests whose
+    /// subject is a read of a generation that is not in the resident cache (a
+    /// just-flushed generation is otherwise written through to it).
     fn register_cold_test_table(storage: &StorageEngine) {
         register_test_table(storage);
         storage
