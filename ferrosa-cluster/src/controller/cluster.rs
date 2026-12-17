@@ -1536,6 +1536,12 @@ impl ModeController {
                 lazy_raft.clone(),
             )),
         );
+        self.registry.register(
+            MsgType::SchemaAppliedRequest,
+            Arc::new(crate::raft::schema_applied::SchemaAppliedHandler::new(
+                lazy_raft.clone(),
+            )),
+        );
         let mut physical_registration = match self.physical_raft_workers.reserve(
             crate::raft::RaftGroupId::for_dc(&self.config.data_center),
             state_machine.physical_lifecycle(),

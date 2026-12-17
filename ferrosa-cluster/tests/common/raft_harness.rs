@@ -508,6 +508,12 @@ impl SharedStateMachine {
         state
     }
 
+    /// Stop this node from applying committed entries until the guard drops.
+    /// It keeps replicating and voting: the state of a node whose apply lags.
+    pub async fn hold_apply(&self) -> tokio::sync::OwnedMutexGuard<FerrosStateMachine> {
+        self.retained_inner().lock_owned().await
+    }
+
     /// Synchronous variant of [`Self::snapshot_state`] for use from non-
     /// async test contexts.  Uses `try_lock` and panics if the state
     /// machine is currently being mutated by an apply call.

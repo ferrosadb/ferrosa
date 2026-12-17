@@ -108,6 +108,11 @@ pub enum MsgType {
     SchemaDropRecordRequest = 0x19,
     /// Reply to [`MsgType::SchemaDropRecordRequest`].
     SchemaDropRecordResponse = 0x1A,
+    /// Asks a voter to answer once it has applied a committed DDL. Sent ONLY to
+    /// a peer that advertised [`crate::handshake::CAP_SCHEMA_APPLIED`].
+    SchemaAppliedRequest = 0x1B,
+    /// Reply to [`MsgType::SchemaAppliedRequest`].
+    SchemaAppliedResponse = 0x1C,
     // Data
     MutationGroup = 0x84,
     MutationForward = 0x20,
@@ -335,6 +340,8 @@ impl TryFrom<u8> for MsgType {
             0x18 => Ok(Self::RaftRepairSnapshotResponse),
             0x19 => Ok(Self::SchemaDropRecordRequest),
             0x1A => Ok(Self::SchemaDropRecordResponse),
+            0x1B => Ok(Self::SchemaAppliedRequest),
+            0x1C => Ok(Self::SchemaAppliedResponse),
             0x84 => Ok(Self::MutationGroup),
             0x20 => Ok(Self::MutationForward),
             0x21 => Ok(Self::MutationAck),

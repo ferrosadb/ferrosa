@@ -124,7 +124,8 @@ pub const LOCAL_CAPABILITIES: u32 = CAP_PAIR_AUTHORITY
     | CAP_MUTATION_GROUP
     | CAP_RAFT_SCHEMA_CHAR_WIDTH
     | CAP_CLUSTERING_ORDER_V2
-    | CAP_SCHEMA_DROP_RECORD;
+    | CAP_SCHEMA_DROP_RECORD
+    | CAP_SCHEMA_APPLIED;
 
 /// Can apply bounded groups and return one status byte per mutation.
 pub const CAP_MUTATION_GROUP: u32 = 1 << 14;
@@ -161,6 +162,12 @@ pub const CAP_CLUSTERING_ORDER_V2: u32 = 1 << 16;
 /// peer without the bit is never asked, and the asker treats it as unable to
 /// say, never as "no". Appended; never renumber.
 pub const CAP_SCHEMA_DROP_RECORD: u32 = 1 << 17;
+
+/// The node serves `MsgType::SchemaAppliedRequest`: it answers once it has
+/// applied a committed DDL (`ferrosa_cluster::raft::schema_applied`). A peer
+/// without the bit is never asked, and a DDL does not wait for it. Appended;
+/// never renumber.
+pub const CAP_SCHEMA_APPLIED: u32 = 1 << 18;
 
 /// Peer metadata learned from a completed handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -471,6 +478,16 @@ mod tests {
         let other_bits = (LOCAL_CAPABILITIES & !CAP_CLUSTERING_ORDER_V2) | (1 << 6);
         assert_eq!(other_bits & CAP_CLUSTERING_ORDER_V2, 0);
         assert_ne!(LOCAL_CAPABILITIES & CAP_CLUSTERING_ORDER_V2, 0);
+    }
+
+    /// The schema-applied bit (t_3c5eef9f) collides with no other advertised bit
+    /// and is advertised: a DDL waits only for voters that have it.
+    #[test]
+    fn the_schema_applied_bit_is_pinned_and_advertised() {
+        assert_eq!(CAP_SCHEMA_APPLIED, 1 << 18);
+        let other_bits = (LOCAL_CAPABILITIES & !CAP_SCHEMA_APPLIED) | (1 << 6);
+        assert_eq!(other_bits & CAP_SCHEMA_APPLIED, 0);
+        assert_ne!(LOCAL_CAPABILITIES & CAP_SCHEMA_APPLIED, 0);
     }
 
     fn test_config(cluster: &str, psk: Option<&str>) -> NetConfig {
