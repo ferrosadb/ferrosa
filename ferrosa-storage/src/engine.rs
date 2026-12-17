@@ -3285,11 +3285,62 @@ fn observer_queue_gauges(states: &[AsyncObserverState], configured_capacity: usi
     (depth, capacity)
 }
 
+/// The columns a rollup writes, in result order: every function of the first
+/// source column, then of the next.
+fn rollup_columns(
+    config: &ConsolidationConfig,
+) -> ferrosa_common::Result<Arc<crate::column_layout::ColumnLayout>> {
+    let mut columns = Vec::with_capacity(config.columns.len() * config.functions.len());
+    for source_column in &config.columns {
+        for function in &config.functions {
+            // A function without a suffix keeps its place in the order. The
+            // worker refuses to materialize it.
+            let suffix = function.output_suffix().unwrap_or("unsupported");
+            columns.push(ferrosa_common::schema::ColumnDefinition {
+                name: format!("{source_column}_{suffix}"),
+                type_name: "org.apache.cassandra.db.marshal.DoubleType".to_string(),
+            });
+        }
+    }
+    crate::column_layout::ColumnLayout::from_columns(&[], &columns)
+        .map(Arc::new)
+        .map_err(|e| ferrosa_common::Error::InvalidFormat(format!("rollup columns: {e}")))
+}
+
+/// Refuse a consolidation whose target table lacks a column it would write.
+fn check_rollup_table(
+    config: &ConsolidationConfig,
+    table_id: &TableId,
+    target_table_id: &TableId,
+    target: &TableSchema,
+) -> ferrosa_common::Result<()> {
+    let names: HashSet<&str> = target
+        .static_columns
+        .iter()
+        .chain(&target.regular_columns)
+        .map(|column| column.name.as_str())
+        .collect();
+    for source_column in &config.columns {
+        for suffix in config.functions.iter().filter_map(|f| f.output_suffix()) {
+            let output_column = format!("{source_column}_{suffix}");
+            if !names.contains(output_column.as_str()) {
+                return Err(ferrosa_common::Error::InvalidFormat(format!(
+                    "invalid consolidation extensions for {table_id}: target table \
+                     '{target_table_id}' is missing rollup output column '{output_column}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 struct TimeSeriesConsolidatorHandle {
     aggregator: Arc<TimeSeriesAggregator>,
     observer: Arc<dyn crate::observer::WriteObserver>,
     task_rx: parking_lot::Mutex<std::sync::mpsc::Receiver<ConsolidationTask>>,
     target: MaterializationTarget,
+    /// The columns `source_column_indices` are positions in.
+    source_columns: Arc<crate::column_layout::ColumnLayout>,
     late_window: std::time::Duration,
     source_column_count: usize,
     source_column_indices: Vec<u16>,
@@ -10021,6 +10072,14 @@ impl StorageEngine {
 
                 let source_key = DecoratedKey::new(PartitionKey::new(partition_key.clone()));
                 let mut results: SmallVec<[f64; 8]> = SmallVec::new();
+                let mut target = handle.target.clone();
+                target.target_result_column_indices.clear();
+                // The target may have been registered after its source, when its
+                // time unit was not known yet.
+                if let Some(state) = self.table_state(&target.target_table) {
+                    target.target_timestamp_unit = state.time_series_timestamp_unit();
+                }
+                let columns_before = self.require_table(table_id)?.store.serving_schema();
                 for source_column_ordinal in 0..handle.source_column_count {
                     let column_index = handle.source_column_indices[source_column_ordinal];
                     let column_type = &handle.source_column_types[source_column_ordinal];
@@ -10095,6 +10154,17 @@ impl StorageEngine {
                     if acc.count() == 0 {
                         continue;
                     }
+                    // Only a column that has values has results, so each group
+                    // of results names its own output columns.
+                    let outputs = handle.target.functions.len();
+                    target.target_result_column_indices.extend(
+                        handle
+                            .target
+                            .target_result_column_indices
+                            .iter()
+                            .skip(source_column_ordinal * outputs)
+                            .take(outputs),
+                    );
 
                     let mut wasm_invocations = wasm_invocations.into_iter().peekable();
                     for (function_index, function) in handle.target.functions.iter().enumerate() {
@@ -10126,13 +10196,21 @@ impl StorageEngine {
                     }
                 }
 
+                // The window was read by the positions this handle was built
+                // with. After an ALTER of the source they may mean other
+                // columns, and a new handle is about to replace this one.
+                let columns = self.layout_since(table_id, &columns_before)?;
+                if columns.as_deref() != Some(&*handle.source_columns) {
+                    return Err(columns_kept_changing(table_id));
+                }
+
                 if results.is_empty() {
                     return Ok(None);
                 }
 
                 Ok(Some(
                     MaterializedRollup {
-                        target: handle.target.clone(),
+                        target,
                         partition_key,
                         window_start_ts,
                     }
@@ -10151,7 +10229,21 @@ impl StorageEngine {
         };
 
         let target_table_id = TableId::new(&mutation.keyspace, &mutation.table);
-        self.apply_derived_mutation(&mutation);
+        let stored = self
+            .check_write_admission()
+            .and_then(|()| self.store_derived_mutation(&mutation));
+        if let Err(error) = stored {
+            tracing::error!(
+                %table_id,
+                target_table = %target_table_id,
+                %error,
+                "time-series rollup row not stored"
+            );
+            if let Some(handle) = self.time_series_consolidators.read().get(table_id) {
+                handle.note_materialization_failure(&error);
+            }
+            return Ok(true);
+        }
         self.dispatch_sync_observers(&target_table_id, &mutation);
         self.dispatch_async_observers(&target_table_id, || mutation);
         Ok(true)
@@ -10283,6 +10375,9 @@ impl StorageEngine {
             None => return Ok(None),
         };
 
+        let source_columns = crate::column_layout::ColumnLayout::from_schema(schema)
+            .map(Arc::new)
+            .map_err(|e| ferrosa_common::Error::InvalidData(format!("{table_id}: {e}")))?;
         let mut column_types_by_name = HashMap::new();
         let mut column_indices_by_name = HashMap::new();
         for (idx, column) in schema
@@ -10335,47 +10430,18 @@ impl StorageEngine {
             .map(TableState::time_series_timestamp_unit)
             .unwrap_or(source_timestamp_unit);
         let target_schema = target_state.as_ref().map(|state| state.schema());
-        let target_result_column_indices = if let Some(target_schema) = target_schema.as_deref() {
-            let mut target_indices_by_name = HashMap::new();
-            for (idx, column) in target_schema
-                .static_columns
-                .iter()
-                .chain(target_schema.regular_columns.iter())
-                .enumerate()
-            {
-                target_indices_by_name.insert(column.name.as_str(), idx as u16);
-            }
-
-            let mut indices = Vec::with_capacity(config.columns.len() * config.functions.len());
-            for source_column in &config.columns {
-                for function in &config.functions {
-                    let Some(suffix) = function.output_suffix() else {
-                        continue;
-                    };
-                    let output_column = format!("{source_column}_{suffix}");
-                    let Some(&column_index) = target_indices_by_name.get(output_column.as_str())
-                    else {
-                        return Err(ferrosa_common::Error::InvalidFormat(format!(
-                            "invalid consolidation extensions for {table_id}: target table \
-                             '{target_table_id}' is missing rollup output column '{output_column}'"
-                        )));
-                    };
-                    indices.push(column_index);
-                }
-            }
-            indices
-        } else {
-            (0..config.columns.len() * config.functions.len())
-                .map(|idx| idx as u16)
-                .collect()
-        };
+        let target_columns = rollup_columns(&config)?;
+        if let Some(target_schema) = target_schema.as_deref() {
+            check_rollup_table(&config, table_id, &target_table_id, target_schema)?;
+        }
         let target = MaterializationTarget {
             source_table: table_id.clone(),
             target_table: target_table_id,
             interval: config.interval,
             source_columns: config.columns.clone(),
             functions: config.functions.clone(),
-            target_result_column_indices,
+            target_result_column_indices: (0..target_columns.len()).map(|at| at as u16).collect(),
+            target_columns,
             target_timestamp_unit,
         };
         let source_column_count = value_column_indices.len();
@@ -10391,6 +10457,7 @@ impl StorageEngine {
                 Arc::clone(&self.time_series_runtime_settings),
                 metrics,
             )
+            .with_source_columns(Arc::clone(&source_columns))
             .with_timestamp_unit(source_timestamp_unit),
         );
         let observer: Arc<dyn crate::observer::WriteObserver> = aggregator.clone();
@@ -10400,6 +10467,7 @@ impl StorageEngine {
             observer,
             task_rx: parking_lot::Mutex::new(task_rx),
             target,
+            source_columns,
             late_window,
             source_column_count,
             source_column_indices: value_column_indices,
