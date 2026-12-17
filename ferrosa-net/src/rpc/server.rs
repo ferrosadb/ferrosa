@@ -531,6 +531,22 @@ impl RpcServer {
                 handler.await;
             } else if msg_type.is_raft() {
                 self.raft_task_pool().spawn(handler);
+            } else if msg_type.completes_inline() {
+                // A replica write normally finishes on its first poll, so
+                // spawning a task for it costs a spawn and a cross-thread wake
+                // for nothing. Poll it once here; only a handler still pending
+                // (schema-arrival wait, a full response queue) moves to a task,
+                // so a waiting handler never stalls this connection. Every
+                // resource it polled re-registers its waker when the task
+                // polls it again.
+                let mut handler = Box::pin(handler);
+                let pending = {
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    std::future::Future::poll(handler.as_mut(), &mut cx).is_pending()
+                };
+                if pending {
+                    self.data_task_pool().spawn(handler);
+                }
             } else {
                 self.data_task_pool().spawn(handler);
             }
@@ -1309,6 +1325,349 @@ mod tests {
         );
     }
 
+    /// A replica write (`MutationForward`) completes on its first poll in the
+    /// normal case: the handler's storage write is synchronous. Spawning a task
+    /// per frame for it only added a spawn and a cross-thread wake per replica
+    /// write (t_f19500d6). The server polls it once in the read loop and spawns
+    /// only if it is still pending, so a handler that waits never stalls the
+    /// connection.
+    mod inline_dispatch {
+        use super::failure_replies::{connected_client, registry_with};
+        use super::*;
+        use crate::rpc::client::RpcClient;
+        use std::sync::Mutex;
+
+        /// Records the tokio task each request ran in. A request whose
+        /// body is `b"wait"` waits until `release` is notified.
+        struct TaskRecorder {
+            tasks: Mutex<Vec<Option<tokio::task::Id>>>,
+            release: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl RpcHandler for TaskRecorder {
+            async fn handle(&self, _from: PeerId, msg: Message) -> Option<Message> {
+                self.tasks.lock().unwrap().push(tokio::task::try_id());
+                if let Message::MutationForward(body) = &msg {
+                    if body.as_ref() == b"wait" {
+                        self.release.notified().await;
+                    }
+                }
+                Some(Message::MutationAck(bytes::Bytes::new()))
+            }
+        }
+
+        fn recorder() -> Arc<TaskRecorder> {
+            Arc::new(TaskRecorder {
+                tasks: Mutex::new(Vec::new()),
+                release: tokio::sync::Notify::new(),
+            })
+        }
+
+        async fn forward(client: &RpcClient, body: &'static [u8]) -> crate::error::Result<Message> {
+            client
+                .send_with_timeout(
+                    Message::MutationForward(bytes::Bytes::from_static(body)),
+                    Lane::Data,
+                    Lane::Data.timeout(),
+                )
+                .await
+        }
+
+        /// RED before the change: every frame got its own spawned task, so the
+        /// two writes recorded two different task ids.
+        #[tokio::test(start_paused = true)]
+        async fn replica_writes_that_complete_at_once_run_in_the_read_loop_not_a_task_each() {
+            let handler = recorder();
+            let client =
+                connected_client(registry_with(MsgType::MutationForward, handler.clone())).await;
+
+            let first = forward(&client, b"a").await.unwrap();
+            let second = forward(&client, b"b").await.unwrap();
+            assert!(matches!(first, Message::MutationAck(_)), "got {first:?}");
+            assert!(matches!(second, Message::MutationAck(_)), "got {second:?}");
+
+            let tasks = handler.tasks.lock().unwrap().clone();
+            assert_eq!(tasks.len(), 2, "both writes reached the handler: {tasks:?}");
+            assert!(tasks[0].is_some(), "the handler ran inside a tokio task");
+            assert_eq!(
+                tasks[0], tasks[1],
+                "both writes must run in the connection's read loop, not a spawned task each"
+            );
+        }
+
+        /// The control: a write whose handler waits must not hold up the next
+        /// write on the same connection. It is moved to a task of its own.
+        #[tokio::test(start_paused = true)]
+        async fn a_replica_write_that_waits_does_not_stall_the_next_one() {
+            let handler = recorder();
+            let client = Arc::new(
+                connected_client(registry_with(MsgType::MutationForward, handler.clone())).await,
+            );
+
+            let waiting = {
+                let client = client.clone();
+                tokio::spawn(async move { forward(&client, b"wait").await })
+            };
+            // Let the first write reach its handler and start waiting.
+            while handler.tasks.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+
+            let next = forward(&client, b"b").await.unwrap();
+            assert!(matches!(next, Message::MutationAck(_)), "got {next:?}");
+            assert!(!waiting.is_finished(), "the waiting write is still waiting");
+
+            handler.release.notify_one();
+            let released = waiting.await.unwrap().unwrap();
+            assert!(
+                matches!(released, Message::MutationAck(_)),
+                "got {released:?}"
+            );
+        }
+
+        /// Other data-lane messages keep a task each: a remote read can be real
+        /// CPU work, and running it in the read loop would serialize a peer's
+        /// reads on one thread.
+        #[tokio::test(start_paused = true)]
+        async fn other_data_messages_still_get_a_task_each() {
+            struct PingTasks(Mutex<Vec<Option<tokio::task::Id>>>);
+            #[async_trait::async_trait]
+            impl RpcHandler for PingTasks {
+                async fn handle(&self, _from: PeerId, msg: Message) -> Option<Message> {
+                    self.0.lock().unwrap().push(tokio::task::try_id());
+                    match msg {
+                        Message::Ping { nonce, .. } => Some(Message::Pong {
+                            nonce,
+                            ping_recv_at: 0,
+                            sent_at: 0,
+                        }),
+                        _ => None,
+                    }
+                }
+            }
+            let handler = Arc::new(PingTasks(Mutex::new(Vec::new())));
+            let client = connected_client(registry_with(MsgType::Ping, handler.clone())).await;
+            for nonce in 1..=2 {
+                client
+                    .send_with_timeout(
+                        Message::Ping { nonce, sent_at: 0 },
+                        Lane::Data,
+                        Lane::Data.timeout(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let tasks = handler.0.lock().unwrap().clone();
+            assert_eq!(tasks.len(), 2);
+            assert_ne!(tasks[0], tasks[1], "each Ping ran in a task of its own");
+        }
+    }
+
+    /// A data-lane request used to reach the client only through the lane
+    /// actor: the caller sent it to the actor over a channel, and the reply came
+    /// back through the actor and a second oneshot, a cross-runtime hop each way
+    /// (t_f19500d6). The caller now sends on the client itself when the lane is
+    /// connected, nothing is queued in the actor and a stream slot is free. The
+    /// window, queue order and run-to-end guarantees stay as they were.
+    mod direct_send {
+        use super::failure_replies::{connected_client, peer_addr, ping, registry_with};
+        use super::*;
+        use crate::lane_actor::{
+            spawn_lane_actor, spawn_lane_actor_on_pool_with_timeout, ActorReconnectContext,
+            LaneHandle,
+        };
+        use crate::reconnect::LaneState;
+        use crate::task_pool::TaskPool;
+        use std::sync::atomic::AtomicU64;
+
+        /// Answers every Ping with a Pong. A Ping with nonce 7 first waits
+        /// until `release` is notified. Counts the requests it saw.
+        #[derive(Default)]
+        struct GatedPong {
+            seen: AtomicU64,
+            release: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl RpcHandler for GatedPong {
+            async fn handle(&self, _from: PeerId, msg: Message) -> Option<Message> {
+                self.seen.fetch_add(1, Ordering::SeqCst);
+                let Message::Ping { nonce, .. } = msg else {
+                    return None;
+                };
+                if nonce == 7 {
+                    self.release.notified().await;
+                }
+                Some(Message::Pong {
+                    nonce,
+                    ping_recv_at: 0,
+                    sent_at: 0,
+                })
+            }
+        }
+
+        fn ctx_for(
+            h: LaneHandle,
+            lane: Lane,
+            max_streams: usize,
+            task_pool: TaskPool,
+        ) -> ActorReconnectContext {
+            ActorReconnectContext {
+                lane,
+                config: Arc::new(NetConfig {
+                    max_streams_per_lane: max_streams,
+                    ..NetConfig::default()
+                }),
+                local_host_id: uuid::Uuid::new_v4(),
+                peer_host: peer_addr().to_string(),
+                tls_connector: None,
+                cancelled: h.cancel_token(),
+                handle: h,
+                task_pool,
+            }
+        }
+
+        async fn gated_lane(max_streams: usize) -> (Arc<GatedPong>, LaneHandle) {
+            let handler = Arc::new(GatedPong::default());
+            let client = connected_client(registry_with(MsgType::Ping, handler.clone())).await;
+            let lane = Lane::Data;
+            let handle = spawn_lane_actor(lane, LaneState::Connected(Box::new(client)), |h| {
+                ctx_for(h, lane, max_streams, TaskPool::current("test-lane"))
+            });
+            (handler, handle)
+        }
+
+        async fn until_seen(handler: &GatedPong, count: u64) {
+            while handler.seen.load(Ordering::SeqCst) < count {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// RED before the change: every request went through the actor, so
+        /// with the actor unable to run the request was never sent and the
+        /// caller waited out the bound below.
+        #[tokio::test(start_paused = true)]
+        async fn a_data_request_completes_while_the_lane_actor_cannot_run() {
+            let client =
+                connected_client(registry_with(MsgType::Ping, Arc::new(GatedPong::default())))
+                    .await;
+            // A current-thread runtime that nothing drives: a task spawned on
+            // it is never polled, so the actor never runs.
+            let idle = Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap(),
+            );
+            let lane = Lane::Data;
+            let handle = spawn_lane_actor_on_pool_with_timeout(
+                lane,
+                LaneState::Connected(Box::new(client)),
+                lane.timeout(),
+                TaskPool::runtime("idle-actor", idle.clone()),
+                |h| ctx_for(h, lane, 8, TaskPool::runtime("idle-actor", idle.clone())),
+            );
+
+            let reply = tokio::time::timeout(lane.timeout() * 2, handle.send(ping(1), None)).await;
+            assert!(
+                matches!(reply, Ok(Ok(Message::Pong { nonce: 1, .. }))),
+                "a data request must not need the lane actor to run, got {reply:?}"
+            );
+        }
+
+        /// A request queued in the actor because the window was full is sent
+        /// as soon as a slot frees, also when the slot was held by a request
+        /// that bypassed the actor. Regression guard for the nudge: without
+        /// it the queued request waits out its whole budget.
+        #[tokio::test(start_paused = true)]
+        async fn a_request_queued_behind_a_full_window_is_sent_when_the_slot_frees() {
+            let (handler, handle) = gated_lane(1).await;
+            let first = {
+                let handle = handle.clone();
+                tokio::spawn(async move { handle.send(ping(7), None).await })
+            };
+            until_seen(&handler, 1).await;
+
+            let started = tokio::time::Instant::now();
+            let second = {
+                let handle = handle.clone();
+                tokio::spawn(async move { handle.send(ping(1), None).await })
+            };
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                handler.seen.load(Ordering::SeqCst),
+                1,
+                "a one-stream window holds the second request back"
+            );
+            assert!(!second.is_finished());
+
+            handler.release.notify_one();
+            // Bounded: a queued request with no slot ever freed for it has
+            // no timer of its own and would wait forever, not fail.
+            let bound = Lane::Data.timeout() * 2;
+            let first = tokio::time::timeout(bound, first).await.unwrap().unwrap();
+            let second = tokio::time::timeout(bound, second)
+                .await
+                .expect("the queued request was never sent")
+                .unwrap();
+            assert!(
+                matches!(first, Ok(Message::Pong { nonce: 7, .. })),
+                "got {first:?}"
+            );
+            assert!(
+                matches!(second, Ok(Message::Pong { nonce: 1, .. })),
+                "got {second:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "the queued request was sent when the slot freed, not after a timeout: {:?}",
+                started.elapsed()
+            );
+        }
+
+        /// A caller that stops waiting does not cancel a request already
+        /// sent: it runs to its end and keeps its stream slot until then, as
+        /// it did when the actor drove every request. Regression guard.
+        #[tokio::test(start_paused = true)]
+        async fn a_dropped_request_keeps_its_slot_until_it_ends() {
+            let (handler, handle) = gated_lane(1).await;
+            {
+                let mut first = Box::pin(handle.send(ping(7), None));
+                // Poll until the request reaches the peer, then drop it.
+                while handler.seen.load(Ordering::SeqCst) == 0 {
+                    let polled = futures::poll!(first.as_mut());
+                    assert!(polled.is_pending(), "the gated request cannot finish yet");
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            let second = {
+                let handle = handle.clone();
+                tokio::spawn(async move { handle.send(ping(1), None).await })
+            };
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                handler.seen.load(Ordering::SeqCst),
+                1,
+                "the dropped request still holds the only slot"
+            );
+
+            handler.release.notify_one();
+            let second = tokio::time::timeout(Lane::Data.timeout() * 2, second)
+                .await
+                .expect("the slot was never released")
+                .unwrap();
+            assert!(
+                matches!(second, Ok(Message::Pong { nonce: 1, .. })),
+                "got {second:?}"
+            );
+        }
+    }
+
     /// 2026-10-03: inbound handlers panicked and the requester got no frame at
     /// all, so each request held its stream slot until the lane timeout and
     /// node1's lanes sat pinned at their in-flight cap. These tests run over an
@@ -1332,11 +1691,11 @@ mod tests {
         /// free on the paused clock.
         const SILENCE: Duration = Duration::from_secs(600);
 
-        fn peer_addr() -> std::net::SocketAddr {
+        pub(super) fn peer_addr() -> std::net::SocketAddr {
             "127.0.0.1:7999".parse().unwrap()
         }
 
-        fn ping(nonce: u64) -> Message {
+        pub(super) fn ping(nonce: u64) -> Message {
             Message::Ping { nonce, sent_at: 0 }
         }
 
@@ -1408,7 +1767,7 @@ mod tests {
             client_io
         }
 
-        async fn connected_client(registry: Arc<HandlerRegistry>) -> RpcClient {
+        pub(super) async fn connected_client(registry: Arc<HandlerRegistry>) -> RpcClient {
             RpcClient::connect_over_stream(
                 Arc::new(NetConfig::default()),
                 uuid::Uuid::new_v4(),
@@ -1419,7 +1778,10 @@ mod tests {
             .unwrap()
         }
 
-        fn registry_with(msg_type: MsgType, handler: Arc<dyn RpcHandler>) -> Arc<HandlerRegistry> {
+        pub(super) fn registry_with(
+            msg_type: MsgType,
+            handler: Arc<dyn RpcHandler>,
+        ) -> Arc<HandlerRegistry> {
             let registry = Arc::new(HandlerRegistry::new());
             registry.register(msg_type, handler);
             registry
@@ -1513,6 +1875,43 @@ mod tests {
             assert!(
                 matches!(pong, Message::Pong { nonce: 1, .. }),
                 "got {pong:?}"
+            );
+        }
+
+        /// The client counts reply bytes as they arrive on the wire, for every
+        /// reply frame: an error reply crossed the wire too, and a normal reply
+        /// adds exactly its body length. Counting at the read loop also means no
+        /// request re-encodes its decoded reply only to measure it (t_f19500d6).
+        ///
+        /// RED before the change: bytes were counted after `result?`, so an
+        /// error reply left `bytes_received` at 0.
+        #[tokio::test(start_paused = true)]
+        async fn reply_bytes_are_counted_as_received_including_error_replies() {
+            let client =
+                connected_client(registry_with(MsgType::Ping, Arc::new(PanicOnZero))).await;
+            let received = || client.bandwidth.bytes_received.load(Ordering::Relaxed);
+            assert_eq!(received(), 0);
+
+            let failed = client
+                .send_with_timeout(ping(0), Lane::Data, Lane::Data.timeout())
+                .await;
+            assert_remote_failure(&failed, MsgType::Ping, RemoteFailureKind::HandlerPanicked);
+            let after_error = received();
+            assert!(
+                after_error > 0,
+                "an error reply crossed the wire and must be counted, got {after_error}"
+            );
+
+            let pong = client
+                .send_with_timeout(ping(1), Lane::Data, Lane::Data.timeout())
+                .await
+                .unwrap();
+            let mut body = bytes::BytesMut::new();
+            pong.encode(&mut body).unwrap();
+            assert_eq!(
+                received() - after_error,
+                body.len() as u64,
+                "a reply adds exactly its body length"
             );
         }
 
