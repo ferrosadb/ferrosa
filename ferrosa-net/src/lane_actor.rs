@@ -1180,6 +1180,33 @@ async fn lane_actor_loop(
         dec_dormant_peer_count();
     }
     finish_in_flight(lane, &ctx, window);
+    drop(pending_streams);
+    refuse_late_commands(lane, &ctx, rx).await;
+}
+
+/// Answer everything still headed for a stopped lane's mailbox.
+///
+/// A caller reserves its slot and then posts. One that reserved before the
+/// lane stopped can post after it, and dropping the receiver empties the
+/// mailbox only once: a later command stayed there for as long as any handle
+/// lived, holding its reply sender, so the caller waited forever. After
+/// `close`, `recv` ends only when every reserved slot is used or released.
+/// No slot is held across an await, so that is at once. Dropping a command
+/// drops its reply sender, which its caller reads as `LaneShutdown`.
+async fn refuse_late_commands(
+    lane: Lane,
+    ctx: &ActorReconnectContext,
+    mut rx: mpsc::Receiver<LaneCommand>,
+) {
+    rx.close();
+    let mut refused = 0usize;
+    while let Some(command) = rx.recv().await {
+        drop(command);
+        refused += 1;
+    }
+    if refused > 0 {
+        tracing::debug!(?lane, peer = %ctx.peer_host, refused, "lane stopped; refused commands still queued for it");
+    }
 }
 
 /// Dispatch queued lane commands while the per-peer/per-lane stream window has
@@ -2682,6 +2709,42 @@ mod tests {
             matches!(result, Err(ref err_k) if matches!(err_k.kind(), NetErrorKind::LaneShutdown)),
             "expected LaneShutdown after shutdown, got {result:?}"
         );
+    }
+
+    /// A caller that reserved its slot before the lane stopped may post its
+    /// command only afterwards. Dropping the receiver empties the mailbox
+    /// once, so such a command stayed in it, unanswered, for as long as any
+    /// handle lived: the caller of a replaced peer waited forever.
+    #[tokio::test]
+    async fn a_command_posted_after_the_lane_stopped_is_still_answered() {
+        let handle = spawn_lane_actor(
+            Lane::Data,
+            LaneState::Reconnecting {
+                attempt: 0,
+                exhaustion_count: 0,
+            },
+            |h| ActorReconnectContext {
+                lane: Lane::Data,
+                config: Arc::new(NetConfig::default()),
+                local_host_id: Uuid::new_v4(),
+                peer_host: "127.0.0.1:9999".to_owned(),
+                tls_connector: None,
+                cancelled: h.cancel_token(),
+                handle: h,
+                task_pool: TaskPool::current("test-lane"),
+            },
+        );
+        let permit = handle.tx.reserve().await.expect("the lane is running");
+
+        handle.shutdown().await;
+        handle.tx.closed().await;
+
+        let (reply, answer) = oneshot::channel();
+        permit.send(LaneCommand::QueryStatus { reply });
+        let answer = tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("a command posted to a stopped lane must not wait forever");
+        assert!(answer.is_err(), "a stopped lane has no status: {answer:?}");
     }
 
     #[tokio::test]

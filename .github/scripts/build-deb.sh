@@ -44,6 +44,16 @@ if [[ "$(printf '%s\n%s\n' "$MAX_GLIBC" "$required" | sort -V | tail -n1)" != "$
 fi
 echo "ferrosa ${VERSION} (${ARCH}) needs glibc ${required}; Depends: libc6 (>= ${required})"
 
+# Stable releases (X.Y.Z) carry the Debian epoch `1:`. Nodes in the field run
+# CalVer nightlies (2026.12.04.0256), which apt ranks above 0.41.9, so without
+# it `apt upgrade` would keep the nightly and say nothing. Nightlies and branch
+# builds get none, so they never sort above a stable. dpkg leaves the epoch out
+# of file names. ferrosa-installer pins the same epoch: deb_epoch = 1.
+DEB_VERSION="$VERSION"
+if [[ "$VERSION" =~ ^[0-9]{1,3}\.[0-9]+\.[0-9]+$ ]]; then
+  DEB_VERSION="1:${VERSION}"
+fi
+
 PKG_DIR="${OUT_DIR}/ferrosa_${VERSION}_${ARCH}"
 DEB_FILE="${OUT_DIR}/ferrosa_${VERSION}_${ARCH}.deb"
 rm -rf "$PKG_DIR"
@@ -51,7 +61,7 @@ mkdir -p "${PKG_DIR}/DEBIAN"
 
 cat > "${PKG_DIR}/DEBIAN/control" <<CTRL
 Package: ferrosa
-Version: ${VERSION}
+Version: ${DEB_VERSION}
 Section: database
 Priority: optional
 Architecture: ${ARCH}

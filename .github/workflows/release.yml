@@ -319,9 +319,11 @@ jobs:
     # Built on Ubuntu 22.04 (glibc 2.35), so the tarball, the images and the .deb
     # all run on Ubuntu 22.04 / Debian 12 and newer. Linking an older glibc
     # costs no speed: the binary uses the host's glibc at run time. Pinned by
-    # digest; not yet mirrored to downloads.ferrosa.ai (forge t_df6a29de).
+    # digest, and the same bytes as Docker Hub's: on 2026-12-16 Docker Hub
+    # refused the login GitHub's runners carry. Until the image is published
+    # on downloads.ferrosa.ai (forge t_df6a29de).
     container:
-      image: docker.io/library/ubuntu@sha256:0a9887931b0e38af2e3487ed39e29436b0535c4f3f52e57745baaf79d1898956
+      image: mirror.gcr.io/library/ubuntu@sha256:0a9887931b0e38af2e3487ed39e29436b0535c4f3f52e57745baaf79d1898956
     # Inside a container GitHub's default shell is `sh -e`, and this image's sh
     # is dash, which rejects `set -o pipefail` (CI run 40039687871).
     defaults:
@@ -345,10 +347,24 @@ jobs:
         # unlike the musl target which hand-builds libunwind. dpkg-dev provides
         # dpkg-deb for the .deb. The job runs as root in the container.
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl ca-certificates build-essential pkg-config perl file \
-            capnproto libunwind-dev dpkg-dev
+          # Request the package indexes by signed hash during mirror rotations.
+          install_packages() {
+            apt-get -o Acquire::By-Hash=force -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update &&
+            DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+              git curl ca-certificates build-essential pkg-config perl file \
+              capnproto libunwind-dev dpkg-dev
+          }
+          # One of Ubuntu's sites can serve an index without its files for hours
+          # (2026-12-16). snapshot.ubuntu.com serves one consistent set. This
+          # image has no CA certificates yet; apt checks the archive's signature
+          # on every index either way, as it does for the default http mirrors.
+          if ! install_packages; then
+            at="$(date -u +%Y%m%dT%H%M%SZ)"
+            echo "::warning::Ubuntu's mirror failed; using snapshot.ubuntu.com at $at"
+            echo 'Acquire::https::snapshot.ubuntu.com::Verify-Peer "false";' > /etc/apt/apt.conf.d/99-ci-snapshot
+            sed -i -E "s#http://(archive|security)\.ubuntu\.com/ubuntu/?#https://snapshot.ubuntu.com/ubuntu/$at/#; s#http://ports\.ubuntu\.com/ubuntu-ports/?#https://snapshot.ubuntu.com/ubuntu/$at/#" /etc/apt/sources.list
+            install_packages
+          fi
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
 

@@ -824,6 +824,10 @@ struct FlightState {
     in_flight: usize,
     /// Bumped by a failed sync: every range or waiter of an older epoch fails.
     epoch: u64,
+    /// Callers waiting for another caller's range, so a test can order a
+    /// later flush after the wait began.
+    #[cfg(any(test, feature = "test-support"))]
+    waiting: usize,
 }
 
 /// Sync ranges that failed, each failing every later unpublished range.
@@ -1857,6 +1861,12 @@ impl Segment {
         self.flush_waiters.load(Ordering::Acquire)
     }
 
+    /// Callers that have begun waiting for another caller's claimed range.
+    #[cfg(test)]
+    pub(crate) fn published_waits_for_test(&self) -> usize {
+        self.flight.lock().waiting
+    }
+
     /// Hold the real flush/file mutex while a deterministic cross-crate test runs.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_flush_held_for_test(&self, hold: impl FnOnce()) {
@@ -1949,10 +1959,15 @@ impl Segment {
         {
             let flight = self.flight.lock();
             if self.covered_by(flight.planned, target) {
+                // Wait for the claimed ranges only. A target past `planned`
+                // ends in the empty head slot (`covered_by`); once a later
+                // flush moves the head, that slot would count as uncovered
+                // until the later range is durable too, a second sync.
+                let wait_target = target.min(flight.planned);
                 let epoch = flight.epoch;
                 drop(flight);
                 drop(handle);
-                return self.wait_for_published(target, epoch);
+                return self.wait_for_published(wait_target, epoch);
             }
         }
         let (end, waited) = self.close_section()?;
@@ -2169,6 +2184,10 @@ impl Segment {
     /// failed first.
     fn wait_for_published(&self, target: u64, epoch: u64) -> ferrosa_common::Result<()> {
         let mut flight = self.flight.lock();
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            flight.waiting += 1;
+        }
         loop {
             if self.is_durable_through(target) {
                 return Ok(());

@@ -1,4 +1,4 @@
-FROM node:20-alpine
+FROM mirror.gcr.io/library/node:20-alpine
 
 WORKDIR /tests
 COPY package.json ./

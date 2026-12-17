@@ -67,6 +67,18 @@ class OwnImages(unittest.TestCase):
             for ref in re.findall(r"downloads\.ferrosa\.ai/(?:debian|alpine|ubuntu|aws-cli|rustfs)(?::[\w.-]+|@sha256:\w+)?", text):
                 self.assertIn("@sha256:", ref, f"{path.name}: {ref} must be pinned by digest")
 
+    def test_driver_images_do_not_come_from_docker_hub(self):
+        # On 2026-12-16 Docker Hub refused the login GitHub's runners carry and
+        # all six driver images failed to build. A reference with no registry
+        # host, or docker.io, is Docker Hub.
+        dockerfiles = sorted((REPO / "tests/drivers").glob("*/Dockerfile")) + [REPO / "Dockerfile"]
+        self.assertGreaterEqual(len(dockerfiles), 7)
+        for path in dockerfiles:
+            for ref in re.findall(r"^FROM\s+(\S+)", path.read_text(encoding="utf-8"), re.MULTILINE):
+                host = ref.split("/", 1)[0] if "/" in ref else ""
+                self.assertIn(".", host, f"{path.relative_to(REPO)}: {ref} is a Docker Hub image")
+                self.assertNotEqual(host, "docker.io", f"{path.relative_to(REPO)}: {ref}")
+
     def test_no_stale_exemptions(self):
         for rel in NOT_MIRRORED_YET:
             self.assertTrue(upstream_refs(REPO / rel) or "rustfs" in (REPO / rel).read_text(),
