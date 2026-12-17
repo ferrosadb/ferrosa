@@ -5013,17 +5013,15 @@ async fn finish_lwt_via_accord(
             let result = crate::accord_router::encode_lwt_result(&lwt, ks, table, &cond_cols);
             Ok(RouteResult::Result(result))
         }
-        Err(AccordDriverError::ConditionNotMet {
-            current_row,
-            columns,
-        }) => {
+        Err(AccordDriverError::ConditionNotMet { current }) => {
+            let ferrosa_cluster::accord::CurrentRow { row, columns } = *current;
             // The IF condition did NOT hold — and the mutation was NOT applied
             // (the driver aborted before the Apply phase). Return [applied]=false
             // with the real current row from the F+1-agreed read-vote.
-            let agreed_bytes: Option<&[u8]> = if current_row.is_empty() {
+            let agreed_bytes: Option<&[u8]> = if row.is_empty() {
                 None
             } else {
-                Some(current_row.as_slice())
+                Some(row.as_slice())
             };
             let agreed = decode_agreed_row_to_map(
                 &state.schema,

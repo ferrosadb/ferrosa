@@ -541,8 +541,8 @@ async fn gap4_gap5_read_vote_and_apply_round_trip() {
         .await
         .expect_err("Gap 4: a second INSERT IF NOT EXISTS must not apply");
     match err {
-        AccordDriverError::ConditionNotMet { current_row, .. } => assert_eq!(
-            decode_v_from_read_row(&current_row),
+        AccordDriverError::ConditionNotMet { current } => assert_eq!(
+            decode_v_from_read_row(&current.row),
             Some(1),
             "ConditionNotMet must carry the stored row"
         ),
@@ -844,9 +844,9 @@ async fn generic_if_mismatch_does_not_persist_and_match_does() {
         .await
         .expect_err("IF v=999 against stored v=50 must NOT apply");
     match err {
-        AccordDriverError::ConditionNotMet { current_row, .. } => {
+        AccordDriverError::ConditionNotMet { current } => {
             assert_eq!(
-                decode_v_from_read_row(&current_row),
+                decode_v_from_read_row(&current.row),
                 Some(50),
                 "ConditionNotMet must carry the REAL current row (v=50)"
             );
@@ -1034,10 +1034,10 @@ async fn concurrent_insert_if_not_exists_exactly_one_applies_through_engine() {
     let a_applied = res_a.is_ok();
     let b_applied = res_b.is_ok();
     match (&res_a, &res_b) {
-        (Ok(_), Err(AccordDriverError::ConditionNotMet { current_row, .. }))
-        | (Err(AccordDriverError::ConditionNotMet { current_row, .. }), Ok(_)) => {
+        (Ok(_), Err(AccordDriverError::ConditionNotMet { current }))
+        | (Err(AccordDriverError::ConditionNotMet { current }), Ok(_)) => {
             // The loser's ConditionNotMet must carry the winner's real row.
-            let loser_saw = decode_v_from_read_row(current_row);
+            let loser_saw = decode_v_from_read_row(&current.row);
             assert!(
                 loser_saw == Some(11) || loser_saw == Some(22),
                 "loser's ConditionNotMet must carry the winner's real persisted row, got {loser_saw:?}"

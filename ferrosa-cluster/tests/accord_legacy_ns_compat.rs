@@ -337,8 +337,8 @@ async fn a_failed_cas_on_a_legacy_row_reports_its_value() {
         let (a, b, _dirs) = seed_both(seed, "head", 50);
         let (coord, replica) = cluster(a, b).await;
         match lwt(&coord, &replica, "head", 77, if_v_eq_gate(49)).await {
-            Err(AccordDriverError::ConditionNotMet { current_row, .. }) => assert_eq!(
-                decode_v(&current_row),
+            Err(AccordDriverError::ConditionNotMet { current }) => assert_eq!(
+                decode_v(&current.row),
                 Some(50),
                 "{seed:?}: the current row is the legacy row"
             ),
@@ -359,8 +359,8 @@ async fn insert_if_not_exists_on_a_legacy_row_is_refused() {
         let (a, b, _dirs) = seed_both(seed, "row", 50);
         let (coord, replica) = cluster(a, b).await;
         match lwt(&coord, &replica, "row", 1, if_not_exists_gate()).await {
-            Err(AccordDriverError::ConditionNotMet { current_row, .. }) => {
-                assert_eq!(decode_v(&current_row), Some(50), "{seed:?}")
+            Err(AccordDriverError::ConditionNotMet { current }) => {
+                assert_eq!(decode_v(&current.row), Some(50), "{seed:?}")
             }
             other => panic!("{seed:?}: IF NOT EXISTS on a legacy row must not apply: {other:?}"),
         }

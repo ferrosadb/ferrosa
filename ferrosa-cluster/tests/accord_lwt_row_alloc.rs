@@ -183,7 +183,7 @@ fn refused_write_allocates(len: usize) -> usize {
         .with_local_reader(Arc::new(EngineStorageReader::new(coord.engine.clone())))
         .with_condition_gate(Box::new(|row, _| row.is_none()));
         match rt.block_on(driver.run_transaction()) {
-            Err(AccordDriverError::ConditionNotMet { current_row, .. }) => current_row,
+            Err(AccordDriverError::ConditionNotMet { current }) => current.row,
             Err(other) => panic!("the write was not refused by its condition: {other:?}"),
             Ok(_) => panic!("the row exists, so IF NOT EXISTS must be refused"),
         }

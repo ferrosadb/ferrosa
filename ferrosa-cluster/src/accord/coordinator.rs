@@ -515,6 +515,15 @@ impl AccordCoordinator {
 // AccordCoordinatorDriver — network-aware wrapper for AccordCoordinator
 // ===========================================================================
 
+/// The row a refused condition was decided on.
+#[derive(Debug)]
+pub struct CurrentRow {
+    /// The serialized row; empty when the row is absent.
+    pub row: Vec<u8>,
+    /// The columns `row` is numbered by, when the read-vote named them.
+    pub columns: Option<Arc<ferrosa_storage::column_layout::ColumnLayout>>,
+}
+
 /// Error from `AccordCoordinatorDriver::run_transaction`.
 #[derive(Debug)]
 pub enum AccordDriverError {
@@ -529,11 +538,8 @@ pub enum AccordDriverError {
     /// The LWT response to the client must carry `[applied]=false` plus
     /// the current row value(s) returned by the read-vote phase (Gap 4).
     ConditionNotMet {
-        /// Serialized current row from the first dissenting replica.
-        current_row: Vec<u8>,
-        /// The columns `current_row` is numbered by, when the read-vote named
-        /// them.
-        columns: Option<Arc<ferrosa_storage::column_layout::ColumnLayout>>,
+        /// The row the condition was decided on.
+        current: Box<CurrentRow>,
     },
     /// A PostgreSQL transaction's Accord replicas have observed a newer
     /// conflicting marker timestamp than its captured MVCC snapshot.
@@ -2721,8 +2727,10 @@ impl AccordCoordinatorDriver {
                         // would stall later reads' dep-wait on this key.
                         self.finalize_no_write().await;
                         return Err(AccordDriverError::ConditionNotMet {
-                            current_row: agreed_row,
-                            columns: layout,
+                            current: Box::new(CurrentRow {
+                                row: agreed_row,
+                                columns: layout,
+                            }),
                         });
                     }
                 }
@@ -2745,8 +2753,10 @@ impl AccordCoordinatorDriver {
                         // would stall later reads' dep-wait on this key.
                         self.finalize_no_write().await;
                         return Err(AccordDriverError::ConditionNotMet {
-                            current_row: dissenting_row,
-                            columns: None,
+                            current: Box::new(CurrentRow {
+                                row: dissenting_row,
+                                columns: None,
+                            }),
                         });
                     }
                     ExistenceVoteDecision::QuorumUnavailable => {
