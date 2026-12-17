@@ -47,6 +47,8 @@ pub mod timeuuid;
 pub mod token;
 pub mod tunable;
 
+#[cfg(any(test, feature = "test-generators"))]
+pub mod property_check;
 #[cfg(feature = "test-generators")]
 pub mod test_generators;
 

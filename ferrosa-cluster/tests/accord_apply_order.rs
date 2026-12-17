@@ -13,9 +13,6 @@
 //! Last revised: 2026-12-17
 //! Last changed: first version.
 
-// test code: these Results never run on a request path, so the register-return limit (forge task t_6e068600) does not apply.
-#![allow(clippy::result_large_err)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -440,16 +437,13 @@ fn step(n: usize) -> impl proptest::strategy::Strategy<Value = Step> {
     ]
 }
 
-proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(3_000))]
-
-    /// Any dependency lists (a transaction may name one proposed after it, as a
-    /// quorum's merged list can), any interleaving.
-    #[test]
-    fn a_replica_writes_exactly_what_the_full_dependency_lists_allow(
-        edges in proptest::collection::vec(proptest::collection::vec(0usize..8, 0..8), 8),
-        steps in proptest::collection::vec(step(8), 1..60),
-    ) {
+/// Any dependency lists (a transaction may name one proposed after it, as a
+/// quorum's merged list can), any interleaving.
+#[test]
+fn a_replica_writes_exactly_what_the_full_dependency_lists_allow() {
+    use proptest::collection::vec;
+    let histories = (vec(vec(0usize..8, 0..8), 8), vec(step(8), 1..60));
+    ferrosa_common::property_check::check(3_000, &histories, |(edges, steps)| {
         let deps: Vec<Vec<usize>> = edges
             .into_iter()
             .enumerate()
@@ -460,5 +454,5 @@ proptest::proptest! {
             replica.step(step);
         }
         replica.finish();
-    }
+    });
 }

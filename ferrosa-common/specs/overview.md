@@ -49,6 +49,7 @@ here so storage and schema share it without a cycle through `ferrosa-sstable`.
 | `token` (`src/token.rs`) | 79 | `Token` newtype + `from_key` |
 | `timeuuid` (`src/timeuuid.rs`) | 187 | v1 TimeUUID byte layout (`v1_timeuuid`) for the synthetic `_sys_ck_` key of a PK-less Postgres table, plus `SYNTHETIC_KEY_COLUMN` / `is_reserved_column_name` guarding the reserved `_sys_` prefix. No clock of its own: callers pass `(time, clock_seq, node)` in, so uniqueness stays the caller's guarantee |
 | `task_pool` (`src/task_pool.rs`) | ~680 | `TaskPool` runtime-aware spawn helper; `spawn_blocking` admits work against a per-pool-name semaphore (process-wide registry) so blocking jobs never pile up in tokio's unbounded blocking queue; capacity env overrides, edge-logged saturation, `BlockingPoolStats` counters |
+| `property_check` (`src/property_check.rs`) | 90 | Runs and shrinks a property written with plain assertions (tests and feature `test-generators` only) |
 | `test_generators` (`src/test_generators.rs`) | ~140 | proptest strategies (feature `test-generators`) for cells/keys and shrink-friendly generated DDL/snapshot table identities, drop markers, and index declarations |
 | `lib` (`src/lib.rs`) | 39 | module declarations + headline re-exports |
 
