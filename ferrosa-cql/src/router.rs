@@ -4651,26 +4651,30 @@ fn lwt_condition_columns(
     Ok(cols)
 }
 
-/// Execute a linearizable SELECT (a point read issued at SERIAL/LOCAL_SERIAL) by
-/// reading this node's Accord-applied local state at a read timestamp, after
-/// dep-waiting for conflicting committed writes to apply.
+/// Execute a point SELECT issued at SERIAL/LOCAL_SERIAL.
 ///
-/// Why a local read is the linearization point: the serving node is a replica for
-/// the key (RF includes it) and applies every transaction it coordinates to its
-/// LOCAL engine synchronously before COMMIT returns (`AccordCoordinatorDriver`
-/// Phase 5). For writes coordinated by other nodes it is a follower replica that
-/// applies via the Apply broadcast, so we first `await_conflicting_deps_applied`
-/// until every committed txn ordered before our read timestamp has landed locally,
-/// then read. That read observes exactly the committed prefix at the timestamp.
+/// **A confirmed conditional write is always seen, whichever node is asked.**
+/// It was confirmed after a quorum applied it, and this read waits for a quorum
+/// (`rf / 2 + 1`), so the two share a replica and the newest cells win. That
+/// holds when this node missed the write altogether
+/// (`tests/serial_read_lagging_replica.rs`, one data center). With several data
+/// centers LOCAL_SERIAL asks a quorum of one of them, which need not share a
+/// replica with the apply quorum.
 ///
-/// This is what the tunable-CL path cannot guarantee: cluster reads use
-/// `default_cl = ONE` and can land on a replica that has not yet applied the
-/// just-committed write, which is why single-threaded reads returned an empty list
-/// for a key with committed appends (the read-visibility bug this fixes).
+/// **A write whose result is unknown may be missed.** The wait below covers the
+/// transactions THIS node knows of. One that is committed but not yet applied on
+/// a quorum, and that this node never heard of, is neither waited for nor
+/// returned; it can appear later (t_1226d7d8). To settle an unknown result,
+/// send a conditional statement on the partition.
 ///
-/// Fail loud, never a silent stale read: a non-point-read is rejected `Invalid` (a
-/// linearizable read needs a full partition-key equality); missing Accord wiring
-/// (pre-formation/standalone) and a dep-wait timeout both return `ServerError`.
+/// The quorum comes from the client's consistency. With ONE as the consistency
+/// and SERIAL only as the serial consistency, the read waits the same way but
+/// asks one replica, and can miss a confirmed write.
+///
+/// Fail loud, never a silent stale read: a non-point-read is rejected `Invalid`
+/// (a partition-key equality is needed); missing Accord wiring and a dep-wait
+/// timeout (this node voted on a write and has not heard its outcome) both
+/// return `ServerError`.
 async fn route_accord_read(
     state: &SharedState,
     ctx: &RequestContext<'_>,
@@ -4722,9 +4726,8 @@ async fn route_accord_read(
         )
     })?;
 
-    // Linearization point: wait until every committed conflicting txn ordered
-    // before `t` for this key has applied on THIS node, so the read observes the
-    // full committed prefix. The Accord conflict key is the partition-key bytes
+    // Wait until every conflicting txn this node knows of, ordered before `t`,
+    // has applied here. The Accord conflict key is the partition-key bytes
     // (matching the write path's `TransactionWrite.key`).
     let t = clock.now();
     if !ferrosa_cluster::accord::await_conflicting_deps_applied(
@@ -4740,12 +4743,9 @@ async fn route_accord_read(
     }
 
     // Serve the read through the normal SELECT path. It reads at the client's
-    // consistency — SERIAL / LOCAL_SERIAL blocks for a quorum — and correctly
-    // reconstructs collection columns (list/set/map), which a raw single-replica
-    // engine read does not surface. The dep-wait above is what upgrades this from
-    // "quorum read" to "linearizable read": every committed write ordered before
-    // `t` is durably applied on this replica (and, being committed, on an apply
-    // quorum), so the quorum read cannot miss it.
+    // consistency — SERIAL / LOCAL_SERIAL blocks for a quorum, which is what
+    // makes a confirmed write visible — and correctly reconstructs collection
+    // columns (list/set/map), which a raw single-replica engine read does not.
     let frame = route_select(state, ctx, s.clone()).await?;
     Ok(RouteResult::Result(frame))
 }

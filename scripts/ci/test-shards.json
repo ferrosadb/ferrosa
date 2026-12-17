@@ -311,6 +311,7 @@
     "security_live": 3,
     "sentry_dsn_startup_process": 3,
     "serde": 1,
+    "serial_read_lagging_replica": 2,
     "shared_fragment_alloc": 3,
     "shared_rows": 3,
     "sidecar_golden": 3,
