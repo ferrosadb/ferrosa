@@ -1279,6 +1279,67 @@ mod tests {
         );
     }
 
+    /// The same refusal for rows that are acknowledged but not flushed yet.
+    /// They are in the memtable and the commit log and in no SSTable, and
+    /// dropping the table loses them as surely as deleting its files.
+    #[tokio::test]
+    async fn cluster_schema_sync_refuses_to_drop_a_table_with_unflushed_rows() {
+        use ferrosa_common::{key::DecoratedKey, CellValue, PartitionKey, Token};
+        use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+        use ferrosa_storage::TableId;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = pair_test_engine(dir.path());
+        let handler = PairSchemaSyncHandler::for_cluster(
+            test_replication_schema(),
+            Arc::clone(&engine),
+            Arc::new(ArcSwap::from_pointee(PairRole::Secondary)),
+        );
+        let keep = test_table();
+        let mut newer = test_table();
+        newer.name = "newer_tbl".to_string();
+        newer.id = Uuid::new_v4();
+        let peer = (Uuid::new_v4(), "127.0.0.1:7000".parse().unwrap());
+
+        let current = serde_json::to_vec(&wire_with(vec![keep.clone(), newer])).unwrap();
+        assert!(handler
+            .handle(peer, Message::PairSchemaSync(Bytes::from(current)))
+            .await
+            .is_some());
+        let newer_id = TableId::new("test_ks", "newer_tbl");
+        let key = DecoratedKey {
+            token: Token(42),
+            key: PartitionKey::new(vec![1, 2, 3]),
+        };
+        let row = Row {
+            clustering: vec![],
+            cells: vec![(0, CellValue::live(b"acknowledged".to_vec(), 1000))],
+            deletion: DeletionTime::LIVE,
+            primary_key_liveness: LivenessInfo::with_timestamp(1000),
+        };
+        engine.write(&newer_id, &key, Arc::new(row), 1000).unwrap();
+        assert_eq!(
+            engine.sstable_count(&newer_id),
+            0,
+            "setup: the row must not be flushed"
+        );
+
+        let stale = serde_json::to_vec(&wire_with(vec![keep])).unwrap();
+        let reply = handler
+            .handle(peer, Message::PairSchemaSync(Bytes::from(stale)))
+            .await;
+        assert!(
+            engine.table_schema(&newer_id).is_some(),
+            "the table was dropped with an acknowledged row in it, on the word of a snapshot \
+             that lacks it (acknowledged to the sender: {})",
+            reply.is_some()
+        );
+        assert!(reply.is_none(), "a refused sync must not be acknowledged");
+        assert!(
+            engine.read(&newer_id, &key).unwrap().is_some(),
+            "the acknowledged row must survive"
+        );
+    }
+
     fn test_replication_schema() -> Arc<ferrosa_schema::Schema> {
         use ferrosa_schema::{
             AuthMethod, DeploymentMode as SchemaDeploymentMode, LogAuditSink, PasswordHasher,
