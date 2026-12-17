@@ -703,14 +703,30 @@ impl RebuildOutcome {
 /// Default `FERROSA_CACHE_HOT_WINDOW_SECS`: 15 minutes.
 const DEFAULT_CACHE_HOT_WINDOW_SECS: u64 = 900;
 
-/// Passes a snapshot makes to get its flushed SSTables into the live manifest
-/// before it refuses (t_7c6be59d). Each pass is one `sync_sstables_to_s3`,
-/// which awaits its uploads; retries only cover a concurrent sync that made
-/// the pass skip.
-const SNAPSHOT_PUBLISH_ATTEMPTS: u32 = 30;
-/// Pause between those passes: 30 × 1 s bounds the wait at about 30 s plus
-/// upload time.
-const SNAPSHOT_PUBLISH_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+/// An upload that a [`StorageEngine::sync_sstables_to_s3`] pass could not finish.
+#[derive(Debug, Clone)]
+struct FailedUpload {
+    table_id: TableId,
+    generation: String,
+    cause: String,
+}
+
+/// Marks an upload pass as running. Dropping it, also when the pass fails or
+/// is cancelled, lets the next one start and wakes whoever waits for this one.
+struct S3SyncGuard<'a> {
+    running: &'a AtomicBool,
+    finished: &'a tokio::sync::watch::Sender<Arc<Vec<FailedUpload>>>,
+    failed: Vec<FailedUpload>,
+}
+
+impl Drop for S3SyncGuard<'_> {
+    fn drop(&mut self) {
+        // In this order: a waiter starts its own pass as soon as it wakes.
+        self.running.store(false, Ordering::Release);
+        self.finished
+            .send_replace(Arc::new(std::mem::take(&mut self.failed)));
+    }
+}
 
 /// The fixed SSTable component files of one generation (index artifacts are
 /// named per index and listed separately).
@@ -1936,6 +1952,9 @@ pub struct StorageEngine {
     /// sync, compaction retry, and operator-triggered syncs can otherwise race
     /// from the same manifest snapshot and re-upload the same SSTables.
     s3_sync_running: AtomicBool,
+    /// Changes each time a sync pass ends, and holds the uploads that failed
+    /// in it. A snapshot waits here for its SSTables.
+    s3_sync_finished: tokio::sync::watch::Sender<Arc<Vec<FailedUpload>>>,
     /// Generations a prior sync pass found missing at least one
     /// `REQUIRED_SSTABLE_COMPONENTS` file, mapped to exactly which components
     /// were absent. Such a generation cannot be uploaded yet, so re-scanning and
@@ -4351,6 +4370,7 @@ impl StorageEngine {
             object_store,
             s3_cas_supported: std::sync::atomic::AtomicBool::new(true),
             s3_sync_running: AtomicBool::new(false),
+            s3_sync_finished: tokio::sync::watch::Sender::new(Arc::default()),
             incomplete_generations: parking_lot::Mutex::new(std::collections::HashMap::new()),
             cache_hot_blocked: AtomicBool::new(false),
             manifest_drift_flagged: AtomicBool::new(false),
@@ -4640,6 +4660,7 @@ impl StorageEngine {
             object_store,
             s3_cas_supported: std::sync::atomic::AtomicBool::new(true),
             s3_sync_running: AtomicBool::new(false),
+            s3_sync_finished: tokio::sync::watch::Sender::new(Arc::default()),
             incomplete_generations: parking_lot::Mutex::new(std::collections::HashMap::new()),
             cache_hot_blocked: AtomicBool::new(false),
             manifest_drift_flagged: AtomicBool::new(false),
@@ -4954,6 +4975,7 @@ impl StorageEngine {
             object_store,
             s3_cas_supported: std::sync::atomic::AtomicBool::new(true),
             s3_sync_running: AtomicBool::new(false),
+            s3_sync_finished: tokio::sync::watch::Sender::new(Arc::default()),
             incomplete_generations: parking_lot::Mutex::new(std::collections::HashMap::new()),
             cache_hot_blocked: AtomicBool::new(false),
             manifest_drift_flagged: AtomicBool::new(false),
@@ -12744,77 +12766,145 @@ impl StorageEngine {
         Ok(engine)
     }
 
-    /// The live manifest, once it lists every complete local generation of
-    /// every unpinned table (t_7c6be59d).
+    /// The live manifest, once it lists every generation the node serves now
+    /// from its unpinned tables (t_7c6be59d, t_4b5c8a2b).
     ///
-    /// A snapshot is the live manifest's SSTable list. Uploads are
-    /// write-behind, so the generations the snapshot's own flush just wrote
-    /// were not listed yet and the snapshot silently left them out: a node
-    /// restored from it came back without the rows it was taken to keep. This
-    /// publishes them through [`Self::sync_sstables_to_s3`] (when an upload
-    /// manager runs; a concurrent sync makes it skip, hence the bounded retry)
-    /// and refuses the snapshot, naming the generations, if the manifest still
-    /// misses one after [`SNAPSHOT_PUBLISH_ATTEMPTS`] passes. Generations the
-    /// sync already found incomplete (crash leftovers it will never upload)
-    /// are not required.
-    async fn manifest_listing_every_flushed_generation(
+    /// A snapshot is the live manifest's SSTable list, and uploads are
+    /// write-behind: without this wait a snapshot leaves out what its own flush
+    /// just wrote. The wait has no time limit, because a slow upload is not a
+    /// failed one. It moves on when an upload pass ends, this one or another,
+    /// and it refuses the snapshot, with the cause, as soon as one of the
+    /// generations cannot arrive. Later flushes are not waited for.
+    ///
+    /// Each round either waits for a pass that is already running or runs one
+    /// itself. A generation its own pass leaves out is an error, so only a
+    /// compaction that replaces generations meanwhile adds rounds.
+    async fn manifest_listing_every_served_generation(
         &self,
         snapshot: &str,
         store: &dyn object_store::ObjectStore,
         prefix: &str,
     ) -> ferrosa_common::Result<crate::manifest::Manifest> {
-        let mut missing = Vec::new();
-        for attempt in 1..=SNAPSHOT_PUBLISH_ATTEMPTS {
-            if self.upload_manager.is_some() {
-                self.sync_sstables_to_s3().await?;
-            }
+        let mut covered = self.served_generations();
+        let mut finished = self.s3_sync_finished.subscribe();
+        // Failures from before the snapshot do not count: they are retried.
+        let mut failed: Arc<Vec<FailedUpload>> = Arc::default();
+        let mut offered = std::collections::HashSet::new();
+        loop {
             let (manifest, _version) = crate::manifest::Manifest::load(store, prefix).await?;
-            missing = self.local_generations_missing_from(&manifest);
+            self.follow_compactions(&mut covered);
+            let missing = Self::generations_missing_from(&manifest, &covered);
             if missing.is_empty() {
                 return Ok(manifest);
             }
+            if let Some(cause) = self.why_not_uploaded(&missing, &failed, &offered) {
+                let total: usize = covered.values().map(|generations| generations.len()).sum();
+                return Err(ferrosa_common::Error::InvalidFormat(format!(
+                    "snapshot {snapshot:?} refused: {} of {total} SSTables it covers are not in \
+                     the object store, so it would leave their rows out. {cause}",
+                    missing.len()
+                )));
+            }
             tracing::info!(
                 snapshot,
-                attempt,
                 missing = missing.len(),
-                "snapshot: waiting for flushed SSTables to reach the manifest"
+                "snapshot: waiting for its SSTables to be uploaded"
             );
-            tokio::time::sleep(SNAPSHOT_PUBLISH_PAUSE).await;
+            if self.run_s3_sync().await?.is_some() {
+                offered.extend(missing);
+            } else if finished.changed().await.is_err() {
+                return Err(ferrosa_common::Error::InvalidFormat(format!(
+                    "snapshot {snapshot:?} refused: the engine stopped"
+                )));
+            }
+            failed = finished.borrow_and_update().clone();
         }
-        Err(ferrosa_common::Error::InvalidFormat(format!(
-            "snapshot {snapshot:?} refused: {} flushed SSTable generation(s) never reached the \
-             object-store manifest after {SNAPSHOT_PUBLISH_ATTEMPTS} attempts, so the snapshot \
-             would leave their rows out: {missing:?}",
-            missing.len()
-        )))
     }
 
-    /// `table/generation` for every complete local generation of an unpinned
-    /// table that `manifest` does not list.
-    fn local_generations_missing_from(&self, manifest: &crate::manifest::Manifest) -> Vec<String> {
-        let tables = self.tables.load();
-        let mut missing = Vec::new();
-        for (id, _) in tables.iter().filter(|(_, state)| !state.is_pinned()) {
-            let table = id.to_string();
-            let dir = self.config.data_dir.join("sstables").join(&table);
-            if !dir.exists() {
-                continue;
-            }
-            let listed: std::collections::HashSet<&str> = manifest
-                .sstables
-                .get(&table)
-                .map(|entries| entries.iter().map(|e| e.id.as_str()).collect())
-                .unwrap_or_default();
-            for generation in Self::scan_generations(&dir) {
-                let key = format!("{table}/{generation}");
-                if !listed.contains(generation.to_string().as_str())
-                    && !self.generation_is_known_incomplete(&key)
-                {
-                    missing.push(key);
+    /// The generations in each unpinned table's view.
+    fn served_generations(&self) -> HashMap<TableId, std::collections::BTreeSet<String>> {
+        self.tables
+            .load()
+            .iter()
+            .filter(|(_, state)| !state.is_pinned())
+            .map(|(id, state)| {
+                let generations = state.store.sstable_generation_ids().into_iter().collect();
+                (id.clone(), generations)
+            })
+            .collect()
+    }
+
+    /// A generation that left its table's view was replaced, so its rows are
+    /// now in generations that `covered` may not have: take the view as it is.
+    fn follow_compactions(
+        &self,
+        covered: &mut HashMap<TableId, std::collections::BTreeSet<String>>,
+    ) {
+        let mut served = self.served_generations();
+        covered.retain(|table_id, _| served.contains_key(table_id));
+        for (table_id, generations) in covered {
+            if let Some(now) = served.remove(table_id) {
+                if !generations.is_subset(&now) {
+                    *generations = now;
                 }
             }
         }
+    }
+
+    fn generations_missing_from(
+        manifest: &crate::manifest::Manifest,
+        covered: &HashMap<TableId, std::collections::BTreeSet<String>>,
+    ) -> Vec<(TableId, String)> {
+        let mut missing = Vec::new();
+        for (table_id, generations) in covered {
+            let listed: std::collections::HashSet<&str> = manifest
+                .sstables
+                .get(&table_id.to_string())
+                .map(|entries| entries.iter().map(|e| e.id.as_str()).collect())
+                .unwrap_or_default();
+            missing.extend(
+                generations
+                    .iter()
+                    .filter(|generation| !listed.contains(generation.as_str()))
+                    .map(|generation| (table_id.clone(), generation.clone())),
+            );
+        }
         missing
+    }
+
+    /// Why one of the `missing` generations will not reach the manifest by
+    /// waiting longer, or `None` if it still may. `offered` are the ones an
+    /// upload pass of this snapshot has already had its turn with.
+    fn why_not_uploaded(
+        &self,
+        missing: &[(TableId, String)],
+        failed: &[FailedUpload],
+        offered: &std::collections::HashSet<(TableId, String)>,
+    ) -> Option<String> {
+        if self.upload_manager.is_none() {
+            return Some("This node does not upload SSTables.".into());
+        }
+        missing.iter().find_map(|generation| {
+            let (table_id, id) = generation;
+            let name = format!("{table_id}/{id}");
+            if self.table_quarantined_sstable_gens(table_id).contains(id) {
+                return Some(format!(
+                    "{name} is damaged (quarantined after a failed checksum); repair the table first."
+                ));
+            }
+            let upload = failed
+                .iter()
+                .find(|f| f.table_id == *table_id && f.generation == *id);
+            if let Some(upload) = upload {
+                return Some(format!("Uploading {name} failed: {}", upload.cause));
+            }
+            offered
+                .contains(generation)
+                .then(|| match self.missing_components_for(&name) {
+                    Some(parts) => format!("{name} lacks the files {parts:?}."),
+                    None => format!("An upload pass left {name} out; see its log lines."),
+                })
+        })
     }
 
     /// Creates a snapshot using an injected object store (for testing).
@@ -12854,11 +12944,16 @@ impl StorageEngine {
         // Step 3: Load the live manifest once it lists what step 1 flushed, and
         // the schema, from S3.
         let manifest = self
-            .manifest_listing_every_flushed_generation(name, store.as_ref(), prefix)
+            .manifest_listing_every_served_generation(name, store.as_ref(), prefix)
             .await?;
         let schema_json = crate::manifest::load_schema_snapshot(store.as_ref(), prefix)
             .await?
-            .unwrap_or_default();
+            .ok_or_else(|| {
+                ferrosa_common::Error::InvalidFormat(format!(
+                    "snapshot {name:?} refused: no schema has been uploaded yet, and a snapshot \
+                     without a schema cannot be restored"
+                ))
+            })?;
 
         // Step 4: Create snapshot via manager.
         let manager = crate::snapshot::SnapshotManager::new(
@@ -16451,45 +16546,46 @@ impl StorageEngine {
     /// files for each generation, uploads them via UploadManager, and
     /// updates the S3 manifest with new entries.
     pub async fn sync_sstables_to_s3(&self) -> ferrosa_common::Result<usize> {
-        struct S3SyncGuard<'a>(&'a AtomicBool);
-        impl Drop for S3SyncGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
+        Ok(self.run_s3_sync().await?.unwrap_or(0))
+    }
 
-        let _guard = match self.s3_sync_running.compare_exchange(
+    /// [`Self::sync_sstables_to_s3`], or `None` when another pass is running.
+    async fn run_s3_sync(&self) -> ferrosa_common::Result<Option<usize>> {
+        let mut guard = match self.s3_sync_running.compare_exchange(
             false,
             true,
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => S3SyncGuard(&self.s3_sync_running),
+            Ok(_) => S3SyncGuard {
+                running: &self.s3_sync_running,
+                finished: &self.s3_sync_finished,
+                failed: Vec::new(),
+            },
             Err(_) => {
                 tracing::debug!("s3-sync: skipped because another sync is already running");
-                return Ok(0);
+                return Ok(None);
             }
         };
 
         // A pass fails when the manifest cannot be loaded or saved, or when
         // any upload fails at the store. Consecutive failed passes are what
         // "the object store is down" means (`upload_release`).
-        let mut store_failures = 0usize;
-        let result = self.sync_sstables_pass(&mut store_failures).await;
+        let result = self.sync_sstables_pass(&mut guard.failed).await;
         if self.has_object_store() {
-            self.note_object_store_sync(result.is_ok() && store_failures == 0);
+            self.note_object_store_sync(result.is_ok() && guard.failed.is_empty());
             // If that pass tipped the node into degraded mode, compaction
             // inputs held for an upload are let go now.
             self.retire_released_compaction_inputs(|_, _| false).await;
         }
-        result
+        result.map(Some)
     }
 
-    /// One pass of [`Self::sync_sstables_to_s3`]. `store_failures` counts
+    /// One pass of [`Self::sync_sstables_to_s3`]. `failed` receives the
     /// uploads the object store refused or dropped.
     async fn sync_sstables_pass(
         &self,
-        store_failures: &mut usize,
+        failed: &mut Vec<FailedUpload>,
     ) -> ferrosa_common::Result<usize> {
         let (os_config, store) = self.object_store_and_config()?;
         let prefix = os_config.prefix.clone();
@@ -16662,16 +16758,19 @@ impl StorageEngine {
                             // repair of its token range.
                             self.note_upload_checksum_failure(table_id, &gen_str, &msg);
                         } else {
-                            *store_failures += 1;
                             tracing::error!(
                                 table = table_id_str,
                                 sstable = gen_str,
                                 "S3 upload failed — NOT adding to manifest: {msg}"
                             );
+                            failed.push(FailedUpload {
+                                table_id: table_id.clone(),
+                                generation: gen_str,
+                                cause: msg,
+                            });
                         }
                     }
                     Err(_) => {
-                        *store_failures += 1;
                         crate::metrics::observe_upload_phase(
                             crate::metrics::UploadPhase::SyncAwait,
                             phase_start.elapsed(),
@@ -16681,6 +16780,11 @@ impl StorageEngine {
                             sstable = gen_str,
                             "S3 upload worker dropped channel — NOT adding to manifest"
                         );
+                        failed.push(FailedUpload {
+                            table_id: table_id.clone(),
+                            generation: gen_str,
+                            cause: "the upload worker stopped".into(),
+                        });
                     }
                 }
             }
@@ -18350,6 +18454,7 @@ impl StorageEngine {
             object_store: Some(Arc::clone(&store)),
             s3_cas_supported: std::sync::atomic::AtomicBool::new(true),
             s3_sync_running: AtomicBool::new(false),
+            s3_sync_finished: tokio::sync::watch::Sender::new(Arc::default()),
             incomplete_generations: parking_lot::Mutex::new(std::collections::HashMap::new()),
             cache_hot_blocked: AtomicBool::new(false),
             manifest_drift_flagged: AtomicBool::new(false),
