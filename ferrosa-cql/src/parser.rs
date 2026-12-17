@@ -232,6 +232,26 @@ impl<'input> Parser<'input> {
     fn parse_select(&mut self) -> Result<SelectStatement, CqlError> {
         self.lexer.expect(&TokenKind::Keyword(Keyword::Select))?;
 
+        // JSON is contextual. Preserve SELECT json FROM ... and quoted names.
+        let json = if matches!(&self.lexer.peek()?.kind, TokenKind::Ident(word) if word.eq_ignore_ascii_case("json"))
+        {
+            let mut lookahead = self.lexer.clone();
+            lookahead.next_token()?;
+            if matches!(
+                lookahead.peek()?.kind,
+                TokenKind::Keyword(Keyword::From | Keyword::As)
+                    | TokenKind::Comma
+                    | TokenKind::Dot
+                    | TokenKind::LParen
+            ) {
+                false
+            } else {
+                self.lexer.next_token()?;
+                true
+            }
+        } else {
+            false
+        };
         let distinct = self.lexer.eat(&TokenKind::Keyword(Keyword::Distinct))?;
 
         // Columns: * or comma-separated identifiers
@@ -248,6 +268,13 @@ impl<'input> Parser<'input> {
                 (vec![], vec![])
             };
 
+        let mut partition_selection = if self.eat_ident_ci("group")? {
+            self.lexer.expect(&TokenKind::Keyword(Keyword::By))?;
+            Some(PartitionSelection::GroupBy(self.parse_ident_list()?))
+        } else {
+            None
+        };
+
         // Optional ORDER BY (including ANN OF vector and GEO_NEAREST OF geo k-NN)
         let (order_by, ann_of, geo_nearest) =
             if self.lexer.eat(&TokenKind::Keyword(Keyword::Order))? {
@@ -256,6 +283,22 @@ impl<'input> Parser<'input> {
             } else {
                 (vec![], None, None)
             };
+
+        if self.eat_ident_ci("per")? {
+            if !self.eat_ident_ci("partition")? || partition_selection.is_some() {
+                return Err(CqlError::SyntaxError(
+                    "expected PER PARTITION LIMIT without GROUP BY".into(),
+                ));
+            }
+            self.lexer.expect(&TokenKind::Keyword(Keyword::Limit))?;
+            let TokenKind::IntegerLiteral(n @ 1..=2147483647) = self.lexer.next_token()?.kind
+            else {
+                return Err(CqlError::SyntaxError(
+                    "PER PARTITION LIMIT requires a positive integer literal".into(),
+                ));
+            };
+            partition_selection = Some(PartitionSelection::Limit(n as usize));
+        }
 
         // Optional LIMIT
         let limit = if self.lexer.eat(&TokenKind::Keyword(Keyword::Limit))? {
@@ -294,6 +337,8 @@ impl<'input> Parser<'input> {
         };
 
         Ok(SelectStatement {
+            partition_selection,
+            json,
             keyspace,
             table,
             columns,
@@ -424,7 +469,11 @@ impl<'input> Parser<'input> {
                 }
                 // Function call: WRITETIME(col), TTL(col), ks.udf(col).
                 let mut args = vec![];
-                if self.lexer.eat(&TokenKind::Star)? {
+                if keyspace.is_none() && name == "cast" {
+                    args.push(self.parse_term()?);
+                    self.lexer.expect(&TokenKind::Keyword(Keyword::As))?;
+                    args.push(Term::StringLiteral(self.parse_ident()?));
+                } else if self.lexer.eat(&TokenKind::Star)? {
                     // COUNT(*) — represent * as a special term
                     args.push(Term::StringLiteral("*".to_string()));
                 } else if !matches!(self.lexer.peek()?.kind, TokenKind::RParen) {
@@ -455,6 +504,27 @@ impl<'input> Parser<'input> {
                     "expected a function call after '{}.{name}' in the SELECT list",
                     keyspace.unwrap()
                 )));
+            } else if self.lexer.eat(&TokenKind::LBracket)? {
+                let key = self.parse_term()?;
+                self.lexer.expect(&TokenKind::RBracket)?;
+                let alias = if self.lexer.eat(&TokenKind::Keyword(Keyword::As))? {
+                    Some(self.parse_ident()?)
+                } else {
+                    None
+                };
+                cols.push(SelectColumn::FunctionCall {
+                    keyspace: None,
+                    name: "$element".into(),
+                    args: vec![
+                        Term::FunctionCall {
+                            keyspace: None,
+                            name,
+                            args: vec![],
+                        },
+                        key,
+                    ],
+                    alias,
+                });
             } else if self.lexer.eat(&TokenKind::Keyword(Keyword::As))? {
                 // Column with alias: col AS alias
                 let alias = self.parse_ident()?;
@@ -574,17 +644,34 @@ impl<'input> Parser<'input> {
 
         let (keyspace, table) = self.parse_table_ref()?;
 
-        // (column, column, ...)
-        self.lexer.expect(&TokenKind::LParen)?;
-        let columns = self.parse_ident_list()?;
-        self.lexer.expect(&TokenKind::RParen)?;
+        let (columns, values, json_default) = if self.eat_ident_ci("json")? {
+            let (columns, values) = crate::json_dml::columns(&self.expect_string_literal()?)?;
+            let default = if self.eat_ident_ci("default")? {
+                if self.eat_ident_ci("unset")? {
+                    JsonDefault::Unset
+                } else {
+                    self.lexer.expect(&TokenKind::Keyword(Keyword::Null))?;
+                    JsonDefault::Null
+                }
+            } else {
+                JsonDefault::Null
+            };
+            (columns, values, Some(default))
+        } else {
+            // (column, column, ...)
+            self.lexer.expect(&TokenKind::LParen)?;
+            let columns = self.parse_ident_list()?;
+            self.lexer.expect(&TokenKind::RParen)?;
 
-        self.lexer.expect(&TokenKind::Keyword(Keyword::Values))?;
+            self.lexer.expect(&TokenKind::Keyword(Keyword::Values))?;
 
-        // (term, term, ...)
-        self.lexer.expect(&TokenKind::LParen)?;
-        let values = self.parse_term_list()?;
-        self.lexer.expect(&TokenKind::RParen)?;
+            // (term, term, ...)
+            self.lexer.expect(&TokenKind::LParen)?;
+            let values = self.parse_term_list()?;
+            self.lexer.expect(&TokenKind::RParen)?;
+
+            (columns, values, None)
+        };
 
         // Optional IF NOT EXISTS
         let if_not_exists = self.parse_if_not_exists()?;
@@ -593,6 +680,7 @@ impl<'input> Parser<'input> {
         let using = self.parse_using_clause()?;
 
         Ok(InsertStatement {
+            json_default,
             keyspace,
             table,
             columns,
@@ -652,8 +740,15 @@ impl<'input> Parser<'input> {
         loop {
             let col = self.parse_ident()?;
 
-            // Check for map/list element: col[key] = value
-            if self.lexer.eat(&TokenKind::LBracket)? {
+            if self.lexer.eat(&TokenKind::Dot)? {
+                let field = self.parse_ident()?;
+                self.lexer.expect(&TokenKind::Eq)?;
+                assignments.push(Assignment::Field {
+                    column: col,
+                    field,
+                    value: self.parse_term()?,
+                });
+            } else if self.lexer.eat(&TokenKind::LBracket)? {
                 let key = self.parse_term()?;
                 self.lexer.expect(&TokenKind::RBracket)?;
                 self.lexer.expect(&TokenKind::Eq)?;
@@ -679,11 +774,21 @@ impl<'input> Parser<'input> {
                 // Check for: col = col + term  or  col = col - term
                 if self.lexer.eat(&TokenKind::Plus)? {
                     let rhs = self.parse_term()?;
-                    assignments.push(Assignment::Add {
-                        column: col,
-                        value: rhs,
-                        lhs,
-                    });
+                    if matches!(value, Term::ListLiteral(_) | Term::BindMarker(_)) {
+                        if !matches!(rhs,Term::FunctionCall{keyspace:None,ref name,ref args} if name==&col && args.is_empty())
+                        {
+                            return Err(CqlError::Invalid(
+                                "prepend must reference its destination list".into(),
+                            ));
+                        }
+                        assignments.push(Assignment::Prepend { column: col, value });
+                    } else {
+                        assignments.push(Assignment::Add {
+                            column: col,
+                            value: rhs,
+                            lhs,
+                        });
+                    }
                 } else if self.lexer.eat(&TokenKind::Minus)? {
                     let rhs = self.parse_term()?;
                     assignments.push(Assignment::Sub {
@@ -1109,6 +1214,7 @@ impl<'input> Parser<'input> {
 
         // Column definitions and PRIMARY KEY
         let mut columns: Vec<(String, CqlTypeName)> = vec![];
+        let mut static_columns = Vec::new();
         let mut partition_key: Vec<String> = vec![];
         let mut clustering_key: Vec<String> = vec![];
 
@@ -1156,8 +1262,9 @@ impl<'input> Parser<'input> {
                 // Column definition: name type [STATIC]
                 let col_name = self.parse_ident()?;
                 let col_type = self.parse_cql_type_name()?;
-                // Consume optional STATIC keyword (we store it as part of the column definition)
-                self.lexer.eat(&TokenKind::Keyword(Keyword::Static))?;
+                if self.lexer.eat(&TokenKind::Keyword(Keyword::Static))? {
+                    static_columns.push(col_name.clone());
+                }
                 // Check for PRIMARY KEY after column def
                 if self.lexer.eat(&TokenKind::Keyword(Keyword::Primary))? {
                     self.lexer.expect(&TokenKind::Keyword(Keyword::Key))?;
@@ -1233,6 +1340,7 @@ impl<'input> Parser<'input> {
         };
 
         Ok(CreateTableStatement {
+            static_columns,
             keyspace,
             name,
             columns,
@@ -2994,7 +3102,8 @@ impl<'input> Parser<'input> {
         match tok.kind {
             TokenKind::StringLiteral(s) => Ok(Term::StringLiteral(s)),
             TokenKind::IntegerLiteral(n) => Ok(Term::IntegerLiteral(n)),
-            TokenKind::FloatLiteral(f) => Ok(Term::FloatLiteral(f)),
+            TokenKind::LargeInteger(s) => Ok(Term::LargeInteger(s.into())),
+            TokenKind::FloatLiteral(f) => Ok(self.lexer.float_term(tok.pos, f, false)),
             TokenKind::UuidLiteral(u) => Ok(Term::UuidLiteral(u)),
             TokenKind::BlobLiteral(b) => Ok(Term::BlobLiteral(b)),
             TokenKind::Keyword(Keyword::True) => Ok(Term::BoolLiteral(true)),
@@ -3012,7 +3121,8 @@ impl<'input> Parser<'input> {
                         })?;
                         Ok(Term::IntegerLiteral(neg))
                     }
-                    TokenKind::FloatLiteral(f) => Ok(Term::FloatLiteral(-f)),
+                    TokenKind::LargeInteger(s) => Ok(Term::LargeInteger(format!("-{s}"))),
+                    TokenKind::FloatLiteral(f) => Ok(self.lexer.float_term(next.pos, f, true)),
                     _ => Err(CqlError::SyntaxError(format!(
                         "expected number after '-', got {:?} at position {}",
                         next.kind, next.pos
@@ -4121,8 +4231,8 @@ mod tests {
                 assert_eq!(
                     s.values[2],
                     Term::ListLiteral(vec![
-                        Term::FloatLiteral(1.23456789e-05),
-                        Term::FloatLiteral(9.87654321e-01),
+                        Term::ExactFloat("1.23456789e-05".into()),
+                        Term::ExactFloat("9.87654321e-01".into()),
                     ])
                 );
             }
@@ -6543,6 +6653,18 @@ mod aggregate_node_tests {
             Statement::Select(s) => s.columns,
             other => panic!("expected SELECT, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn oracle_aggregate_labels_preserve_aliases() {
+        for op in ["min", "max", "sum", "avg"] {
+            let call = single_aggregate(&format!("SELECT {op}(age) FROM people"));
+            assert_eq!(call.result_name(), format!("system.{op}(age)"));
+        }
+        assert_eq!(
+            single_aggregate("SELECT MAX(age) AS oldest FROM people").result_name(),
+            "oldest"
+        );
     }
 
     fn single_aggregate(cql: &str) -> AggregateCall {

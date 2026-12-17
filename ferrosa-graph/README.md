@@ -115,6 +115,40 @@ use those same stored endpoint keys.
   via `graph.label` extensions (case-insensitive), validates property refs, and
   performs **per-statement authorization** (`check_permission`: `Select` for
   reads, `Modify` for writes) against the `AuthContext` (threat T3).
+- **Restart recovery** checks each local adjacency entry using its full
+  partition and clustering key. Distributed reconciliation still reads
+  every replica to preserve tombstone visibility. A node can be ready
+  before a graph keyspace finishes catch-up. During catch-up a traversal
+  can return `Neo.TransientError.General.DatabaseUnavailable`.
+- **Shared labels** on fixed-length inferred paths resolve to compatible
+  concrete edge tables at each step. The engine checks permissions on all
+  arms and waits for adjacency recovery before reading. It applies ordering
+  and limits once across the results. The configured hop fan-out budget also
+  bounds the number of physical paths. A variable-length first relationship
+  without a relationship variable can precede a fixed suffix. Expansion
+  stops at the planner's ten-hop limit. At zero hops the two endpoint
+  variables refer to the same vertex.
+- **Read pipelines** support consecutive WITH projections and filtering
+  grouped results. A second MATCH can follow an ordered, limited WITH
+  when it starts at one projected vertex and continues along a connected
+  path. The engine binds the full primary key and applies the final RETURN
+  across matches. A single collect(DISTINCT vertex) immediately unwound
+  before such a MATCH can use the distinct vertices directly. Arbitrary
+  sequences of correlated and optional matches remain unsupported.
+- **Relationship projections** use the stored source and target when
+  reading incoming edge properties. In consecutive WITH stages,
+  `head(collect(x))` retains the first non-null value per group and
+  nested map access can select its properties. A one-hop typed predicate
+  can test two bound vertices in the final projection.
+- **Numeric projections** preserve integer sums until overflow or a floating
+  input. Two comparisons can share a middle property or variable.
+- **Optional paths** can start at an earlier bound vertex. A repeated target
+  must match its original binding. If no complete path matches, newly bound
+  variables are null. Disconnected optional starts are unsupported.
+- **Shortest path length** accepts two prebound endpoints and a named
+  variable-length path in one MATCH, including a CASE projection of its
+  length. The existing traversal depth bound still applies. This does not
+  implement weighted shortest paths.
 - **Physical planner** (`planner/physical.rs`) — anchor selection + `Expand` /
   `ExpandVarLength` / `Create` / `Merge` / `Subscribe` / `Union` plans.
 - **Expand executor** (`executor/expand.rs`) — anchor lookup, per-hop adjacency
@@ -675,3 +709,45 @@ duplicate references retain their required value copies. Complex projections
 keep the general evaluator. Bolt serialization consumes owned rows and moves
 strings, map keys and nested values into PackStream values. Wire encoding still
 writes output bytes, and unlimited anchor/PULL batches can still materialize.
+
+## Relationship creation over Bolt
+
+A `MATCH … CREATE` statement without `RETURN` sends no records, including when the match is empty. Declared non-frozen `list<text>` and `list<varchar>` relationship properties preserve order and duplicates. The graph writer accepts 1 to 16,384 strings per list and rejects mixed values. It uses the shared `ferrosa-row-bridge` collection codec.
+
+### Cypher write results and counts
+
+A relationship created between matched nodes can project its type and properties. A node MERGE can apply ON CREATE SET and ON MATCH SET and return the resulting values. SET accepts a literal property map with `+=`. REMOVE can return the changed property, and DELETE or DETACH DELETE can return a count of one deleted variable. An unfiltered `MATCH (n) RETURN count(n)` counts all declared vertex labels in the selected keyspace. An unfiltered `MATCH (n) DETACH DELETE n` deletes across those labels.
+
+Aggregate WITH clauses group before filtering. ORDER BY and LIMIT apply to grouped results. Integer division truncates toward zero, and string size counts Unicode scalar values.
+
+### Cypher projection support
+
+- `SKIP` follows sorting and duplicate removal in the ordered MATCH stream. Regular expressions use the Rust `regex` dialect and match the entire input. String slicing and size use Unicode scalar values.
+- `CALL db.labels() YIELD label` and `CALL db.relationshipTypes() YIELD relationshipType` enumerate declared graph tables visible to the caller. These procedures need a trailing RETURN. Uncorrelated `CALL { … }` executes its body once.
+- Fixed-length paths can project nodes, relationships and Bolt path values. Variable-length traversal still uses bounded breadth-first search. It can count distinct reachable endpoints and project a shortest length for a single start and target. It does not enumerate every possible trail.
+- The `time` crate parses calendar dates, local times and RFC 3339 timestamps. Cypher supports whole-day duration addition to a date and calendar differences between dates. Point support covers two-dimensional Cartesian and geographic coordinates, with distance for Cartesian points. The Bolt encoder emits native temporal and spatial structures.
+
+## Checked graph imports
+
+Select an existing keyspace as the Bolt database. A node created with multiple
+labels, such as `(p:Message:Post)`, has one backing row. A simple node match on
+either label includes it. A match on both labels requires both.
+A directed read such as `MATCH (m:Message)-[:HAS_CREATOR]->(p:Person) RETURN p.id`
+can traverse inferred creator relationships for both posts and comments.
+Ordering and limits apply across all matching tables. For example,
+after creating two people, the following batch returns one row containing
+`loaded = 1` only if it creates one relationship.
+
+```cypher
+UNWIND [{src: 1, dst: 2}] AS r
+MATCH (a:Person {id:r.src}), (b:Person {id:r.dst})
+CREATE (a)-[:KNOWS]->(b)
+WITH count(*) AS loaded WHERE loaded = 1
+RETURN loaded
+```
+
+Check the returned row. A missing endpoint can leave an empty result even
+when the request succeeds. The count check does not roll back prior writes.
+Use a fresh database when retrying an interrupted import. Relationship
+identity still uses the endpoint pair, so parallel edges of the same type
+between the same two vertices are unsupported.

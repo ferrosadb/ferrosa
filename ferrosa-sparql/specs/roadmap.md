@@ -19,17 +19,14 @@ stubs), the FMEA ([fmea.md](fmea.md)), and the dependency/usage review.
   backward-compatible with data already on disk, changing the write side orphans
   it. Four invariant tests in `tests/sparql_executor_invariants.rs` are red
   against this and must not be weakened.
-- **Authentication + authorization (FMEA SP-1).** The endpoint is fully
-  unauthenticated read+write. Wire a real auth layer (token / mTLS), make
-  `auth_disabled` actually gate request handling, and return
-  `SparqlError::AccessDenied` (already defined) on failure. Decide whether
-  `X-Keyspace` is authorized per-principal rather than client-asserted.
-- **Fix OPTIONAL (FMEA SP-2).** `LeftJoin` drops its right side with only a
-  `warn!`. Either implement the optional join (bind right-side vars where
-  compatible, keep left rows otherwise) or fail loud — a silent incomplete
-  result is the worst outcome.
-- **True UNION semantics (FMEA SP-3).** Evaluate each branch independently and
-  set-union the solutions instead of concatenating `TripleOp`s into one join.
+- Profile OPTIONAL and MINUS on large right operands. Their streaming evaluation
+  can repeat a scan per left solution.
+
+## Completed graph algebra
+
+- Independent UNION branches and OPTIONAL matching (SP-2 and SP-3).
+- MINUS, VALUES, direct EXISTS filters, one FROM graph and same-graph WITH.
+- Path alternatives, predicate exclusions and closure cycle handling.
 
 ## Next
 
@@ -83,8 +80,7 @@ stubs), the FMEA ([fmea.md](fmea.md)), and the dependency/usage review.
 Remaining BIND scope: broader expressions/functions and numeric promotion across
 decimal/float/double. Integer division currently emits decimal with at most 18
 fractional digits; integer arithmetic is bounded to i64. Unsupported forms fail
-explicitly. This cycle does not resolve the existing OPTIONAL/UNION/subquery
-semantics or broaden the FILTER/ORDER BY evaluator.
+explicitly. Subquery and FILTER/ORDER BY coverage remains limited.
 
 ## RDF identity staged work (t_16b96d45)
 
@@ -108,3 +104,9 @@ Implemented: bounded COUNT, query-form-aware HTTP negotiation and SPARQL 1.2
 JSON triple/directional result terms. Remaining: persisted RDF 1.2 terms, 1.2
 RDF graph/XML serialization, protocol dataset overrides, optional HTTP QUERY,
 full language/expression coverage and a complete W3C conformance run.
+
+
+## Completed HTTP authentication
+
+SP-1 now checks Basic credentials and keyspace permissions on all query and
+update routes. The graph HTTP verifier handles repeated password checks.

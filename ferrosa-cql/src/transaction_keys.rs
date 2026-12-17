@@ -95,6 +95,15 @@ fn serialize_term_into(term: &Term, buf: &mut Vec<u8>) {
             buf.push(0x02);
             buf.extend_from_slice(&n.to_be_bytes());
         }
+        Term::LargeInteger(s) | Term::ExactFloat(s) => {
+            buf.push(if matches!(term, Term::LargeInteger(_)) {
+                0x13
+            } else {
+                0x14
+            });
+            buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
         Term::FloatLiteral(f) => {
             buf.push(0x03);
             buf.extend_from_slice(&f.to_bits().to_be_bytes());
@@ -350,6 +359,8 @@ mod tests {
     /// Helper: create a SELECT with WHERE id = 42
     fn make_select(keyspace: Option<&str>, table: &str, col: &str, val: Term) -> Statement {
         Statement::Select(SelectStatement {
+            partition_selection: None,
+            json: false,
             keyspace: keyspace.map(String::from),
             table: table.to_string(),
             columns: vec![SelectColumn::Star],
@@ -377,6 +388,7 @@ mod tests {
         vals: Vec<Term>,
     ) -> Statement {
         Statement::Insert(InsertStatement {
+            json_default: None,
             keyspace: keyspace.map(String::from),
             table: table.to_string(),
             columns: cols.into_iter().map(String::from).collect(),
@@ -575,6 +587,8 @@ mod tests {
     fn empty_where_produces_no_keys() {
         // SELECT without WHERE (full scan) produces empty read set
         let sel = Statement::Select(SelectStatement {
+            partition_selection: None,
+            json: false,
             keyspace: None,
             table: "users".to_string(),
             columns: vec![SelectColumn::Star],

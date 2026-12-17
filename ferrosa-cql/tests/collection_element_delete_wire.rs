@@ -279,3 +279,73 @@ async fn frozen_element_delete_is_refused_and_whole_column_delete_still_works() 
     node.ok("DELETE m FROM r.t WHERE k = 1").await;
     assert_eq!(node.column("m", 1).await, None);
 }
+
+#[tokio::test]
+async fn native_udt_cells_reconcile_through_sstable_flush() {
+    let mut n = Node::start().await;
+    n.ok("CREATE TYPE r.contact (first text, last text)").await;
+    n.ok("CREATE TABLE r.people (id int PRIMARY KEY, c contact)")
+        .await;
+    n.ok("INSERT INTO r.people (id,c) VALUES (1,{first:'Ada',last:'Byron'}) USING TIMESTAMP 10")
+        .await;
+    n.flush();
+    n.ok("UPDATE r.people USING TIMESTAMP 30 SET c.last='Lovelace' WHERE id=1")
+        .await;
+    n.flush();
+    n.ok("UPDATE r.people USING TIMESTAMP 20 SET c.last='stale' WHERE id=1")
+        .await;
+    let row = n
+        .client
+        .query("SELECT c FROM r.people WHERE id=1")
+        .await
+        .unwrap();
+    assert_eq!(
+        row.rows[0].columns[0].as_deref(),
+        Some(&b"\0\0\0\x03Ada\0\0\0\x08Lovelace"[..])
+    );
+    n.ok("UPDATE r.people USING TIMESTAMP 40 SET c={first:'Ann'} WHERE id=1")
+        .await;
+    n.flush();
+    let row = n
+        .client
+        .query("SELECT c FROM r.people WHERE id=1")
+        .await
+        .unwrap();
+    assert_eq!(
+        row.rows[0].columns[0].as_deref(),
+        Some(&b"\0\0\0\x03Ann\xff\xff\xff\xff"[..])
+    );
+}
+
+#[tokio::test]
+async fn native_udt_added_column_supports_partial_updates() {
+    let mut n = Node::start().await;
+    n.ok("CREATE TYPE r.coords (x int,y int)").await;
+    n.ok("ALTER TABLE r.t ADD pos coords").await;
+    n.ok("UPDATE r.t SET pos.y=2 WHERE k=1").await;
+    n.flush();
+    assert_eq!(
+        n.column("pos", 1).await.as_deref(),
+        Some(&b"\xff\xff\xff\xff\0\0\0\x04\0\0\0\x02"[..])
+    );
+}
+
+#[tokio::test]
+async fn native_udt_clearing_last_field_returns_null() {
+    let mut n = Node::start().await;
+    n.ok("CREATE TYPE r.coords (x int,y int)").await;
+    n.ok("CREATE TABLE r.points (k int PRIMARY KEY, pos coords, s int)")
+        .await;
+    n.ok("INSERT INTO r.points (k,pos,s) VALUES (1,{x:1},7)")
+        .await;
+    n.ok("UPDATE r.points SET pos.x=null WHERE k=1").await;
+    let row = n
+        .client
+        .query("SELECT pos,s FROM r.points WHERE k=1")
+        .await
+        .unwrap();
+    assert_eq!(
+        row.rows[0].columns,
+        vec![None, Some(7i32.to_be_bytes().to_vec())]
+    );
+}

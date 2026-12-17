@@ -1,0 +1,493 @@
+# deploy/lab-nb/workloads/pg/coverage/pg_coverage.yaml
+#
+# PostgreSQL wire-protocol coverage, including the pgvector surface.
+# Every op runs once, in order, against ferrosa's Postgres listener and
+# against the reference implementation (PostgreSQL 17 with pgvector,
+# container docker.io/pgvector/pgvector:pg17), each run writing every
+# op's answer to its own `record_file`; tools/coverage.py diffs them.
+#
+# Op names are `<feature>__<case>`. `simple:` ops return the server's
+# text for every cell; `prepared:` ops go through Parse/Bind/Execute with
+# typed parameters and binary results. Numbers are compared as numbers.
+#
+# Errors never stop a phase: a refused op is an answer, and both servers
+# refusing the same statement is a PASS.
+#
+#   nmbrs run workload=pg_coverage.yaml host=127.0.0.1 port=5432 \
+#     username=... password_file=... dbname=... record_file=/tmp/pg.jsonl
+#
+# Functional check only: concurrency 1, about 120 ops, no timings.
+
+description: |
+  PostgreSQL coverage: types, DML, constraints, upsert and RETURNING,
+  joins, subqueries, CTEs, set operations, aggregates, window functions,
+  JSONB, arrays, transactions, prepared statements, the catalog a driver
+  reads, and pgvector: vector(n), <-> <=> <#>, KNN ORDER BY ... LIMIT,
+  the distance functions, and ivfflat and hnsw indexes.
+
+params:
+  adapter: pg
+  host: localhost
+  port: "5432"
+  dbname: postgres
+  username: postgres
+  record_file: ""
+  concurrency: "1"
+  errors: ".*:warn,count"
+
+scenarios:
+  default:
+    - reset
+    - schema
+    - write
+    - prepared_write
+    - reads
+    - prepared_reads
+    - vector
+    - vector_prepared
+    - catalog
+
+phases:
+
+  reset:
+    ops:
+      reset__drop_tables:
+        simple: |
+          DROP TABLE IF EXISTS cov_items, cov_orders, cov_customers, cov_types, cov_docs, cov_kv, cov_kw, cov_serial
+      reset__drop_vectors:
+        simple: |
+          DROP TABLE IF EXISTS cov_vecs
+
+  schema:
+    ops:
+      ddl__create_types_table:
+        simple: |
+          CREATE TABLE cov_types (
+            id integer PRIMARY KEY,
+            b boolean, i2 smallint, i8 bigint, r real, d double precision,
+            n numeric(20, 6), t text, vc varchar(20), c char(4), bin bytea,
+            dt date, ts timestamp, tz timestamptz, u uuid, j jsonb, arr integer[],
+            tarr text[]
+          )
+      ddl__create_customers:
+        simple: |
+          CREATE TABLE cov_customers (id integer PRIMARY KEY, name text NOT NULL, city text)
+      ddl__create_orders:
+        simple: |
+          CREATE TABLE cov_orders (
+            id integer PRIMARY KEY,
+            customer_id integer NOT NULL,
+            amount numeric(10, 2) NOT NULL,
+            placed date
+          )
+      ddl__create_kv:
+        simple: |
+          CREATE TABLE cov_kv (k text PRIMARY KEY, v integer DEFAULT 0, note text)
+      ddl__create_docs:
+        # bigserial, so the jsonb ops below do not depend on serial support;
+        # serial itself is judged by ddl__serial_column.
+        simple: |
+          CREATE TABLE cov_docs (id bigserial PRIMARY KEY, body jsonb)
+      ddl__serial_column:
+        simple: |
+          CREATE TABLE cov_serial (id serial PRIMARY KEY, note text)
+      ddl__keyword_column_name:
+        # BY is a non-reserved keyword in PostgreSQL, so it names a column.
+        # Kept apart from cov_types so a refusal here does not cascade.
+        simple: |
+          CREATE TABLE cov_kw (id integer PRIMARY KEY, by bytea)
+      ddl__create_duplicate_refused:
+        simple: |
+          CREATE TABLE cov_kv (k text PRIMARY KEY)
+      ddl__create_if_not_exists:
+        simple: |
+          CREATE TABLE IF NOT EXISTS cov_kv (k text PRIMARY KEY)
+      ddl__create_index:
+        simple: |
+          CREATE INDEX cov_orders_customer ON cov_orders (customer_id)
+      ddl__alter_add_column:
+        simple: |
+          ALTER TABLE cov_customers ADD COLUMN tier text
+      ddl__alter_drop_column:
+        simple: |
+          ALTER TABLE cov_customers DROP COLUMN tier
+
+  write:
+    ops:
+      dml__insert_types_row:
+        simple: |
+          INSERT INTO cov_types (id, b, i2, i8, r, d, n, t, vc, c, u)
+            VALUES (1, true, 32767, 9223372036854775807, 1.5, 3.141592653589793,
+            12345.678901, 'text ünïcödé', 'varchar', 'ab', '5132b130-ae79-11e4-ab27-0800200c9a66')
+      # One type per statement below, so a refused literal costs its column.
+      dml__types_set_bytea:
+        simple: |
+          UPDATE cov_types SET bin = '\xcafe' WHERE id = 1
+      dml__types_set_date:
+        simple: |
+          UPDATE cov_types SET dt = '2024-02-29' WHERE id = 1
+      dml__types_set_timestamp:
+        simple: |
+          UPDATE cov_types SET ts = '2024-01-02 03:04:05.678' WHERE id = 1
+      dml__types_set_timestamptz:
+        simple: |
+          UPDATE cov_types SET tz = '2024-01-02 03:04:05.678+00' WHERE id = 1
+      dml__types_set_jsonb:
+        simple: |
+          UPDATE cov_types SET j = '{"a": [1, 2], "b": {"c": null}}' WHERE id = 1
+      dml__update_array_columns:
+        simple: |
+          UPDATE cov_types SET arr = ARRAY[3, 1, 2], tarr = ARRAY['x', 'y'] WHERE id = 1
+      dml__insert_nulls:
+        simple: |
+          INSERT INTO cov_types (id) VALUES (2)
+      dml__insert_customers:
+        simple: |
+          INSERT INTO cov_customers (id, name, city) VALUES (1, 'Ana', 'Paris'), (2, 'Bo', 'Oslo'), (3, 'Cy', 'Paris'),
+            (4, 'Di', NULL)
+      dml__insert_orders:
+        simple: |
+          INSERT INTO cov_orders (id, customer_id, amount) VALUES
+            (10, 1, 19.99), (11, 1, 5.00), (12, 2, 100.50), (13, 3, 42.00), (14, 3, 0.01), (15, 9, 7.25)
+      dml__set_order_dates:
+        # Dates are written apart from the rows so a refused date literal
+        # costs the date columns, not the orders every later read uses.
+        simple: |
+          UPDATE cov_orders SET placed = CASE id WHEN 10 THEN DATE '2024-01-01' WHEN 11 THEN DATE '2024-01-03'
+            WHEN 12 THEN DATE '2024-02-01' WHEN 13 THEN DATE '2024-02-02' WHEN 14 THEN DATE '2024-03-01'
+            ELSE DATE '2024-03-02' END
+      dml__insert_without_column_list:
+        # The setup inserts name their columns so this form's support is
+        # judged here alone.
+        simple: |
+          INSERT INTO cov_kv VALUES ('nl', 7, 'no column list')
+      dml__insert_returning:
+        simple: |
+          INSERT INTO cov_kv (k, v) VALUES ('a', 1), ('b', 2) RETURNING k, v
+      dml__insert_default:
+        simple: |
+          INSERT INTO cov_kv (k) VALUES ('d') RETURNING v
+      dml__insert_serial:
+        simple: |
+          INSERT INTO cov_docs (body) VALUES ('{"tag": "x", "n": 1}'), ('{"tag": "y", "n": 2}') RETURNING id
+      constraints__primary_key_violation_refused:
+        simple: |
+          INSERT INTO cov_kv (k, v) VALUES ('a', 9)
+      constraints__not_null_violation_refused:
+        simple: |
+          INSERT INTO cov_customers (id, name) VALUES (5, NULL)
+      constraints__type_violation_refused:
+        simple: |
+          INSERT INTO cov_kv (k, v) VALUES ('z', 'not a number')
+      upsert__on_conflict_do_update:
+        simple: |
+          INSERT INTO cov_kv (k, v) VALUES ('a', 10)
+          ON CONFLICT (k) DO UPDATE SET v = cov_kv.v + EXCLUDED.v RETURNING k, v
+      upsert__on_conflict_do_nothing:
+        simple: |
+          INSERT INTO cov_kv (k, v) VALUES ('b', 99) ON CONFLICT (k) DO NOTHING RETURNING k
+      dml__update_returning:
+        simple: |
+          UPDATE cov_kv SET note = 'touched' WHERE v > 1 RETURNING k, note
+      dml__delete_returning:
+        simple: |
+          DELETE FROM cov_kv WHERE k = 'd' RETURNING k
+      txn__commit:
+        simple: |
+          BEGIN; INSERT INTO cov_kv (k, v) VALUES ('t1', 1); COMMIT
+      txn__rollback:
+        simple: |
+          BEGIN; INSERT INTO cov_kv (k, v) VALUES ('t2', 2); ROLLBACK
+      txn__read_committed_only:
+        simple: |
+          SELECT k FROM cov_kv WHERE k IN ('t1', 't2') ORDER BY k
+
+  # Typed parameters through the extended protocol.
+  prepared_write:
+    bindings: |
+      cursor row = range(0, 5)
+      i := row.ordinal
+      k := char_buf(i, "a-z", 6)
+      v := add(i, 100)
+    ops:
+      prepared__insert_typed_params:
+        prepared: |
+          INSERT INTO cov_kv (k, v) VALUES ({k:*}, {v:*})
+
+  reads:
+    ops:
+      types__read_text_cells:
+        simple: |
+          SELECT * FROM cov_types ORDER BY id
+      types__casts:
+        simple: |
+          SELECT 1::text, '42'::integer, 3.7::integer, '2024-02-29'::date + 1,
+            CAST(12.5 AS numeric(4, 1)), 'true'::boolean, 1e3::bigint
+      types__numeric_precision:
+        simple: |
+          SELECT 1.1::numeric + 2.2::numeric, 10::numeric / 4, round(2.675, 2), 7 / 2, 7 % 3
+      types__division_by_zero_refused:
+        simple: |
+          SELECT 1 / 0
+      nulls__three_valued_logic:
+        simple: |
+          SELECT NULL = NULL, NULL IS NULL, coalesce(NULL, 'x'), nullif(1, 1), NULL::int + 1
+      nulls__order_nulls_last:
+        simple: |
+          SELECT city FROM cov_customers ORDER BY city NULLS FIRST
+      select__where_order_limit_offset:
+        simple: |
+          SELECT id, amount FROM cov_orders WHERE amount > 1 ORDER BY amount DESC LIMIT 2 OFFSET 1
+      select__distinct:
+        simple: |
+          SELECT DISTINCT city FROM cov_customers ORDER BY city
+      select__case_expression:
+        simple: |
+          SELECT id, CASE WHEN amount >= 50 THEN 'big' WHEN amount >= 10 THEN 'mid' ELSE 'small' END AS size
+          FROM cov_orders ORDER BY id
+      select__in_between_like:
+        simple: |
+          SELECT name FROM cov_customers
+          WHERE id IN (1, 3, 4) AND name BETWEEN 'A' AND 'D' AND name LIKE '%y' ORDER BY name
+      join__inner:
+        simple: |
+          SELECT c.name, o.id FROM cov_customers c JOIN cov_orders o ON o.customer_id = c.id ORDER BY o.id
+      join__left_outer:
+        simple: |
+          SELECT c.name, count(o.id) FROM cov_customers c LEFT JOIN cov_orders o ON o.customer_id = c.id
+          GROUP BY c.name ORDER BY c.name
+      join__right_and_full:
+        simple: |
+          SELECT c.id AS cid, o.id AS oid FROM cov_customers c FULL OUTER JOIN cov_orders o
+          ON o.customer_id = c.id ORDER BY o.id NULLS FIRST, c.id
+      join__cross_join:
+        simple: |
+          SELECT count(*) FROM cov_customers CROSS JOIN cov_kv
+      join__comma_join:
+        simple: |
+          SELECT count(*) FROM cov_customers a, cov_customers b WHERE a.id < b.id
+      subquery__scalar:
+        simple: |
+          SELECT name, (SELECT max(amount) FROM cov_orders o WHERE o.customer_id = c.id) FROM cov_customers c ORDER BY id
+      subquery__in_and_exists:
+        simple: |
+          SELECT name FROM cov_customers c
+          WHERE EXISTS (SELECT 1 FROM cov_orders o WHERE o.customer_id = c.id)
+            AND c.id IN (SELECT customer_id FROM cov_orders WHERE amount > 10) ORDER BY name
+      subquery__derived_table:
+        simple: |
+          SELECT avg(total) FROM (SELECT customer_id, sum(amount) AS total FROM cov_orders GROUP BY customer_id) t
+      cte__with:
+        simple: |
+          WITH big AS (SELECT * FROM cov_orders WHERE amount > 10)
+          SELECT customer_id, count(*) FROM big GROUP BY customer_id ORDER BY customer_id
+      cte__recursive:
+        simple: |
+          WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5) SELECT sum(x) FROM n
+      setops__union_intersect_except:
+        simple: |
+          (SELECT city FROM cov_customers WHERE city IS NOT NULL UNION SELECT 'Rome')
+          EXCEPT SELECT 'Oslo' ORDER BY 1
+      setops__union_all:
+        simple: |
+          SELECT 1 UNION ALL SELECT 1 UNION ALL SELECT 2
+      aggregates__basic:
+        simple: |
+          SELECT count(*), count(city), sum(id), min(name), max(name), avg(id) FROM cov_customers
+      aggregates__group_by_having:
+        simple: |
+          SELECT customer_id, sum(amount) FROM cov_orders GROUP BY customer_id
+          HAVING sum(amount) > 10 ORDER BY customer_id
+      aggregates__string_agg_and_bool:
+        simple: |
+          SELECT string_agg(name, ',' ORDER BY name), bool_and(id > 0), bool_or(id > 3) FROM cov_customers
+      aggregates__filter_clause:
+        simple: |
+          SELECT count(*) FILTER (WHERE amount > 10) FROM cov_orders
+      window__row_number:
+        simple: |
+          SELECT id, row_number() OVER (PARTITION BY customer_id ORDER BY amount DESC) FROM cov_orders ORDER BY id
+      window__running_sum:
+        simple: |
+          SELECT id, sum(amount) OVER (ORDER BY id) FROM cov_orders ORDER BY id
+      window__rank_lag:
+        simple: |
+          SELECT id, rank() OVER (ORDER BY placed), lag(id) OVER (ORDER BY id) FROM cov_orders ORDER BY id
+      functions__string:
+        simple: |
+          SELECT upper('abc'), lower('ABC'), length('héllo'), substring('abcdef' from 2 for 3),
+            replace('aXbX', 'X', '-'), trim('  x  '), concat('a', 1, NULL, 'b'), 'a' || 'b', position('c' in 'abc')
+      functions__math:
+        simple: |
+          SELECT abs(-3), ceil(1.2), floor(-1.2), power(2, 10), sqrt(16.0), mod(10, 3), greatest(1, 5, 3)
+      functions__date_time:
+        simple: |
+          SELECT date_trunc('month', timestamp '2024-02-29 13:14:15'),
+            extract(year FROM date '2024-02-29'), date '2024-03-01' - date '2024-02-01',
+            timestamp '2024-01-01 00:00:00' + interval '1 day 2 hours'
+      functions__generate_series:
+        simple: |
+          SELECT sum(g) FROM generate_series(1, 10) g
+      json__operators:
+        simple: |
+          SELECT body->>'tag', (body->'n')::int, body ? 'tag', body @> '{"tag": "x"}' FROM cov_docs ORDER BY id
+      json__path_in_types:
+        simple: |
+          SELECT j->'a'->>1, j->'b'->>'c', jsonb_typeof(j->'b') FROM cov_types WHERE id = 1
+      json__build:
+        simple: |
+          SELECT jsonb_build_object('a', 1, 'b', ARRAY[1, 2]), to_jsonb('x'::text)
+      arrays__ops:
+        simple: |
+          SELECT arr[1], array_length(arr, 1), 2 = ANY(arr), arr || 9, cardinality(tarr) FROM cov_types WHERE id = 1
+      arrays__unnest:
+        simple: |
+          SELECT unnest(ARRAY[3, 1, 2]) AS x ORDER BY x
+      errors__missing_table_refused:
+        simple: |
+          SELECT * FROM cov_no_such_table
+      errors__missing_column_refused:
+        simple: |
+          SELECT nope FROM cov_kv
+      errors__syntax_refused:
+        simple: |
+          SELEKT 1
+
+  prepared_reads:
+    bindings: |
+      p := u64_mod(cycle, 1)
+      city := char_buf(u64_mod(cycle, 1), "P", 1)
+    ops:
+      prepared__select_int_param:
+        prepared: |
+          SELECT id, name FROM cov_customers WHERE id > {p:*} ORDER BY id
+      prepared__select_text_param_like:
+        prepared: |
+          SELECT name FROM cov_customers WHERE city LIKE {city:*} || '%' ORDER BY name
+      prepared__typed_result_cells:
+        prepared: |
+          SELECT b, i2, i8, r, d, n, t, bin, dt, ts, tz, u, j FROM cov_types WHERE id = 1 AND id > {p:*}
+      prepared__numeric_result:
+        prepared: |
+          SELECT sum(amount) FROM cov_orders WHERE customer_id > {p:*}
+      prepared__read_typed_inserts:
+        prepared: |
+          SELECT k, v FROM cov_kv WHERE v >= 100 AND v > {p:*} ORDER BY v
+
+  vector:
+    bindings: |
+      p := u64_mod(cycle, 1)
+    ops:
+      vector__create_extension:
+        simple: |
+          CREATE EXTENSION IF NOT EXISTS vector
+      vector__create_table:
+        simple: |
+          CREATE TABLE cov_vecs (id integer PRIMARY KEY, label text, embedding vector(3))
+      vector__insert:
+        simple: |
+          INSERT INTO cov_vecs (id, label, embedding) VALUES (1, 'origin', '[0,0,0]'), (2, 'x', '[1,0,0]'), (3, 'y', '[0,2,0]'),
+            (4, 'z', '[0,0,3]'), (5, 'far', '[9,9,9]'), (6, 'diag', '[1,1,1]')
+      vector__insert_wrong_dim_refused:
+        simple: |
+          INSERT INTO cov_vecs (id, label, embedding) VALUES (7, 'bad', '[1,2]')
+      vector__insert_malformed_refused:
+        simple: |
+          INSERT INTO cov_vecs (id, label, embedding) VALUES (8, 'bad', 'not a vector')
+      vector__text_round_trip:
+        simple: |
+          SELECT id, embedding FROM cov_vecs ORDER BY id
+      vector__l2_operator:
+        simple: |
+          SELECT id, embedding <-> '[1,1,0]' AS dist FROM cov_vecs ORDER BY id
+      vector__cosine_operator:
+        simple: |
+          SELECT id, embedding <=> '[1,1,1]' AS dist FROM cov_vecs WHERE id <> 1 ORDER BY id
+      vector__neg_inner_product_operator:
+        simple: |
+          SELECT id, embedding <#> '[1,2,3]' AS dist FROM cov_vecs ORDER BY id
+      vector__knn_l2_exact:
+        simple: |
+          SELECT id FROM cov_vecs ORDER BY embedding <-> '[0.9,0.1,0]' LIMIT 3
+      vector__knn_cosine_exact:
+        simple: |
+          SELECT id FROM cov_vecs WHERE id <> 1 ORDER BY embedding <=> '[0,1,0.1]' LIMIT 2
+      vector__knn_inner_product_exact:
+        simple: |
+          SELECT id FROM cov_vecs ORDER BY embedding <#> '[0,0,1]' LIMIT 2
+      vector__knn_with_filter:
+        simple: |
+          SELECT id FROM cov_vecs WHERE label <> 'x' ORDER BY embedding <-> '[1,0,0]' LIMIT 2
+      vector__distance_functions:
+        simple: |
+          SELECT l2_distance(embedding, '[1,1,1]'), cosine_distance(embedding, '[1,1,1]'),
+            inner_product(embedding, '[1,1,1]'), vector_dims(embedding), vector_norm(embedding)
+          FROM cov_vecs WHERE id = 3
+      vector__arithmetic:
+        simple: |
+          SELECT embedding + '[1,1,1]', embedding - '[1,1,1]' FROM cov_vecs WHERE id = 2
+      vector__dim_mismatch_refused:
+        simple: |
+          SELECT embedding <-> '[1,1]' FROM cov_vecs
+      vector__create_ivfflat_index:
+        simple: |
+          CREATE INDEX cov_vecs_ivf ON cov_vecs USING ivfflat (embedding vector_l2_ops) WITH (lists = 1)
+      vector__knn_l2_after_ivfflat:
+        simple: |
+          SELECT id FROM cov_vecs ORDER BY embedding <-> '[0.9,0.1,0]' LIMIT 3
+      vector__create_hnsw_index:
+        simple: |
+          CREATE INDEX cov_vecs_hnsw ON cov_vecs USING hnsw (embedding vector_cosine_ops)
+          WITH (m = 16, ef_construction = 64)
+      vector__knn_cosine_after_hnsw:
+        simple: |
+          SELECT id FROM cov_vecs WHERE id <> 1 ORDER BY embedding <=> '[0,1,0.1]' LIMIT 2
+      vector__create_hnsw_ip_index:
+        simple: |
+          CREATE INDEX cov_vecs_hnsw_ip ON cov_vecs USING hnsw (embedding vector_ip_ops)
+      vector__unknown_opclass_refused:
+        simple: |
+          CREATE INDEX cov_vecs_bad ON cov_vecs USING hnsw (embedding no_such_ops)
+
+  # Prepared statements are prepared when their phase starts, so one on
+  # a table the same phase creates would be refused; this one runs after.
+  vector_prepared:
+    bindings: |
+      p := u64_mod(cycle, 1)
+    ops:
+      vector__knn_prepared_param:
+        prepared: |
+          SELECT id FROM cov_vecs WHERE id > {p:*} ORDER BY embedding <-> '[0,1.9,0]' LIMIT 1
+
+  # What drivers and ORMs read at connect and introspection.
+  catalog:
+    ops:
+      catalog__version_string:
+        simple: |
+          SELECT split_part(version(), ' ', 1)
+      catalog__show_server_encoding:
+        simple: |
+          SHOW server_encoding
+      catalog__show_standard_conforming_strings:
+        simple: |
+          SHOW standard_conforming_strings
+      catalog__set_and_show:
+        simple: |
+          SET application_name = 'cov'; SHOW application_name
+      catalog__current_database_schema:
+        simple: |
+          SELECT current_schema()
+      catalog__information_schema_tables:
+        simple: |
+          SELECT table_name FROM information_schema.tables
+          WHERE table_schema = 'public' AND table_name LIKE 'cov_%' ORDER BY table_name
+      catalog__information_schema_columns:
+        simple: |
+          SELECT column_name, data_type, is_nullable FROM information_schema.columns
+          WHERE table_name = 'cov_orders' ORDER BY ordinal_position
+      catalog__pg_type_lookup:
+        simple: |
+          SELECT typname FROM pg_type WHERE typname IN ('int4', 'text', 'bool') ORDER BY typname
+      catalog__pg_class_relkind:
+        simple: |
+          SELECT relname, relkind FROM pg_class WHERE relname IN ('cov_kv', 'cov_orders') ORDER BY relname

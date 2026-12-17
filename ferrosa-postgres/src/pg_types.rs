@@ -18,7 +18,7 @@
 //!
 //! # Composite types
 //!
-//! Collections, tuples, vectors, UDTs and `duration` have no native engine
+//! Collections, tuples, non-float vectors, UDTs and `duration` have no native engine
 //! column type. They are named arms that map to `text` with
 //! [`PgType::text_rendered`] set: the value is delivered as its CQL text
 //! rendering. This is designed and documented, not a fallback. A type string
@@ -217,6 +217,13 @@ pub fn for_column_type(ty: ColumnType) -> PgType {
         }
         ColumnType::Int => 0,
         ColumnType::BigInt => 1,
+        ColumnType::Vector => {
+            return PgType {
+                column_type: ty,
+                text_rendered: true,
+                ..ALL_PG_TYPES[2]
+            }
+        }
         ColumnType::Text => 2,
         ColumnType::Bool => 3,
         ColumnType::Float => 4,
@@ -276,6 +283,7 @@ fn column_type_of(t: &CqlType) -> (ColumnType, bool) {
             ColumnType::Array(array_elem_of(inner).unwrap_or(ArrayElem::Text)),
             false,
         ),
+        CqlType::Vector(inner, _) if **inner == CqlType::Float => (ColumnType::Vector, true),
         CqlType::Duration
         | CqlType::List(_)
         | CqlType::Map(_, _)
@@ -469,8 +477,14 @@ mod tests {
     fn pg_types_round_trip_every_entry() {
         for t in every_cql_type() {
             let pg = pg_type_of(&t);
-            // Exactly one entry per engine type, reachable by OID.
-            assert_eq!(by_oid(pg.oid).map(|p| p.column_type), Some(pg.column_type));
+            // Vectors have a distinct planner type, but use the text wire codec
+            // because an extension OID is local to a PostgreSQL installation.
+            let wire_type = if matches!(t, CqlType::Vector(_, _)) {
+                ColumnType::Text
+            } else {
+                pg.column_type
+            };
+            assert_eq!(by_oid(pg.oid).map(|p| p.column_type), Some(wire_type));
             if t == CqlType::Jsonb {
                 // The name resolves back too (T-161a): `json` is stored as jsonb.
                 assert_eq!((pg.oid, pg.typname), (PG_OID_JSONB, "jsonb"));
@@ -524,7 +538,9 @@ mod tests {
                 }
             }
             assert_eq!(pg.text_rendered, composite, "{t:?}");
-            if composite {
+            if matches!(t, CqlType::Vector(_, _)) {
+                assert_eq!((pg.oid, pg.column_type), (25, ColumnType::Vector));
+            } else if composite {
                 assert_eq!((pg.oid, pg.column_type), (25, ColumnType::Text));
             }
         }

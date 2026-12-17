@@ -244,3 +244,12 @@ vector codec beyond a couple of unit cases.
 score descending, then doc key ascending. Equal-score hits are therefore stable
 across processes and index layouts. `search_top_k` and the streaming top-k path
 already use the same ordering.
+
+## Single-list IVFFlat
+
+The storage path uses `vector::flat_list` for single-list IVFFlat. This format
+starts with a versioned magic and dimension, followed by little-endian offsets
+and unquantized float32 coordinates and a CRC32 footer. The writer emits
+coordinates in blocks of at most 256. The reader validates a mapped slice
+and keeps at most k scored offsets. The existing JSON factory has a separate
+format and supports training multiple lists.

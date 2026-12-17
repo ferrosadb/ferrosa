@@ -1414,6 +1414,15 @@ async fn differential_oracle_corpus_agrees() {
 
     let (fe_client, _ferrosa_dir) = start_ferrosa().await;
 
+    // UNION has no ordering guarantee. Compare the complete multiset
+    // strictly, including duplicates. A refusal must fail this test too.
+    let sql = "SELECT id FROM users UNION SELECT uid FROM orders";
+    let mut expected = run_simple(&pg_client, sql).await.expect("PostgreSQL UNION");
+    let mut actual = run_simple(&fe_client, sql).await.expect("Ferrosa UNION");
+    expected.sort();
+    actual.sort();
+    assert_eq!(actual, expected, "{sql}");
+
     let cases = corpus();
     let mut matches = 0usize;
     let mut out_of_scope = 0usize;
@@ -1499,9 +1508,6 @@ async fn differential_oracle_rejects_unsupported_queries() {
     // list — they belong to the corpus, where PostgreSQL checks their rows.
     let rejects = [
         ("missing_table", "SELECT * FROM nonexistent_table"),
-        // Grammar ferrosa does not implement — each must surface a clean
-        // parse/feature error, never silently-wrong rows.
-        ("union", "SELECT id FROM users UNION SELECT uid FROM orders"),
         ("window_fn", "SELECT id, COUNT(*) OVER () FROM users"),
         ("missing_column", "SELECT no_such_col FROM users"),
     ];

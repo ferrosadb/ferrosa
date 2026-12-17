@@ -140,6 +140,32 @@ pub fn visit_partition_rows_with_clustering<F>(
 where
     F: FnMut(&[u8], Vec<Option<CqlValue>>) -> ControlFlow<()>,
 {
+    visit_partition_source_rows(
+        partition,
+        column_names,
+        column_types,
+        pk_columns,
+        ck_columns,
+        storage_to_table,
+        |row, decoded| visit(row.clustering.as_slice(), decoded),
+    )
+}
+
+/// Borrow the physical source alongside each visible decoded row. This lets
+/// consumers project metadata without decoding twice or losing alignment
+/// when the visibility check drops a tombstoned or expired row.
+pub fn visit_partition_source_rows<F>(
+    partition: &ferrosa_sstable::types::Partition,
+    column_names: &[String],
+    column_types: &[CqlType],
+    pk_columns: &[usize],
+    ck_columns: &[usize],
+    storage_to_table: &[usize],
+    mut visit: F,
+) -> Result<(), RowDecodeError>
+where
+    F: FnMut(&Row, Vec<Option<CqlValue>>) -> ControlFlow<()>,
+{
     let now_secs = read_now_secs();
     let pk_values = decode_pk(&partition.key, pk_columns.len());
     let decode_context = RowDecodeContext {
@@ -160,7 +186,7 @@ where
         }
 
         let output_row = decode_output_row(row, &decode_context)?;
-        if let ControlFlow::Break(()) = visit(row.clustering.as_slice(), output_row) {
+        if let ControlFlow::Break(()) = visit(row, output_row) {
             break;
         }
     }

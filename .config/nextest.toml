@@ -74,6 +74,14 @@ compile-bound = { max-threads = 1 }
 # `threads-required = "num-test-threads"` takes the whole group's slot so no two
 # of these ever overlap.
 [[profile.default.overrides]]
+# Run 49909778702 shard 3 ran this three-node Batch WAL workload beside
+# other cluster writers. Two statements exceeded Accord's 10s dependency
+# bound. Reserve the runner for the 8 racing clients and 240 statements.
+# The database timeout and transaction assertions stay unchanged.
+filter = "binary(pg_update_predicates_cluster) & test(=distinct_key_upserts_and_unnest_joins_never_surface_40001)"
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
 filter = "binary(range_scan_multi_replica_paging)"
 test-group = "serial-range-scans"
 slow-timeout = { period = "300s", terminate-after = 2 }
@@ -92,12 +100,12 @@ slow-timeout = { period = "900s", terminate-after = 1 }
 [[profile.default.overrides]]
 # `bulk_writes_do_not_starve_probe_latency` and
 # `sequential_bulk_writes_complete_without_timeout` bound a pair write in
-# units of an injected 400 ms commit-log sync, relative to a write measured
+# units of a simulated 400 ms commit-log sync, relative to a write measured
 # in the same test (forge t_b24a060d), no longer against 300 ms / 100 ms
 # constants that timed F_FULLFSYNC on a disk other processes share (722 ms in
-# CI, t_389eb8b4). Each sample still contains the real device sync, which the
-# relative bound cancels only as long as it stays well under half a sync, so
-# they stay in the serialized group with the other timing tests. The real
+# CI, t_389eb8b4). The simulated sync replaces the device's: added on top of
+# it, stalls of the runner's disk failed two merge queue runs on 2026-12-16.
+# They stay in the serialized group because they still time a wait. The real
 # device's latency is the perf job's (t_2739a726).
 filter = "binary(bulk_write_stability) & (test(=bulk_writes_do_not_starve_probe_latency) | test(=sequential_bulk_writes_complete_without_timeout))"
 test-group = "timing-sensitive"

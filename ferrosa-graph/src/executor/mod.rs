@@ -8,6 +8,7 @@ pub mod result;
 pub mod spill;
 pub mod stream;
 pub mod subscribe;
+mod typed;
 pub mod varpath;
 
 pub use eval::{eval_expr, filter_passes, partition_to_json};

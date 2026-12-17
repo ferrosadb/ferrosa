@@ -39,6 +39,7 @@ that is wrong — see `Cargo.toml` and `src/task_pool.rs`.)
 | `handshake` | PSK-HMAC handshake (`initiate_handshake` / `accept_handshake`), `compute/verify_auth_token`, `HandshakePeer`; capability bits exchanged both ways (`CAP_RESULT_CURSOR_PAGE`, `CAP_PAIR_DISSOLVE`, `CAP_RAFT_SCHEMA_CAPNP`, `CAP_RAFT_SCHEMA_CHAR_WIDTH`, `CAP_PURGED_READ`, `CAP_RAFT_REPAIR_SNAPSHOT`, `CAP_ACCORD_DEADLINE`, `LOCAL_CAPABILITIES`) so a new message type is only sent to a peer that knows it. The former jsonb handshake capability bit (added for a jsonb DDL gate) was REMOVED with that gate — jsonb is a first-class data type, not a negotiated capability |
 | `pool` | `PriorityPool`: 3 lanes per peer, connect/send/fire/shutdown, reconnect-host selection |
 | `lane_actor` | Per-lane actor task, `LaneHandle`, `LaneCommand`, stream-window dispatch, reconnect/dormant driving |
+| `lane_direct` | `DirectPath`: the stream window shared by a lane's actor and handles, and the data lane's direct send path (caller sends on the client itself; `RunToEnd` keeps a dropped request running) |
 | `reconnect` | `LaneState`, backoff constants, `connect_with_retry_cancelable`, alive watcher, dormant counters |
 | `rpc/server` | `RpcServer`: accept loop, acceptor handshake, dispatch (panic-catching `run_handler`; every request answered or failed via `ReplyRoute`), graceful drain, TLS acceptor |
 | `rpc/client` | `RpcClient`: outbound connection, frame reader/writer loops, error-reply decoding, fails pending requests on close, bandwidth metrics |

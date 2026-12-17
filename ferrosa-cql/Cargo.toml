@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+bytemuck = "1"
 arc-swap = "1.7"
 async-trait = "0.1"
 bytes = "1"

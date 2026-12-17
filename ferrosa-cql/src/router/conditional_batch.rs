@@ -65,6 +65,7 @@ impl ConditionalBatch {
         let mut conditions = Vec::new();
         for member in &batch.statements {
             let (table_id, key, row) = materialize_member(state, ctx, member, timestamp)?;
+            require_one_row(&state.schema, &table_id, &row)?;
             if let Some(check) =
                 resolve_lwt_check(&state.schema, &table_id.keyspace, &table_id.table, member)?
             {
@@ -330,6 +331,40 @@ fn refuse_unsupported_shape(batch: &BatchStatement) -> Result<(), CqlError> {
         ));
     }
     Ok(())
+}
+
+/// A member names one row. A static column belongs to the partition, so
+/// neither a static write nor a condition without a row can be decided on the
+/// row the batch reads.
+fn require_one_row(
+    schema: &Schema,
+    table_id: &TableId,
+    row: &ferrosa_sstable::types::Row,
+) -> Result<(), CqlError> {
+    let snap = schema.snapshot();
+    let table = snap
+        .tables
+        .get(&(table_id.keyspace.clone(), table_id.table.clone()))
+        .ok_or_else(|| CqlError::Invalid(format!("table {table_id:?} not found")))?;
+    if row.clustering.is_empty() && !table.clustering_key.is_empty() {
+        return Err(CqlError::Invalid(
+            "every statement of a conditional BATCH must name one row by its full primary key"
+                .into(),
+        ));
+    }
+    let static_column = table.columns.values().find(|column| {
+        column.kind == ColumnKind::Static
+            && table
+                .storage_column_index(&column.name)
+                .is_some_and(|index| row.cells.iter().any(|(cell, _)| *cell == index))
+    });
+    match static_column {
+        Some(column) => Err(CqlError::Invalid(format!(
+            "a conditional BATCH cannot write the static column {}",
+            column.name
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn require_same_partition(

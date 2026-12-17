@@ -33,7 +33,7 @@ struct OneRole(ScramVerifier);
 
 impl VerifierStore for OneRole {
     fn verifier(&self, user: &str) -> Option<ScramVerifier> {
-        (user == "ferrosa_user").then(|| self.0.clone())
+        matches!(user, "ferrosa_user" | "reader").then(|| self.0.clone())
     }
     fn admit(&self, _user: &str) -> Result<(), String> {
         Ok(())
@@ -42,7 +42,7 @@ impl VerifierStore for OneRole {
     fn record_success(&self, user: &str) -> Result<AuthContext, String> {
         Ok(AuthContext {
             role: user.to_string(),
-            is_superuser: true,
+            is_superuser: user == "ferrosa_user",
             must_change_password: false,
         })
     }
@@ -94,13 +94,17 @@ struct Fixture {
     port: u16,
     schema: Arc<Schema>,
     _dir: tempfile::TempDir,
+    listener: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
 async fn connect(port: u16) -> Client {
+    connect_as(port, "ferrosa_user").await
+}
+async fn connect_as(port: u16, user: &str) -> Client {
     let (client, connection) = Config::new()
         .host("127.0.0.1")
         .port(port)
-        .user("ferrosa_user")
+        .user(user)
         .password("devpass")
         .dbname("ferrosa")
         .ssl_mode(SslMode::Disable)
@@ -133,7 +137,12 @@ fn public_keyspace() -> KeyspaceMetadata {
 
 /// A server whose only user keyspace is `public` (the default schema), with no tables.
 async fn start() -> Fixture {
-    let dir = tempfile::tempdir().expect("tempdir");
+    start_in(tempfile::tempdir().unwrap(), None).await
+}
+async fn start_in(
+    dir: tempfile::TempDir,
+    snapshot: Option<ferrosa_schema::SchemaSnapshot>,
+) -> Fixture {
     let engine = Arc::new(StorageEngine::new(engine_config(dir.path()), None).expect("engine"));
     engine
         .register_system_tables()
@@ -147,6 +156,19 @@ async fn start() -> Fixture {
     schema
         .create_keyspace(public_keyspace(), &auth)
         .expect("create keyspace");
+    schema
+        .create_role_internal(ferrosa_schema::RoleMetadata {
+            name: "ferrosa_user".into(),
+            is_superuser: true,
+            can_login: true,
+            salted_hash: None,
+            member_of: Default::default(),
+            scram: None,
+        })
+        .unwrap();
+    if let Some(snapshot) = snapshot {
+        schema.apply_snapshot(snapshot).unwrap();
+    }
     let path = Arc::new(ArcSwap::from_pointee(DdlPath::Direct {
         schema: schema.clone(),
         engine: engine.clone(),
@@ -170,7 +192,7 @@ async fn start() -> Fixture {
         b"ferrosa-dev-salt",
         4096,
     )));
-    tokio::spawn(server::serve(
+    let listener = tokio::spawn(server::serve(
         listener,
         store,
         ctx,
@@ -182,6 +204,7 @@ async fn start() -> Fixture {
         port,
         schema,
         _dir: dir,
+        listener,
     }
 }
 
@@ -900,12 +923,11 @@ async fn bigserial_column_is_a_marked_bigint() {
     );
 }
 
-/// `serial` and `smallserial` cannot hold a D15 id, and there are no sequences.
+/// Explicit sequences and SMALLSERIAL remain outside the implicit SERIAL path.
 #[tokio::test]
 async fn narrow_serials_and_sequences_are_refused() {
     let fx = start().await;
     for sql in [
-        "CREATE TABLE s4 (id serial PRIMARY KEY)",
         "CREATE TABLE s2 (id smallserial PRIMARY KEY)",
         "CREATE SEQUENCE jobs_id_seq",
     ] {
@@ -1553,5 +1575,174 @@ async fn a_multi_statement_query_is_one_implicit_transaction() {
     assert_eq!(
         rows(&fx.client, "SELECT version FROM schema_migrations").await,
         vec![vec![Some("2".to_string())]]
+    );
+}
+
+#[tokio::test]
+async fn serial_int4_reserves_ranges_and_survives_rollback() {
+    let fx = start().await;
+    fx.client
+        .batch_execute("CREATE TABLE serial_items (id serial PRIMARY KEY, note text)")
+        .await
+        .unwrap();
+    let rows = fx
+        .client
+        .query(
+            "INSERT INTO serial_items (note) VALUES ('a'),('b') RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.get::<_, i32>(0)).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    fx.client
+        .batch_execute("BEGIN; INSERT INTO serial_items (note) VALUES ('c'); ROLLBACK")
+        .await
+        .unwrap();
+    let row = fx
+        .client
+        .query_one(
+            "INSERT INTO serial_items (note) VALUES ('d') RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 4);
+}
+
+#[tokio::test]
+async fn standalone_bigserial_reserves_ranges() {
+    let fx = start().await;
+    fx.client
+        .batch_execute("CREATE TABLE cov_docs (id bigserial PRIMARY KEY, body jsonb)")
+        .await
+        .unwrap();
+    let result=rows(&fx.client,r#"INSERT INTO cov_docs (body) VALUES ('{"tag": "x", "n": 1}'), ('{"tag": "y", "n": 2}') RETURNING id"#).await;
+    assert_eq!(
+        result,
+        vec![vec![Some("1".to_owned())], vec![Some("2".to_owned())]]
+    );
+}
+
+#[tokio::test]
+async fn standalone_vector_extension_catalog() {
+    let fx = start().await;
+    let client = &fx.client;
+    let sql="SELECT e.extname,e.extversion,n.nspname FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON e.extnamespace=n.oid WHERE e.extname='vector'";
+    client
+        .batch_execute("BEGIN; CREATE EXTENSION vector; ROLLBACK")
+        .await
+        .unwrap();
+    assert!(rows(client, sql).await.is_empty());
+    client
+        .batch_execute("CREATE EXTENSION IF NOT EXISTS VECTOR")
+        .await
+        .unwrap();
+    let second = connect_to(&fx).await;
+    second
+        .execute("CREATE EXTENSION IF NOT EXISTS \"vector\"", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&second, sql).await,
+        vec![vec![
+            Some("vector".to_owned()),
+            Some("ferrosa-1".to_owned()),
+            Some("public".to_owned())
+        ]]
+    );
+    assert_eq!(
+        code(client.batch_execute("CREATE EXTENSION vector").await),
+        "42710"
+    );
+    for stmt in [
+        "CREATE EXTENSION \"Vector\"",
+        "CREATE EXTENSION bogus",
+        "CREATE EXTENSION vector CASCADE",
+        "CREATE EXTENSION vector VERSION '1'",
+        "DROP EXTENSION vector",
+        "ALTER EXTENSION vector UPDATE",
+    ] {
+        assert_eq!(code(client.batch_execute(stmt).await), "0A000", "{stmt}");
+    }
+}
+
+#[tokio::test]
+async fn standalone_extension_restart_and_concurrent_install() {
+    let fx = start().await;
+    let reader = connect_as(fx.port, "reader").await;
+    assert_eq!(
+        code(reader.batch_execute("CREATE EXTENSION vector").await),
+        "42501"
+    );
+    drop(reader);
+    let available = "SELECT installed_version FROM pg_available_extensions WHERE name='vector'";
+    assert_eq!(rows(&fx.client, available).await, vec![vec![None]]);
+    let other = connect_to(&fx).await;
+    let sql = "CREATE EXTENSION vector";
+    let (left, right) = tokio::join!(fx.client.batch_execute(sql), other.batch_execute(sql));
+    assert_ne!(left.is_ok(), right.is_ok());
+    assert_eq!(code(left.and(right)), "42710");
+    drop(other);
+    let catalog = "SELECT oid,extowner,extnamespace,extversion FROM pg_extension";
+    let expected = rows(&fx.client, catalog).await;
+    assert_eq!(expected.len(), 1);
+    let snapshot = serde_json::to_vec(fx.schema.snapshot().as_ref()).unwrap();
+    drop(fx.client);
+    fx.listener.abort();
+    let _ = fx.listener.await;
+    let reopened = start_in(fx._dir, None).await;
+    assert_eq!(rows(&reopened.client, catalog).await, expected);
+    assert_eq!(
+        rows(&reopened.client, available).await,
+        vec![vec![Some("ferrosa-1".to_owned())]]
+    );
+    drop(reopened.client);
+    reopened.listener.abort();
+    let _ = reopened.listener.await;
+    let restored = start_in(
+        reopened._dir,
+        Some(serde_json::from_slice(&snapshot).unwrap()),
+    )
+    .await;
+    assert_eq!(rows(&restored.client, catalog).await, expected);
+}
+
+#[tokio::test]
+async fn standalone_extension_commit_and_failed_transaction() {
+    let fx = start().await;
+    let other = connect_to(&fx).await;
+    let query = "SELECT extname FROM pg_extension";
+    let client = &fx.client;
+    client
+        .batch_execute("BEGIN; CREATE EXTENSION vector")
+        .await
+        .unwrap();
+    assert!(rows(&other, query).await.is_empty());
+    assert_eq!(
+        code(client.batch_execute("CREATE EXTENSION vector").await),
+        "42710"
+    );
+    assert_eq!(
+        code(
+            client
+                .batch_execute("CREATE EXTENSION IF NOT EXISTS vector")
+                .await
+        ),
+        "25P02"
+    );
+    client.batch_execute("ROLLBACK").await.unwrap();
+    assert!(rows(&other, query).await.is_empty());
+    client
+        .batch_execute(
+            "BEGIN; CREATE EXTENSION vector; CREATE EXTENSION IF NOT EXISTS vector; COMMIT",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&other, query).await,
+        vec![vec![Some("vector".to_owned())]]
     );
 }

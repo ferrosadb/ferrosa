@@ -645,6 +645,7 @@ mod tests {
     fn cql_route_through_accord() {
         // INSERT/UPDATE/DELETE route through Accord in cluster mode.
         let insert = Statement::Insert(InsertStatement {
+            json_default: None,
             keyspace: Some("ks".into()),
             table: "t".into(),
             columns: vec!["id".into()],
@@ -722,6 +723,8 @@ mod tests {
     fn cql_route_select_through_accord() {
         // SELECT uses the linearizable read path through Accord in cluster mode.
         let select = Statement::Select(SelectStatement {
+            partition_selection: None,
+            json: false,
             keyspace: Some("ks".into()),
             table: "t".into(),
             columns: vec![SelectColumn::Star],
@@ -755,6 +758,7 @@ mod tests {
     fn cql_route_standalone_bypasses_accord() {
         // All DML bypasses Accord in standalone mode.
         let insert = Statement::Insert(InsertStatement {
+            json_default: None,
             keyspace: Some("ks".into()),
             table: "t".into(),
             columns: vec!["id".into()],
@@ -765,6 +769,8 @@ mod tests {
             using_ttl: None,
         });
         let select = Statement::Select(SelectStatement {
+            partition_selection: None,
+            json: false,
             keyspace: Some("ks".into()),
             table: "t".into(),
             columns: vec![SelectColumn::Star],
@@ -850,6 +856,8 @@ mod tests {
         // The whole point: a SELECT issued at regular SERIAL consistency routes to
         // Accord for a linearizable read.
         let select = Statement::Select(SelectStatement {
+            partition_selection: None,
+            json: false,
             keyspace: Some("ks".into()),
             table: "t".into(),
             columns: vec![SelectColumn::Star],
@@ -882,6 +890,7 @@ mod tests {
             batch_type: BatchType::Logged,
             statements: vec![
                 Statement::Insert(InsertStatement {
+                    json_default: None,
                     keyspace: Some("ks".into()),
                     table: "t".into(),
                     columns: vec!["id".into()],
@@ -1174,6 +1183,7 @@ mod tests {
         // All conditions pass: batch applied atomically.
         let stmts = [
             Statement::Insert(InsertStatement {
+                json_default: None,
                 keyspace: Some("ks".into()),
                 table: "t".into(),
                 columns: vec!["id".into(), "v".into()],
@@ -1478,6 +1488,7 @@ mod tests {
 
     fn insert_if_not_exists() -> Statement {
         Statement::Insert(InsertStatement {
+            json_default: None,
             keyspace: Some("ks".into()),
             table: "t".into(),
             columns: vec!["id".into()],
@@ -1527,6 +1538,7 @@ mod tests {
         );
         // A plain INSERT with no IF is not an LWT.
         let plain = Statement::Insert(InsertStatement {
+            json_default: None,
             keyspace: Some("ks".into()),
             table: "t".into(),
             columns: vec!["id".into()],

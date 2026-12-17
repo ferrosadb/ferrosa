@@ -665,7 +665,8 @@ pub struct SyncFault {
 /// segment of one commit log (rotation hands it to the next segment).
 ///
 /// A scripted fault, if any, applies to the next flush to choose its range;
-/// otherwise every sync is delayed by the default delay. Every successful
+/// otherwise every sync takes the simulated device's latency, if one is set
+/// ([`simulate_device`](Self::simulate_device)). Every successful
 /// sync records the byte range it made durable, so a test can check that no
 /// write was acknowledged before its bytes were synced.
 #[cfg(any(test, feature = "test-support"))]
@@ -760,10 +761,18 @@ impl SyncFaults {
         *entered
     }
 
-    /// Delay every unscripted sync by `delay`.
-    pub fn set_delay(&self, delay: Duration) {
+    /// Stand in for the device: every unscripted sync takes `latency` and
+    /// leaves the disk alone. `Duration::ZERO` gives the real device back.
+    ///
+    /// A delay on top of the real sync cannot time queueing: one 235 ms stall
+    /// of a shared disk reads the same as waiting behind another sync.
+    pub fn simulate_device(&self, latency: Duration) {
         self.default_delay_micros
-            .store(duration_micros(delay), Ordering::Release);
+            .store(duration_micros(latency), Ordering::Release);
+    }
+
+    fn simulates_device(&self) -> bool {
+        self.default_delay_micros.load(Ordering::Acquire) != 0
     }
 
     /// Script the next flush (in the order flushes choose their ranges).
@@ -2066,6 +2075,10 @@ impl Segment {
         };
         #[cfg(any(test, feature = "test-support"))]
         let (fault, hold) = (self.sync_faults.next(), self.sync_faults.take_hold());
+        #[cfg(any(test, feature = "test-support"))]
+        let real_device = !self.sync_faults.simulates_device();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let real_device = true;
         // The WRITE stays under the flush lock, in claim order, so the file is
         // always a contiguous prefix of the buffer: a reader tailing the open
         // segment, or replay after a crash, never finds a later section on
@@ -2090,7 +2103,9 @@ impl Segment {
         let io = (|| -> ferrosa_common::Result<()> {
             written?;
             let sync_data_start = Instant::now();
-            sync_file(&file, self.sync_mode)?;
+            if real_device {
+                sync_file(&file, self.sync_mode)?;
+            }
             #[cfg(any(test, feature = "test-support"))]
             {
                 self.sync_faults.note_sync_entered();
@@ -2109,7 +2124,7 @@ impl Segment {
                 &SYNC_DATA_MICROS_MAX,
                 phases.sync_data,
             );
-            if created {
+            if created && real_device {
                 let parent_sync_start = Instant::now();
                 sync_parent_dir(&self.path, self.sync_mode)?;
                 phases.parent_dir_sync = parent_sync_start.elapsed();

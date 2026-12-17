@@ -247,3 +247,34 @@ async fn an_alias_still_names_the_column() {
         .await;
     assert_eq!(rows_names(&reply), ["w", "l"]);
 }
+
+#[tokio::test]
+async fn oracle_writetime_returns_the_winning_cell_timestamp_for_each_partition() {
+    let (mut conn, _dir) = seeded().await;
+    conn.ok("INSERT INTO cov.nu (k, a) VALUES (31, 'other') USING TIMESTAMP 7000")
+        .await;
+    conn.ok("UPDATE cov.nu USING TIMESTAMP 100 SET a = 'older' WHERE k=30")
+        .await;
+    for (predicate, expected) in [
+        ("k=30", vec![(30, 5000_i64)]),
+        ("k IN (30,31)", vec![(30, 5000), (31, 7000)]),
+    ] {
+        let reply = conn
+            .ok(&format!(
+                "SELECT k, writetime(a) AS w FROM cov.nu WHERE {predicate}"
+            ))
+            .await;
+        let mut cur = &reply.body[..];
+        assert_eq!(cur.get_i32(), KIND_ROWS);
+        assert_eq!(metadata_names(&mut cur), ["k", "w"]);
+        let mut actual = Vec::new();
+        for _ in 0..cur.get_i32() {
+            assert_eq!(cur.get_i32(), 4);
+            let key = cur.get_i32();
+            assert_eq!(cur.get_i32(), 8);
+            actual.push((key, cur.get_i64()));
+        }
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+}

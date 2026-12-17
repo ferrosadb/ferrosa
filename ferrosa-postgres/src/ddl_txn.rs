@@ -56,6 +56,10 @@ pub(crate) const MAX_BUFFERED_DDL: usize = 4096;
 /// One buffered schema change: exactly what will be sent to the schema-change path.
 #[derive(Debug, Clone)]
 pub(crate) enum DdlStep {
+    RegisterVector {
+        entry: ferrosa_schema::registry::VectorRegistration,
+        conditional: bool,
+    },
     CreateTable(Box<TableMetadata>),
     DropTable {
         keyspace: String,
@@ -69,6 +73,10 @@ pub(crate) enum DdlStep {
         id: uuid::Uuid,
         /// Boxed: `TableUpdates` is far larger than the other variants.
         updates: Box<TableUpdates>,
+    },
+    CreateVectorIndex {
+        index: Box<ferrosa_schema::IndexMetadata>,
+        table_id: uuid::Uuid,
     },
     CreateIndex {
         keyspace: String,
@@ -95,11 +103,15 @@ impl DdlStep {
     /// What the step does, for the COMMIT report and the log.
     pub(crate) fn label(&self) -> String {
         match self {
+            DdlStep::RegisterVector { .. } => "CREATE EXTENSION vector".into(),
             DdlStep::CreateTable(meta) => format!("CREATE TABLE {}.{}", meta.keyspace, meta.name),
             DdlStep::DropTable { keyspace, table } => format!("DROP TABLE {keyspace}.{table}"),
             DdlStep::AlterTable {
                 keyspace, table, ..
             } => format!("ALTER TABLE {keyspace}.{table}"),
+            DdlStep::CreateVectorIndex { index, .. } => {
+                format!("CREATE INDEX {}.{}", index.keyspace, index.name)
+            }
             DdlStep::CreateIndex { keyspace, name, .. } => {
                 format!("CREATE INDEX {keyspace}.{name}")
             }
@@ -124,6 +136,10 @@ fn table_key(keyspace: &str, table: &str) -> (String, String) {
 /// `apply`: the view, the preflight and the buffer all use this one function.
 pub(crate) fn apply_step(snap: &mut SchemaSnapshot, step: &DdlStep) -> Result<(), StepConflict> {
     match step {
+        DdlStep::RegisterVector { entry, .. } => {
+            snap.vector_extension.get_or_insert_with(|| entry.clone());
+            Ok(())
+        }
         DdlStep::CreateTable(meta) => apply_create_table(snap, meta),
         DdlStep::DropTable { keyspace, table } => {
             let key = table_key(keyspace, table);
@@ -142,6 +158,32 @@ pub(crate) fn apply_step(snap: &mut SchemaSnapshot, step: &DdlStep) -> Result<()
             id,
             updates,
         } => apply_alter_table(snap, keyspace, table, *id, updates),
+        DdlStep::CreateVectorIndex { index, table_id } => {
+            if snap
+                .tables
+                .get(&table_key(&index.keyspace, &index.table))
+                .map(|t| t.id)
+                != Some(*table_id)
+            {
+                return Err(StepConflict(format!("HNSW target {} changed", index.table)));
+            }
+            if snap
+                .indexes
+                .keys()
+                .any(|(ks, _, name)| ks == &index.keyspace && name == &index.name)
+            {
+                return Err(StepConflict(format!("index {} already exists", index.name)));
+            }
+            snap.indexes.insert(
+                (
+                    index.keyspace.clone(),
+                    index.table.clone(),
+                    index.name.clone(),
+                ),
+                *index.clone(),
+            );
+            Ok(())
+        }
         DdlStep::CreateIndex {
             keyspace,
             table,
@@ -403,6 +445,17 @@ impl DdlExecutor for Recorder<'_> {
         })
     }
 
+    async fn create_vector_index(
+        &self,
+        index: ferrosa_schema::IndexMetadata,
+        table_id: uuid::Uuid,
+    ) -> Result<(), String> {
+        self.record(DdlStep::CreateVectorIndex {
+            index: Box::new(index),
+            table_id,
+        })
+    }
+
     async fn create_index(
         &self,
         keyspace: &str,
@@ -490,6 +543,13 @@ pub(crate) enum ReplayOutcome {
 /// Send one step to the schema-change path.
 async fn exec_step(executor: &dyn DdlExecutor, step: DdlStep) -> Result<(), String> {
     match step {
+        DdlStep::RegisterVector { entry, conditional } => {
+            if executor.register_vector(entry).await? || conditional {
+                Ok(())
+            } else {
+                Err(crate::pg_extension::DUPLICATE.into())
+            }
+        }
         DdlStep::CreateTable(meta) => executor.create_table(*meta).await,
         DdlStep::DropTable { keyspace, table } => executor.drop_table(&keyspace, &table).await,
         DdlStep::AlterTable {
@@ -498,6 +558,9 @@ async fn exec_step(executor: &dyn DdlExecutor, step: DdlStep) -> Result<(), Stri
             updates,
             ..
         } => executor.alter_table(&keyspace, &table, *updates).await,
+        DdlStep::CreateVectorIndex { index, table_id } => {
+            executor.create_vector_index(*index, table_id).await
+        }
         DdlStep::CreateIndex {
             keyspace,
             table,
@@ -555,6 +618,9 @@ pub(crate) fn partial_failure_response(outcome: &ReplayOutcome) -> Option<Backen
     else {
         return None;
     };
+    if applied.is_empty() && error == crate::pg_extension::DUPLICATE {
+        return Some(error_response("42710", error));
+    }
     let total = applied.len() + 1 + not_applied.len();
     let message = format!(
         "COMMIT applied {} of {total} schema changes and then failed; the applied ones are \

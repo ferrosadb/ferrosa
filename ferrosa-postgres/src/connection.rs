@@ -68,6 +68,7 @@ enum Phase {
 /// Sans-IO Postgres connection driver.
 pub struct Connection<'a, S: VerifierStore> {
     inbuf: BytesMut,
+    pub(crate) application_name: String,
     handshake: Handshake<'a, S>,
     phase: Phase,
     tls: TlsPolicy,
@@ -81,6 +82,7 @@ impl<'a, S: VerifierStore> Connection<'a, S> {
     pub fn new(store: &'a S, server_nonce: impl Into<String>, tls: TlsPolicy) -> Self {
         Self {
             inbuf: BytesMut::new(),
+            application_name: String::new(),
             handshake: Handshake::new(store, server_nonce),
             phase: Phase::AwaitingStartup,
             tls,
@@ -177,6 +179,8 @@ impl<'a, S: VerifierStore> Connection<'a, S> {
                         return Err(ConnError::TlsRequired);
                     }
                     Some(StartupFrame::Startup(msg)) => {
+                        self.application_name =
+                            msg.get("application_name").unwrap_or_default().to_owned();
                         for m in self.handshake.on_startup(&msg)? {
                             m.encode(&mut out);
                         }
@@ -196,7 +200,11 @@ impl<'a, S: VerifierStore> Connection<'a, S> {
                             m.encode(&mut out);
                         }
                         if self.handshake.is_authenticated() {
-                            append_startup_complete(&mut out, self.backend_key);
+                            append_startup_complete(
+                                &mut out,
+                                self.backend_key,
+                                &self.application_name,
+                            );
                             self.phase = Phase::Ready;
                         }
                     }
@@ -242,20 +250,12 @@ impl<'a, S: VerifierStore> Connection<'a, S> {
 /// Append the post-authentication startup-completion messages: the run-time
 /// parameters drivers read on connect, the cancellation key, and the first
 /// ReadyForQuery that signals the session is usable.
-fn append_startup_complete(out: &mut BytesMut, backend_key: (i32, i32)) {
-    const PARAMS: &[(&str, &str)] = &[
-        ("server_version", "16.0 (ferrosa)"),
-        ("server_encoding", "UTF8"),
-        ("client_encoding", "UTF8"),
-        ("DateStyle", "ISO, MDY"),
-        ("TimeZone", "UTC"),
-        ("integer_datetimes", "on"),
-        ("standard_conforming_strings", "on"),
-    ];
-    for (name, value) in PARAMS {
+fn append_startup_complete(out: &mut BytesMut, backend_key: (i32, i32), application_name: &str) {
+    let params = crate::settings::parameters(application_name);
+    for (name, value) in params {
         BackendMessage::ParameterStatus {
-            name: (*name).to_string(),
-            value: (*value).to_string(),
+            name: name.to_string(),
+            value: value.to_string(),
         }
         .encode(out);
     }

@@ -627,3 +627,122 @@ async fn after_a_restart_a_write_backdated_below_boot_to_an_advisory_table_is_re
     .expect("a table without the advisory keeps its old USING TIMESTAMP behaviour");
     assert_eq!(revision_of(&mut s, "plain").await, 9);
 }
+
+async fn decision_cell(s: &mut Session<'_>, query: &str) -> Vec<u8> {
+    let RouteResult::Result(body) = s.run(query).await.unwrap() else {
+        panic!("expected result")
+    };
+    extract_single_row_cells(&body, 1)[0].clone().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_decision_batch_racing_compare_and_swap() {
+    let (state, _dir) = setup();
+    let auth = dev_auth();
+    let mut a = Session::new(&state, &auth);
+    let mut b = Session::new(&state, &auth);
+    for q in [
+        "CREATE KEYSPACE ks WITH replication = {'class':'SimpleStrategy','replication_factor':1}",
+        "CREATE TABLE ks.st (p int, c int, s text static, v text, PRIMARY KEY(p,c))",
+        "INSERT INTO ks.st(p,c,s,v) VALUES(1,1,'shared','a')",
+        "INSERT INTO ks.st(p,c,v) VALUES(1,2,'b')",
+    ] {
+        a.run(q).await.unwrap();
+    }
+    let first = "BEGIN BATCH UPDATE ks.st SET v='cas' WHERE p=1 AND c=1 IF v='a'; UPDATE ks.st SET v='cas2' WHERE p=1 AND c=2; APPLY BATCH";
+    let second = first.replace("cas", "other");
+    let (x, y) = tokio::join!(a.run(first), b.run(&second));
+    let applied = |outcome: Result<RouteResult, CqlError>| match outcome {
+        Ok(RouteResult::Result(body)) => {
+            extract_single_row_cells(&body, extract_column_count(&body))[0] == Some(vec![1])
+        }
+        Err(e) if matches!(e.kind(), crate::error::CqlErrorKind::ReadConflict(_)) => false,
+        Err(e) => panic!("batch: {e}"),
+        _ => panic!(),
+    };
+    let left = applied(x);
+    assert_ne!(left, applied(y));
+    let winner = if left { "cas" } else { "other" };
+    assert_eq!(
+        decision_cell(&mut a, "SELECT v FROM ks.st WHERE p=1 AND c=1").await,
+        winner.as_bytes()
+    );
+    assert_eq!(
+        decision_cell(&mut a, "SELECT v FROM ks.st WHERE p=1 AND c=2").await,
+        format!("{winner}2").as_bytes()
+    );
+    assert_eq!(
+        decision_cell(&mut a, "SELECT s FROM ks.st WHERE p=1 AND c=2").await,
+        b"shared"
+    );
+    let RouteResult::Result(body) = a.run(first).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        extract_single_row_cells(&body, extract_column_count(&body))[0],
+        Some(vec![0])
+    );
+    assert_eq!(
+        decision_cell(&mut a, "SELECT v FROM ks.st WHERE p=1 AND c=2").await,
+        format!("{winner}2").as_bytes()
+    );
+    assert!(a
+        .run(&first.replace("p=1 AND c=2", "p=2 AND c=2"))
+        .await
+        .is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_decision_transfer_abort_and_retry() {
+    let (state, _dir) = setup();
+    let auth = dev_auth();
+    let mut a = Session::new(&state, &auth);
+    let mut b = Session::new(&state, &auth);
+    for q in [
+        "CREATE KEYSPACE ks WITH replication = {'class':'SimpleStrategy','replication_factor':1}",
+        "CREATE TABLE ks.ledger (id text PRIMARY KEY, balance int)",
+        "INSERT INTO ks.ledger(id,balance) VALUES('a',1000)",
+        "INSERT INTO ks.ledger(id,balance) VALUES('b',0)",
+    ] {
+        a.run(q).await.unwrap();
+    }
+    let transfer = "BEGIN TRANSACTION UPDATE ks.ledger SET balance = balance - 100 WHERE id = 'a' IF balance >= 100; UPDATE ks.ledger SET balance = balance + 100 WHERE id = 'b'; COMMIT TRANSACTION";
+    let debit = "SELECT balance FROM ks.ledger WHERE id='a'";
+    let credit = "SELECT balance FROM ks.ledger WHERE id='b'";
+    a.run(transfer).await.unwrap();
+    assert_eq!(decision_cell(&mut a, debit).await, 900i32.to_be_bytes());
+    assert_eq!(decision_cell(&mut a, credit).await, 100i32.to_be_bytes());
+    assert!(a.run(&transfer.replace(">= 100", ">= 999")).await.is_err());
+    assert!(a
+        .run(&transfer.replace("+ 100", "+ 2147483647"))
+        .await
+        .is_err());
+    assert_eq!(decision_cell(&mut a, debit).await, 900i32.to_be_bytes());
+    assert_eq!(decision_cell(&mut a, credit).await, 100i32.to_be_bytes());
+    // Stage both legs before another session commits the same transfer.
+    // This forces the stale-snapshot interleaving even on a fast local node.
+    let id = b.begin().await;
+    let Statement::TransactionBlock { statements, .. } = crate::parser::parse(transfer).unwrap()
+    else {
+        panic!()
+    };
+    let plans = atomic_decision::members(&state, &b.ctx, &statements).unwrap();
+    assert!(
+        atomic_decision::stage(&state, &b.ctx, b.shim.unwrap(), plans)
+            .await
+            .unwrap()
+    );
+    a.run(transfer).await.unwrap();
+    let Err(error) = b.run(&format!("COMMIT TRANSACTION {id}")).await else {
+        panic!("stale transfer committed")
+    };
+    assert!(
+        matches!(error.kind(), crate::error::CqlErrorKind::ReadConflict(_)),
+        "{error}"
+    );
+    assert_eq!(decision_cell(&mut a, debit).await, 800i32.to_be_bytes());
+    assert_eq!(decision_cell(&mut a, credit).await, 200i32.to_be_bytes());
+    b.run(transfer).await.unwrap();
+    assert_eq!(decision_cell(&mut a, debit).await, 700i32.to_be_bytes());
+    assert_eq!(decision_cell(&mut a, credit).await, 300i32.to_be_bytes());
+}

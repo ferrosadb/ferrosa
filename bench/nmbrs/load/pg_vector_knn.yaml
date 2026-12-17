@@ -1,0 +1,188 @@
+# deploy/lab-nb/workloads/pg/bench/pg_vector_knn.yaml
+#
+# The vector KNN arm of the Postgres benchmark: pgvector-style
+# `vector(8)` embeddings, an HNSW index, then a time-boxed mix of
+# nearest-neighbour queries (L2 and cosine, with and without a filter)
+# and inserts. The analytic arm is rendered by ../../../tools/render.py
+# from queries.json; this one is static.
+#
+# The SQL is pgvector's (CREATE EXTENSION vector, vector(n), USING hnsw,
+# <-> / <=> operators). The reference implementation is PostgreSQL 17
+# with pgvector (pgvector/pgvector:pg17). On ferrosa each statement it
+# refuses is recorded; see the coverage matrix for which (vector
+# column type, hnsw index) and their board tasks.
+#
+# Embeddings are 8 integer components in [0, 1000), seeded from the row
+# id, written as vector text ('[a,b,...]'). Queries draw a fresh
+# seeded vector per cycle.
+#
+# Phases:
+#   schema   extension, table, HNSW indexes (L2 and cosine)
+#   rampup   one row per id in [0, rows)
+#   verify   sampled ids read back with their embedding checked by the
+#            server; then a KNN probe at a stored vector must return a row
+#   main     time-boxed mix: KNN L2 4, KNN cosine 2, filtered KNN 2,
+#            insert 1, point read 1
+#
+# Benchmark scale is for the lab. Locally only the smoke scenario runs
+# (concurrency 1, a few thousand ops, no timings reported):
+#   nmbrs run workload=pg_vector_knn.yaml scenario=smoke host=127.0.0.1 port=<pg> user=... password_file=...
+#
+# Smoke status (2026-12-12): passes on pgvector/pgvector:pg17. On ferrosa
+# 6aa6a80ca the schema phase stops at CREATE EXTENSION vector (the
+# pgvector SQL surface is board task t_0ad62b8a), so this arm cannot run
+# there yet.
+
+description: |
+  pgvector-style KNN over the Postgres wire: 8-dimension embeddings,
+  HNSW indexes, a server-checked read-back, then a time-boxed mix of
+  nearest-neighbour queries and inserts.
+
+params:
+  host: localhost
+  adapter: pg
+  port: "5432"
+  table: knn_items
+  rows: "1000000"
+  k: "10"
+  concurrency: "64"
+  verify_count: "1000"
+  main_ms: "60000"
+  main_chunk: "10000"
+
+scenarios:
+  default:
+    - schema
+    - rampup
+    - verify
+    - main
+  load_only:
+    - schema
+    - rampup
+  main_only:
+    - main
+  # Functional check only: 2,000 rows, 100 verify reads, 2 s of main at
+  # concurrency 1. Not a throughput run.
+  smoke:
+    - schema
+    - set: { concurrency: 1, rows: 2000, verify_count: 100, main_ms: 2000, main_chunk: 500 }
+      phases:
+        - rampup
+        - verify
+        - main
+
+phases:
+
+  schema:
+    concurrency: 1
+    ops:
+      create_extension:
+        simple: CREATE EXTENSION IF NOT EXISTS vector
+      drop_table:
+        simple: DROP TABLE IF EXISTS {table}
+      create_table:
+        simple: |
+          CREATE TABLE {table} (id bigint PRIMARY KEY, category integer NOT NULL, embedding vector(8) NOT NULL)
+      create_hnsw_l2:
+        simple: |
+          CREATE INDEX {table}_l2 ON {table} USING hnsw (embedding vector_l2_ops) WITH (m = 16, ef_construction = 64)
+      create_hnsw_cosine:
+        simple: |
+          CREATE INDEX {table}_cos ON {table} USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)
+
+  rampup:
+    concurrency: "{concurrency}"
+    errors: ".*Timeout.*:retry,warn;.*:stop"
+    bindings: |
+      cursor stream_id = range(0, assert_positive(rows))
+      id := stream_id.ordinal
+      category := u64_mod(hash(add(id, 11)), 16)
+      v0 := u64_mod(hash(id), 1000)
+      v1 := u64_mod(hash(add(id, 1)), 1000)
+      v2 := u64_mod(hash(add(id, 2)), 1000)
+      v3 := u64_mod(hash(add(id, 3)), 1000)
+      v4 := u64_mod(hash(add(id, 4)), 1000)
+      v5 := u64_mod(hash(add(id, 5)), 1000)
+      v6 := u64_mod(hash(add(id, 6)), 1000)
+      v7 := u64_mod(hash(add(id, 7)), 1000)
+    ops:
+      insert_item:
+        simple: |
+          INSERT INTO {table} (id, category, embedding)
+          VALUES ({id}, {category}, '[{v0},{v1},{v2},{v3},{v4},{v5},{v6},{v7}]')
+
+  # read_back checks the stored embedding by zero L2 distance; knn_self asks for
+  # the nearest neighbour of a stored vector, which must exist (distance
+  # 0). They alternate, so each covers half the samples.
+  verify:
+    concurrency: "{concurrency}"
+    bindings: |
+      cursor stream_i = range(0, assert_in_range(verify_count, 1, 100000000))
+      i := stream_i.ordinal
+      id := u64_mod(u64_mul(i, 7919), assert_positive(rows))
+      v0 := u64_mod(hash(id), 1000)
+      v1 := u64_mod(hash(add(id, 1)), 1000)
+      v2 := u64_mod(hash(add(id, 2)), 1000)
+      v3 := u64_mod(hash(add(id, 3)), 1000)
+      v4 := u64_mod(hash(add(id, 4)), 1000)
+      v5 := u64_mod(hash(add(id, 5)), 1000)
+      v6 := u64_mod(hash(add(id, 6)), 1000)
+      v7 := u64_mod(hash(add(id, 7)), 1000)
+    ops:
+      read_back:
+        simple: |
+          SELECT id FROM {table}
+          WHERE id = {id} AND embedding <-> '[{v0},{v1},{v2},{v3},{v4},{v5},{v6},{v7}]' = 0
+        verify:
+          min_rows: 1
+        strict: true
+      knn_self:
+        simple: |
+          SELECT id FROM {table}
+          WHERE embedding <-> '[{v0},{v1},{v2},{v3},{v4},{v5},{v6},{v7}]' = 0
+          ORDER BY embedding <-> '[{v0},{v1},{v2},{v3},{v4},{v5},{v6},{v7}]' LIMIT 1
+        verify:
+          min_rows: 1
+        strict: true
+
+  main:
+    concurrency: "{concurrency}"
+    bindings: |
+      cursor stream_op = until_elapsed(main_chunk, main_ms)
+      op := stream_op.ordinal
+      new_id   := add(u64_mod(hash(op), 1000000000000), 1000000000000)
+      id       := u64_mod(hash(add(op, 99)), assert_positive(rows))
+      category := u64_mod(hash(add(op, 11)), 16)
+      q0 := u64_mod(hash(add(op, 20)), 1000)
+      q1 := u64_mod(hash(add(op, 21)), 1000)
+      q2 := u64_mod(hash(add(op, 22)), 1000)
+      q3 := u64_mod(hash(add(op, 23)), 1000)
+      q4 := u64_mod(hash(add(op, 24)), 1000)
+      q5 := u64_mod(hash(add(op, 25)), 1000)
+      q6 := u64_mod(hash(add(op, 26)), 1000)
+      q7 := u64_mod(hash(add(op, 27)), 1000)
+    ops:
+      knn_l2:
+        ratio: 4
+        simple: |
+          SELECT id FROM {table}
+          ORDER BY embedding <-> '[{q0},{q1},{q2},{q3},{q4},{q5},{q6},{q7}]' LIMIT {k}
+      knn_cosine:
+        ratio: 2
+        simple: |
+          SELECT id FROM {table}
+          ORDER BY embedding <=> '[{q0},{q1},{q2},{q3},{q4},{q5},{q6},{q7}]' LIMIT {k}
+      knn_filtered:
+        ratio: 2
+        simple: |
+          SELECT id FROM {table} WHERE category = {category}
+          ORDER BY embedding <-> '[{q0},{q1},{q2},{q3},{q4},{q5},{q6},{q7}]' LIMIT {k}
+      insert_item:
+        ratio: 1
+        simple: |
+          INSERT INTO {table} (id, category, embedding)
+          VALUES ({new_id}, {category}, '[{q0},{q1},{q2},{q3},{q4},{q5},{q6},{q7}]')
+      point_read:
+        ratio: 1
+        simple: |
+          SELECT id, category, embedding FROM {table} WHERE id = {id}

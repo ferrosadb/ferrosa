@@ -76,7 +76,8 @@ impl Literal {
         let term = match lexer.next_token()?.kind {
             TokenKind::StringLiteral(s) => Term::StringLiteral(s),
             TokenKind::IntegerLiteral(n) => Term::IntegerLiteral(n),
-            TokenKind::FloatLiteral(f) => Term::FloatLiteral(f),
+            TokenKind::LargeInteger(s) => Term::LargeInteger(s.into()),
+            TokenKind::FloatLiteral(f) => lexer.float_term(0, f, false),
             TokenKind::UuidLiteral(u) => Term::UuidLiteral(u),
             TokenKind::BlobLiteral(b) => Term::BlobLiteral(b),
             other => {
@@ -254,6 +255,7 @@ fn scan_quoted_ident(b: &[u8], open: usize) -> Option<usize> {
 /// refcount. A `USING` clause is never present (verification rejects it).
 fn skeleton_of(ins: &InsertStatement) -> InsertStatement {
     InsertStatement {
+        json_default: None,
         keyspace: ins.keyspace.clone(),
         table: ins.table.clone(),
         columns: ins.columns.clone(),
@@ -275,7 +277,9 @@ fn is_maskable_scalar(t: &Term) -> bool {
         t,
         Term::StringLiteral(_)
             | Term::IntegerLiteral(_)
+            | Term::LargeInteger(_)
             | Term::FloatLiteral(_)
+            | Term::ExactFloat(_)
             | Term::UuidLiteral(_)
             | Term::BlobLiteral(_)
     )
@@ -301,7 +305,11 @@ pub fn verify_insert(
     ins: &InsertStatement,
     normalized: &Normalized,
 ) -> Option<InsertStatement> {
-    if ins.using_timestamp.is_some() || ins.using_ttl.is_some() || ins.using_deadline.is_some() {
+    if ins.json_default.is_some()
+        || ins.using_timestamp.is_some()
+        || ins.using_ttl.is_some()
+        || ins.using_deadline.is_some()
+    {
         return None;
     }
     // Require an explicit column list matching the value arity. Rejects the

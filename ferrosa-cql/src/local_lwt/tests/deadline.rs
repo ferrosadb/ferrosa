@@ -402,3 +402,152 @@ async fn racing_conditional_batches_apply_exactly_once() {
     }
     assert_eq!(wins, 1);
 }
+
+// ── Statement forms added by the protocol conformance work (v0.42.0) ─────────
+
+/// `INSERT JSON` expands to a typed INSERT; the deadline must survive that.
+#[tokio::test]
+async fn insert_json_honours_its_deadline() {
+    let insert = |deadline: i64| {
+        format!(
+            "INSERT INTO lwt_ks.t JSON '{{\"k\": 7, \"v\": \"new\"}}' IF NOT EXISTS \
+             USING DEADLINE {deadline}"
+        )
+    };
+    let (state, _d) = setup().await;
+    let late = run_ok(&state, &insert(at(-1))).await;
+    assert!(!applied(&late) && flag(&late));
+    let k7 = run_ok(&state, "SELECT v FROM lwt_ks.t WHERE k = 7").await;
+    assert_eq!(k7.rows, 0, "a late INSERT JSON wrote its row");
+
+    let timely = run_ok(&state, &insert(at(60_000))).await;
+    assert!(applied(&timely) && !flag(&timely));
+
+    let err = run_err(
+        &state,
+        &format!(
+            "INSERT INTO lwt_ks.t JSON '{{\"k\": 8}}' USING DEADLINE {}",
+            at(60_000)
+        ),
+    )
+    .await;
+    assert!(err.contains("needs a condition"), "{err}");
+}
+
+/// A deadline past i64 parses as a large integer, which is not an instant.
+#[tokio::test]
+async fn a_deadline_past_i64_is_refused() {
+    let (state, _d) = setup().await;
+    let err = run_err(
+        &state,
+        "UPDATE lwt_ks.t USING DEADLINE 99999999999999999999 SET v = 'new' WHERE k = 1 IF EXISTS",
+    )
+    .await;
+    assert!(err.contains("DEADLINE"), "{err}");
+    assert_eq!(current_v(&state).await.as_deref(), Some("orig"));
+}
+
+/// A range DELETE has no condition, so it has nothing to bound by a deadline.
+#[tokio::test]
+async fn a_range_delete_with_a_deadline_is_refused() {
+    let (state, _d) = batch_setup().await;
+    let before = rows_in_a(&state).await;
+    for tail in ["", " IF EXISTS"] {
+        run_err(
+            &state,
+            &format!(
+                "DELETE FROM lwt_ks.j USING DEADLINE {} WHERE s = 'a' AND e > ''{tail}",
+                at(60_000)
+            ),
+        )
+        .await;
+    }
+    assert_eq!(rows_in_a(&state).await, before);
+}
+
+/// An arithmetic transaction block evaluates its conditions before it stages a
+/// write. A deadline inside it must be refused first: a false condition would
+/// otherwise answer as if the deadline had been taken into account.
+#[tokio::test]
+async fn a_deadline_in_an_arithmetic_block_is_refused_before_its_condition() {
+    let (state, _d) = setup().await;
+    for condition in ["n >= 0", "n >= 1000000"] {
+        let cql = format!(
+            "BEGIN TRANSACTION UPDATE lwt_ks.t USING DEADLINE {} SET n = n + 1 WHERE k = 1 \
+             IF {condition}; COMMIT TRANSACTION",
+            at(60_000)
+        );
+        let err = match run_transactional(&state, &cql).await {
+            Ok(_) => panic!("{cql}: must be refused"),
+            Err(e) => format!("{e}"),
+        };
+        assert!(err.contains("inside a transaction"), "{cql}: {err}");
+    }
+}
+
+/// Run one statement the way a connection runs a transaction statement.
+async fn run_transactional(state: &SharedState, cql: &str) -> Result<RouteResult, CqlError> {
+    let auth = auth();
+    let ks = Some("lwt_ks".to_string());
+    let stmt = crate::parser::parse(cql)?;
+    let now = std::time::Instant::now();
+    route_transactional(state, &ctx(&auth, &ks), &stmt, &mut None, now)
+        .await
+        .expect("a transaction statement")
+}
+
+async fn static_setup() -> (Arc<SharedState>, tempfile::TempDir) {
+    let (state, dir) = setup().await;
+    for cql in [
+        "CREATE TABLE lwt_ks.st (p int, c int, s text STATIC, v text, PRIMARY KEY (p, c))",
+        "INSERT INTO lwt_ks.st (p, c, s, v) VALUES (1, 1, 'shared', 'a')",
+    ] {
+        let stmt = crate::parser::parse(cql).expect(cql);
+        route(&state, &ctx(&auth(), &None), stmt).await.expect(cql);
+    }
+    (state, dir)
+}
+
+/// A condition may read a static column of a row it names.
+#[tokio::test]
+async fn a_batch_condition_reads_a_static_column_of_its_row() {
+    let (state, _d) = static_setup().await;
+    for (expect, want) in [("other", false), ("shared", true)] {
+        let d = run_ok(
+            &state,
+            &format!(
+                "BEGIN BATCH UPDATE lwt_ks.st SET v = 'b' WHERE p = 1 AND c = 1 IF s = '{expect}'; \
+                 INSERT INTO lwt_ks.st (p, c, v) VALUES (1, 2, 'x'); APPLY BATCH"
+            ),
+        )
+        .await;
+        assert_eq!(applied(&d), want, "IF s = '{expect}'");
+    }
+}
+
+/// A static write names no row, and a static cell among one row's cells would
+/// not be stored as static. A conditional batch refuses both, whole.
+#[tokio::test]
+async fn a_conditional_batch_refuses_static_writes_and_rowless_conditions() {
+    let (state, _d) = static_setup().await;
+    for member in [
+        "UPDATE lwt_ks.st SET s = 'new' WHERE p = 1 IF s = 'shared'",
+        "UPDATE lwt_ks.st SET s = 'new' WHERE p = 1",
+        "INSERT INTO lwt_ks.st (p, c, s) VALUES (1, 3, 'new')",
+        "DELETE s FROM lwt_ks.st WHERE p = 1",
+        "DELETE FROM lwt_ks.st WHERE p = 1 IF EXISTS",
+    ] {
+        let cql = format!(
+            "BEGIN BATCH UPDATE lwt_ks.st SET v = 'b' WHERE p = 1 AND c = 1 IF v = 'a'; \
+             {member}; APPLY BATCH"
+        );
+        let err = run_err(&state, &cql).await;
+        assert!(
+            err.contains("static") || err.contains("one row"),
+            "{member}: {err}"
+        );
+        let d = run_ok(&state, "SELECT s, v FROM lwt_ks.st WHERE p = 1 AND c = 1").await;
+        assert_eq!(d.cells[0].as_deref(), Some(&b"shared"[..]), "{member}");
+        assert_eq!(d.cells[1].as_deref(), Some(&b"a"[..]), "{member}");
+    }
+}

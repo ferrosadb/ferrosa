@@ -701,6 +701,7 @@ impl WireSchemaSnapshot {
     /// Convert to a `SchemaSnapshot` for local application.
     pub fn into_snapshot(self) -> SchemaSnapshot {
         SchemaSnapshot {
+            vector_extension: None,
             version: self.version,
             keyspaces: self.keyspaces,
             tables: self.tables.into_iter().collect(),
@@ -1664,6 +1665,7 @@ mod tests {
         keyspaces.insert("test_ks".to_string(), test_keyspace());
 
         let snap = SchemaSnapshot {
+            vector_extension: None,
             version: Uuid::new_v4(),
             keyspaces,
             tables,
@@ -1697,6 +1699,7 @@ mod tests {
         );
 
         let snap = SchemaSnapshot {
+            vector_extension: None,
             version: Uuid::new_v4(),
             keyspaces: std::collections::HashMap::new(),
             tables,
@@ -1736,6 +1739,7 @@ mod tests {
         );
 
         let snap = SchemaSnapshot {
+            vector_extension: None,
             version: Uuid::new_v4(),
             keyspaces: std::collections::HashMap::new(),
             tables: std::collections::HashMap::new(),

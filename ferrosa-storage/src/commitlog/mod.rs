@@ -1971,6 +1971,10 @@ impl CommitLog {
         self.strict_archive.store(true, Ordering::Release);
     }
 
+    pub(crate) fn strict_archive_enabled(&self) -> bool {
+        self.strict_archive.load(Ordering::Acquire)
+    }
+
     pub(crate) fn archive_tracking(&self) -> Arc<Mutex<HashSet<u64>>> {
         self.archived.clone()
     }
@@ -4232,8 +4236,7 @@ mod tests {
     /// must acknowledge the write. It did not: a target taken after A closed
     /// its section ends in the empty head slot past A's range, B's close moved
     /// the head, and the slot stopped counting as covered, so the caller
-    /// waited for B (merge queue run 49912205523: probes of 635 and 610 ms
-    /// with a 400 ms sync). Ordered by holds; the timeouts only detect a hang.
+    /// waited for B. Ordered by holds; the timeouts only detect a hang.
     #[test]
     fn a_write_covered_by_an_in_flight_sync_does_not_wait_for_a_later_one() {
         const HANG: Duration = Duration::from_secs(20);

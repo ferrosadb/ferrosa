@@ -261,7 +261,11 @@ impl Statement {
 pub enum Term {
     StringLiteral(String),
     IntegerLiteral(i64),
+    /// Preserve digits until the destination type is known.
+    LargeInteger(String),
     FloatLiteral(f64),
+    /// Decimal spelling whose scale or digits would be lost in binary64.
+    ExactFloat(String),
     UuidLiteral(Uuid),
     BlobLiteral(Vec<u8>),
     BoolLiteral(bool),
@@ -469,10 +473,16 @@ pub struct AggregateCall {
 }
 
 impl AggregateCall {
-    /// The canonical lowercase name, or the alias when one was given — the
-    /// result-column name this projection reports.
-    pub fn result_name(&self) -> &str {
-        self.alias.as_deref().unwrap_or_else(|| self.kind.as_str())
+    /// Cassandra qualifies scalar folds by their system function and argument.
+    pub fn result_name(&self) -> String {
+        if let Some(alias) = &self.alias {
+            return alias.clone();
+        }
+        let name = self.kind.as_str();
+        match (self.kind, self.argument.column_name()) {
+            (AggregateKind::Count, _) | (_, None) => name.into(),
+            (_, Some(column)) => format!("system.{name}({column})"),
+        }
     }
 
     /// True for the two distinct-flavoured counts, whose result is not the
@@ -587,7 +597,15 @@ impl GeoPredicate {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum PartitionSelection {
+    GroupBy(Vec<String>),
+    Limit(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SelectStatement {
+    pub partition_selection: Option<PartitionSelection>,
+    pub json: bool,
     pub keyspace: Option<String>,
     pub table: String,
     pub columns: Vec<SelectColumn>,
@@ -607,8 +625,15 @@ pub struct SelectStatement {
     pub geo_predicates: Vec<GeoPredicate>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonDefault {
+    Null,
+    Unset,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertStatement {
+    pub json_default: Option<JsonDefault>,
     pub keyspace: Option<String>,
     pub table: String,
     pub columns: Vec<String>,
@@ -648,6 +673,14 @@ pub enum Assignment {
         column: String,
         value: Term,
         lhs: Option<String>,
+    },
+    /// List prepend (`l = [1] + l`).
+    Prepend { column: String, value: Term },
+    /// Non-frozen UDT field assignment.
+    Field {
+        column: String,
+        field: String,
+        value: Term,
     },
     /// Map/list element: `col[key] = term`
     Element {
@@ -769,6 +802,8 @@ pub enum ClusteringOrder {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateTableStatement {
+    /// Names declared STATIC. Kept separate from the CQL type.
+    pub static_columns: Vec<String>,
     pub keyspace: Option<String>,
     pub name: String,
     pub columns: Vec<(String, CqlTypeName)>,
@@ -963,6 +998,8 @@ mod tests {
     #[test]
     fn construct_subscribe_statement() {
         let inner = Statement::Select(SelectStatement {
+            partition_selection: None,
+            json: false,
             keyspace: None,
             table: "users".to_string(),
             columns: vec![SelectColumn::Star],

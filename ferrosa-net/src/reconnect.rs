@@ -323,6 +323,13 @@ impl LaneHealth {
         LaneAction::None
     }
 
+    /// Whether the lane has no failure run, no verdict and no open episode:
+    /// a success would change nothing, so a direct request need not report
+    /// one.
+    pub fn is_clear(&self) -> bool {
+        self.failures == 0 && self.verdict == LaneVerdict::Healthy && self.episode.is_none()
+    }
+
     /// Whether a probe is in flight and the lane's fate is undecided.
     pub fn is_probing(&self) -> bool {
         self.verdict == LaneVerdict::Probing

@@ -272,6 +272,7 @@ pub enum TokenKind<'input> {
     /// String literal — `'hello'` with `''` escape.
     StringLiteral(String),
     IntegerLiteral(i64),
+    LargeInteger(&'input str),
     FloatLiteral(f64),
     UuidLiteral(uuid::Uuid),
     /// Hex blob literal — `0xDEADBEEF`.
@@ -342,7 +343,7 @@ const IDENT_BYTE: [bool; 256] = {
 ///
 /// Yields `Token<'input>` values that borrow from the source string.
 /// Maintains a byte offset cursor and supports peek/next.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Lexer<'input> {
     input: &'input str,
     bytes: &'input [u8],
@@ -379,6 +380,25 @@ impl<'input> Lexer<'input> {
         }
         // SAFETY: we just set peeked above if it was None
         Ok(self.peeked.as_ref().expect("peeked was just set"))
+    }
+
+    /// Called immediately after consuming the numeric token. Preserve long
+    /// mantissas, explicit scale and exponents until the column type is known.
+    /// Short plain fractions without trailing zeros round-trip within the
+    /// binary64 decimal digit guarantee and need no allocation in vector lists.
+    pub(crate) fn float_term(&self, start: usize, value: f64, negative: bool) -> crate::ast::Term {
+        use crate::ast::Term;
+        let text = &self.input[start..self.pos];
+        if text.len() <= f64::DIGITS as usize && !text.ends_with('0') && !text.contains(['e', 'E'])
+        {
+            Term::FloatLiteral(if negative { -value } else { value })
+        } else {
+            Term::ExactFloat(if negative {
+                format!("-{text}")
+            } else {
+                text.into()
+            })
+        }
     }
 
     /// Consume and return the next token.
@@ -974,12 +994,9 @@ impl<'input> Lexer<'input> {
                     kind: TokenKind::IntegerLiteral(value),
                     pos: start,
                 })
-            } else if let Ok(value) = text.parse::<f64>() {
-                // Large integers that overflow i64 can still be valid as float/double
-                // literals (e.g. proptest-generated doubles like "33092290000000000000000000000000").
-                // CQL allows integer-shaped literals for float/double columns.
+            } else if text.bytes().all(|b| b.is_ascii_digit()) {
                 Ok(Token {
-                    kind: TokenKind::FloatLiteral(value),
+                    kind: TokenKind::LargeInteger(text),
                     pos: start,
                 })
             } else {
