@@ -226,6 +226,46 @@ async fn a_follower_that_never_applies_delays_a_ddl_by_one_budget_at_most() {
     fx.stop().await;
 }
 
+/// The leader has committed the DDL and is still applying it. The client must not
+/// be told that it was "not committed": it was, and it takes effect.
+///
+/// Both followers apply the DDL here, and a follower applies only what is
+/// committed. The limit that used to expire was 5 s, so the leader is held longer
+/// than that: a missing answer has no event to wait for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_ddl_is_not_refused_while_the_leader_is_still_applying_it() {
+    const PAST_THE_OLD_LIMIT: Duration = Duration::from_secs(7);
+    let fx = fixture().await;
+    let leader = fx
+        .cluster
+        .nodes()
+        .iter()
+        .find(|n| !fx.followers.contains(&n.node_id))
+        .expect("the leader")
+        .state_machine
+        .clone();
+    let held = leader.hold_apply().await;
+
+    let path = Arc::clone(&fx.path);
+    let mut ddl = tokio::spawn(async move { path.execute(create_keyspace()).await });
+    let early = tokio::time::timeout(PAST_THE_OLD_LIMIT, &mut ddl).await;
+    for follower in fx.followers {
+        assert!(
+            fx.has_keyspace(follower).await,
+            "precondition: the DDL is committed"
+        );
+    }
+    drop(held);
+    let answer = match early {
+        Ok(answered) => answered,
+        Err(_still_waiting) => ddl.await,
+    };
+    answer
+        .expect("the DDL task must not panic")
+        .expect("a committed DDL must not be reported as failed");
+    fx.stop().await;
+}
+
 /// During a rolling upgrade a voter on an older build does not know the new
 /// message: an unknown type byte would drop its whole connection. It is not
 /// asked, and the DDL does not wait for it.
