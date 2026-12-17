@@ -123,14 +123,116 @@ pub(super) fn shared_label_hops(
     if !labels.iter().any(|sets| sets.len() > 1) {
         return Ok(None);
     }
+    let labels: Vec<_> = labels.iter().map(Vec::as_slice).collect();
+    if parts.len() > 3 {
+        if let Pattern::Rel {
+            length_range: Some((min, limit)),
+            var: None,
+            ..
+        } = parts[1]
+        {
+            let max = crate::planner::physical::MAX_VAR_HOPS;
+            return variable_prefix(
+                snap,
+                ks,
+                parts,
+                &labels,
+                min,
+                limit.unwrap_or(max).min(max),
+                max_arms,
+            );
+        }
+    }
+    fixed_paths(snap, ks, parts, &labels, max_arms)
+}
+
+/// Each additional hop can switch physical edge tables. Expand the
+/// prefix in increasing length and reuse the fixed path planner so trail
+/// uniqueness, permissions and the suffix all apply to every arm.
+fn variable_prefix(
+    snap: &SchemaSnapshot,
+    ks: &str,
+    parts: &[Pattern],
+    labels: &[&[&str]],
+    min: u32,
+    max: u32,
+    max_arms: usize,
+) -> crate::error::Result<Option<Vec<Pattern>>> {
+    let mut arms = Vec::new();
+    let vertices: Vec<_> = snap
+        .tables
+        .values()
+        .filter(|m| {
+            m.keyspace == ks
+                && m.extensions
+                    .get("graph.type")
+                    .is_some_and(|s| s == "vertex")
+        })
+        .filter_map(|m| m.extensions.get("graph.label").map(String::as_str))
+        .collect();
+    let mut step = parts[1].clone();
+    if let Pattern::Rel { length_range, .. } = &mut step {
+        *length_range = None;
+    }
+    for depth in min..=max {
+        let mut path = vec![parts[0].clone()];
+        let intersection: Vec<_>;
+        let mut sets = vec![labels[0]];
+        if depth == 0 {
+            let Pattern::Node { props, .. } = &parts[2] else {
+                return Ok(None);
+            };
+            let Pattern::Node { props: anchor, .. } = &mut path[0] else {
+                return Ok(None);
+            };
+            anchor.extend_from_slice(props);
+            intersection = labels[0]
+                .iter()
+                .copied()
+                .filter(|set| labels[1].contains(set))
+                .collect();
+            sets[0] = &intersection;
+        } else {
+            for _ in 1..depth {
+                path.push(step.clone());
+                path.push(Pattern::Node {
+                    var: None,
+                    label: None,
+                    props: vec![],
+                });
+                sets.push(vertices.as_slice());
+            }
+            path.push(step.clone());
+            path.push(parts[2].clone());
+            sets.push(labels[1]);
+        }
+        path.extend_from_slice(&parts[3..]);
+        sets.extend_from_slice(&labels[2..]);
+        if let Some(paths) = fixed_paths(snap, ks, &path, &sets, max_arms)? {
+            for arm in paths {
+                check_arm_budget(arms.len(), max_arms)?;
+                arms.push(arm);
+            }
+        }
+    }
+    Ok((!arms.is_empty()).then_some(arms))
+}
+
+fn fixed_paths(
+    snap: &SchemaSnapshot,
+    ks: &str,
+    parts: &[Pattern],
+    labels: &[&[&str]],
+    max_arms: usize,
+) -> crate::error::Result<Option<Vec<Pattern>>> {
     let mut paths: Vec<Pattern> = Vec::new();
     for (i, pair) in labels.windows(2).enumerate() {
         let Some(steps) = concrete_steps(
             snap,
             ks,
             &parts[2 * i..2 * i + 3],
-            &pair[0],
-            &pair[1],
+            pair[0],
+            pair[1],
             max_arms,
         )?
         else {
@@ -262,15 +364,39 @@ pub(super) fn binding_queries<'a>(
         })
         .collect::<Vec<_>>();
 
-    paths.into_iter().map(move |path| Statement::Match {
-        pattern: vec![path],
-        where_clause: where_clause.clone(),
-        return_clause: ReturnClause {
-            items: items.clone(),
-            distinct: false,
-            order_by: vec![],
-            skip: 0,
-            limit: None,
-        },
+    // For zero hops both endpoint names denote the same vertex. Preserve
+    // both projected names even though only one node is physically scanned.
+    let alias = match parts {
+        [Pattern::Node { var: Some(src), .. }, Pattern::Rel {
+            length_range: Some((0, _)),
+            ..
+        }, Pattern::Node { var: Some(dst), .. }, ..] => {
+            Some((parts.len() - 2, src.clone(), dst.clone()))
+        }
+        _ => None,
+    };
+    paths.into_iter().map(move |path| {
+        let mut items = items.clone();
+        if let (Some((len, src, dst)), Pattern::Path(nodes)) = (&alias, &path) {
+            if nodes.len() == *len {
+                for item in &mut items {
+                    if item.expr == Expr::Var(dst.clone()) {
+                        item.expr = Expr::Var(src.clone());
+                        item.alias = Some(dst.clone());
+                    }
+                }
+            }
+        }
+        Statement::Match {
+            pattern: vec![path],
+            where_clause: where_clause.clone(),
+            return_clause: ReturnClause {
+                items,
+                distinct: false,
+                order_by: vec![],
+                skip: 0,
+                limit: None,
+            },
+        }
     })
 }

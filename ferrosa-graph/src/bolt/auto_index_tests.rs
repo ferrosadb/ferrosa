@@ -1509,3 +1509,39 @@ async fn unbound_optional_source_cannot_alias_the_last_required_vertex() {
         Err(e) => panic!("{e}"),
     }
 }
+
+#[tokio::test]
+async fn variable_reply_prefix_keeps_the_tail_and_zero_length_endpoint() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    for q in [
+        "CREATE (n:Message:Post {id:2})",
+        "CREATE (n:Message:Comment {id:1})",
+        "CREATE (n:Message:Comment {id:3})",
+        "CREATE (n:Forum {id:4})",
+        "CREATE (n:Person {id:5})",
+        "MATCH (a:Comment {id:1}), (b:Post {id:2}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Comment {id:3}), (b:Comment {id:1}) CREATE (a)-[:REPLY_OF]->(b)",
+        "MATCH (a:Forum {id:4}), (b:Post {id:2}) CREATE (a)-[:CONTAINER_OF]->(b)",
+        "MATCH (a:Forum {id:4}), (b:Person {id:5}) CREATE (a)-[:HAS_MODERATOR]->(b)",
+    ] {
+        f.query(&mut c, q).await;
+    }
+    let q="MATCH (m:Message {id:3})-[:REPLY_OF*0..]->(p:Post)<-[:CONTAINER_OF]-(f:Forum)-[:HAS_MODERATOR]->(mod:Person) RETURN m.id,p.id,f.id,mod.id";
+    for id in [3, 2, 1] {
+        assert_eq!(
+            f.query(&mut c, &q.replace("id:3", &format!("id:{id}")))
+                .await,
+            vec![vec![
+                PackValue::Int(id),
+                PackValue::Int(2),
+                PackValue::Int(4),
+                PackValue::Int(5)
+            ]]
+        );
+    }
+    assert!(f
+        .query(&mut c, &q.replace("*0..", "*0..1"))
+        .await
+        .is_empty());
+}

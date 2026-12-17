@@ -124,7 +124,10 @@ use those same stored endpoint keys.
   concrete edge tables at each step. The engine checks permissions on all
   arms and waits for adjacency recovery before reading. It applies ordering
   and limits once across the results. The configured hop fan-out budget also
-  bounds the number of physical paths.
+  bounds the number of physical paths. A variable-length first relationship
+  without a relationship variable can precede a fixed suffix. Expansion
+  stops at the planner's ten-hop limit. At zero hops the two endpoint
+  variables refer to the same vertex.
 - **Optional paths** can start at an earlier bound vertex. A repeated target
   must match its original binding. If no complete path matches, newly bound
   variables are null. Disconnected optional starts are unsupported.
