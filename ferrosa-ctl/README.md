@@ -91,10 +91,13 @@ complete**, naming the failed SSTables; the index then stays stale and refuses
 reads. The node must report `sstables_vanished` and `sstables_failed`; a
 response without them is refused rather than read as zero failures.
 
-Several of these (`raft transfer-leader`, the three `cluster` learner-lifecycle
-commands, and `snapshot`/`restore`) call endpoints that are **not yet served by
-the node**; they surface the upstream `404`/`501` with a spec pointer rather
-than faking success.
+Several of these (`raft transfer-leader` and the three `cluster`
+learner-lifecycle commands) call endpoints that are **not yet served by the
+node**; they surface the upstream `404`/`501` with a spec pointer rather than
+faking success. `snapshot` and `restore` are served: a restore is recorded
+(`202`) and applied at the node's next start. Their request bodies use the
+server's field names (`restore` sends `snapshot`, not `snapshot_name`; CTL-14),
+checked against a capture server in `commands/web_auth_tests.rs`.
 
 Response bodies are never buffered whole and have no size cap
 (`src/commands/body.rs`). A success body is copied to stdout as it arrives.
