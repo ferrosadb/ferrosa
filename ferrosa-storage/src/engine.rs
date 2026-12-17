@@ -74,6 +74,7 @@ pub use durability::{
 };
 mod index_read;
 mod missing_index;
+mod range_read;
 mod write;
 pub use write::{InlineWrite, InlineWriteRefusal, PendingObserverDispatch};
 mod inline_read;

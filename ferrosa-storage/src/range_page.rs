@@ -12,6 +12,7 @@
 //! every row in it is deleted; the caller reads on with what is left.
 
 use std::cmp::Ordering;
+use std::num::NonZeroUsize;
 
 use ferrosa_common::{ClusteringComparator, RowBound, RowRange};
 use ferrosa_sstable::reader::{RangeSlice, RowDirection};
@@ -68,17 +69,51 @@ pub fn merge_range_page(
     if direction == RowDirection::Descending {
         partition.rows.reverse();
     }
-    let rest = end.map(|end| match direction {
+    let rest = end.map(|end| rest_after(range, direction, end));
+    Some(RangePage { partition, rest })
+}
+
+/// What is left of `range` once the row `last` has been read.
+fn rest_after(range: &RowRange, direction: RowDirection, last: Vec<u8>) -> RowRange {
+    match direction {
         RowDirection::Ascending => RowRange {
-            start: Some(RowBound::After(end)),
+            start: Some(RowBound::After(last)),
             end: range.end.clone(),
         },
         RowDirection::Descending => RowRange {
             start: range.start.clone(),
-            end: Some(RowBound::Before(end)),
+            end: Some(RowBound::Before(last)),
         },
-    });
-    Some(RangePage { partition, rest })
+    }
+}
+
+impl RangePage {
+    /// Add the page that follows this one.
+    pub(crate) fn append(&mut self, next: RangePage) {
+        let deletion = next.partition.deletion;
+        // The newer deletion already took effect on the rows of `next`. A merge
+        // with another replica must know, or it would bring them back.
+        if deletion.marked_for_delete_at > self.partition.deletion.marked_for_delete_at {
+            self.partition.deletion = deletion;
+        }
+        self.partition.rows.extend(next.partition.rows);
+        self.rest = next.rest;
+    }
+
+    /// Keep the first `rows` rows; the others are left to read.
+    pub(crate) fn truncate(
+        &mut self,
+        rows: NonZeroUsize,
+        range: &RowRange,
+        direction: RowDirection,
+    ) {
+        if self.partition.rows.len() <= rows.get() {
+            return;
+        }
+        self.partition.rows.truncate(rows.get());
+        let last = self.partition.rows.last().map(|row| row.clustering.clone());
+        self.rest = last.map(|last| rest_after(range, direction, last));
+    }
 }
 
 #[cfg(test)]

@@ -122,6 +122,33 @@ mod tests {
         assert_eq!(at(b"abc", 0), Ordering::Greater);
     }
 
+    /// `ck > ''` is a bound, not the absence of one.
+    #[test]
+    fn the_empty_value_is_a_bound_of_its_own() {
+        let order = ClusteringComparator::from_types([TEXT]);
+        let after = RowRange {
+            start: Some(RowBound::After(vec![])),
+            end: None,
+        };
+        let up_to = RowRange {
+            start: None,
+            end: Some(RowBound::After(vec![])),
+        };
+        assert_eq!(after.locate(&order, b""), Ordering::Less);
+        assert_eq!(after.locate(&order, b"a"), Ordering::Equal);
+        assert_eq!(up_to.locate(&order, b""), Ordering::Equal);
+        assert_eq!(up_to.locate(&order, b"a"), Ordering::Greater);
+
+        let order = ClusteringComparator::from_types([TEXT, INT]);
+        let after = RowRange {
+            start: Some(RowBound::After(composite(&[b""]))),
+            end: None,
+        };
+        let at = |text: &[u8]| after.locate(&order, &composite(&[text, &int(1)]));
+        assert_eq!(at(b""), Ordering::Less);
+        assert_eq!(at(b"a"), Ordering::Equal);
+    }
+
     #[test]
     fn an_open_range_holds_every_row() {
         let order = ClusteringComparator::from_types([INT]);

@@ -70,7 +70,13 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   what several sources each read of a range up to a row limit. The page ends
   where the first source that hit its limit stopped, since that source has not
   said what it holds after it, and `RangePage::rest` is the range left to read.
-  Store and replica reads do not use it yet (t_321e923b, t_9f9249c0).
+- **Reading part of a partition** (`store/range_read.rs`, `engine/range_read.rs`)
+  — `StorageEngine::read_partition_range` returns one such page of a clustering
+  range, in either direction, from the memtables and SSTables, with row, range,
+  partition and table deletions applied. Every page but the last holds exactly
+  the number of rows asked for, so replicas with the same rows return the same
+  page. An SSTable it cannot read fails it, as for a full read. CQL, Postgres and replica reads still use
+  `read_limited_rows`, which has neither property (t_321e923b, t_9f9249c0).
 - **Memtable** — sharded write buffer behind the `Memtable` trait. Default build
   uses `SkipListMemtable` (crossbeam skiplist, feature `skiplist-memtable`);
   `ShardedBTreeMemtable` (64 `parking_lot::RwLock` shards) is the alternative.

@@ -63,6 +63,7 @@ pub(crate) mod admission;
 mod index_read;
 #[cfg(test)]
 mod point_read_early_exit_tests;
+mod range_read;
 mod write;
 
 /// What a flush did to the table's SSTable set.
