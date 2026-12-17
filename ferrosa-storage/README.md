@@ -1474,6 +1474,23 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   boundary returns the same way and is re-admitted by the supervisor; no
   producer waits on its thread for anything.
 
+## Column layouts (t_91e466cd)
+
+Cell ordinals only mean something beside the column list they index, and
+`ALTER TABLE` changes that list. `column_layout::ColumnLayout` is the list of
+one schema version: names, kinds and type hashes, with a byte encoding. It maps
+rows from one list to another by name and never by position.
+
+- `StorageEngine::column_layout` returns a table's current layout, cached beside
+  its schema. `read_with_layout` runs a read and returns the layout it ran
+  under, repeating it if an ALTER lands in between.
+- `Mutation::serialize_with_layout_into` and `deserialize_with_layout` put a
+  layout after a mutation's rows. Older decoders stop at the last row.
+- A batchlog entry keeps the layout of each mutation.
+- The commit log stores none: an ALTER flushes the table first.
+
+How nodes use it: `ferrosa-cluster/specs/row-column-layout.md`.
+
 ## Standalone clustering range deletions
 
 A clustering slice consists of a partition key, a prefix of equality components

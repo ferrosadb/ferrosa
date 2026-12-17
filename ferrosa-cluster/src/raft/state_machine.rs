@@ -1577,7 +1577,7 @@ impl FerrosStateMachine {
         &mut self,
         start: u64,
         tables: BTreeMap<(String, String), TableMetadata>,
-    ) -> Result<(), StorageIOError<u64>> {
+    ) -> Result<(), ferrosa_schema::SchemaError> {
         let (Some(engine), Some(log)) = (&self.engine, &self.committed_log) else {
             return Ok(());
         };
@@ -1591,9 +1591,7 @@ impl FerrosStateMachine {
                     .get(&name)
                     .is_some_and(|t| t.id == table.id)
                 {
-                    schema
-                        .replace_table_internal(table.clone())
-                        .map_err(|e| StorageIOError::read_state_machine(to_any_error(e)))?;
+                    schema.replace_table_internal(table.clone())?;
                 }
             }
         }
@@ -2099,7 +2097,8 @@ impl FerrosStateMachine {
             }
             let Some(path) = self.snapshot_path.clone().filter(|path| path.exists()) else {
                 // Replay starts from the first entry of the log.
-                self.hold_schemas_already_applied(0, BTreeMap::new())?;
+                self.hold_schemas_already_applied(0, BTreeMap::new())
+                    .map_err(|e| StorageIOError::read_state_machine(to_any_error(e)))?;
                 return Ok(false);
             };
 
@@ -2113,7 +2112,8 @@ impl FerrosStateMachine {
                 .map_err(|e| StorageIOError::read_state_machine(to_any_error(e)))?
                 .state
                 .tables;
-            self.hold_schemas_already_applied(meta.last_log_id.map_or(0, |id| id.index), tables)?;
+            self.hold_schemas_already_applied(meta.last_log_id.map_or(0, |id| id.index), tables)
+                .map_err(|e| StorageIOError::read_state_machine(to_any_error(e)))?;
             self.apply_snapshot_data_from(&meta, &bytes, SnapshotSource::Persisted)
                 .map_err(|error| *error)?;
             self.publish_snapshot(meta, bytes);

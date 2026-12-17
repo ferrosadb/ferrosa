@@ -377,7 +377,7 @@ fn store_partition(
         columns
             .map_rows(&mut rows, UnknownColumn::Refuse)
             .map_err(refused)?;
-        storage.apply_partition_parts(table_id, key, deletion, static_row, rows.into_iter())
+        storage.apply_partition_parts(table_id, key, deletion, static_row, rows)
     };
     written.map_err(|e| ClusterError::Internal(format!("stream: storage write failed: {e}")))
 }

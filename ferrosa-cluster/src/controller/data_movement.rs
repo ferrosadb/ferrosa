@@ -462,8 +462,7 @@ impl PartitionStreamer for StreamSenderStreamer {
             .collect::<std::result::Result<Vec<_>, String>>()?;
         let session_id = crate::streaming::new_session_id();
         crate::streaming::StreamSender::send_stream(
-            mutations,
-            layout,
+            crate::streaming::NumberedRows { layout, mutations },
             &self.peer_manager,
             host_id,
             session_id,

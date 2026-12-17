@@ -36,8 +36,14 @@ their format, and a digest is comparable because both sides number alike.
 | Responder has a column the requester lacks | Cell left out and counted |
 | Conflict | The read is refused; the coordinator treats the replica as failed |
 
-Repair is different: leaving a cell out would record the ranges as equal, so a
-repair fetch that meets an unknown column is refused and retried later.
+## Anti-entropy repair
+
+Digest trees hash cells by ordinal, so trees built under two layouts cannot be
+compared. Each tree and each fetched page carries its sender's layout. When the
+layouts differ, the repairing node waits a bounded time for them to agree, then
+compares the whole range row by row, mapped by name. An apply request carries
+the layout its rows use. A cell whose column the receiver lacks is refused, not
+left out: leaving it out would record the ranges as equal.
 
 ## Writes: the sender says what it wrote
 
@@ -55,6 +61,13 @@ the node that stored it first converts the frame to its own current layout. A
 column that is gone there was dropped, so the cell is discarded and counted;
 otherwise one dropped column would block that peer's hints for good.
 
+## Row streaming (bootstrap, decommission, rebalance)
+
+A session carries one table, read under one layout. The layout follows the
+`StreamEnd` body, before anything is stored. The receiver maps every partition
+or rejects the session, which the sender already treats as "not moved". SSTable
+file streaming is not affected: a file carries its own column names.
+
 ## Mixed versions
 
 Old builds decode these bodies without checking for trailing bytes, so they
@@ -63,17 +76,42 @@ read by position, as before. So a new node and an old node keep serving each
 other in both directions, and **between them rows stay unprotected while their
 ALTER states differ**. Protection needs both ends on the new build.
 
+A body from an old sender is counted in `ferrosa_row_layout_missing_total` and
+logged once per process, so an operator can see that old senders remain.
+
 ## Restart
 
-A restarting node recovers its Raft snapshot, then replays the log. The
-snapshot can be older than the schema already on disk, and the node already
-serves. If replaying committed entries after the snapshot reaches the engine's
-layout, recovery starts from that point, so the schema never moves back. If no
-committed entry explains the engine's layout, the engine is stale and the
-snapshot corrects it, as before.
+Code: `src/raft/schema_floor.rs`.
+
+A restarting node recovers its Raft snapshot, then replays the log, while peers
+can already reach it. The snapshot is usually older than the schema on disk.
+Applying it, and then each ALTER again, took the table back through its old
+column numbers.
+
+Recovery now finds, for each table, the last CREATE or ALTER in the local log
+after which the table has exactly the columns its engine holds. That entry is
+the table's floor. Until replay reaches it, the snapshot and earlier ALTERs
+change only Raft's own state, and the table's engine and registry schema stay
+as they are. The entry at the floor, and everything after it, applies in full.
+
+If no entry gives the engine's columns, the engine is stale and the snapshot
+corrects it, as before. Columns are compared by name, kind and type, and the
+table id must match.
+
+Why the last match and not the first: ADD, DROP, ADD again gives the same
+columns twice, and stopping at the first would go back through the DROP.
 
 ## Not covered
 
 - t_237efb08: a local writer that built its row before an ALTER and is admitted
   after it. The same window exists between mapping a received row and admitting
   it.
+- Either side on an old build: positions, as before (see Mixed versions).
+- `RaftOp::AlterTable` changes the registry, then the engine. A statement
+  planned between the two builds rows from the newer list and labels them with
+  the older.
+- A pair-mode commit-log entry written before an ALTER and replayed to the peer
+  after it. The log stores no layout, so it goes out unlabelled and is counted.
+- Restart: a node stopped between two ALTERs of an ADD, DROP, ADD again
+  sequence holds the first result, and is taken to hold the last. Replay then
+  skips the DROP's change to the live schema, which the last ADD undoes anyway.

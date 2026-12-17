@@ -3923,8 +3923,7 @@ impl ModeController {
                                         session_counter += 1;
                                         let count = mutations.len();
                                         if let Err(e) = StreamSender::send_stream(
-                                            mutations,
-                                            &layout,
+                                            crate::streaming::NumberedRows { layout: &layout, mutations },
                                             &peer_manager_for_bootstrap,
                                             uuid,
                                             session_counter,

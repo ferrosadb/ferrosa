@@ -1041,6 +1041,59 @@ impl SealedMemtable {
     }
 }
 
+/// A memtable read under a given schema: its rows are renumbered when an ALTER
+/// separates that schema from the one they were written under.
+struct MemtableRows<'a> {
+    memtable: &'a dyn Memtable,
+    mapping: Option<ColumnOrdinalMapping>,
+}
+
+impl<'a> MemtableRows<'a> {
+    fn new(memtable: &'a dyn Memtable, bound: &Arc<TableSchema>, schema: &TableSchema) -> Self {
+        let mapping = (!std::ptr::eq(Arc::as_ptr(bound), schema))
+            .then(|| ColumnOrdinalMapping::for_memtable(schema, bound))
+            .filter(|mapping| !mapping.is_identity());
+        Self { memtable, mapping }
+    }
+
+    fn renumbered(&self, mut partition: Partition) -> Partition {
+        if let Some(mapping) = &self.mapping {
+            mapping.remap_partition(&mut partition);
+        }
+        partition
+    }
+
+    fn read_slice(
+        &self,
+        key: &DecoratedKey,
+        slice: crate::memtable::RowSlice<'_>,
+    ) -> Result<Option<Partition>> {
+        let partition = self.memtable.read_slice(key, slice)?;
+        Ok(partition.map(|partition| self.renumbered(partition)))
+    }
+
+    fn get_row(&self, key: &DecoratedKey, clustering: &[u8]) -> Result<Option<Partition>> {
+        let partition = self.memtable.get_row(key, clustering)?;
+        Ok(partition.map(|partition| self.renumbered(partition)))
+    }
+
+    fn scan_sources(
+        self,
+        start: Option<&DecoratedKey>,
+        end: Option<&DecoratedKey>,
+    ) -> Box<dyn Iterator<Item = Arc<Partition>> + Send + 'a> {
+        let partitions = self.memtable.scan_sources(start, end);
+        let Some(mapping) = self.mapping else {
+            return partitions;
+        };
+        Box::new(partitions.map(move |partition| {
+            let mut partition = Arc::unwrap_or_clone(partition);
+            mapping.remap_partition(&mut partition);
+            Arc::new(partition)
+        }))
+    }
+}
+
 /// Atomic snapshot of the storage engine's current state.
 ///
 /// Held inside an [`ArcSwap`] so any thread can load a consistent view
@@ -1083,6 +1136,28 @@ struct StoreView {
 }
 
 impl StoreView {
+    /// The schema this view's rows are read under. Readers take it from here
+    /// and not from the store, which an ALTER changes a moment earlier.
+    fn schema(&self) -> &Arc<TableSchema> {
+        &self.indexes.schema
+    }
+
+    /// The active memtable's rows, numbered by `schema`. Only a reader that
+    /// outlives its view (a resumed scan) has a schema other than the view's.
+    fn active_rows(&self, schema: &TableSchema) -> MemtableRows<'_> {
+        MemtableRows::new(self.active.as_ref(), self.schema(), schema)
+    }
+
+    /// The sealed memtables' rows, newest memtable first, numbered by `schema`.
+    fn sealed_rows<'a>(
+        &'a self,
+        schema: &'a TableSchema,
+    ) -> impl Iterator<Item = MemtableRows<'a>> + 'a {
+        self.flushing.iter().map(move |sealed| {
+            MemtableRows::new(sealed.memtable.as_ref(), &sealed.bound.schema, schema)
+        })
+    }
+
     /// Check the three-parallel-vector invariant:
     /// `sstables.len() == sstable_ids.len() == sidecar_indexes.len()`.
     ///
@@ -2852,13 +2927,18 @@ impl<R: ReadAt + Send + Sync + 'static> OwnedMerger<R> {
             .as_deref()
             .map(|wanted| unsafe { &*(wanted as *const [u16]) });
 
-        let active_iter = view_ref.active.scan_sources(start.as_ref(), end.as_ref());
+        let active_iter = view_ref
+            .active_rows(schema)
+            .scan_sources(start.as_ref(), end.as_ref());
         // Every sealed memtable still being flushed is a source, as in the
         // other range producers.
         let flushing_iters: Vec<_> = view_ref
             .flushing
             .iter()
-            .map(|sealed| sealed.memtable.scan_sources(start.as_ref(), end.as_ref()))
+            .map(|sealed| {
+                MemtableRows::new(sealed.memtable.as_ref(), &sealed.bound.schema, schema)
+                    .scan_sources(start.as_ref(), end.as_ref())
+            })
             .collect();
         let merger = match wanted_ref {
             Some(wanted) => crate::range_merger::merger_for_projected_sources_with_mappings(
@@ -4843,7 +4923,7 @@ impl<F: FlushTarget> TableStore<F> {
     /// The columns the current schema's cell ordinals stand for. Built once
     /// per schema version: later calls check one pointer and bump a refcount.
     pub fn column_layout(&self) -> Result<Arc<crate::column_layout::ColumnLayout>> {
-        let schema = self.schema.load_full();
+        let schema = Arc::clone(self.view.load().schema());
         if let Some(cached) = &*self.column_layout.load() {
             if Arc::ptr_eq(&cached.schema, &schema) {
                 return Ok(Arc::clone(&cached.layout));
@@ -5630,7 +5710,7 @@ impl<F: FlushTarget> TableStore<F> {
         retain_projection_metadata: bool,
     ) -> Result<(Option<Partition>, Option<CorruptSstableId>)> {
         let started = Instant::now();
-        let schema = self.schema.load();
+        let schema = guard.schema();
         // Identity of a snapshotted SSTable that could not be consulted this
         // attempt. `None` = clean; `Some` drives the retry, then (on exhaustion)
         // quarantine + fail-loud in `with_retried_view`.
@@ -5711,7 +5791,7 @@ impl<F: FlushTarget> TableStore<F> {
         }
 
         // Flushing memtable
-        for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
+        for flushing in guard.sealed_rows(schema) {
             if let Some(p) = flushing.read_slice(key, slice)? {
                 flushing_hits += 1;
                 if let Some(coverage) = coverage.as_mut() {
@@ -5826,7 +5906,7 @@ impl<F: FlushTarget> TableStore<F> {
                     self.point_read
                         .sstable_partitions_read
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    ColumnOrdinalMapping::for_header(&schema, sstable.header())
+                    ColumnOrdinalMapping::for_header(schema, sstable.header())
                         .remap_partition(&mut p);
                     if let Some(coverage) = coverage.as_mut() {
                         coverage.observe(&p);
@@ -5977,9 +6057,8 @@ impl<F: FlushTarget> TableStore<F> {
         key: &DecoratedKey,
         clustering: &[u8],
     ) -> Result<(Option<Partition>, Option<CorruptSstableId>)> {
-        let schema = self.schema.load();
         let mut table_delete: Option<TableDeleteProbe> = None;
-        self.read_clustering_row_probe(guard, &schema, &mut table_delete, key, clustering)
+        self.read_clustering_row_probe(guard, guard.schema(), &mut table_delete, key, clustering)
     }
 
     /// Probe one `(key, clustering)` against a fixed `view`, reusing a caller-held
@@ -6006,7 +6085,7 @@ impl<F: FlushTarget> TableStore<F> {
             sources.push(filtered);
         }
 
-        for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
+        for flushing in guard.sealed_rows(schema) {
             if let Some(filtered) = flushing.get_row(key, clustering)? {
                 sources.push(filtered);
             }
@@ -6137,7 +6216,7 @@ impl<F: FlushTarget> TableStore<F> {
             return Ok(Vec::new());
         }
         let results = self.with_retried_view("read_clustering_rows_batch", |view| {
-            let schema = self.schema.load();
+            let schema = view.schema();
             // Shared across every probe against THIS view: the tombstone is a
             // property of the view, not of the key.
             let mut table_delete: Option<TableDeleteProbe> = None;
@@ -6146,7 +6225,7 @@ impl<F: FlushTarget> TableStore<F> {
             for (key, clustering) in requests {
                 let (row, probe_corrupt) = self.read_clustering_row_probe(
                     view,
-                    &schema,
+                    schema,
                     &mut table_delete,
                     key,
                     clustering,
@@ -6217,8 +6296,8 @@ impl<F: FlushTarget> TableStore<F> {
         Cb: FnMut(&Row) -> Result<()>,
     {
         let guard = self.view.load();
-        let schema = self.schema.load();
-        let order = ferrosa_common::ClusteringComparator::for_schema(&schema);
+        let schema = guard.schema();
+        let order = ferrosa_common::ClusteringComparator::for_schema(schema);
         let mut partition_delete_at = ferrosa_sstable::types::DeletionTime::LIVE;
         let mut mem_row_iters: Vec<std::vec::IntoIter<Arc<Row>>> = Vec::new();
 
@@ -6231,7 +6310,7 @@ impl<F: FlushTarget> TableStore<F> {
             rows.sort_by(|a, b| order.compare(&a.clustering, &b.clustering));
             mem_row_iters.push(rows.into_iter());
         }
-        for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
+        for flushing in guard.sealed_rows(schema) {
             if let Some(partition) = flushing.read_slice(key, every_row)? {
                 if partition.deletion.marked_for_delete_at
                     > partition_delete_at.marked_for_delete_at
@@ -6281,7 +6360,7 @@ impl<F: FlushTarget> TableStore<F> {
                     }
                     sst_sources.push((
                         iter,
-                        ColumnOrdinalMapping::for_header(&schema, sstable.header()),
+                        ColumnOrdinalMapping::for_header(schema, sstable.header()),
                     ));
                     break;
                 }
@@ -8256,13 +8335,8 @@ impl<F: FlushTarget> TableStore<F> {
             .active
             .scan_sources(start_owned.as_ref(), end_owned.as_ref());
         let flushing_iters: Vec<_> = view
-            .flushing
-            .iter()
-            .map(|sealed| {
-                sealed
-                    .memtable
-                    .scan_sources(start_owned.as_ref(), end_owned.as_ref())
-            })
+            .sealed_rows(view.schema())
+            .map(|sealed| sealed.scan_sources(start_owned.as_ref(), end_owned.as_ref()))
             .collect();
         // Open readers for descriptors overlapping the key window (pooled).
         // Held for the merger's lifetime so they cannot be evicted mid-merge.
@@ -8294,7 +8368,7 @@ impl<F: FlushTarget> TableStore<F> {
                 c.max_token,
             ));
         }
-        let schema = self.schema.load_full();
+        let schema = view.schema();
         let mut merger = if live_single_row {
             crate::range_merger::merger_for_live_single_row_count(
                 active_iter,
@@ -8302,7 +8376,7 @@ impl<F: FlushTarget> TableStore<F> {
                 sstables_slice,
                 start_owned,
                 end_owned,
-                &schema,
+                schema,
                 !table_delete.is_live(),
             )?
         } else {
@@ -8312,7 +8386,7 @@ impl<F: FlushTarget> TableStore<F> {
                 sstables_slice,
                 start_owned,
                 end_owned,
-                ferrosa_common::ClusteringComparator::for_schema(&schema),
+                ferrosa_common::ClusteringComparator::for_schema(schema),
             )?
         };
         let now_secs = std::time::SystemTime::now()
@@ -8473,10 +8547,11 @@ impl<F: FlushTarget> TableStore<F> {
             }
             Err(e) => return Box::pin(futures::stream::once(async move { Err(e) })),
         };
+        let view = self.view.load_full();
         let scan = RangeScan {
             range_deletions: Arc::clone(&self.range_deletions),
-            view: self.view.load_full(),
-            schema: self.schema.load_full(),
+            schema: Arc::clone(view.schema()),
+            view,
             reader_pool: self.reader_pool.clone(),
             pool_table_key: self.pool_table_key.clone(),
             flush_target: self.flush_target.clone(),
@@ -8643,7 +8718,7 @@ impl<F: FlushTarget> TableStore<F> {
         limit: usize,
     ) -> Result<Vec<Partition>> {
         let guard = self.view.load();
-        let schema = self.schema.load();
+        let schema = guard.schema();
         let in_range = |t: i64| t >= start_token && t < end_token;
         let mut matched: Vec<Partition> = Vec::new();
 
@@ -8664,7 +8739,7 @@ impl<F: FlushTarget> TableStore<F> {
 
         // Flushing memtable (if any).
         if matched.len() < limit {
-            for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
+            for flushing in guard.sealed_rows(schema) {
                 for p in flushing.scan_sources(None, None) {
                     if matched.len() >= limit {
                         break;
@@ -8698,7 +8773,7 @@ impl<F: FlushTarget> TableStore<F> {
             let sstable = self
                 .open_reader(desc)
                 .map_err(|e| self.unreadable_sstable("read_token_range", "open", desc, &e))?;
-            let mapping = ColumnOrdinalMapping::for_header(&schema, sstable.header());
+            let mapping = ColumnOrdinalMapping::for_header(schema, sstable.header());
             let mut iter = sstable
                 .partitions_iter()
                 .map_err(|e| self.unreadable_sstable("read_token_range", "iter", desc, &e))?;
@@ -8849,7 +8924,7 @@ impl<F: FlushTarget> TableStore<F> {
         max_bytes: usize,
     ) -> Result<(Vec<Arc<Partition>>, Option<i64>)> {
         let guard = self.view.load();
-        let schema = self.schema.load();
+        let schema = guard.schema();
         let in_range = |t: i64| t >= start_token && t < end_token;
         // The table tombstone, resolved once against this view and folded into
         // every merged partition below (a TRUNCATE must hide rows table-wide).
@@ -8901,9 +8976,8 @@ impl<F: FlushTarget> TableStore<F> {
         vec_sources.push(PartitionSource::new(mem_active));
 
         // One source per sealed memtable: two of them can hold the same key.
-        for sealed in guard.flushing.iter() {
+        for sealed in guard.sealed_rows(schema) {
             let mut mem_flushing: Vec<Arc<Partition>> = sealed
-                .memtable
                 .scan_sources(None, None)
                 .filter(|p: &Arc<Partition>| in_range(p.key.token.0))
                 .collect();
@@ -8943,7 +9017,7 @@ impl<F: FlushTarget> TableStore<F> {
             })?;
             sst_iters.push(iter);
             sst_descs.push(*desc);
-            sst_mappings.push(ColumnOrdinalMapping::for_header(&schema, sstable.header()));
+            sst_mappings.push(ColumnOrdinalMapping::for_header(schema, sstable.header()));
         }
 
         let mut out: Vec<Arc<Partition>> = Vec::new();
@@ -9361,8 +9435,8 @@ impl<F: FlushTarget> TableStore<F> {
         ) -> Result<()>,
     {
         let guard = self.view.load();
-        let schema = self.schema.load();
-        let order = ferrosa_common::ClusteringComparator::for_schema(&schema);
+        let schema = guard.schema();
+        let order = ferrosa_common::ClusteringComparator::for_schema(schema);
 
         // Vec-style partition sources, each pre-sorted by key: the active and
         // flushing memtables only (range-filtered, so bounded by matches). The
@@ -9387,9 +9461,8 @@ impl<F: FlushTarget> TableStore<F> {
         vec_sources.push(PartitionSource::new(mem_active));
 
         // One source per sealed memtable: two of them can hold the same key.
-        for sealed in guard.flushing.iter() {
+        for sealed in guard.sealed_rows(schema) {
             let mut mem_flushing_vec: Vec<Arc<Partition>> = sealed
-                .memtable
                 .scan_sources(None, None)
                 .filter(|p: &Arc<Partition>| {
                     p.key.token.0 >= start_token && p.key.token.0 < end_token
@@ -9435,10 +9508,7 @@ impl<F: FlushTarget> TableStore<F> {
                 self.merge_reader_failure("walk_token_range_for_digest", "position", mr, e)
             })?;
             sst_iters.push(iter);
-            sst_mappings.push(ColumnOrdinalMapping::for_header(
-                &schema,
-                mr.reader.header(),
-            ));
+            sst_mappings.push(ColumnOrdinalMapping::for_header(schema, mr.reader.header()));
         }
 
         loop {
@@ -9740,7 +9810,7 @@ impl<F: FlushTarget> TableStore<F> {
         Cb: FnMut(Partition) -> Result<std::ops::ControlFlow<()>>,
     {
         let guard = self.view.load();
-        let schema = self.schema.load();
+        let schema = guard.schema();
 
         // K-way merge across sources (memtables + every SSTable)
         // by key. Each source advertises its current key via a
@@ -9776,9 +9846,8 @@ impl<F: FlushTarget> TableStore<F> {
         vec_sources.push(PartitionSource::new(mem_active));
 
         // One source per sealed memtable: two of them can hold the same key.
-        for sealed in guard.flushing.iter() {
+        for sealed in guard.sealed_rows(schema) {
             let mut mem_flushing_vec: Vec<Arc<Partition>> = sealed
-                .memtable
                 .scan_sources(None, None)
                 .filter(|p: &Arc<Partition>| {
                     p.key.token.0 >= start_token && p.key.token.0 < end_token
@@ -9819,10 +9888,7 @@ impl<F: FlushTarget> TableStore<F> {
             position_iter_at_token(&mut iter, start_token)
                 .map_err(|e| self.merge_reader_failure("walk_token_range", "position", mr, e))?;
             sst_iters.push(iter);
-            sst_mappings.push(ColumnOrdinalMapping::for_header(
-                &schema,
-                mr.reader.header(),
-            ));
+            sst_mappings.push(ColumnOrdinalMapping::for_header(schema, mr.reader.header()));
         }
 
         loop {
@@ -11388,8 +11454,10 @@ impl<F: FlushTarget> TableStore<F> {
         guard
             .active
             .scan_owned(None, None, &mut |partition| add_partition(partition));
-        for flushing in guard.flushing.iter().map(|sealed| &sealed.memtable) {
-            flushing.scan_owned(None, None, &mut |partition| add_partition(partition));
+        for flushing in guard.sealed_rows(guard.schema()) {
+            for partition in flushing.scan_sources(None, None) {
+                add_partition(&partition);
+            }
         }
         drop(guard);
 
@@ -11464,8 +11532,8 @@ impl<F: FlushTarget> TableStore<F> {
             ferrosa_common::Error::InvalidFormat(format!("fts_match query error: {e}"))
         })?;
 
-        let schema = self.schema.load();
         let guard = self.view.load();
+        let schema = guard.schema();
         let mut out: Vec<(Vec<u8>, f64)> = Vec::new();
         for desc in guard.sstables.iter() {
             // SSTables with a sidecar are already covered by the engine's direct
@@ -11481,7 +11549,7 @@ impl<F: FlushTarget> TableStore<F> {
             // One transient FTI per SSTable, dropped before the next one is
             // scanned — peak stays O(this SSTable's indexed column), not
             // O(every uncovered SSTable at once).
-            let fti = build_sstable_fti(&sstable, &schema, col_pos)
+            let fti = build_sstable_fti(&sstable, schema, col_pos)
                 .map_err(|e| self.unreadable_sstable("fts_sidecarless_scan", "index", desc, &e))?;
             if fti.doc_count == 0 {
                 continue;
@@ -12371,8 +12439,8 @@ impl<F: FlushTarget> TableStore<F> {
     /// case from an unreadable header (which MUST fail the caller — see
     /// `SstableMappingOutcome`).
     fn column_mapping_for_sstable(&self, sstable_id: &str) -> SstableMappingOutcome {
-        let schema = self.schema.load();
         let view = self.view.load();
+        let schema = view.schema();
         let Some(idx) = view
             .sstable_ids
             .iter()
@@ -12386,7 +12454,7 @@ impl<F: FlushTarget> TableStore<F> {
         };
         match self.open_reader(desc) {
             Ok(reader) => SstableMappingOutcome::Mapped(ColumnOrdinalMapping::for_header(
-                &schema,
+                schema,
                 reader.header(),
             )),
             // FAIL CLOSED: an unreadable header means the physical ordinal

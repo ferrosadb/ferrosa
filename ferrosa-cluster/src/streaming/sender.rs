@@ -55,6 +55,12 @@ pub struct SstableSendRequest<'a> {
 /// Stateless namespace for outbound streaming operations.
 pub struct StreamSender;
 
+/// Rows of one table and the column layout that numbers their cells.
+pub struct NumberedRows<'a> {
+    pub layout: &'a ColumnLayout,
+    pub mutations: Vec<StreamedMutation>,
+}
+
 /// Check the receiver's `StreamEnd` reply and return the mutations it applied.
 ///
 /// Succeeds only for a [`StreamEndAck`] for `session_id` whose outcome is
@@ -92,14 +98,14 @@ pub(crate) fn verify_stream_end_reply(reply: &Message, session_id: u64, sent: u6
 }
 
 impl StreamSender {
-    /// Send `mutations`, all of one table and numbered by `layout`, to
-    /// `peer_id` as a streaming session.
+    /// Send `rows` to `peer_id` as a streaming session.
     ///
     /// Steps:
     /// 1. Send `StreamStart` announcing the session.
     /// 2. Partition mutations into chunks and send `StreamChunk` for each.
     /// 3. Compute a CRC32 across all mutations in order.
-    /// 4. Send `StreamEnd` with the total count and checksum, then `layout`.
+    /// 4. Send `StreamEnd` with the total count and checksum, then the rows'
+    ///    column layout.
     ///
     /// Returns the number of mutations the receiver applied, once its
     /// `StreamEnd` reply says the count and checksum matched and the session
@@ -108,8 +114,7 @@ impl StreamSender {
     /// `ClusterError`: callers that change membership must not treat an
     /// unverified stream as moved data (P0-2).
     pub async fn send_stream(
-        mutations: Vec<StreamedMutation>,
-        layout: &ColumnLayout,
+        rows: NumberedRows<'_>,
         peer_manager: &PeerManager,
         peer_id: Uuid,
         session_id: u64,
@@ -117,6 +122,7 @@ impl StreamSender {
         source_node: u64,
         config: &StreamConfig,
     ) -> Result<u64> {
+        let NumberedRows { layout, mutations } = rows;
         let estimated_bytes: u64 = mutations
             .iter()
             .map(|m| bincode::serialized_size(m).unwrap_or(0))

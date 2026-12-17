@@ -11,7 +11,7 @@ use futures::StreamExt;
 
 use crate::raft::Token;
 use crate::ring::TokenRing;
-use crate::streaming::{StreamConfig, StreamSender, StreamedMutation};
+use crate::streaming::{NumberedRows, StreamConfig, StreamSender, StreamedMutation};
 
 /// A plan describing which tokens to move between nodes to achieve balance.
 #[derive(Debug, Clone)]
@@ -240,15 +240,21 @@ pub async fn execute_rebalance(
                         }
                     };
 
-                    let target_uuid = ring
-                        .get_node(target_node_id)
-                        .map(|n| n.host_id)
-                        .unwrap_or_default();
+                    let Some(target) = ring.get_node(target_node_id) else {
+                        tracing::warn!(
+                            target = target_node_id,
+                            "rebalance: {ks}.{tbl} partition not sent, its target left the ring"
+                        );
+                        continue;
+                    };
+                    let target_uuid = target.host_id;
                     session_counter += 1;
 
                     if let Err(e) = StreamSender::send_stream(
-                        vec![mutation],
-                        &layout,
+                        NumberedRows {
+                            layout: &layout,
+                            mutations: vec![mutation],
+                        },
                         peer_manager,
                         target_uuid,
                         session_counter,

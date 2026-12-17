@@ -35,7 +35,9 @@ use ferrosa_cluster::repair::{
     RepairMerkleHandler, SessionExecutor, StorageEngineRepairStore,
 };
 use ferrosa_cluster::ring::TokenRing;
-use ferrosa_cluster::streaming::{StreamConfig, StreamHandler, StreamSender, StreamedMutation};
+use ferrosa_cluster::streaming::{
+    NumberedRows, StreamConfig, StreamHandler, StreamSender, StreamedMutation,
+};
 use ferrosa_common::key::{DecoratedKey, PartitionKey};
 use ferrosa_common::schema::{ColumnDefinition, TableSchema};
 use ferrosa_common::CellValue;
@@ -500,8 +502,10 @@ async fn stream_row(pair: &Pair, columns: Columns, row: Arc<Row>) -> Result<u64,
     };
     let mutation = StreamedMutation::from_partition(KS, TBL, &partition).unwrap();
     StreamSender::send_stream(
-        vec![mutation],
-        &ColumnLayout::from_schema(&schema(columns)).unwrap(),
+        NumberedRows {
+            layout: &ColumnLayout::from_schema(&schema(columns)).unwrap(),
+            mutations: vec![mutation],
+        },
         &pair.peers,
         pair.remote_host,
         77,

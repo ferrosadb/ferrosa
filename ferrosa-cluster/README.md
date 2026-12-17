@@ -856,6 +856,28 @@ build; the codec's own cost is its delta against `none`.
   are `[cluster]` keys in `ferrosa.toml` (env `FERROSA_WRITE_CONCURRENCY_LIMIT`,
   `FERROSA_POST_QUORUM_DRAIN_LIMIT`); a malformed value refuses startup.
 
+### Rows between nodes name their columns (t_91e466cd)
+
+A cell travels as `(ordinal, value)`, and `ALTER TABLE` changes the ordinals.
+Every message that carries rows now ends with the sender's column layout, and
+the receiver matches columns by name, kind and type (`src/row_layout.rs`):
+
+- Reads are answered in the requester's layout, digests included.
+- Writes, hints, batches, Accord applies, repair and row streams are mapped to
+  the receiver's columns. A value for a column the receiver lacks is never
+  dropped: it waits up to 5 s for the ALTER, then goes unacknowledged.
+- A message without a layout comes from an older build and is read by position,
+  as before. Rows between an old and a new node are therefore still unprotected
+  while their ALTER states differ.
+
+Metrics: `ferrosa_row_layout_missing_total` (old senders),
+`ferrosa_row_layout_refused_total` and the omitted and dropped cell counts in
+`src/row_layout.rs`.
+
+A restarting node no longer takes a table back to the older schema in its Raft
+snapshot (`src/raft/schema_floor.rs`). Design and what is not covered:
+[specs/row-column-layout.md](specs/row-column-layout.md).
+
 ### No hard bounds on streamed data (cap census)
 
 There is no hard bound on the SIZE of data the engine accepts or returns: a cap that

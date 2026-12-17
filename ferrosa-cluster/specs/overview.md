@@ -282,6 +282,12 @@ disconnects after the local commit cannot strand the transaction half-committed
     (ferrosa-schema), so `system.local.schema_version` agrees with the cluster
     after a restart instead of diverging until the next DDL (t_7dda9421).
 
+- **Ordinals never cross nodes unnamed.** A message with rows carries its
+  sender's column layout, and the receiver maps by name or refuses. See
+  [row-column-layout.md](row-column-layout.md).
+- **Recovery never takes a table's live schema back** behind what its engine
+  already holds, when the local log accounts for it (`raft/schema_floor.rs`).
+
 ## Correctness evidence (be honest)
 
 - **What exists:** ~1050 in-crate tests, including Accord state-machine/recovery

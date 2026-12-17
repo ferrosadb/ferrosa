@@ -519,11 +519,12 @@ pub fn decode_batch(body: &[u8]) -> Result<(Uuid, Vec<Mutation>)> {
     Ok((batch_id, mutations.into_iter().map(|(m, _)| m).collect()))
 }
 
+/// A mutation and the layout its sender used.
+pub(crate) type Received = (Mutation, Option<ColumnLayout>);
+
 /// Decode a batch payload, each mutation with the layout its sender used
 /// (`None` from a build that sends none).
-pub(crate) fn decode_batch_with_layouts(
-    body: &[u8],
-) -> Result<(Uuid, Vec<(Mutation, Option<ColumnLayout>)>)> {
+pub(crate) fn decode_batch_with_layouts(body: &[u8]) -> Result<(Uuid, Vec<Received>)> {
     if body.len() < 20 {
         return Err(ClusterError::Internal("batch payload too short".into()));
     }
