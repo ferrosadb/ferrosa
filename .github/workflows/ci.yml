@@ -878,7 +878,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/nmbrs-venv"
           source "$RUNNER_TEMP/nmbrs-venv/bin/activate"
           python -m pip install PyYAML==6.0.3
-          python -m unittest -v test_gate test_ab test_search test_elastic_api
+          python -m unittest -v test_gate test_ab test_search test_search_contract test_elastic_api
           python -m unittest discover ../../nmbrs-source/workloads/elasticsearch
           python -c 'import gate; gate.check_fixtures()'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -926,7 +926,7 @@ jobs:
       - name: Exercise search upgrades, promotion, elections and cross-DC writes
         run: |
           source "$RUNNER_TEMP/nmbrs-venv/bin/activate"
-          python -m pip install cassandra-driver==3.29.9
+          python -m pip install cassandra-driver==3.30.1
           search_test=(python bench/nmbrs/cluster_search.py
             --ferrosa-bin node-bin/ferrosa --nmbrs-bin nmbrs-source/target/debug/nmbrs)
           "${search_test[@]}"

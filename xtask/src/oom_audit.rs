@@ -53,6 +53,7 @@ pub const AUDIT_CRATES: &[&str] = &[
     "ferrosa-net",
     "ferrosa-index",
     "ferrosa-graph",
+    "ferrosa-search",
     "ferrosa-sparql",
     "ferrosa-sstable",
     "ferrosa-sql",
