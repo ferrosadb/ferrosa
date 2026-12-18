@@ -3638,11 +3638,12 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
     };
     mode_controller.set_accord_clock(accord_clock.clone());
 
-    // 6b. Start heartbeat loop for peer failure detection
-    let heartbeat_pm = peer_manager.clone();
-    runtimes.raft.spawn(async move {
-        heartbeat_pm.run_heartbeat_loop().await;
-    });
+    // The peer failure detector is started by
+    // `mode_controller.set_peer_manager` (above), which owns that invariant:
+    // every path that adopts a `PeerManager` goes through it, so no caller can
+    // forget the loop (t_3c5eef9f). It spawns on the raft runtime set just
+    // above, and before the internode listener binds below — the ordering the
+    // old hand-written start here had.
 
     // 6c. The self-healing controller is spawned ONCE, below with the repair
     // wiring, behind the verified-healthy-replica view. A second controller

@@ -104,6 +104,11 @@ pub struct PeerManager {
     /// failed, while the peer was not yet suspected, asks again on the next
     /// round instead of on a timer of its own.
     heartbeat_rounds: tokio::sync::watch::Sender<u64>,
+    /// Whether [`Self::ensure_heartbeat_loop`] has already started the loop.
+    /// The loop is started by the manager itself, not by its caller: a
+    /// `PeerManager` whose loop never runs suspects nobody, so `is_reachable`
+    /// stays true for a dead peer and a DDL wait (t_3c5eef9f) never ends.
+    heartbeat_started: AtomicBool,
 }
 
 /// Missed heartbeats after which a peer is suspected, and so lost.
@@ -286,12 +291,17 @@ impl PeerManager {
             capability_seq: AtomicU64::new(0),
             liveness: tokio::sync::watch::channel(0).0,
             heartbeat_rounds: tokio::sync::watch::channel(0).0,
+            heartbeat_started: AtomicBool::new(false),
         }
     }
 
     /// Changes whenever a peer becomes reachable or is lost. Subscribe first,
     /// then read [`Self::is_reachable`], then wait on the receiver.
+    ///
+    /// Panics if the heartbeat loop is not running: without it this signal
+    /// never changes, so a caller waiting on it would wait forever.
     pub fn liveness_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.assert_heartbeat_started("liveness_changes");
         self.liveness.subscribe()
     }
 
@@ -307,11 +317,54 @@ impl PeerManager {
 
     /// Changes once per heartbeat round (see `heartbeat_rounds`).
     pub fn heartbeat_rounds(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.assert_heartbeat_started("heartbeat_rounds");
         self.heartbeat_rounds.subscribe()
     }
 
+    /// Start the heartbeat loop if it is not running yet. Idempotent: the
+    /// second and later calls do nothing, so every path that adopts a
+    /// `PeerManager` can call it without coordinating.
+    ///
+    /// The loop is started here rather than by the caller because a manager
+    /// whose loop never runs suspects nobody: `is_reachable` stays `true` for
+    /// a dead peer and `liveness_changes` never fires, so a DDL wait that ends
+    /// on "this voter is lost" (t_3c5eef9f) would never end. `main` and every
+    /// test harness that observes liveness go through this.
+    ///
+    /// Spawns on the raft runtime when one has been set, else on the runtime
+    /// this is called from. Returns the loop's handle when it started the
+    /// loop now, and `None` when it was already running or there is no
+    /// runtime to spawn on (a synchronous test that never awaits).
+    pub fn ensure_heartbeat_loop(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        // Resolve the executor before claiming the loop. Claim before
+        // spawning so a first poll cannot race its own starter.
+        let runtime = match self.raft_runtime.get() {
+            Some(runtime) => runtime.handle().clone(),
+            None => tokio::runtime::Handle::try_current().ok()?,
+        };
+        if self.heartbeat_started.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let handle = runtime.spawn(Arc::clone(self).heartbeat_loop());
+        Some(handle)
+    }
+
+    /// Panic unless the heartbeat loop has been started. Reading liveness from
+    /// a manager that has no loop is not a small mistake — the signal can
+    /// never change — so it fails loud where it is read, not as a hang later.
+    fn assert_heartbeat_started(&self, what: &str) {
+        assert!(
+            self.heartbeat_started.load(Ordering::Acquire),
+            "PeerManager::{what} called before the heartbeat loop was started: a manager whose \
+             loop never runs reports every peer reachable forever, so a wait on liveness never \
+             ends (t_3c5eef9f). Call ensure_heartbeat_loop (an adopted PeerManager is started \
+             by ModeController::set_peer_manager)."
+        );
+    }
+
     fn announce_liveness_change(&self) {
-        self.liveness.send_modify(|generation| *generation = generation.wrapping_add(1));
+        self.liveness
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     fn credit_activity(&self, state: &PeerState) {
@@ -909,6 +962,12 @@ impl PeerManager {
     /// `PriorityPool::send` (used inside each spawned task) is itself not
     /// cancel-safe; wrapping it in `tokio::spawn` is what makes it safe here.
     pub async fn run_heartbeat_loop(self: Arc<Self>) {
+        if !self.heartbeat_started.swap(true, Ordering::AcqRel) {
+            self.heartbeat_loop().await;
+        }
+    }
+
+    async fn heartbeat_loop(self: Arc<Self>) {
         let mut interval = tokio::time::interval(self.config.heartbeat_interval);
         let task_pool =
             TaskPool::from_optional_runtime("peer-heartbeat", self.raft_runtime.get().cloned());
@@ -1502,8 +1561,14 @@ mod tests {
             Arc::new(TestListener::new()),
         ));
         let host_id = uuid::Uuid::new_v4();
+        let heartbeat = pm
+            .ensure_heartbeat_loop()
+            .expect("the loop is started here");
         let mut changes = pm.liveness_changes();
-        assert!(!pm.is_reachable(host_id).await, "an unknown peer is not reachable");
+        assert!(
+            !pm.is_reachable(host_id).await,
+            "an unknown peer is not reachable"
+        );
 
         pm.add_peer_entry((host_id, "127.0.0.1:7000".parse().unwrap()))
             .await;
@@ -1511,8 +1576,6 @@ mod tests {
         changes.borrow_and_update();
         assert!(pm.is_reachable(host_id).await);
 
-        let pm_clone = pm.clone();
-        let heartbeat = tokio::spawn(async move { pm_clone.run_heartbeat_loop().await });
         for _ in 0..6 {
             tokio::time::advance(Duration::from_millis(100)).await;
             tokio::task::yield_now().await;
@@ -1533,7 +1596,10 @@ mod tests {
         assert!(pm.is_reachable(host_id).await);
 
         pm.remove_peer(host_id).await;
-        assert!(changes.has_changed().unwrap(), "a removed peer is announced");
+        assert!(
+            changes.has_changed().unwrap(),
+            "a removed peer is announced"
+        );
         assert!(!pm.is_reachable(host_id).await);
         heartbeat.abort();
     }

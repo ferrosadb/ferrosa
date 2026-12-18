@@ -199,10 +199,10 @@ fn golden_availability_and_timeout_variants() {
     );
 
     assert_body(
-        &CqlError::ddl_proposal_not_agreed("DropTable ks.tbl".into(), 2, 1, 5000, 5012),
+        &CqlError::ddl_proposal_not_agreed("DropTable ks.tbl".into(), 2, 1),
         0x1000,
-        "DDL proposal not agreed: DropTable ks.tbl was not committed within 5000ms \
-         (waited 5012ms, quorum required=2, alive=1); the DDL is unconfirmed, retry it",
+        "DDL proposal not agreed: DropTable ks.tbl was not committed: the Raft leader \
+         reaches 1 of the 2 voters a commit needs, so it did not propose it; retry it",
         &cl_counts(ConsistencyLevel::Quorum, 2, 1),
     );
 }

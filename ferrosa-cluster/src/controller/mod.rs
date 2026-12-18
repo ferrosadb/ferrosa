@@ -983,6 +983,12 @@ impl ModeController {
             }),
         );
 
+        // Start the peer failure detector now that this controller owns the
+        // manager. Every path that adopts one comes through here, so no
+        // caller can forget it (t_3c5eef9f: a manager whose loop never runs
+        // reports every peer reachable forever, and a DDL wait that ends on
+        // "this voter is lost" never ends).
+        pm.ensure_heartbeat_loop();
         self.peer_manager.store(Arc::new(Some(pm)));
     }
 

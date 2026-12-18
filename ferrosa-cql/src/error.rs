@@ -268,11 +268,7 @@ impl CqlError {
 
 impl CqlError {
     /// Build a [`CqlError::DdlProposalNotAgreed`].
-    pub fn ddl_proposal_not_agreed(
-        operation: String,
-        required: usize,
-        alive: usize,
-    ) -> Self {
+    pub fn ddl_proposal_not_agreed(operation: String, required: usize, alive: usize) -> Self {
         Self::DdlProposalNotAgreed(Box::new(DdlProposalNotAgreedInfo {
             operation,
             required,
@@ -868,8 +864,7 @@ mod tests {
             0x1000
         );
         assert_eq!(
-            CqlError::ddl_proposal_not_agreed("DropTable ks.tbl".into(), 2, 1)
-                .error_code(),
+            CqlError::ddl_proposal_not_agreed("DropTable ks.tbl".into(), 2, 1).error_code(),
             0x1000
         );
         assert_eq!(CqlError::Overloaded("test".into()).error_code(), 0x1001);
@@ -1061,7 +1056,11 @@ mod tests {
             },
         );
         let cql_err: CqlError = cluster_err.into();
-        assert_eq!(cql_err.error_code(), 0x0000, "a server error, not Unavailable");
+        assert_eq!(
+            cql_err.error_code(),
+            0x0000,
+            "a server error, not Unavailable"
+        );
         let message = cql_err.to_string();
         assert!(message.contains("CreateTable ks.tbl"), "got: {message}");
         assert!(message.contains("may still take effect"), "got: {message}");
