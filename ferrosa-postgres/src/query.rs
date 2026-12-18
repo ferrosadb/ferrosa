@@ -2849,8 +2849,11 @@ where
     let _lifecycle = schema.lifecycle_read();
     source.validate_incarnations(schema)?;
     let mut builder = AccordWriteSetBuilder::new(engine, schema, row_keys);
-    let mut pending: Vec<Mutation> =
-        Vec::with_capacity(AccordWriteSetBuilder::BEFORE_IMAGE_PREFETCH_CHUNK);
+    let mut pending: Vec<Mutation> = Vec::with_capacity(
+        source
+            .mutation_count()
+            .min(AccordWriteSetBuilder::BEFORE_IMAGE_PREFETCH_CHUNK),
+    );
     source
         .for_each_owned_mutation(&mut |mutation| {
             pending.push(mutation);

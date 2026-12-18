@@ -540,7 +540,9 @@ COPY ownership remain t_b6306006 and t_4c825e03.
 
 ## Single-row COUNT pushdown
 
-Unfiltered `COUNT(*)` on tables with one partition-key column and no clustering/static columns uses a key/liveness count capability. It avoids SQL payload decoding and the per-row producer channel. The physical key pass reconciles sparse own-write and live MVCC before-images, records visited keys, includes historical rows absent from storage, and refuses expired snapshots. Cluster counts retain the requested consistency and replication strategy; an unsupported count capability may use the existing cluster scan, while a count error fails the query. This is a linear scan, not a cached table cardinality. Other table/query shapes retain the normal scan.
+Unfiltered `COUNT(*)` on tables with one partition-key column and no clustering/static columns uses a key/liveness count capability. It avoids SQL payload decoding and the per-row producer channel. The accumulator excludes physical rows replaced by staged writes or snapshot images, then adds each visible replacement once. With no history or overlay, the physical pass skips SQL key decoding entirely.
+
+While a local snapshot remains active, its before-images are immutable. First touches can add entries, including implicit absences stored only in the live registry. A change in either table cardinality across the pass triggers one retry with exact membership. A distributed version chain can change without adding a key, so remote snapshot counts use exact membership from the start and issue one count request. Expired snapshots fail. Unsupported remote counts fall back to the cluster scan under the requested consistency, and errors propagate.
 
 ## Immutable scalar scan values
 

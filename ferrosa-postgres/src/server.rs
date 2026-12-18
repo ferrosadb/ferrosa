@@ -2991,17 +2991,17 @@ async fn execute_portal_inner(
     session: &mut Session,
     portal_name: &str,
 ) -> Vec<BackendMessage> {
-    let Some(portal) = session.portal(portal_name) else {
+    let Some(portal) = session.portal_for_execution(portal_name) else {
         return vec![session.fail(query::error_response(
             "34000",
             &format!("portal \"{portal_name}\" does not exist"),
         ))];
     };
-    let stmt_name = portal.stmt_name.clone();
-    let params = portal.params.clone();
-    let result_formats = portal.result_formats.clone();
+    let stmt_name = &portal.stmt_name;
+    let params = &portal.params;
+    let result_formats = &portal.result_formats;
 
-    let Some(stmt) = session.statement(&stmt_name) else {
+    let Some(stmt) = session.statement(stmt_name) else {
         return vec![session.fail(query::error_response(
             "26000",
             &format!("prepared statement \"{stmt_name}\" does not exist"),
@@ -3047,7 +3047,7 @@ async fn execute_portal_inner(
             scalar_ctx.timestamp_micros = session.timestamp_micros();
             match query::execute_scalar_select(&items, scalar_ctx).await {
                 Ok(result) => {
-                    let msgs = query::render_execute_result(Ok(result), &result_formats);
+                    let msgs = query::render_execute_result(Ok(result), result_formats);
                     if matches!(msgs.first(), Some(BackendMessage::ErrorResponse { .. })) {
                         session.mark_error();
                     }
@@ -3069,27 +3069,26 @@ async fn execute_portal_inner(
             // triggers (D13) fire before the result returns.
             let returning_opts = query::ReturningOpts {
                 with_row_description: false,
-                result_formats: &result_formats,
+                result_formats,
             };
             let statement = ferrosa_sql::Statement::Insert(ins);
             let msgs =
-                execute_dml_firing(ctx, session, &statement, &params, returning_opts, 0).await;
+                execute_dml_firing(ctx, session, &statement, params, returning_opts, 0).await;
             execute_dml(session, msgs)
         }
         PreparedKind::Update(upd) => {
             let returning_opts = query::ReturningOpts {
                 with_row_description: false,
-                result_formats: &result_formats,
+                result_formats,
             };
             let statement = ferrosa_sql::Statement::Update(upd);
             let msgs =
-                execute_dml_firing(ctx, session, &statement, &params, returning_opts, 0).await;
+                execute_dml_firing(ctx, session, &statement, params, returning_opts, 0).await;
             execute_dml(session, msgs)
         }
         PreparedKind::Advisory(call) => {
             let msgs =
-                crate::advisory::execute(ctx, session, &call, &params, &result_formats, false)
-                    .await;
+                crate::advisory::execute(ctx, session, &call, params, result_formats, false).await;
             if msgs
                 .iter()
                 .any(|m| matches!(m, BackendMessage::ErrorResponse { .. }))
@@ -3104,7 +3103,7 @@ async fn execute_portal_inner(
                 ctx,
                 session,
                 *statement,
-                &params,
+                params,
                 crate::procedural::Protocol::Extended,
             )
             .await;
@@ -3128,7 +3127,7 @@ async fn execute_portal_inner(
                     ..dml_context(ctx, txn)
                 },
                 &del,
-                &params,
+                params,
             )
             .await;
             execute_dml(session, msgs)
@@ -4872,6 +4871,39 @@ pub(crate) mod txn_atomicity_tests {
         )
         .unwrap();
         ctx.engine.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn small_accord_write_does_not_reserve_a_full_prefetch_chunk() {
+        let (_dir, ctx) = make_ctx().await;
+        let mut writer = Session::new(superuser());
+        execute_simple(&ctx, &mut writer, "BEGIN ISOLATION LEVEL SERIALIZABLE").await;
+        execute_simple(&ctx, &mut writer, "INSERT INTO kv (k, v) VALUES ('k', 'v')").await;
+        let mutations: Vec<_> = writer
+            .take_txn_writes()
+            .unwrap()
+            .into_iter()
+            .map(|w| w.0)
+            .collect();
+        assert_eq!(mutations.len(), 1);
+        let mut emitted = 0;
+        let (calls, bytes) = crate::mvcc::tests::allocation_probe::measure(|| {
+            let count = query::prepare_accord_writes_streaming(
+                &ctx.engine,
+                &ctx.schema,
+                &mutations,
+                &mut |write| {
+                    assert_eq!(write.key, b"k");
+                    emitted += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(count, 1);
+        });
+        assert_eq!(emitted, 1);
+        eprintln!("accord single write calls={calls} bytes={bytes}");
+        assert!(bytes < 256 * 1024, "small batch reserved {bytes} bytes");
     }
 
     /// The cluster COMMIT now builds its Accord write-set in ONE streaming pass

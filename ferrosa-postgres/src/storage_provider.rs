@@ -439,10 +439,60 @@ struct ScanKeyMetrics {
     capacity: std::sync::atomic::AtomicUsize,
 }
 
+/// Exact single-integer membership, with one bit per key in each occupied
+/// 64-key block. Sparse IDs never allocate space for the gaps between blocks.
+/// All other keys keep their SQL equality and hashing semantics.
+struct SeenKeys<K> {
+    integers: std::collections::HashMap<i64, u64>,
+    other: std::collections::HashSet<K>,
+}
+
+impl<K> Default for SeenKeys<K> {
+    fn default() -> Self {
+        Self {
+            integers: Default::default(),
+            other: Default::default(),
+        }
+    }
+}
+
+impl<K: std::borrow::Borrow<[Value]> + Eq + std::hash::Hash> SeenKeys<K> {
+    fn insert(&mut self, key: K) -> bool {
+        let [Value::Int(n)] = key.borrow() else {
+            return self.other.insert(key);
+        };
+        let bits = self.integers.entry(n >> 6).or_default();
+        let mask = 1u64 << (n & 63);
+        let fresh = *bits & mask == 0;
+        *bits |= mask;
+        fresh
+    }
+
+    fn contains(&self, key: &[Value]) -> bool {
+        match key {
+            [Value::Int(n)] => self
+                .integers
+                .get(&(n >> 6))
+                .is_some_and(|bits| bits & (1u64 << (n & 63)) != 0),
+            _ => self.other.contains(key),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.other.len()
+            + self
+                .integers
+                .values()
+                .map(|bits| bits.count_ones() as usize)
+                .sum::<usize>()
+    }
+}
+
 /// Exact membership is needed to restore a row first deleted AFTER a physical
 /// row was emitted without emitting it twice. Own decoded keys, never rows.
 struct ScanSeen {
-    keys: std::collections::HashSet<ScanKey>,
+    keys: SeenKeys<ScanKey>,
     #[cfg(test)]
     metrics: Arc<ScanKeyMetrics>,
 }
@@ -461,9 +511,10 @@ impl ScanSeen {
             use std::sync::atomic::Ordering::Relaxed;
             let live = self.metrics.live.fetch_add(1, Relaxed) + 1;
             self.metrics.peak.fetch_max(live, Relaxed);
-            self.metrics
-                .capacity
-                .fetch_max(self.keys.capacity(), Relaxed);
+            self.metrics.capacity.fetch_max(
+                self.keys.other.capacity() + self.keys.integers.capacity(),
+                Relaxed,
+            );
         }
         #[cfg(not(test))]
         let _ = inserted;
@@ -1582,6 +1633,62 @@ where
 mod tests {
     use super::*;
     use ferrosa_sql::ColumnType;
+
+    #[test]
+    fn sparse_integer_membership_matches_sql_key_equality() {
+        let mut seen = super::SeenKeys::default();
+        let mut reference = std::collections::HashSet::new();
+        let keys = [
+            i64::MIN,
+            i64::MIN + 64,
+            -129,
+            -65,
+            -64,
+            -63,
+            -1,
+            0,
+            1,
+            62,
+            63,
+            64,
+            65,
+            i64::MAX,
+        ];
+        for n in keys.into_iter().chain(keys) {
+            assert_eq!(seen.insert([Value::Int(n)]), reference.insert(n));
+            for probe in keys {
+                assert_eq!(
+                    seen.contains(&[Value::Int(probe)]),
+                    reference.contains(&probe)
+                );
+            }
+        }
+        assert_eq!(seen.len(), reference.len());
+        assert!(!seen.contains(&[Value::Null]));
+        assert!(!seen.contains(&[Value::Bool(true)]));
+    }
+
+    #[test]
+    fn integer_scan_tracks_exact_keys_compactly() {
+        let failure = super::ScanFailure::default();
+        let mut seen = super::ScanSeen::new(&failure);
+        let (calls, bytes) = crate::mvcc::tests::allocation_probe::measure(|| {
+            for i in 0..5000 {
+                seen.insert(smallvec::smallvec![Value::Int(i)]);
+            }
+        });
+        eprintln!("scan keys=5000 calls={calls} bytes={bytes}");
+        seen.insert(smallvec::smallvec![Value::Int(1), Value::Int(2)]);
+        seen.insert(smallvec::smallvec![Value::Int(1)]);
+        assert!(seen.contains(&[Value::Int(1)]));
+        assert!(seen.contains(&[Value::Int(1), Value::Int(2)]));
+        assert!(!seen.contains(&[Value::Int(2), Value::Int(1)]));
+        assert!(!seen.contains(&[Value::Int(5000)]));
+        assert!(
+            bytes < 200_000,
+            "retained full SQL values for integer keys: {bytes}"
+        );
+    }
 
     #[test]
     fn single_column_scan_key_does_not_allocate_a_vector() {

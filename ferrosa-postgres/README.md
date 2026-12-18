@@ -35,13 +35,19 @@ Other query gaps include `UPDATE`/`DELETE … RETURNING` and `= ANY($N)` / IN-li
 
 ## Scan and count ownership
 
-Single-column scan keys use `smallvec` inline storage; metadata COUNT keeps its
-one eligible partition-key value inline. MVCC roots share immutable `Arc<[Value]>`
-keys and accept borrowed slices for lookup, avoiding temporary key vectors.
-Composite scan keys can still allocate, and exact MVCC deduplication retains a
-key set. These changes do not remove the COUNT callback mutex or make counting
-constant time. Inline keys enlarge hash-set entries; end-to-end gains for this
-latest change have not yet been measured.
+Eligible `COUNT(*)` queries accumulate physical liveness. Plain counts skip
+SQL key decoding. Staged writes and stable local snapshots exclude replacements
+from the physical sum and add visible replacements once. These paths need no
+visited-key set or per-key mutex. The count still visits storage.
+
+Remote snapshot counts and a local retry after concurrent first-touch changes
+retain exact membership to reconcile late deletes. Scans use the same membership
+format. Single integer keys use a bitmap per occupied block of 64 values.
+Other keys retain SQL equality and can grow with the number of distinct keys.
+
+Prepared execution shares an immutable portal for the bounded execution path.
+A rebind reuses the allocation only when the previous binding has no other
+owner. Accord reserves at most one prefetch chunk, sized to the write count.
 
 ## What's implemented
 

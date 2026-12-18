@@ -94,7 +94,7 @@ pub struct Session {
     auth: ferrosa_schema::AuthContext,
     pub(crate) settings: crate::settings::Settings,
     statements: HashMap<String, PreparedStatement>,
-    portals: HashMap<String, Portal>,
+    portals: HashMap<String, Arc<Portal>>,
     /// Set when an error occurs mid-sequence; skip messages until `Sync`.
     error_pending: bool,
     /// Protocol-level transaction state, reported in every `ReadyForQuery`
@@ -226,7 +226,11 @@ impl Session {
 
     /// Look up a portal by name (for the async Execute / Describe-portal paths).
     pub fn portal(&self, name: &str) -> Option<&Portal> {
-        self.portals.get(name)
+        self.portals.get(name).map(Arc::as_ref)
+    }
+
+    pub(crate) fn portal_for_execution(&self, name: &str) -> Option<Arc<Portal>> {
+        self.portals.get(name).map(Arc::clone)
     }
 
     /// Look up a prepared statement by name.
@@ -811,14 +815,17 @@ impl Session {
 
         // Rebinding a name replaces the portal, and with it any suspended query.
         self.runs.remove(&portal);
-        self.portals.insert(
-            portal,
-            Portal {
-                stmt_name,
-                params,
-                result_formats,
-            },
-        );
+        let bound = Portal {
+            stmt_name,
+            params,
+            result_formats,
+        };
+        // Reuse the allocation when no execution retains the previous binding.
+        if let Some(slot) = self.portals.get_mut(&portal).and_then(Arc::get_mut) {
+            *slot = bound;
+        } else {
+            self.portals.insert(portal, Arc::new(bound));
+        }
         BackendMessage::BindComplete
     }
 
@@ -952,6 +959,38 @@ mod tests {
         assert_eq!(portal.stmt_name, "st");
         assert_eq!(portal.params, vec![SqlValue::Int(7)]);
         assert_eq!(portal.result_formats, vec![1]);
+    }
+
+    #[test]
+    fn portal_execution_shares_parameters_across_rebind_and_close() {
+        let mut s = Session::new(test_auth());
+        s.on_parse("st".into(), "SELECT id FROM users WHERE id = $1", vec![25]);
+        let bind = |s: &mut Session, value: u8| {
+            let ack = s.on_bind(
+                "p".into(),
+                "st".into(),
+                &[],
+                &[Some(vec![value; 4096])],
+                vec![1],
+                &crate::jsonb_wire::test_limits(),
+            );
+            assert!(matches!(ack, BackendMessage::BindComplete));
+        };
+        bind(&mut s, b'a');
+        let mut held = None;
+        let cost = crate::mvcc::tests::allocation_probe::measure(|| {
+            held = s.portal_for_execution("p");
+        });
+        let held = held.unwrap();
+        bind(&mut s, b'b');
+        assert_eq!(
+            s.portal("p").unwrap().params,
+            vec![SqlValue::Text("b".repeat(4096).into())]
+        );
+        s.on_close(b'P', "p");
+        assert!(s.portal("p").is_none());
+        assert_eq!(held.params, vec![SqlValue::Text("a".repeat(4096).into())]);
+        assert_eq!(cost, (0, 0));
     }
 
     #[test]

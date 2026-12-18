@@ -340,14 +340,6 @@ expires = "2026-12-31"
 # (a) t_6068a9af — bulk-transfer paths clone every row before wire serialization.
 
 [[allow]]
-path = "ferrosa-postgres/src/mvcc.rs"
-rule = "clone-on-row-data"
-symbol = "row"
-reason = "t_110dd8a5: one clone per changed key transfers a sparse MVCC snapshot overlay out of the manager lock; not a table scan copy. Revisit when the SQL row API supports shared row ownership."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
 path = "ferrosa-postgres/src/storage_provider.rs"
 rule = "clone-on-row-data"
 symbol = "row"

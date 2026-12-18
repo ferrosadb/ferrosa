@@ -826,9 +826,25 @@ impl MvccManager {
     /// entry would be pruned anyway. Called only for an exact-key point read on
     /// a table's partition key (see `server::track_select_reads`).
     pub(crate) fn record_point_read(&self, snapshot: &MvccSnapshot, row: RowKey) {
+        // A snapshot's read set grows monotonically until retirement.
+        // An already registered read therefore needs no CAS or path copy.
+        if self
+            .state
+            .load()
+            .active_snapshots
+            .get(&snapshot.id)
+            .is_none_or(|active| active.reads.contains(&row))
+        {
+            return;
+        }
         update(&self.state, |state| {
             if let Some(active) = state.active_snapshots.get_mut(&snapshot.id) {
-                active.reads.insert(row.clone());
+                // The retry closure must retain both immutable owners.
+                active.reads.insert(RowKey {
+                    table: Arc::clone(&row.table),
+                    table_id: row.table_id,
+                    key: Arc::clone(&row.key),
+                });
             }
         });
     }
@@ -868,7 +884,7 @@ impl MvccManager {
             .rows()?
             .map(|image| {
                 let (key, row) = image?;
-                Ok((key.to_vec(), (*row).clone()))
+                Ok((key.to_vec(), Arc::unwrap_or_clone(row)))
             })
             .collect()
     }
@@ -1131,7 +1147,7 @@ impl MvccManager {
                     .unwrap_or(latest);
                 *versions = versions
                     .range(keep_from..)
-                    .map(|(ts, row)| (*ts, row.clone()))
+                    .map(|(ts, row)| (*ts, Arc::clone(row)))
                     .collect();
             }
             (state.commit_seq, true)
@@ -1190,6 +1206,23 @@ impl MvccTableView {
         }
     }
 
+    /// Local snapshot images are immutable and first-touch before-images
+    /// can only be added while the snapshot is active. Their cardinality
+    /// therefore detects every new visible replacement during a count.
+    /// Cluster version chains can change without adding a key.
+    pub(crate) fn local_count_stamp(&self) -> Option<(usize, usize)> {
+        let state = self.state.load();
+        let active = state.active_snapshots.get(&self.snapshot.id)?;
+        if active.cluster_ts.is_some() {
+            return None;
+        }
+        // Also guard implicit absences recorded only in the live table.
+        Some((
+            active.local.get(&self.table).map_or(0, PersistentMap::len),
+            state.local.get(&self.table).map_or(0, PersistentMap::len),
+        ))
+    }
+
     pub(crate) fn row(&self, key: &[Value]) -> Result<Option<SharedRow>, MvccCommitError> {
         self.ensure_active()?;
         let state = self.state.load();
@@ -1206,7 +1239,7 @@ impl MvccTableView {
                 Some(versions) => versions
                     .range(..=ts)
                     .next_back()
-                    .map(|(_, row)| Some(row.clone()))
+                    .map(|(_, row)| Some(Arc::clone(row)))
                     .ok_or(MvccCommitError::SnapshotExpired),
                 None => Ok(None),
             }
@@ -1215,7 +1248,7 @@ impl MvccTableView {
                 .local
                 .get(&self.table)
                 .and_then(|table| table.get(key))
-                .map(|version| version.row.clone());
+                .map(|version| Arc::clone(&version.row));
             if historical.is_some() {
                 return Ok(historical);
             }
@@ -1676,6 +1709,23 @@ pub(crate) mod tests {
             drop(reset);
             result
         }
+    }
+
+    #[test]
+    fn repeated_point_read_does_not_publish_another_root() {
+        let manager = MvccManager::default();
+        let snapshot = manager.snapshot();
+        let key = RowKey {
+            table: "public.kv".into(),
+            table_id: uuid::Uuid::new_v4(),
+            key: vec![Value::Int(42)].into(),
+        };
+        manager.record_point_read(&snapshot, key.clone());
+        let root = manager.state.load_full();
+        assert!(root.active_snapshots[&snapshot.id].reads.contains(&key));
+        let cost = allocation_probe::measure(|| manager.record_point_read(&snapshot, key));
+        assert_eq!(cost, (0, 0));
+        assert!(Arc::ptr_eq(&root, &manager.state.load_full()));
     }
 
     #[test]
