@@ -105,6 +105,25 @@ enum RpcEnvelope {
 struct NodeRegistry {
     inner: Arc<StdMutex<NodeRegistryInner>>,
     transfer_delivered: Arc<tokio::sync::Notify>,
+    /// Bumped whenever an isolation starts or ends: the harness's version of
+    /// `PeerManager::liveness_changes`.
+    reach: ReachSignal,
+}
+
+/// A watch sender with a `Default`.
+#[derive(Clone)]
+struct ReachSignal(Arc<tokio::sync::watch::Sender<u64>>);
+
+impl Default for ReachSignal {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::watch::channel(0).0))
+    }
+}
+
+impl ReachSignal {
+    fn bump(&self) {
+        self.0.send_modify(|generation| *generation += 1);
+    }
 }
 
 #[derive(Default)]
@@ -136,6 +155,10 @@ struct NodeRegistryInner {
     /// target's dispatcher), in order. Lets a test assert how many snapshots a
     /// leader sent and which index each one carried.
     snapshot_sends: Vec<SnapshotSend>,
+    /// Nodes the DDL path sees as lost ([`HarnessVoters`]). Separate from the
+    /// isolations, which cut Raft traffic: a test can cut Raft first and lose
+    /// the peer later, as a real failure detector does.
+    lost: BTreeSet<u64>,
 }
 
 /// One snapshot transfer the harness delivered.
@@ -199,22 +222,54 @@ impl NodeRegistry {
     }
 
     fn isolate(&self, node_id: u64) {
-        let mut g = self.inner.lock().expect("registry lock");
-        g.isolated.insert(node_id);
+        self.inner
+            .lock()
+            .expect("registry lock")
+            .isolated
+            .insert(node_id);
+        self.reach.bump();
     }
 
     fn rejoin(&self, node_id: u64) {
-        let mut g = self.inner.lock().expect("registry lock");
-        g.isolated.remove(&node_id);
+        self.inner
+            .lock()
+            .expect("registry lock")
+            .isolated
+            .remove(&node_id);
+        self.reach.bump();
+    }
+
+    fn set_lost(&self, node_id: u64, lost: bool) {
+        {
+            let mut g = self.inner.lock().expect("registry lock");
+            if lost {
+                g.lost.insert(node_id);
+            } else {
+                g.lost.remove(&node_id);
+            }
+        }
+        self.reach.bump();
+    }
+
+    fn is_lost(&self, node_id: u64) -> bool {
+        self.inner
+            .lock()
+            .expect("registry lock")
+            .lost
+            .contains(&node_id)
     }
 
     fn heal_all(&self) {
-        let mut g = self.inner.lock().expect("registry lock");
-        g.partitions.clear();
-        g.isolated.clear();
-        g.vote_blocked.clear();
-        g.vote_replies_lost.clear();
-        g.votes_blocked_until_timeout_now.clear();
+        {
+            let mut g = self.inner.lock().expect("registry lock");
+            g.partitions.clear();
+            g.isolated.clear();
+            g.vote_blocked.clear();
+            g.vote_replies_lost.clear();
+            g.votes_blocked_until_timeout_now.clear();
+            g.lost.clear();
+        }
+        self.reach.bump();
     }
 
     fn set_votes_blocked_until_timeout_now(&self, node_id: u64) {
@@ -1174,6 +1229,35 @@ impl TestCluster {
             .map(|n| n.raft.clone())
     }
 
+    /// Make the DDL path see `node_id` as lost (`true`) or back (`false`): what
+    /// `PeerManager` reports once a peer is suspected or answers again. Raft
+    /// traffic is cut separately ([`Self::isolate_by_node_id`]).
+    pub fn set_lost(&self, node_id: u64, lost: bool) {
+        self.registry.set_lost(node_id, lost);
+    }
+
+    /// `node_id`'s view of the other voters for the DDL path: a voter is
+    /// reachable unless [`Self::set_lost`] lost it, and is asked directly
+    /// whether its state machine has applied an index.
+    pub fn voters_for(&self, node_id: u64) -> HarnessVoters {
+        let mut rafts: Vec<(u64, Arc<FerrosRaft>)> =
+            self.nodes.iter().map(|n| (n.node_id, n.raft.clone())).collect();
+        rafts.extend(
+            self.extra_nodes
+                .lock()
+                .expect("extra_nodes lock")
+                .iter()
+                .map(|n| (n.node_id, n.raft.clone())),
+        );
+        HarnessVoters {
+            registry: self.registry.clone(),
+            me: node_id,
+            rafts,
+            asks: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
+            withheld: Arc::new(tokio::sync::watch::channel(BTreeSet::new()).0),
+        }
+    }
+
     /// Issue a `client_write` on the current leader.
     pub async fn propose_on_leader(
         &self,
@@ -1437,5 +1521,97 @@ async fn build_test_node(
         dispatcher,
         _tempdir: tempdir,
         registry,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HarnessVoters — the DDL path's view of the other voters, in process.
+// ---------------------------------------------------------------------------
+
+/// See [`TestCluster::voters_for`].
+pub struct HarnessVoters {
+    registry: NodeRegistry,
+    me: u64,
+    rafts: Vec<(u64, Arc<FerrosRaft>)>,
+    /// How often each voter was asked.
+    asks: Arc<tokio::sync::watch::Sender<HashMap<u64, usize>>>,
+    /// `(voter, index)` pairs the voter answers "not yet" for, whatever it has
+    /// applied: a voter stuck on one DDL and not on the next.
+    withheld: Arc<tokio::sync::watch::Sender<BTreeSet<(u64, u64)>>>,
+}
+
+impl HarnessVoters {
+    /// Wait until `node_id` has been asked at least `n` times.
+    pub async fn wait_for_asks(&self, node_id: u64, n: usize) {
+        let mut rx = self.asks.subscribe();
+        rx.wait_for(|asks| asks.get(&node_id).copied().unwrap_or(0) >= n)
+            .await
+            .expect("the sender lives as long as self");
+    }
+
+    /// `node_id` answers "not yet" for `index` until [`Self::release`].
+    pub fn withhold(&self, node_id: u64, index: u64) {
+        self.withheld.send_modify(|held| {
+            held.insert((node_id, index));
+        });
+    }
+
+    /// Undo [`Self::withhold`].
+    pub fn release(&self, node_id: u64, index: u64) {
+        self.withheld.send_modify(|held| {
+            held.remove(&(node_id, index));
+        });
+    }
+}
+
+/// How long one in-process "have you applied it?" round lasts.
+const HARNESS_ROUND: Duration = Duration::from_millis(500);
+
+#[async_trait::async_trait]
+impl ferrosa_cluster::raft::schema_applied::DdlVoters for HarnessVoters {
+    fn subscribe(&self) -> ferrosa_cluster::raft::schema_applied::VoterEvents {
+        ferrosa_cluster::raft::schema_applied::VoterEvents::new(
+            self.registry.reach.0.subscribe(),
+            None,
+        )
+    }
+
+    async fn reachable(&self, node_id: u64) -> bool {
+        self.registry.contains(node_id) && !self.registry.is_lost(node_id)
+    }
+
+    async fn ask(&self, node_id: u64, index: u64) -> ferrosa_cluster::raft::schema_applied::Round {
+        use ferrosa_cluster::raft::schema_applied::Round;
+        self.asks
+            .send_modify(|asks| *asks.entry(node_id).or_insert(0) += 1);
+        if self.registry.is_lost(node_id) || self.registry.is_partitioned(self.me, node_id) {
+            return Round::Failed("cut off".to_string());
+        }
+        let Some((_, raft)) = self.rafts.iter().find(|(id, _)| *id == node_id) else {
+            return Round::Failed(format!("node {node_id} is not in the harness"));
+        };
+        let mut withheld = self.withheld.subscribe();
+        // Map the guard away before the next await: it is not Send.
+        let released = tokio::time::timeout(
+            HARNESS_ROUND,
+            withheld.wait_for(|held| !held.contains(&(node_id, index))),
+        )
+        .await
+        .is_ok();
+        if !released {
+            return Round::NotYet {
+                applied: raft.metrics().borrow().last_applied.map_or(0, |l| l.index),
+            };
+        }
+        match raft
+            .wait(Some(HARNESS_ROUND))
+            .applied_index_at_least(Some(index), "harness schema applied")
+            .await
+        {
+            Ok(_) => Round::Applied,
+            Err(_) => Round::NotYet {
+                applied: raft.metrics().borrow().last_applied.map_or(0, |l| l.index),
+            },
+        }
     }
 }

@@ -429,7 +429,7 @@ async fn jsonb_schema_and_data_replicate_across_a_real_cluster() {
             }
         }
     }
-    // CREATE TABLE returns once every live node has applied it (CL-116), so
+    // CREATE TABLE returns once every live node has applied it (CL-120), so
     // another node knows the table on the first try. No retry here: a 42P01 is
     // the bug.
     let non_coordinator = (0..N_NODES)

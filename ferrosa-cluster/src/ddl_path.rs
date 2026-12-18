@@ -23,7 +23,7 @@ use ferrosa_storage::engine::StorageEngine;
 
 use crate::error::{ClusterError, Result};
 use crate::pair::ddl::{DdlCoordinator, DdlOperation};
-use crate::raft::schema_applied::Voters;
+use crate::raft::schema_applied::{self as ddl_wait, DdlVoters, PeerVoters};
 use crate::raft::{FerrosRaft, RaftCommand, RaftOp};
 use crate::system_table_writer::SystemTableWriter;
 
@@ -295,19 +295,21 @@ impl DdlPath {
                         .get(&leader_node_id)
                         .copied()
                 };
-                let voters = Voters {
+                let voters = PeerVoters {
                     peers: peer_manager,
                     node_map,
                 };
-                let committed = match route_ddl(raft, &op, resolve, Some(&voters)).await {
-                    // The leader has applied the DDL (client_write awaits that),
-                    // and so has every voter that confirmed it.
+                let committed = match route_ddl(raft, &op, resolve, &voters, AfterCommit::WaitForVoters)
+                    .await
+                {
+                    // This node led: it has applied the DDL (client_write awaits
+                    // that), and every other voter has applied it or was lost.
                     Ok(DdlRoute::Committed(_index)) => Ok(()),
-                    // Forward to the leader; `forward_ddl_to_leader` waits for
-                    // THIS node to apply before returning, so the client sees
-                    // its own write on this follower.
+                    // Forward to the leader; `forward_ddl_to_leader` then waits
+                    // for THIS node and the other voters, so the client sees its
+                    // own write wherever it reads next.
                     Ok(DdlRoute::Forward(uuid)) => {
-                        forward_ddl_to_leader(Some(raft), peer_manager, uuid, &op)
+                        forward_ddl_to_leader(Some((raft, &voters)), peer_manager, uuid, &op)
                             .await
                             .map(|_committed| ())
                     }
@@ -758,12 +760,21 @@ pub async fn relay_after_commit(
 /// Returns the committed Raft log index of the applied DDL (or `0` if the leader
 /// returned a legacy empty ack), so chained forwards can relay it.
 ///
-/// Pass `local_raft = Some(..)` on the **client DDL path** so this node waits for
-/// its own state machine to apply the DDL before returning (same-node
-/// read-your-writes). Membership/bootstrap forwards (JoinNode, schema hand-off)
-/// pass `None` — they have no waiting client and may lack a usable local raft.
+/// Pass `client = Some(..)` on the **client DDL path**: once the leader has
+/// committed the DDL, this node waits until it has applied it itself (same-node
+/// read-your-writes) and until every other voter has applied it or was lost
+/// ([`ddl_wait::confirm_applied`]). Neither wait has a time limit. The
+/// leader's handler does not wait for the voters, so the forward's own lane
+/// deadline covers only the commit. Membership/bootstrap forwards (JoinNode,
+/// schema hand-off) pass `None` — they have no waiting client and may lack a
+/// usable local raft.
+///
+/// A forward that may have reached the leader and got no answer (a lane
+/// timeout, a dropped connection) fails as
+/// [`crate::error::ClusterErrorKind::DdlOutcomeUnknown`]: the leader may have
+/// committed it.
 pub(crate) async fn forward_ddl_to_leader(
-    local_raft: Option<&FerrosRaft>,
+    client: Option<(&FerrosRaft, &dyn DdlVoters)>,
     peer_manager: &PeerManager,
     leader_uuid: Uuid,
     op: &DdlOperation,
@@ -798,9 +809,9 @@ pub(crate) async fn forward_ddl_to_leader(
             peer_manager
                 .send(leader_uuid, Message::PairDdlForward(body), Lane::Data)
                 .await
-                .map_err(ClusterError::Net)?
+                .map_err(|e| forward_failure(op, e))?
         }
-        Err(e) => return Err(ClusterError::Net(e)),
+        Err(e) => return Err(forward_failure(op, e)),
     };
 
     match resp {
@@ -819,8 +830,8 @@ pub(crate) async fn forward_ddl_to_leader(
             } else {
                 0
             };
-            if let (Some(raft), true) = (local_raft, committed > 0) {
-                wait_for_local_apply(raft, committed, DDL_AGREEMENT_TIMEOUT).await;
+            if let (Some((raft, voters)), true) = (client, committed > 0) {
+                wait_after_forward(raft, voters, committed).await;
             }
             Ok(committed)
         }
@@ -829,6 +840,55 @@ pub(crate) async fn forward_ddl_to_leader(
             other.msg_type()
         ))),
     }
+}
+
+/// A forward that failed. Before the request left this node (the lane is
+/// reconnecting) or with the leader's own refusal, the error stands as it is.
+/// Otherwise the leader may have received it and committed it, so the outcome
+/// is unknown.
+fn forward_failure(op: &DdlOperation, e: ferrosa_net::error::NetError) -> ClusterError {
+    use ferrosa_net::error::NetErrorKind;
+    match e.kind() {
+        NetErrorKind::Reconnecting | NetErrorKind::RemoteHandlerFailed { .. } => {
+            ClusterError::Net(e)
+        }
+        _ => {
+            tracing::error!(
+                operation = %ddl_op_target(op),
+                error = %e,
+                "ddl: the forwarded DDL got no answer from the leader; its outcome is unknown"
+            );
+            ClusterError::from(crate::error::ClusterErrorKind::DdlOutcomeUnknown {
+                operation: ddl_op_target(op),
+                reason: format!("the forward to the leader got no answer: {e}"),
+            })
+        }
+    }
+}
+
+/// After the leader committed a forwarded DDL: wait until this node has applied
+/// it, then until the other voters have. The first wait ends early only when
+/// this node loses its majority, and then it cannot learn of the commit; the
+/// DDL is committed all the same, so the client is still told so.
+async fn wait_after_forward(raft: &FerrosRaft, voters: &dyn DdlVoters, committed: u64) {
+    tokio::select! {
+        applied = ddl_wait::wait_for_own_apply(raft, committed) => {
+            if !applied {
+                tracing::warn!(committed, "ddl: Raft stopped before this node applied the DDL");
+                return;
+            }
+        }
+        reason = ddl_wait::majority_lost(voters, raft) => {
+            tracing::warn!(
+                committed,
+                %reason,
+                "ddl: committed, but this node lost its majority before applying it; a read \
+                 through this node may use the old schema until it returns"
+            );
+            return;
+        }
+    }
+    ddl_wait::confirm_applied(voters, raft, committed).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -937,156 +997,15 @@ fn ddl_op_to_raft_command(op: &DdlOperation) -> RaftCommand {
     }
 }
 
-/// Maximum time to wait for every live follower to replicate a DDL log entry
-/// before this node returns success to the CQL client.
-///
-/// The leader's state machine applies on commit, but followers apply
-/// *asynchronously* after their replication stream catches up. If the CQL
-/// client moves on before followers apply, a subsequent DML routed to a
-/// lagging follower validates against a stale `TableSchema` — the exact
-/// failure mode that caused the
-/// `MutationForward write failed e=invalid data: ... (column "first_seen",
-/// index 3): TimestampType expects 8 raw bytes but value provided 4`
-/// rejection during ferrosa-memory's cluster-int warm-up.
-///
-/// The barrier polls each voter's replication progress (the leader's view of
-/// follower `matched` index) and returns as soon as everyone catches up. The
-/// cap is just a safety bound — if a voter is genuinely unreachable, we don't
-/// block DDL forever.
-const DDL_AGREEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Polling interval inside [`wait_for_replication_to_catch_up`].
-const DDL_AGREEMENT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
-
-/// Wait until every voter in the current membership has replicated (appended)
-/// up to `committed_index`. Returns either when everyone catches up or at
-/// `deadline` (it logs the partial agreement and proceeds — the
-/// eventual-consistency guarantee still holds). Deterministic same-node
-/// read-your-writes is handled separately by [`wait_for_local_apply`] on a
-/// forwarding follower; this barrier only drives cross-node replication.
-///
-/// `deadline` is the DDL's own budget, shared with the proposal that came
-/// before it (see [`execute_via_raft`]), never a fresh one.
-async fn wait_for_replication_to_catch_up(
-    raft: &FerrosRaft,
-    committed_index: u64,
-    deadline: tokio::time::Instant,
-) {
-    loop {
-        let metrics = raft.metrics().borrow().clone();
-        let local_id = metrics.id;
-        let remote_voter_count = metrics
-            .membership_config
-            .membership()
-            .voter_ids()
-            .filter(|id| *id != local_id)
-            .count();
-        // Single-node clusters have no followers to wait on.
-        if remote_voter_count == 0 {
-            break;
-        }
-        let replication = match &metrics.replication {
-            Some(r) => r,
-            // Not leader, or replication not yet initialised. No way to drive
-            // this barrier from here — fall back to the apply-drain sleep so
-            // the caller doesn't immediately race the followers.
-            None => break,
-        };
-        let everyone_caught_up = metrics
-            .membership_config
-            .membership()
-            .voter_ids()
-            .filter(|voter_id| *voter_id != local_id)
-            .all(|voter_id| {
-                replication
-                    .get(&voter_id)
-                    .and_then(|matched| matched.as_ref().map(|lid| lid.index))
-                    .is_some_and(|matched_index| matched_index >= committed_index)
-            });
-        if everyone_caught_up {
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            // Log so an operator can correlate a downstream "schema still
-            // propagating"-style write failure with a slow follower.
-            let (lagging_voters, max_lag) = metrics
-                .membership_config
-                .membership()
-                .voter_ids()
-                .filter(|voter_id| *voter_id != local_id)
-                .map(|voter_id| {
-                    let matched = replication
-                        .get(&voter_id)
-                        .and_then(|m| m.as_ref().map(|lid| lid.index))
-                        .unwrap_or(0);
-                    committed_index.saturating_sub(matched)
-                })
-                .filter(|lag| *lag > 0)
-                .fold((0usize, 0u64), |(count, max_lag), lag| {
-                    (count + 1, max_lag.max(lag))
-                });
-            tracing::warn!(
-                committed_index,
-                lagging_voters,
-                max_lag,
-                "ddl_agreement: timed out waiting for all voters to replicate the DDL log entry; \
-                 a follower may serve a stale TableSchema for a brief window"
-            );
-            break;
-        }
-        tokio::time::sleep(DDL_AGREEMENT_POLL_INTERVAL).await;
-    }
-}
-
-/// Wait until THIS node's state machine has applied up to `target_index`.
-///
-/// A node cannot observe a follower's apply progress from the leader (openraft
-/// metrics expose only the replicated/`matched` index), but it can always
-/// observe its OWN `last_applied`. A node that forwards a DDL to the leader uses
-/// this — after the leader confirms the committed index — to guarantee
-/// **same-node read-your-writes**: it returns success to the CQL client only
-/// once its local schema reflects the committed DDL, so a following DML on the
-/// same connection cannot see stale schema. Replaces the previous fixed
-/// `DDL_AGREEMENT_APPLY_DRAIN` sleep, which was a race rather than a guarantee.
-///
-/// Returns `true` if the node caught up before `timeout`.
-pub async fn wait_for_local_apply(
-    raft: &FerrosRaft,
-    target_index: u64,
-    timeout: std::time::Duration,
-) -> bool {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let applied = raft
-            .metrics()
-            .borrow()
-            .last_applied
-            .map(|lid| lid.index)
-            .unwrap_or(0);
-        if applied >= target_index {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            tracing::warn!(
-                target_index,
-                applied,
-                "ddl_read_your_writes: timed out waiting for local apply; a read \
-                 on this node may briefly observe stale schema"
-            );
-            return false;
-        }
-        tokio::time::sleep(DDL_AGREEMENT_POLL_INTERVAL).await;
-    }
-}
-
 /// Invariant: a DROP that this node could not apply must fail loud to the
 /// client, never be reported as done.
 ///
 /// Propose a DDL operation through Raft consensus.
 ///
-/// On success this node has applied the command, and the other voters have
-/// stored it (subject to `DDL_AGREEMENT_TIMEOUT`). The client paths also wait
-/// until the voters have applied it ([`crate::raft::schema_applied`]).
+/// On success this node has applied the command; with
+/// [`AfterCommit::WaitForVoters`] every other voter has applied it too, or was
+/// lost, or runs an older build ([`crate::raft::schema_applied`]). No wait
+/// here has a time limit.
 ///
 /// On `ForwardToLeader` the caller receives [`crate::error::ClusterErrorKind::NotLeader`] with
 /// the leader hint. The [`DdlPath::Cluster`] arm in `execute()` catches this
@@ -1105,9 +1024,19 @@ pub enum DdlRoute {
     Forward(Uuid),
 }
 
-/// Smallest wait for a Raft leader a DDL gets before it fails: the same bound
-/// as every other wait on the DDL path.
-const DDL_LEADER_WAIT_FLOOR: std::time::Duration = DDL_AGREEMENT_TIMEOUT;
+/// Smallest wait for a Raft leader a DDL gets before it fails. Nothing has been
+/// proposed while it runs, so its expiry is a true "not committed, retry".
+const DDL_LEADER_WAIT_FLOOR: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a commit waits for after this node has applied it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterCommit {
+    /// Nothing more: an internal caller (schema hand-off, a forwarded DDL whose
+    /// forwarding node waits for the voters itself).
+    Return,
+    /// Every other voter applies it, is lost, or runs an older build.
+    WaitForVoters,
+}
 
 /// How long a DDL waits for a Raft leader: `DDL_LEADER_WAIT_FLOOR`, or two
 /// election timeouts (a lapsed lease plus one election) when the configured
@@ -1133,17 +1062,18 @@ pub async fn route_ddl_to_leader(
     raft: &FerrosRaft,
     op: &DdlOperation,
     resolve: impl Fn(u64) -> Option<Uuid>,
+    voters: &dyn DdlVoters,
 ) -> Result<DdlRoute> {
-    route_ddl(raft, op, resolve, None).await
+    route_ddl(raft, op, resolve, voters, AfterCommit::Return).await
 }
 
-/// [`route_ddl_to_leader`], waiting for `voters` to apply the DDL when this node
-/// commits it.
+/// [`route_ddl_to_leader`], waiting as `after` says when this node commits it.
 async fn route_ddl(
     raft: &FerrosRaft,
     op: &DdlOperation,
     resolve: impl Fn(u64) -> Option<Uuid>,
-    voters: Option<&Voters<'_>>,
+    voters: &dyn DdlVoters,
+    after: AfterCommit,
 ) -> Result<DdlRoute> {
     let retry = crate::raft_forward::LeaderRetry::within(
         ddl_leader_wait(raft),
@@ -1151,7 +1081,7 @@ async fn route_ddl(
         std::time::Duration::from_millis(500),
     );
     let attempt = || async {
-        match (commit_ddl(raft, op, voters).await).map_err(ClusterError::into_kind) {
+        match (commit_ddl(raft, op, voters, after).await).map_err(ClusterError::into_kind) {
             Ok(index) => Ok(DdlRoute::Committed(index)),
             Err(crate::error::ClusterErrorKind::NotLeader {
                 leader_id: Some(leader),
@@ -1176,76 +1106,76 @@ async fn route_ddl(
     .await
 }
 
+/// Commit `op` on this node for an internal caller: no wait for the other
+/// voters afterwards.
 #[doc(hidden)]
-pub async fn execute_via_raft(raft: &FerrosRaft, op: &DdlOperation) -> Result<u64> {
-    commit_ddl(raft, op, None).await
+pub async fn execute_via_raft(
+    raft: &FerrosRaft,
+    op: &DdlOperation,
+    voters: &dyn DdlVoters,
+) -> Result<u64> {
+    commit_ddl(raft, op, voters, AfterCommit::Return).await
 }
 
-/// Commit `op` on this node, then wait for the other voters: until they have
-/// stored it, and, given `voters` to ask, until they have applied it. One budget
-/// covers all three.
+/// Commit `op` on this node, then wait as `after` says. No wait has a time
+/// limit; each ends on an event ([`crate::raft::schema_applied`]).
+///
+/// - Fewer voters than a majority reachable BEFORE proposing:
+///   [`crate::error::ClusterErrorKind::DdlProposalNotAgreed`]. Nothing entered
+///   the log, so the client may retry.
+/// - The proposal is in the log and the majority is lost:
+///   [`crate::error::ClusterErrorKind::DdlOutcomeUnknown`]. It may still
+///   commit once the voters return, so it is never reported as "not
+///   committed", nor as done.
+/// - A leadership change answers through `client_write` itself: the entry
+///   either applies here (committed) or is truncated by the new leader
+///   (`ForwardToLeader`: never committed, retried through the new leader).
 async fn commit_ddl(
     raft: &FerrosRaft,
     op: &DdlOperation,
-    voters: Option<&Voters<'_>>,
+    voters: &dyn DdlVoters,
+    after: AfterCommit,
 ) -> Result<u64> {
     // Name the statement for the failure path before the op is consumed: a DDL
     // that cannot be committed has to say which statement was left unconfirmed.
     let operation = ddl_op_target(op);
+    if let Some((required, alive)) = ddl_wait::majority_unreachable(voters, raft).await {
+        tracing::error!(
+            operation = %operation,
+            quorum_required = required,
+            quorum_reachable = alive,
+            "DDL not proposed: fewer voters than a majority are reachable; failing retryably"
+        );
+        return Err(ClusterError::from(
+            crate::error::ClusterErrorKind::DdlProposalNotAgreed {
+                operation,
+                required,
+                alive,
+            },
+        ));
+    }
     let cmd = ddl_op_to_raft_command(op);
 
-    // The proposal is **bounded**. openraft's `client_write` has no deadline of
-    // its own, and it does not notify a pending proposal when the leader stops
-    // leading: `client_resp_channels` is drained only when the entry applies
-    // (openraft `core/raft_core.rs:802`) or when a conflicting log truncates it
-    // (`:1960`). A standing leader that cannot reach a quorum — which a fault
-    // schedule guarantees while a node is paused and stepping down — therefore
-    // leaves this await open for as long as the leader keeps trying, and the
-    // only deadline that eventually fires is the CQL client's own (30 s), whose
-    // expiry is indistinguishable from a slow DDL (forge t_e8abe81a). Every
-    // other wait on this path is already bounded by `DDL_AGREEMENT_TIMEOUT`;
-    // this one was the exception. Expiring that bound is the evidence that the
-    // proposal path can hang — it is never a reason to widen the bound, and the
-    // client's own deadline is not touched by this fix.
-    //
-    // ONE budget covers the proposal AND the replication barrier after it
-    // (t_2561f3bb). Each used to get its own `DDL_AGREEMENT_TIMEOUT`, so a slow
-    // commit followed by a lagging voter held a forwarded DDL's leader for up to
-    // 10 s — the very Data lane deadline the forwarding node waits on — and a
-    // DDL that committed reached its client as a lane timeout. Regression:
-    // `tests/ddl_proposal_bounded.rs::a_slow_commit_and_a_lagging_voter_share_one_ddl_budget`.
-    let started = std::time::Instant::now();
-    let deadline = tokio::time::Instant::now() + DDL_AGREEMENT_TIMEOUT;
-    let write = tokio::time::timeout_at(deadline, raft.client_write(cmd)).await;
-
-    match write {
-        // The bound expired: the proposal is unconfirmed. Fail loud and
-        // retryably rather than reporting a DDL as done (it may not exist) or
-        // leaving the client to time out without knowing why.
-        Err(_elapsed) => {
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let timeout_ms = DDL_AGREEMENT_TIMEOUT.as_millis() as u64;
-            let (required, alive) = raft_quorum_and_confirmed(raft);
+    // openraft's `client_write` does not notify a pending proposal when the
+    // leader cannot reach a quorum: it keeps trying (forge t_e8abe81a). That is
+    // the event the second arm waits for.
+    let write = tokio::select! {
+        write = raft.client_write(cmd) => write,
+        reason = ddl_wait::majority_lost(voters, raft) => {
             tracing::error!(
                 operation = %operation,
-                timeout_ms,
-                elapsed_ms,
-                quorum_required = required,
-                quorum_alive = alive,
-                "DDL proposal was not agreed within {timeout_ms}ms: the leader could not \
-                 commit it. The DDL is unconfirmed; failing retryably"
+                %reason,
+                "DDL outcome unknown: the proposal is in the leader's log and the voters a \
+                 commit needs are not reachable; it may still take effect"
             );
-            Err(ClusterError::from(
-                crate::error::ClusterErrorKind::DdlProposalNotAgreed {
-                    operation,
-                    required,
-                    alive,
-                    timeout_ms,
-                    elapsed_ms,
-                },
-            ))
+            return Err(ClusterError::from(
+                crate::error::ClusterErrorKind::DdlOutcomeUnknown { operation, reason },
+            ));
         }
-        Ok(Ok(resp)) => {
+    };
+
+    match write {
+        Ok(resp) => {
             // The applying node folds a refused DROP (its storage could not
             // remove the table's SSTables) into `RaftResponse::Error`. The
             // leader applies synchronously inside `client_write`, so that
@@ -1257,25 +1187,16 @@ async fn commit_ddl(
                     "DROP/DDL refused on the applying node: {reason}"
                 )));
             }
-            // openraft's `client_write` returns once the LEADER applies, so on
-            // the leader read-your-writes already holds. Drive followers'
-            // *log replication* forward (condition-based on the matched index)
-            // so a subsequent request load-balanced to another node has the
-            // entry to apply. Deterministic same-node read-your-writes for a
-            // forwarding follower is handled by `wait_for_local_apply` once the
-            // forward path returns the committed index (below).
-            wait_for_replication_to_catch_up(raft, resp.log_id.index, deadline).await;
-            // Stored is not applied: a client reading through a voter in that
-            // window is told the new object does not exist (CL-116).
-            if let Some(voters) = voters {
-                voters
-                    .confirm_applied(raft, resp.log_id.index, deadline)
-                    .await;
+            // Applied here is not applied everywhere: a client reading through
+            // another voter in that window is told the new object does not
+            // exist (CL-120).
+            if after == AfterCommit::WaitForVoters {
+                ddl_wait::confirm_applied(voters, raft, resp.log_id.index).await;
             }
             Ok(resp.log_id.index)
         }
-        Ok(Err(raft_err)) => {
-            // Extract a ForwardToLeader hint if present.
+        Err(raft_err) => {
+            // Not the leader, or truncated by a new one: never committed.
             if let Some(fwd) = raft_err.forward_to_leader() {
                 return Err(ClusterError::from(
                     crate::error::ClusterErrorKind::NotLeader {
@@ -1388,13 +1309,15 @@ impl ferrosa_net::rpc::handler::RpcHandler for ClusterDdlForwardHandler {
             }
         };
 
-        let voters = Voters {
+        let voters = PeerVoters {
             peers: &self.peer_manager,
             node_map: &self.node_map,
         };
-        // A membership change is not a schema change: no client reads it back.
-        let voters = (!matches!(op, DdlOperation::JoinNode(_))).then_some(&voters);
-        match (commit_ddl(&self.raft, &op, voters).await).map_err(ClusterError::into_kind) {
+        // The forwarding node waits for the voters itself, so this reply stays
+        // inside its lane deadline.
+        match (commit_ddl(&self.raft, &op, &voters, AfterCommit::Return).await)
+            .map_err(ClusterError::into_kind)
+        {
             Ok(committed_index) => {
                 // P0-21: after a successful JoinNode commit, promote the new
                 // node to openraft voter via change_membership so the leader
@@ -1521,8 +1444,9 @@ impl ferrosa_net::rpc::handler::RpcHandler for ClusterDdlForwardHandler {
 
                 match leader_uuid {
                     Some(uuid) => {
-                        match forward_ddl_to_leader(Some(&self.raft), &self.peer_manager, uuid, &op)
-                            .await
+                        // A relay: the original forwarder waits for itself and
+                        // for the voters once it has the committed index.
+                        match forward_ddl_to_leader(None, &self.peer_manager, uuid, &op).await
                         {
                             // Relay the leader's committed index back to the
                             // original forwarder so it can wait for its own apply.
@@ -1876,18 +1800,6 @@ mod char_width_gate_tests {
         );
         assert!(why.contains("node 4 (host id not known here)"), "{why}");
     }
-}
-
-/// The Raft quorum this group needs, and how many voters this node can confirm
-/// right now.
-///
-/// `alive` is 1: the local voter holds the proposal in its own log, and a node
-/// that could not commit has no replication progress from any peer to point at
-/// — claiming otherwise would be a fabrication in a fail-loud path.
-fn raft_quorum_and_confirmed(raft: &FerrosRaft) -> (usize, usize) {
-    let metrics = raft.metrics().borrow().clone();
-    let voters = metrics.membership_config.membership().voter_ids().count();
-    (voters / 2 + 1, 1)
 }
 
 // ---------------------------------------------------------------------------
