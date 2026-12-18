@@ -230,6 +230,24 @@ test-group = "timing-sensitive"
 filter = "binary(pg_stalled_reader_holds_no_thread)"
 test-group = "timing-sensitive"
 
+# `advisory_cluster` runs the fencing mechanism with renew 20 ms and
+# `fence_after` 100 ms -- the production default is 5 s, and the test needs the
+# short period so a 12-test file finishes in a second. A renewal that misses
+# its 100 ms deadline fences the node by DESIGN, so the test is a wall-clock
+# assertion: `a_blocking_lock_on_another_node_proceeds_after_release` then
+# panics `lock: Fenced` at advisory_cluster.rs:162.
+#
+# Not a race in the advisory-lock code. Reproduced deterministically by
+# SIGSTOPping the test process for 150 ms (20 of 20 runs fail, at that exact
+# line); it never fails in isolation (144/144), under 32 CPU burners (0/144),
+# or pinned to 4 cores with 18 processes (0/144). A whole-shard stall on the
+# CI runner is a 100 ms gap the test cannot distinguish from its own design.
+# `a_blocking_lock_on_another_node_proceeds_after_release` failed in the merge
+# queue on #776 (run 50180072129, 2026-12-17 23:20) and ejected the PR.
+[[profile.default.overrides]]
+filter = "binary(advisory_cluster)"
+test-group = "timing-sensitive"
+
 [profile.default]
 # A test that hangs must not hang CI. This is a backstop, not a budget: normal
 # tests finish in milliseconds, and the overrides above carry the real limits.

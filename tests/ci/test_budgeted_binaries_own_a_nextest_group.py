@@ -45,6 +45,13 @@ BUDGETED_BINARIES = [
     "sidecar_memory_bound",
     "bulk_write_stability",
     "adjacency_deploy_heal",
+    # The advisory-lock fence: renew 20 ms, fence_after 100 ms (production is
+    # 5 s). A renewal that misses the 100 ms deadline fences the node by
+    # design, so a runner stall is indistinguishable from the mechanism under
+    # test. Reproduced by SIGSTOPping the process 150 ms (20/20 fail at
+    # advisory_cluster.rs:162); never fails in isolation or under CPU load.
+    # Ejected #776 from the merge queue (run 50180072129, 2026-12-17 23:20).
+    "advisory_cluster",
 ]
 
 

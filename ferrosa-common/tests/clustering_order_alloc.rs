@@ -3,33 +3,22 @@
 //! every heap allocation made while comparing, and reports the cost per
 //! compare next to the raw byte compare it replaced (a perf sanity check, not
 //! a benchmark: there is no storage bench).
+//!
+//! The count comes from `allocation_counter`, which installs its own global
+//! allocator and counts THE CALLING THREAD. It used to be a hand-rolled
+//! `#[global_allocator]` over a static `AtomicUsize`, which counts every
+//! thread in the process: it failed once in CI (run 50082599671, 2026-12-17)
+//! with "int: 4 allocations in 1000000 compares" — 4 allocations in a loop
+//! this binary's own measurement says makes none, because a process-global
+//! counter counts whatever another thread allocates while the window is open.
+//! A per-thread count cannot be moved by a neighbour, so the assertion now
+//! means what it says.
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::cmp::Ordering;
 use std::hint::black_box;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 use ferrosa_common::ClusteringComparator;
-
-struct Counting;
-
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, AtomicOrdering::Relaxed);
-        // SAFETY: forwards the caller's layout unchanged to the system allocator.
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from `alloc` above with this `layout`.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: Counting = Counting;
 
 fn composite(parts: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -105,12 +94,20 @@ fn compare_all(keys: &[Vec<u8>], cmp: impl Fn(&[u8], &[u8]) -> Ordering) -> usiz
 fn comparing_clustering_keys_never_allocates() {
     let families = families();
     let mut report = Vec::new();
+    // Warm the measurement's thread-local before the first assertion, so its
+    // own first-touch does not land inside a measured window.
+    let _ = allocation_counter::measure(|| {
+        black_box(families[0].1.compare(&families[0].2[0], &families[0].2[1]));
+    });
     for (name, order, keys) in &families {
-        let before = ALLOCATIONS.load(AtomicOrdering::Relaxed);
-        let start = Instant::now();
-        let less = compare_all(keys, |a, b| order.compare(a, b));
-        let typed = start.elapsed();
-        let allocations = ALLOCATIONS.load(AtomicOrdering::Relaxed) - before;
+        let mut less = 0;
+        let mut typed = std::time::Duration::ZERO;
+        let measured = allocation_counter::measure(|| {
+            let start = Instant::now();
+            less = compare_all(keys, |a, b| order.compare(a, b));
+            typed = start.elapsed();
+        });
+        let allocations = measured.count_total;
         assert_eq!(
             allocations,
             0,
