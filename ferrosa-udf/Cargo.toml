@@ -75,7 +75,3 @@ anyhow = "1"
 [[example]]
 name = "asc_compile"
 required-features = ["asc-udf"]
-
-[[example]]
-name = "asc_compile_poc"
-required-features = ["asc-udf"]

@@ -2,8 +2,8 @@ name: Nightly Elle Strict-Serializability
 
 # Certifies the Accord list-append transaction path as strict-serializable on a
 # fresh RF=3 single-DC cluster, both fault-free AND under a partition + latency
-# nemesis — the automated form of deploy/fly-accord-elle/certify{,-nemesis}.sh.
-# See specs/reference/testing-methodology-and-results-2026-07.md (t_48d5eeaa /
+# nemesis.
+# See ferrosa-jepsen/elle-checker/README.md (t_48d5eeaa /
 # t_5a3a12e3). Nightly + on-demand; files an issue on failure. NOT a per-PR gate
 # (a cluster + generator + Elle is too heavy for that).
 #
@@ -226,4 +226,4 @@ jobs:
       details: >-
         The nightly Accord Elle certification did not return `valid? true`
         (or did not finish). See
-        specs/reference/testing-methodology-and-results-2026-07.md.
+        ferrosa-jepsen/elle-checker/README.md.

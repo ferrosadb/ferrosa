@@ -1,3 +1,17 @@
+// Copyright (C) 2026, Ferrosa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! `SimulatedNode` — one Raft participant inside the deterministic
 //! simulator.
 //!
@@ -6,7 +20,7 @@
 //! `RoleState`, and a derived `DeploymentMode` mirroring
 //! `ferrosa-cluster::mode::DeploymentMode`.
 //!
-//! Only the fields the spec at `specs/tla/raft.tla` cares about are
+//! Only the fields the spec at `verification/tla/raft.tla` cares about are
 //! modelled.  The full `FerrosRaft` (sled, networking, schema replay)
 //! is *not* run under sim — that job belongs to the in-process test
 //! harness in `ferrosa-cluster/tests/`.

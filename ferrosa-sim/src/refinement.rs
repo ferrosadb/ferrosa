@@ -1,8 +1,22 @@
+// Copyright (C) 2026, Ferrosa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! TLA+ refinement check (W5.10).
 //!
 //! Sprint 5's headline goal: every transition the simulator records
 //! in its [`Trace`] is a valid step of the TLA+ spec at
-//! `specs/tla/raft.tla`.  When Apalache is available, the operator
+//! `verification/tla/raft.tla`.  When Apalache is available, the operator
 //! exports the trace as `apalache.json` and feeds it through
 //! `apalache-mc check --simulate`.  Until then this module
 //! interprets a subset of the spec in Rust.

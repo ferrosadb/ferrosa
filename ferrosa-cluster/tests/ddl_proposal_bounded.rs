@@ -1,3 +1,17 @@
+// Copyright (C) 2026, Ferrosa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! A DDL waits with no time limit, and every wait ends on an event
 //! (t_3c5eef9f, CL-120).
 //!
@@ -498,8 +512,7 @@ async fn a_lost_voter_delays_no_ddl() {
 /// committing steadily never refuses a DDL that is merely queued.
 ///
 /// The old 5 s budget, measured from the proposal, refused DDL queued behind
-/// its siblings on a healthy leader: memory's CI cluster (repro:
-/// scripts/repro/memory-ci-ddl, 96 concurrent DDL clients) failed 722 of 2400
+/// its siblings on a healthy leader: a test with 96 concurrent DDL clients failed 722 of 2400
 /// DDL with "DDL proposal not agreed ... alive=1" while the leader applied ~13
 /// DDL/s. There is no budget now; this keeps the burst as a guard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -1,9 +1,6 @@
 # deploy/lab-nb/workloads/cql/bench/iot.yaml
 #
-# IoT time series, CQL. Same table, data derivation and mix as
-# deploy/fly-bench/nosqlbench/cql_iot_append.yaml (the earlier IoT
-# runs), so results line up with that history:
-#
+# IoT time series over CQL.
 #   - table baselines.iot ((machine_id, sensor_name), time DESC),
 #     TWCS 60-minute windows, LZ4
 #   - reading r: machine = hashed uuid of r % sources, station = hashed
@@ -25,7 +22,7 @@
 # Smoke (functional check, concurrency 1, ~5k ops; not a throughput
 # run) against a local node:
 #   nmbrs run workload=iot.yaml scenario=smoke host=127.0.0.1 port=19142
-# Fly runs:
+# Multi-node runs:
 #   nmbrs run workload=iot.yaml host=<node> rf=3 concurrency=256 \
 #     rampup_readings=5000000 main_cycles=50000000
 

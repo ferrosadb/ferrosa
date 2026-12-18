@@ -1,4 +1,34 @@
+---
+title: "ferrosa-elle-check"
+executive_summary:
+  purpose: >-
+    Elle checks whether observed transactions admit a valid serial order.
+  critical_items:
+    - >-
+      A timeout at commit can leave the outcome unknown.
+---
+
 # ferrosa-elle-check
+
+[Ferrosa internals](../../README.md#contents) · [Database documentation](https://www.ferrosa.ai/productdocs/database/getting-started.html)
+
+## Finding a cycle in observed transactions
+
+Give each append a unique value. When a read returns that value, the checker can
+identify the transaction that supplied it. Combining observations across keys
+can force contradictory orderings even when every individual list looks
+reasonable.
+
+```mermaid
+flowchart LR
+    N0["List appends"] --> N1["EDN history"] --> N2["Elle"] --> N3["Verdict"]
+```
+
+Follow [the generator](../examples/elle_list_append.rs) into [the
+checker](src/). Keep uncertain commits in the history. Elle returns `:unknown` when the history cannot establish a verdict and
+`false` when it detects a violation.
+
+## Elle dependencies
 
 Standalone [Elle](https://github.com/jepsen-io/elle) strict-serializability
 checker for Ferrosa's Accord transactions (t_d7ffb5b7).
@@ -57,18 +87,27 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@17 ferrosa-jepsen/elle-checker/test/checker-
 # positive control: valid? true, exit 0
 ```
 
-## Certification note
+## Running the cluster check
 
-A meaningful verdict requires a cluster running a build that includes the Accord
-fixes (read-visibility PR #281; FileSyncWriter-dir quorum fix `fb6a6ef9`). A
-stale build surfaces `Accord quorum unavailable` COMMITs (indeterminate) and Elle
-reports cycles from the degraded run — that is a broken *cluster*, not a checker
-result.
+The [nightly workflow](../../.github/workflows/elle-strict-serializable-nightly.yml)
+runs the checker on a three-node cluster, first without faults and then
+with network partitions and latency. Its verdict applies to the CQL
+list-append history from that run.
 
-A recorded verdict now exists for the CQL/Accord path, on a locally-built
-3-node RF=3 cluster: **`valid? true`, `anomaly-types: nil`**, both fault-free
-(2,400 `:ok` / 0 `:info` / 0 `:fail`) and under a replica+coordinator restart
-schedule (16,547 `:ok` / 3 `:info` / 3,450 `:fail`). Verbatim verdicts, the raw
-`.edn` histories, the reproduction commands and the limits of the claim are in
-[`../../deploy/local-elle/CERTIFICATION.md`](../../deploy/local-elle/CERTIFICATION.md).
-The Postgres wire path is deliberately **not** covered by it.
+---
+
+Previous · [What happened while a node was unreachable?](../README.md)
+
+Next · [Replaying a lost heartbeat](../../ferrosa-sim/README.md)
+
+---
+
+Copyright (C) 2026, Ferrosa, Inc.
+
+Licensed under the [Apache License, Version 2.0](../../LICENSE). See [NOTICE](../../NOTICE).
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.

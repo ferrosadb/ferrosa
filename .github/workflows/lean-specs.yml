@@ -6,20 +6,20 @@ name: Lean specs
 # while still compiling.
 #
 # The `ratchet` job below is the other half of "the Lean side is honest": the gap inventory
-# (specs/lean/gaps/) records what does not elaborate yet, and that job re-measures it against
+# (verification/lean/gaps/) records what does not elaborate yet, and that job re-measures it against
 # the pinned aeneas/charon and fails when any error class grew. It is nightly, not per-push
 # or per-PR: one measurement is charon -> aeneas -> `lake env lean` per crate, over two hours
 # on a hosted runner, and gating every PR on it held each one for that long. A nightly
 # failure opens (or comments on) a `lean-gap-ratchet` issue, so growth is still loud. Gated crates are whatever
-# specs/lean/gaps/baseline.json holds; specs/lean/gaps/ratchet-scope.txt names the ones
+# verification/lean/gaps/baseline.json holds; verification/lean/gaps/ratchet-scope.txt names the ones
 # deliberately outside the gate and why.
 
 on:
   pull_request:
     paths:
-      - "specs/lean4/**"
-      - "specs/lean4-rust/**"
-      - "specs/lean/**"
+      - "verification/lean4/**"
+      - "verification/lean4-rust/**"
+      - "verification/lean/**"
       - "scripts/lean_gap_*.py"
       - "docs/unsafe-*.md"
       - "tests/ci/test_unsafe_ledger.py"
@@ -28,8 +28,8 @@ on:
   push:
     branches: [main]
     paths:
-      - "specs/lean4/**"
-      - "specs/lean4-rust/**"
+      - "verification/lean4/**"
+      - "verification/lean4-rust/**"
   schedule:
     # Nightly, and deliberately outside the 03:00-08:00 UTC block the nightlies occupy
     # (nightly-fuzz 03:00, driver-tests 03:30, nightly-slow-tests 04:00, nightly-sim
@@ -72,7 +72,7 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Toolchain
-        working-directory: specs/lean4
+        working-directory: verification/lean4
         run: |
           cat lean-toolchain
           lean --version
@@ -80,22 +80,22 @@ jobs:
       # No Mathlib and no cache dependency: the corpus is core Lean only, and a cold build is the
       # honest signal that it still is.
       - name: Build the corpus
-        working-directory: specs/lean4
+        working-directory: verification/lean4
         run: lake build
 
       - name: Run the invariant harness
-        working-directory: specs/lean4
+        working-directory: verification/lean4
         run: lake exe harness
 
       - name: Check the unsafe ledger matches the source
         run: python3 -m unittest -q tests.ci.test_unsafe_ledger
 
-      # The extraction package (`specs/lean4-rust`) proves things about code Aeneas produced, so its
+      # The extraction package (`verification/lean4-rust`) proves things about code Aeneas produced, so its
       # generated modules are committed. That is only sound while the generated file still belongs to
       # the Rust beside it: this check hashes the sources each extraction is a function of and fails
       # when they moved, which no `lake build` can see. Seconds, no charon.
       - name: The committed extractions still match their sources
-        run: specs/lean4-rust/check-sync.sh
+        run: verification/lean4-rust/check-sync.sh
 
   # The PDF is not decoration: `lake exe export` reads every ledger claim back out of the corpus and
   # fails if one names no theorem, if a registered ledger has no chapter, or if the red count differs
@@ -124,15 +124,15 @@ jobs:
           sudo apt-get install -y -qq fonts-dejavu-core poppler-utils
 
       - name: Build the corpus
-        working-directory: specs/lean4
+        working-directory: verification/lean4
         run: lake build
 
       - name: Extract the book's data and run the drift checks
-        working-directory: specs/lean4
+        working-directory: verification/lean4
         run: lake exe export build/specs.json
 
       - name: Check the source docs say what the book prints
-        working-directory: specs/lean4
+        working-directory: verification/lean4
         run: lake exe export --check
 
       # The tie to the implementation. Every red claim above has a test of the same name in
@@ -146,11 +146,11 @@ jobs:
       # so the paper cannot state something the web pages do not. google-chrome is on the runner
       # image; `make pdf` fails with a clear message if it is not.
       - name: Print the site to PDF
-        working-directory: specs/lean4/site
+        working-directory: verification/lean4/site
         run: make pdf
 
       - name: The PDF must exist and have pages
-        working-directory: specs/lean4/site
+        working-directory: verification/lean4/site
         run: |
           # Name the missing tool: without this, a bare `test "" -gt 100` reads as a broken
           # document when the check itself is what is broken.
@@ -166,7 +166,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ferrosa-formal-specification
-          path: specs/lean4/site/.lake/build/specs.pdf
+          path: verification/lean4/site/.lake/build/specs.pdf
           if-no-files-found: error
           retention-days: 30
 
@@ -352,7 +352,7 @@ jobs:
       - name: Collect bounded extraction diagnostics
         if: ${{ failure() }}
         run: >-
-          python3 scripts/lean_gap_diagnostics.py specs/lean/gaps
+          python3 scripts/lean_gap_diagnostics.py verification/lean/gaps
           .ci-artifacts/lean-gap-diagnostics.json
           --since-file .ci-artifacts/lean-gap-started-at
 
@@ -376,7 +376,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: lean-gap-baseline
-          path: specs/lean/gaps/baseline.json
+          path: verification/lean/gaps/baseline.json
           if-no-files-found: error
           retention-days: 30
 

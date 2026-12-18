@@ -1,4 +1,18 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # Extract a Rust crate (or one call graph of it) into Lean, and record where each Lean item came
 # from. Charon reads MIR and writes LLBC; Aeneas turns LLBC into Lean whose docstrings carry the
 # `Source: '<file>', lines A:B` span of the item. That span table is what lets a red claim point at
@@ -22,7 +36,7 @@ export PATH="$HOME/.local/aeneas:$PATH"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.local/share/cargo-target}"
 
 cd "$(dirname "$0")/.."
-OUT=specs/lean4/rust-extract
+OUT=verification/lean4/rust-extract
 mkdir -p "$OUT"
 
 echo "charon: $CRATE from $START (address space capped at $MEM)"
@@ -34,4 +48,4 @@ echo "aeneas: $LLBC"
 ( cd "$OUT" && aeneas -backend lean "../../../$(basename "$LLBC")" ) 2>&1 | tail -3
 
 python3 scripts/rust_spans.py "$OUT"/*.lean
-echo "spans: specs/lean4/docs/rust_spans.json"
+echo "spans: verification/lean4/docs/rust_spans.json"

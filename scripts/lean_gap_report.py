@@ -1,10 +1,24 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Extract one Ferrosa crate to Lean and report what stands between it and elaboration.
 
 Closing gaps by hand does not scale past a couple of crates: the interesting numbers --
 translation errors, elaboration errors, and axioms -- are spread across three tools that
 each print them differently, and the counts drift whenever charon or aeneas is bumped.
-This turns that into one record per crate, written to specs/lean/gaps/<crate>.json, plus a
+This turns that into one record per crate, written to verification/lean/gaps/<crate>.json, plus a
 markdown summary that a scheduler can diff to see gaps appearing or closing.
 
 Usage:  scripts/lean_gap_report.py ferrosa-sstable [--prefix ferrosa_sstable::]
@@ -62,9 +76,9 @@ REPO = Path(__file__).resolve().parent.parent
 CHARON = os.environ.get("CHARON", str(Path.home() / "src/aeneas/charon/bin/charon"))
 AENEAS = os.environ.get("AENEAS", str(Path.home() / "src/aeneas/src/_build/default/main.exe"))
 LEAN_PKG = os.environ.get("LEAN_PKG", str(Path.home() / ".local/aeneas/backends/lean"))
-GAPS = REPO / "specs/lean/gaps"
+GAPS = REPO / "verification/lean/gaps"
 # Generated items each crate carries, excluded from extraction (see exclusions()).
-EXCLUDES = Path(os.environ.get("LEAN_GAP_EXCLUDES", str(REPO / "specs/lean/excludes.txt")))
+EXCLUDES = Path(os.environ.get("LEAN_GAP_EXCLUDES", str(REPO / "verification/lean/excludes.txt")))
 
 # "Could not find: type name: X" / "unsupported: ..." -- aeneas prefixes each with [Error]
 RE_TRANSLATION = re.compile(r"^\[Error\].*?:\s*(.*)$", re.MULTILINE)
@@ -432,7 +446,7 @@ def main() -> int:
     ap.add_argument("crate")
     ap.add_argument("--prefix", default=None, help="--start-from pattern; defaults to crate::*")
     ap.add_argument("--out", default=None,
-                    help="record path (default specs/lean/gaps/<crate>.json); a per-module run "
+                    help="record path (default verification/lean/gaps/<crate>.json); a per-module run "
                          "passes its own path so sibling modules do not overwrite each other")
     args = ap.parse_args()
 

@@ -1,4 +1,18 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Fail when a red-ledger row has not been re-checked since its cited code changed.
 
 The red ledger records *why* the code fails a claim, citing a file and often a symbol. Two kinds of
@@ -16,7 +30,7 @@ against and the files that verification read. When any of those files changes, t
 re-verified and the commit moved forward. A row cannot silently describe code nobody has looked at
 since the code changed.
 
-`specs/lean4/red-sites.json` is the record. It is deliberately separate from the Lean source and
+`verification/lean4/red-sites.json` is the record. It is deliberately separate from the Lean source and
 from the generated table: the ledgers say what is claimed, the sites file says when a human last
 confirmed the claim still describes the tree.
 
@@ -39,8 +53,8 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
-SPECS = ROOT / "specs/lean4/build/specs.json"
-SITES = ROOT / "specs/lean4/red-sites.json"
+SPECS = ROOT / "verification/lean4/build/specs.json"
+SITES = ROOT / "verification/lean4/red-sites.json"
 
 # `ferrosa-foo/src/bar.rs:123` or `state_machine.rs:960` or `write.rs:753`.
 SITE_RE = re.compile(r"\b((?:[\w.-]+/)*[\w.-]+\.rs):(\d+)(?:-(\d+))?\b")
@@ -122,8 +136,8 @@ def check_site_lines(red: dict, files: list[str]) -> list[str]:
 def load_specs() -> list[dict]:
     if not SPECS.exists():
         sys.stderr.write(
-            "specs/lean4/build/specs.json is missing: run "
-            "`cd specs/lean4 && lake exe export build/specs.json`\n")
+            "verification/lean4/build/specs.json is missing: run "
+            "`cd verification/lean4 && lake exe export build/specs.json`\n")
         raise SystemExit(2)
     # Reuse the generator's slug so names agree with red-ledger/src/reds.rs exactly.
     sys.path.insert(0, str(HERE))

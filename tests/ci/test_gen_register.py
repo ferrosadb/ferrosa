@@ -1,4 +1,18 @@
-"""Tests for the theorem register's classification, `specs/lean4/site/gen_register.py`.
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for the theorem register's classification, `verification/lean4/site/gen_register.py`.
 
 The register calls a theorem red when it proves a property the product needs does not hold yet. Four
 theorems were marked red only because their docstrings opened with "Red:", and none of them is that:
@@ -12,7 +26,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-SCRIPT = REPO / "specs" / "lean4" / "site" / "gen_register.py"
+SCRIPT = REPO / "verification" / "lean4" / "site" / "gen_register.py"
 
 
 def load_generator():
