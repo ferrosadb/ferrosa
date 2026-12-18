@@ -78,6 +78,7 @@ fn upgrade_0_38_10_single_node_keeps_every_value_and_role() {
     n.wait_cql();
     let mut s = n.cql();
     write_rows(n, &mut s, 100);
+    wait_for_commit_log(n, &mut s, 100);
     drop(s);
     // See THE WINDOW in common/upgrade_0_38_10.rs (t_88920e93).
     wait_indexes_current(std::slice::from_ref(&*n), "restarted on 0.38.10");
@@ -85,7 +86,7 @@ fn upgrade_0_38_10_single_node_keeps_every_value_and_role() {
     assert_written_values(&before, &[0, 100]);
     // KILL: phase B exists only in the old build's commit log.
     n.stop("KILL");
-    assert_commit_log_holds_rows(n);
+    assert_commit_log_holds_rows(n, 100);
 
     n.start(&new_bin(), "this build", &[]);
     n.wait_cql();

@@ -248,6 +248,7 @@ fn upgrade_0_38_10_three_node_full_restart_keeps_data_roles_and_raft() {
         let mut s = n1.cql();
         wait_old_cluster_serves_schema(n1);
         write_rows(n1, &mut s, 100);
+        wait_for_commit_log(n1, &mut s, 100);
     }
     wait_indexes_current(&nodes, "baseline");
     let before = snapshot(&nodes[0], CL_ALL);
@@ -267,7 +268,7 @@ fn upgrade_0_38_10_three_node_full_restart_keeps_data_roles_and_raft() {
     for (i, signal) in [(0, "TERM"), (2, "TERM"), (1, "KILL")] {
         nodes[i].stop(signal);
     }
-    assert_commit_log_holds_rows(&nodes[1]);
+    assert_commit_log_holds_rows(&nodes[1], 100);
     // Started together: a node may need a peer before it serves.
     for node in nodes.iter_mut() {
         node.start(&new_bin(), "this build", &[]);
