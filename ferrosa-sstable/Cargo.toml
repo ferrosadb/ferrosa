@@ -19,7 +19,7 @@ ferrosa-common = { path = "../ferrosa-common" }
 flate2 = "1"
 libc = "0.2"
 lru = "0.18"
-lz4_flex = "0.14"
+lz4_flex.workspace = true
 memmap2 = "0.9"
 rayon = "1"
 # Decodes Cassandra `SnappyCompressor` chunks (raw Snappy blocks). Read-only.
@@ -73,7 +73,7 @@ criterion = "0.5"
 # generators (ferrosa-sstable/tests/support/generators.rs).
 ferrosa-common = { path = "../ferrosa-common", features = ["test-generators"] }
 proptest = "1"
-sha2 = "0.10"
+sha2.workspace = true
 tempfile = "3"
 # Only the mapped_index_inline bench: a spawn_blocking round trip from a tokio worker.
 tokio = { version = "1", features = ["rt-multi-thread"] }

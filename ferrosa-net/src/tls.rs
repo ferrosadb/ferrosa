@@ -246,7 +246,7 @@ mod tests {
         let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
             .expect("generate self-signed cert");
         let cert_path = write_temp("cert.pem", &generated.cert.pem());
-        let key_path = write_temp("key.pem", &generated.key_pair.serialize_pem());
+        let key_path = write_temp("key.pem", &generated.signing_key.serialize_pem());
 
         let (certs, key) = load_cert_and_key(&cert_path, &key_path).expect("load PEM pair");
 
@@ -254,7 +254,7 @@ mod tests {
         assert_eq!(certs[0].as_ref(), generated.cert.der().as_ref());
         assert_eq!(
             key.secret_der(),
-            generated.key_pair.serialize_der().as_slice()
+            generated.signing_key.serialize_der().as_slice()
         );
     }
 

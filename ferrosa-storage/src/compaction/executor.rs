@@ -567,6 +567,8 @@ pub struct CompactionResult {
     /// compactions and contributed to OOMs, so compaction now uploads from the
     /// flushed files instead.
     pub direct_upload: Option<CompactionDirectUpload>,
+    /// Ownership follows this verified output through its final generation rename.
+    pub(crate) written: Option<ferrosa_sstable::resident_cache::WrittenChunks>,
     /// This task's cancellation token (T-021). The merge already ran to
     /// completion by the time a `CompactionResult` exists, but the token can
     /// still be cancelled between here and `poll_compactions` promoting the
@@ -860,6 +862,7 @@ impl CompactionExecutor {
                                     task,
                                     output: output.metadata,
                                     direct_upload: output.direct_upload,
+                                    written: output.written,
                                     cancel: cancel.clone(),
                                 };
                                 if let Some(unsent) = send_result_or_cancel(
@@ -1550,7 +1553,7 @@ impl CompactionExecutor {
         // Compaction output is the one write that bypasses the page cache, so a
         // compaction cannot push the data reads are using out of memory.
         let options = ferrosa_sstable::WriteOptions {
-            output_cache: ferrosa_sstable::OutputCache::Bypass,
+            output_cache: ferrosa_sstable::OutputCache::DirectWriteThrough,
             ..crate::engine::write_options_for_schema(&task.schema, false)
                 .map_err(|e| format!("compaction: invalid write options: {e}"))?
         };
@@ -1648,7 +1651,7 @@ impl CompactionExecutor {
             return Err(c.to_string());
         }
         let finish_start = Instant::now();
-        let output = writer
+        let mut output = writer
             .finish_for_publication(&staging_dir)
             .map_err(|e| format!("finish: {e}"))?;
         crate::metrics::observe_compaction_phase(
@@ -1668,6 +1671,9 @@ impl CompactionExecutor {
             }
         });
 
+        // The staging probe is discarded. Keep ownership until the live
+        // reader opens after promotion. Failed verification drops this handle.
+        let written = output.take_written_chunks();
         let direct_upload = None;
 
         // 4. Promote staged output files via FileFlushTarget.
@@ -1757,6 +1763,7 @@ impl CompactionExecutor {
                 legacy_format: false,
             },
             direct_upload,
+            written,
             pool_input_opens,
             read_passes: CompactionReadPasses {
                 input_passes: input_data_sizes.len() as u64,
@@ -1775,6 +1782,8 @@ impl CompactionExecutor {
 pub(crate) struct ExecutedCompaction {
     pub metadata: SSTableMetadata,
     pub direct_upload: Option<CompactionDirectUpload>,
+    /// Ownership follows this verified output through its final generation rename.
+    pub(crate) written: Option<ferrosa_sstable::resident_cache::WrittenChunks>,
     /// How many of THIS task's inputs were opened through the engine-wide reader
     /// pool. The process-global `compaction_pool_input_opens_total` metric counts
     /// every task in the process, so a test (or anything else) that wants to know

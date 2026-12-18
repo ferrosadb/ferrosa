@@ -58,12 +58,12 @@ ferrosa-storage = { path = "../ferrosa-storage" }
 ferrosa-udf = { path = "../ferrosa-udf" }
 ferrosa-jsonb = { path = "../ferrosa-jsonb" }
 dashmap = "6"
-sha2 = "0.10"
+sha2.workspace = true
 futures = "0.3"
 inferno = { version = "0.12", default-features = false, features = ["nameattr"] }
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml.workspace = true
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -206,12 +206,12 @@ ferrosa-storage = { path = "../ferrosa-storage", features = ["test-support"] }
 # yaml-rust2 rather than the unmaintained serde_yaml (RUSTSEC-2024-0449).
 yaml-rust2 = "0.13"
 serial_test = "3"
-rcgen = "0.14"
+rcgen.workspace = true
 rustls = { version = "0.23", features = ["ring"] }
 tokio-rustls = "0.26"
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
-tokio-tungstenite = "0.26"
+tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }
 # Real multi-node PROCESS test drives DROP TABLE over the PostgreSQL wire (there
 # is no cqlsh on this host), so the test needs a real Postgres client.
