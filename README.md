@@ -3,207 +3,190 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Status: Developer Preview](https://img.shields.io/badge/status-developer%20preview-orange)](#project-status)
 
-A Rust reimplementation of Apache Cassandra with S3-backed storage.
+Ferrosa is a distributed database written in Rust. One node can serve
+wide-column data over **CQL**, relational queries over the **PostgreSQL wire
+protocol**, property graphs over **Bolt and HTTP**, and RDF over **SPARQL**.
+An optional **Apache Arrow Flight** endpoint streams columnar data to analytics
+clients.
 
-Ferrosa is a developer-preview distributed database that targets the Cassandra CQL
-client surface. The current implementation supports a useful subset of CQL and common
-driver workflows, but it is not yet a drop-in Cassandra replacement. Under the hood, it replaces
-Cassandra's local-disk storage model with a write-behind architecture where ephemeral
-local storage serves as a fast cache and S3-compatible object storage provides
-durability.
+## Project status
 
-> **Status: Developer Preview.** Ferrosa is under active development. APIs, on-disk
-> formats, and configuration may change before a stable 1.0. Don't run it on data you
-> can't lose. Please report issues — we want to hear them.
+Ferrosa is in **developer preview**. Use it to evaluate a workload with your
+own driver, queries and data. Keep a recoverable copy of any data you care
+about. Configuration, storage formats and client behavior can change before 1.0.
 
-## Community and support
+The protocols share a storage engine. Each has its own query language, type
+mapping and transaction rules. A successful handshake tells you the client
+can connect. Before migrating, test the statements your application sends,
+including driver discovery, migrations, paging, retries and error handling.
 
-Join the [Ferrosa Discord](https://discord.gg/BTpKMp9HRM) to discuss deployments,
-ask questions, and report issues with the community and maintainers.
+## Choose a client
 
-## Quick Install
+These are loopback defaults. Check the effective configuration when using a
+package, container or remote cluster.
+
+| Interface | Default address | Typical use | Configuration |
+| --- | --- | --- | --- |
+| [CQL](ferrosa-cql/README.md) | `127.0.0.1:9042` | Cassandra drivers, prepared writes, partition reads, conditional updates | `[cql] bind` |
+| [PostgreSQL v3](ferrosa-postgres/README.md) | `127.0.0.1:5432` | SQL, prepared statements, transactions, bulk loads with `COPY FROM STDIN` | `[postgres] bind` |
+| [Bolt](ferrosa-graph/README.md) | `bolt://127.0.0.1:7687` | Cypher through a Neo4j driver | `[graph] bolt_port` and the graph bind IP |
+| [Graph HTTP](ferrosa-graph/src/http.rs) | `http://127.0.0.1:7474/graph/query` | Parameterized Cypher requests using JSON | `[graph] bind` |
+| [SPARQL HTTP](ferrosa-sparql/README.md) | `http://127.0.0.1:8080/sparql` | RDF queries and updates | `[sparql] bind` |
+| [Arrow Flight](ferrosa-flight/README.md) | `127.0.0.1:8815` | Arrow record batches over gRPC | `[flight] bind`, requires the `flight` build feature |
+
+The web console and readiness endpoint use `[web] bind` on port `9090`.
+Keep the internode port separate from client traffic.
+
+### How the data models fit together
+
+- **CQL** supports native protocol versions 3, 4 and 5. Design around partition
+  keys and clustering order. For vector search, choose one similarity function
+  per indexed column for `ANN OF` queries. Float vector indexes support
+  Euclidean distance, cosine similarity and dot product.
+- **SQL** uses the [SQL engine](ferrosa-sql/README.md) and shares row encoding
+  with CQL. Both simple queries and Parse/Bind/Execute are supported. The
+  default schema maps to the `public` keyspace. **SQL scans read local
+  replicas.** For a complete scan, the connected node must hold every
+  partition being scanned. Check replication for custom keyspaces and after
+  topology changes. Test your ORM's catalog queries, types and extensions
+  individually.
+- **Property graphs** use a keyspace with vertex and edge tables plus a
+  managed adjacency index. Bolt and Graph HTTP both accept Cypher. Use a
+  direct Bolt connection. Graph HTTP takes a JSON object with `keyspace`,
+  `query` and optional `params`. Check [Cypher coverage](ferrosa-graph/README.md)
+  for supported traversal patterns and indexing behavior before importing a
+  Neo4j workload.
+- **RDF** stores triples separately from property graphs. SPARQL uses the
+  `rdf` keyspace by default. Set `X-Keyspace` to select another one. Send
+  queries to `/sparql` and updates to `/sparql/update`. The endpoint supports
+  SPARQL 1.2 JSON results for supported queries. Full SPARQL 1.2 conformance
+  remains incomplete. For example, `LOAD` is unsupported.
+- **Flight** takes a CQL command in a Flight ticket or descriptor. For reads,
+  a CQL `SELECT` produces Arrow record batches. Use the Flight handshake to
+  obtain a bearer token. Check [type mappings](ferrosa-flight/README.md)
+  before choosing an export format.
+
+## Run a local node
+
+The installer supports macOS and Linux. It installs binaries under
+`~/.ferrosa/bin/` and configuration under `~/.ferrosa/config/`.
 
 ```bash
 curl -fsSL https://www.ferrosa.ai/install.sh | bash
 ```
 
-The installer detects your platform (macOS arm64/x86_64, Linux x86_64/aarch64),
-downloads the latest release into `~/.ferrosa/bin/`, writes a default config to
-`~/.ferrosa/config/`, and offers to register a launchctl/systemd unit and set CQL
-admin credentials.
+To build from source, use the [pinned Rust toolchain](rust-toolchain.toml).
+Run these commands from the repository root with the default ports available.
+If you already have an installation, copy the example file and set a fresh
+`[storage] data_dir` before starting the node. For a new data directory,
+set `FERROSA_SEED_ADMIN_PASSWORD` in the server environment to choose the
+initial password for `ferrosa_admin`. This does not reset an existing role.
 
-To build from source instead, see [Building](#testing) below.
+```bash
+cargo build --release -p ferrosa --bin ferrosa
+FERROSA_CONFIG="$PWD/config/ferrosa.example.toml" ./target/release/ferrosa
+```
 
-## Why Ferrosa?
+Add `--features flight` to the build command to include Arrow Flight.
+The [example configuration](config/ferrosa.example.toml) starts a local node
+with data under `~/.ferrosa/data`. Copy the file before changing paths or
+listener addresses. Graph and SPARQL are enabled by default. Use
+`[graph] enabled = false` or `[sparql] enabled = false` to disable them.
 
-Apache Cassandra is a proven distributed database based on the
-[Amazon Dynamo paper](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf).
-It works well, but carries decades of accumulated complexity: non-idiomatic Java for
-performance reasons, tightly coupled subsystems, and a storage engine designed around
-assumptions (cheap local disk, persistent nodes) that don't match cloud-native
-infrastructure.
+**Keep development nodes on loopback.** Development mode can seed roles with
+well-known passwords. Before exposing a node, configure unique credentials,
+TLS for clients and peers, and network access controls. The example file
+documents the startup checks for `FERROSA_MODE=production`.
 
-Ferrosa starts from a deep analysis of Cassandra's architecture — understanding what
-it does, what's essential, and what's accidental complexity — then builds a clean Rust
-implementation that takes advantage of modern hardware and cloud infrastructure.
+### Check the connection
 
-### Design Principles
+From a second terminal, check that the node reports `ready: true` and then
+run a small query through the interface your application uses. These commands
+assume a local development node. Substitute your login role and use the
+password prompt.
 
-- **S3 as the source of truth.** Nodes are ephemeral. SSTables live in object storage.
-  A new node can serve reads within seconds by fetching from S3, not hours of streaming.
-- **CQL compatibility target.** Ferrosa speaks CQL native protocol v3/v4 as the
-  default, well-tested driver surface. v5 is accepted for explicit conformance
-  testing and is being hardened for production driver use; see
-  `ferrosa-cql/specs/roadmap.md` for remaining v5 work. v6+ is rejected. Ferrosa
-  aims for wire-compatible behavior with Apache Cassandra 3.x/4.x/5.x drivers.
-- **Rust-native, not a transliteration.** Ferrosa is built as idiomatic Rust with clean
-  ownership boundaries, not a line-by-line port of Java code.
-- **Cassandra-shaped consistency model.** Tunable consistency levels (ONE, QUORUM, ALL)
-  are implemented in the storage/cluster stack and still require broader live-cluster
-  verification before production claims.
-- **Independent crates.** Each subsystem is a standalone Rust crate with its own tests
-  and documentation. `ferrosa-sstable` can read Cassandra SSTables and is useful on
-  its own for migration tooling.
+```bash
+curl -fsS http://127.0.0.1:9090/readyz
+export FERROSA_USER=ferrosa_admin
+
+cqlsh 127.0.0.1 9042 -u "$FERROSA_USER" -e 'SELECT release_version FROM system.local;'
+psql -X -h 127.0.0.1 -p 5432 -U "$FERROSA_USER" -d postgres -c 'SELECT 1 AS ok;'
+cypher-shell -a bolt://127.0.0.1:7687 -u "$FERROSA_USER" -d public 'RETURN 1 AS ok'
+```
+
+To try the HTTP endpoints with the same role, use HTTP Basic authentication.
+The graph query returns a constant and the RDF query checks whether the
+dataset contains any triples. A successful `false` result is normal on an
+empty dataset.
+
+```bash
+curl -fsS -u "$FERROSA_USER" http://127.0.0.1:7474/graph/query \
+  -H 'Content-Type: application/json' \
+  -d '{"keyspace":"public","query":"RETURN 1 AS ok"}'
+
+curl -fsS -u "$FERROSA_USER" -G http://127.0.0.1:8080/sparql \
+  -H 'Accept: application/sparql-results+json' \
+  --data-urlencode 'query=ASK { ?s ?p ?o }'
+```
 
 ## Architecture
 
 ```mermaid
-graph TB
-    subgraph Clients
-        D1[CQL Drivers]
-        D2[cqlsh]
-        D3[ferrosa-ctl<br/>CLI + TUI Monitor]
-        D4[Graph Clients<br/>Bolt / HTTP]
-    end
-
-    subgraph "Ferrosa Node"
-        CQL[ferrosa-cql<br/>CQL Protocol v5]
-        Graph[ferrosa-graph<br/>Cypher + Bolt v5]
-        Schema[ferrosa-schema<br/>DDL, Auth, Audit]
-        Cluster[ferrosa-cluster<br/>Raft, Routing, CL]
-        Index[ferrosa-index<br/>Secondary + Vector Indexes]
-        UDF[ferrosa-udf<br/>WASM Sandbox]
-        Storage[ferrosa-storage<br/>Memtable, Cache, Compaction, PITR]
-        SST[ferrosa-sstable<br/>BTI Read + Write]
-        Net[ferrosa-net<br/>Internode Protocol]
-        Web[Web Console<br/>Port 9090]
-    end
-
-    subgraph "Persistence"
-        NVMe[Ephemeral NVMe<br/>Local Cache]
-        S3[S3-Compatible Store<br/>Durable Storage]
-    end
-
-    subgraph "Other Ferrosa Nodes"
-        N2[Node 2]
-        N3[Node 3]
-    end
-
-    D1 & D2 -->|CQL Native Protocol v5| CQL
-    D3 -->|CQL + HTTP| CQL & Web
-    D4 -->|Bolt v5 / HTTP| Graph
-    CQL --> Schema
-    CQL --> Storage
-    CQL --> Cluster
-    CQL --> Index
-    CQL --> UDF
-    Graph --> Schema
-    Graph --> Storage
-    Cluster --> Storage
-    Index --> Storage
-    Cluster --> Net
-    Storage --> SST
-    SST --> NVMe
-    SST -.->|async upload| S3
-    Storage --> NVMe
-    Storage -.->|write-behind + PITR archive| S3
-    Net <-->|Internode| N2 & N3
-    Cluster -.->|Raft consensus| N2 & N3
+flowchart TD
+    C[Cassandra drivers] --> CQL[CQL]
+    F[Arrow Flight] --> CQL
+    P[PostgreSQL clients] --> SQL[SQL engine]
+    B[Bolt and Graph HTTP] --> G[Cypher engine]
+    R[SPARQL HTTP] --> RDF[RDF engine]
+    SQL --> S[Storage engine]
+    CQL --> S
+    G --> S
+    RDF --> S
+    S --> L[Local commit log and memtables]
+    L --> T[Local SSTables]
+    T -.-> O[Optional S3 storage]
 ```
 
-### Storage Model: Write-Behind Async S3
+The diagram shows how each interface reaches storage. Clustered nodes also
+exchange replica requests over the [internode protocol](ferrosa-net/README.md).
+Raft coordinates schema and topology changes. A client connecting through
+one listener should use that listener's transaction and consistency rules.
+Do not assume that requests sent through different protocols participate
+in a single transaction.
 
-Writes go to a local commit log and memtable, then acknowledge to the client based on
-the configured consistency level. SSTables are flushed to local ephemeral storage and
-asynchronously uploaded to S3. The commit log is also shipped to S3 on a short interval
-(configurable interval) for crash recovery.
+### Storage and recovery
 
-Data durability during the async upload window is protected by:
+The example configuration uses **local disk only**. The
+[storage engine](ferrosa-storage/README.md) records mutations in a commit
+log, serves recent writes from memtables and flushes immutable SSTables.
+Compaction merges [SSTables](ferrosa-sstable/README.md) in the background. Reads reconcile in-memory and
+persisted versions, including deletions.
 
-1. **Quorum writes** — data exists on multiple replicas before acknowledgment
-2. **Commit log shipping** — small, frequent uploads to S3 (seconds, not minutes)
-3. **Upload priority** — freshly-flushed SSTables upload before compaction output
-4. **Replica coordination** — at least one replica confirming S3 upload marks data fully durable
-5. **Increased quorum (optional)** — users can set write CL=ALL or higher RF for maximum durability during migration
+In a [cluster](ferrosa-cluster/README.md), replication determines which
+nodes own the data. For CQL, the requested consistency level determines how
+many replica responses a write needs. A single-node installation has no
+second replica to take over after disk loss.
 
-Reads check memtable first, then local SSTable cache, falling back to S3 on cache miss.
-Bloom filters and partition indices are always cached locally.
+S3-compatible storage is optional. When enabled, uploads happen
+asynchronously. A successful write can precede the upload of its log segment
+or SSTable. Keep local storage persistent and test recovery from the loss of
+a node and from backups before relying on a recovery target.
 
-Ferrosa 0.13 changes the in-memory shape of flushed SSTables: table views carry
-lightweight descriptors, open `SSTableReader` handles are routed through an
-engine-wide capped pool, large range/repair reads stream partition data instead
-of materializing tiers, and compaction inputs are pool-routed behind a global
-concurrency gate.
+### What to validate before deployment
 
-### SSTable Compatibility
+1. Run your driver's schema discovery, migrations and representative queries.
+   Check returned types, sort order, page boundaries and error codes.
+2. Exercise node loss and recovery at your intended replication and consistency
+   settings. Verify a restore against known data.
+3. Measure sustained load through flushes and compaction. Record the build,
+   hardware, dataset, client concurrency, error rate and tail latency alongside
+   throughput. See [Profiling](#profiling) for capture instructions.
 
-Ferrosa implements Cassandra's SSTable formats in phases:
+## Community and support
 
-- **BTI format** (trie-based, Cassandra 5.x default) — primary read/write format, implemented first
-- **Big format** (legacy) — read support planned for migrating older Cassandra deployments
-
-Storage I/O is abstracted behind `ReadAt`/`WriteAt` traits, enabling the same SSTable code to
-read from local files or S3. A future native Ferrosa format optimized for S3 access patterns
-is planned behind a feature flag.
-
-### Cluster Coordination
-
-- **Metadata consensus:** Raft (via `openraft`) for schema, topology, and token management
-- **Data consistency:** Cassandra-compatible tunable consistency levels
-- **Failure detection:** Heartbeat-based with configurable thresholds
-- **Internode protocol:** Custom binary protocol over TCP with TLS
-
-Distributed transactions (Accord-style) exist in the implementation and test specs, but public Jepsen-style verification is still a planned evidence item rather than a release guarantee.
-
-### PostgreSQL Wire Protocol (developer preview)
-
-Alongside CQL, Ferrosa speaks the PostgreSQL v3 wire protocol on port `5432` with
-SCRAM-SHA-256 auth, so standard clients (`psql`, `psycopg2`, `tokio-postgres`) connect
-to the same data. The current surface covers:
-
-- **Queries:** `SELECT` with projection, `WHERE` (`=`/`!=`/range, `AND`/`OR`/`NOT`),
-  inner `JOIN`, `GROUP BY` + `COUNT`/`SUM`/`MIN`/`MAX`/`AVG`, `HAVING`, `DISTINCT`,
-  `ORDER BY`/`LIMIT`/`OFFSET`, three-valued NULL logic, and no-`FROM` expression
-  selects (`SELECT 1`, `version()`).
-- **Writes:** single-row `INSERT`/`UPDATE`/`DELETE` (with `NULL` handling), sharing the
-  same storage engine and row encoder as the CQL path — a row written over Postgres
-  reads back identically over CQL.
-- **Transactions:** `BEGIN`/`COMMIT`/`ROLLBACK` protocol state (idle/in-txn/failed);
-  Accord-backed atomicity is in progress.
-
-Both the simple and extended (Parse/Bind/Execute) query protocols are supported. The
-front-end's behavior is continuously cross-checked against a real PostgreSQL 16 by a
-differential oracle in CI (the `postgres-oracle` job): the same data and SQL run against
-both systems and the result sets must agree; unsupported SQL fails loud rather than
-returning wrong rows. See [the PostgreSQL wire reference](docs/database/postgres.html)
-and [`specs/implemented/postgres-differential-oracle.md`](specs/implemented/postgres-differential-oracle.md).
-
-## Crates
-
-| Crate | Description |
-|-------|-------------|
-| `ferrosa` | Binary — composes all crates into the running database |
-| `ferrosa-cluster` | Raft metadata, node membership, tunable CL, request routing, hinted handoff |
-| `ferrosa-cql` | CQL native protocol v5, query parsing, execution, EXPLAIN |
-| `ferrosa-graph` | Graph query engine — Cypher parser, Bolt v5, adjacency index, HTTP endpoint |
-| `ferrosa-index` | Pluggable secondary indexes — B-tree, hash, composite, phonetic, vector |
-| `ferrosa-udf` | WASM-sandboxed user-defined functions and aggregates |
-| `ferrosa-storage` | Memtable, commit log, compaction, S3 write-behind, PITR, cache management |
-| `ferrosa-schema` | Table/keyspace definitions, auth, audit, system keyspaces |
-| `ferrosa-sstable` | Read/write BTI SSTables, trie indices, Bloom filter, compression |
-| `ferrosa-net` | Internode protocol, connection management, priority-lane RPC |
-| `ferrosa-ctl` | CLI admin tool with TUI monitoring, snapshot/restore commands |
-| `ferrosa-common` | Shared types: Token, PartitionKey, DecoratedKey, CQL types |
+Join the [Ferrosa Discord](https://discord.gg/BTpKMp9HRM) to discuss deployments
+and report issues. Include the server revision, client version, protocol and
+a minimal reproduction. Remove credentials and private data before sharing logs.
 
 ## Testing
 
@@ -218,17 +201,6 @@ cargo fmt --all -- --check
 
 See [PROFILE.md](PROFILE.md) for optimized profiling builds, runtime allocator
 settings, CPU profiling, and how to test or tune a profiling image.
-
-## Project Status
-
-Ferrosa is a developer-preview workspace with 18 Rust crates. Core single-node
-CQL/storage paths, graph/query experiments, secondary indexes, Raft-backed metadata
-coordination, anti-entropy repair, and PITR building blocks are implemented, but the
-public release is not yet production-hardened. Cluster bootstrap/rebalance,
-end-to-end Jepsen verification, full CQL/query conformance, arbitrary query CDC,
-complete observability backing tables, strict repair memory bounds under every
-SSTable-overlap shape, and binary vector sidecars remain tracked as proposed/open
-or verification work in [the specs](specs/README.md).
 
 ## Contributing
 
