@@ -221,6 +221,7 @@ async fn a_v0_41_10_node_decodes_what_this_build_sends() {
 fn this_build_decodes_what_a_v0_41_10_node_sends() {
     let state: Option<TxnState> = bincode::deserialize(RECOVER_3).expect("RecoverOK decode");
     let state = state.expect("the old node held the transaction");
+    assert!(state.deadline.is_none());
     let want = expected_old_state(3);
     assert_eq!(
         (state.txn_id, state.t0, state.t),
@@ -236,4 +237,23 @@ fn this_build_decodes_what_a_v0_41_10_node_sends() {
         state.deps.iter().copied().collect::<HashSet<_>>(),
         want.deps
     );
+}
+
+#[test]
+fn a_deadline_cannot_be_silently_lost_by_an_old_recovery_coordinator() {
+    let mut state = bincode::deserialize::<Option<TxnState>>(RECOVER_3)
+        .unwrap()
+        .unwrap();
+    let deadline = ferrosa_common::accord::WriteDeadline::from_epoch_ms(1000).unwrap();
+    state.deadline = Some(deadline);
+    state.result = Some(vec![1, 2, 3]);
+    let bytes = bincode::serialize(&Some(&state)).unwrap();
+    assert!(bincode::deserialize::<Option<OldTxnState>>(&bytes).is_err());
+    let decoded = bincode::deserialize::<Option<TxnState>>(&bytes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded.deadline, Some(deadline));
+    assert_eq!(decoded.phase, state.phase);
+    assert_eq!(decoded.result, state.result);
+    assert!(bincode::deserialize::<Option<TxnState>>(&bytes[..bytes.len() - 1]).is_err());
 }

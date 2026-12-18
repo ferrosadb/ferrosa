@@ -415,7 +415,7 @@ impl TxnPhase {
 /// Using a single variable is the EPaxos correctness bug documented by
 /// Sutra et al. (2019). The invariant `accepted_ballot <= max_ballot_seen`
 /// is checked after every mutation.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone)]
 pub struct TxnState {
     pub txn_id: TxnId,
     /// Coordinator's initial proposed timestamp.
@@ -440,8 +440,82 @@ pub struct TxnState {
 
     /// The instant this write must execute before, so a recovery coordinator
     /// obeys the same rule as the original one. `None` without a deadline.
-    #[serde(default)]
     pub deadline: Option<WriteDeadline>,
+}
+
+// Bincode has no missing-field marker. Appending an Option breaks old
+// replies and lets old readers ignore an actual deadline. Keep the first
+// four phase tags byte-identical to TxnPhase. Old readers reject tag 4.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum RecoveryPhase {
+    PreAccepted,
+    Accepted,
+    Committed,
+    Applied,
+    WithDeadline(TxnPhase, WriteDeadline),
+}
+
+// Borrow the potentially large dependencies and result when encoding.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecoveryState<D, R> {
+    txn_id: TxnId,
+    t0: Timestamp,
+    t: Timestamp,
+    t_max: Timestamp,
+    deps: D,
+    phase: RecoveryPhase,
+    max_ballot_seen: PromisedBallot,
+    accepted_ballot: AcceptedBallot,
+    result: R,
+}
+
+impl serde::Serialize for TxnState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let phase = match (self.deadline, self.phase) {
+            (Some(d), phase) => RecoveryPhase::WithDeadline(phase, d),
+            (None, TxnPhase::PreAccepted) => RecoveryPhase::PreAccepted,
+            (None, TxnPhase::Accepted) => RecoveryPhase::Accepted,
+            (None, TxnPhase::Committed) => RecoveryPhase::Committed,
+            (None, TxnPhase::Applied) => RecoveryPhase::Applied,
+        };
+        RecoveryState {
+            txn_id: self.txn_id,
+            t0: self.t0,
+            t: self.t,
+            t_max: self.t_max,
+            deps: &self.deps,
+            phase,
+            max_ballot_seen: self.max_ballot_seen,
+            accepted_ballot: self.accepted_ballot,
+            result: &self.result,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for TxnState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let state = RecoveryState::deserialize(deserializer)?;
+        let (phase, deadline) = match state.phase {
+            RecoveryPhase::PreAccepted => (TxnPhase::PreAccepted, None),
+            RecoveryPhase::Accepted => (TxnPhase::Accepted, None),
+            RecoveryPhase::Committed => (TxnPhase::Committed, None),
+            RecoveryPhase::Applied => (TxnPhase::Applied, None),
+            RecoveryPhase::WithDeadline(p, d) => (p, Some(d)),
+        };
+        Ok(Self {
+            txn_id: state.txn_id,
+            t0: state.t0,
+            t: state.t,
+            t_max: state.t_max,
+            deps: state.deps,
+            phase,
+            max_ballot_seen: state.max_ballot_seen,
+            accepted_ballot: state.accepted_ballot,
+            result: state.result,
+            deadline,
+        })
+    }
 }
 
 impl TxnState {
