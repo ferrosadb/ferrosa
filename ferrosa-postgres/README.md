@@ -41,6 +41,10 @@ visible to another transaction yet. The client might send a malformed row
 at the end or issue a rollback. Follow the [COPY handler](src/copy_stdin.rs)
 into the [transaction write set](src/txn_write_set.rs).
 
+For a table with a declared storage key, COPY and INSERT both reject a
+duplicate. The statement holds single-column keys inline and reuses their
+SQL values when checking earlier writes in the transaction.
+
 The write set keeps a bounded amount of data resident and can spill to a
 private staging file. A large load can therefore run short of scratch space
 even when the server has room for another input batch. The staging file is

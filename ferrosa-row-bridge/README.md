@@ -39,6 +39,13 @@ be made up of multiple cells. Compare the [Cassandra collection
 fixture](../ferrosa-sstable/tests/fixtures/cassandra_collections/README.md) with
 the final column the client receives.
 
+## Sharing repeated cells during a bulk insert
+
+[Row construction](src/row.rs) can reuse the preceding row’s immutable cell
+bytes when both the column index and encoded value match. The new row owns
+its timestamps, TTLs and tombstones. A different value goes through the
+regular encoder.
+
 ## Workspace connections
 
 - **Direct dependencies** · [ferrosa-common](../ferrosa-common/README.md), [ferrosa-jsonb](../ferrosa-jsonb/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-sstable](../ferrosa-sstable/README.md)

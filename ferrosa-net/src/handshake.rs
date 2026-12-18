@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use bytes::BytesMut;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use tokio_util::codec::Framed;
 use uuid::Uuid;
