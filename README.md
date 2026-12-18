@@ -62,42 +62,65 @@ Remove credentials and private data. [Report security issues privately](SECURITY
 
 ## How a write reaches object storage
 
-The protocol determines how Ferrosa turns a request into rows. The
-[storage engine](ferrosa-storage/README.md) records those rows in a local
-commit log and keeps them in memory until a flush writes an immutable
-file called an SSTable.
+In a cluster, [PostgreSQL](ferrosa-postgres/README.md) and
+[CQL](ferrosa-cql/README.md) transactions use [Accord](ferrosa-cluster/src/accord/transaction_commit.rs)
+to coordinate writes across replicas. PostgreSQL autocommit sends one
+statement through Accord. An explicit transaction sends its accumulated
+changes at `COMMIT`.
+
+**Dotted arrows carry data. Solid arrows show acknowledgements.**
 
 ```mermaid
 flowchart TD
-    F["Arrow Flight · DoPut or DoExchange"] -->|one INSERT per row| R["CQL router"]
-    C["CQL · INSERT"] --> R
-    R --> W["Row write path"]
-    G["Cypher · Bolt or HTTP"] -->|node and relationship rows| W
-    S["SPARQL · HTTP"] -->|RDF triple rows| W
-    P["PostgreSQL · INSERT or COPY"] --> T["Transaction commit"]
-    W --> E["Storage engine on each replica"]
-    T --> E
-    E --> L["Local commit log"]
-    L --> M["Memtable"]
-    M -->|flush| B["SSTable"]
-    B -.->|background upload| O["S3-compatible object storage"]
+    F["Arrow Flight"] -.->|one INSERT per row| C["Ordinary CQL insert"]
+    C -.-> W["Replicated row writes"]
+    G["Cypher over Bolt or HTTP"] -.->|nodes and relationships| W
+    S["SPARQL Update over HTTP"] -.->|RDF triples| W
+    P["PostgreSQL"] -.-> T["Accord transaction"]
+    Q["CQL transaction"] -.-> T
+    W -.-> R["Replicas for each partition key"]
+    T -.-> R
 ```
 
-- [Arrow Flight](ferrosa-flight/src/service.rs) sends each generated insert
-  through the [CQL router](ferrosa-cql/README.md) at consistency `ONE`.
-  A batch can fail after earlier rows have been written.
-- [Cypher](ferrosa-graph/README.md) stores nodes and relationships in graph
-  tables. [SPARQL Update](ferrosa-sparql/src/update.rs) writes RDF triples
-  to a separate table.
-- [PostgreSQL](ferrosa-postgres/README.md) stages changes inside an explicit
-  transaction until `COMMIT`. In autocommit mode, each statement commits
-  on its own.
+An ordinary CQL insert uses the client’s consistency level.
+[Arrow Flight](ferrosa-flight/src/service.rs) uses `ONE` for each insert,
+so earlier rows can succeed even if a later row fails.
+[Cypher](ferrosa-graph/README.md) writes graph tables and
+[SPARQL Update](ferrosa-sparql/src/update.rs) writes a separate RDF table.
 
-For a CQL insert at `QUORUM` with three
-replicas, the [coordinator](ferrosa-cluster/README.md) needs two replica
-acknowledgements. With background uploads enabled, both can arrive before
-the SSTable reaches the bucket. A restore from that bucket alone can miss
-acknowledged writes.
+### A transaction on three nodes
+
+A PostgreSQL client connects to node A and records a reading of 21 for
+sensor `west`. The `lab` keyspace has a **replication factor of three**,
+so A, B and C all store this partition. A coordinates the transaction
+and also holds a copy of the row.
+
+```mermaid
+flowchart TD
+    P["PostgreSQL client"] -.->|INSERT| A["Node A · Accord coordinator"]
+    A -.-> RA["Node A · local replica"]
+    A -.-> RB["Node B · replica"]
+    A -.-> RC["Node C · replica"]
+    RB -->|applied| Q["Node A · quorum confirmed"]
+    RC -->|applied| Q
+    Q -->|commit succeeded| P
+    RA -.->|flush| SA["SSTable on A"]
+    RB -.->|flush| SB["SSTable on B"]
+    RC -.->|flush| SC["SSTable on C"]
+    SA -.-> O["S3-compatible object storage"]
+    SB -.-> O
+    SC -.-> O
+```
+
+In this example, B and C confirm that they applied the write. Those two
+replies form a quorum for the partition. If a transaction spans several
+shards, [Accord checks each shard separately](ferrosa-cluster/src/accord/shard_quorum.rs).
+
+Each replica’s [storage engine](ferrosa-storage/README.md) records the write
+in its commit log and memtable. A flush writes the memtable to an immutable
+SSTable. With background uploads enabled, the client can receive a commit
+acknowledgement before any SSTable reaches the bucket. A restore from the
+bucket alone can therefore miss acknowledged writes.
 
 ## Reading an update after a flush
 
