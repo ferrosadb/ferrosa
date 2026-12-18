@@ -194,16 +194,16 @@ pub(crate) fn parse_frame(
 
 /// Read a big-endian `i16` from the front of an already-framed message body,
 /// failing loud if fewer than 2 bytes remain (a structurally short frame).
-fn read_i16(buf: &mut BytesMut) -> Result<i16, CodecError> {
-    if buf.len() < 2 {
+fn read_i16(buf: &mut impl Buf) -> Result<i16, CodecError> {
+    if buf.remaining() < 2 {
         return Err(CodecError::Malformed("expected i16, body too short"));
     }
     Ok(buf.get_i16())
 }
 
 /// Read a big-endian `i32` from the front of an already-framed message body.
-fn read_i32(buf: &mut BytesMut) -> Result<i32, CodecError> {
-    if buf.len() < 4 {
+fn read_i32(buf: &mut impl Buf) -> Result<i32, CodecError> {
+    if buf.remaining() < 4 {
         return Err(CodecError::Malformed("expected i32, body too short"));
     }
     Ok(buf.get_i32())
@@ -237,7 +237,7 @@ fn parse_parse(frame: &mut BytesMut) -> Result<Option<FrontendMessage>, CodecErr
 
 /// Read a count-prefixed list of i16 format codes (used for both the parameter
 /// and result format-code arrays in Bind).
-fn read_format_codes(frame: &mut BytesMut) -> Result<Vec<i16>, CodecError> {
+fn read_format_codes(frame: &mut impl Buf) -> Result<Vec<i16>, CodecError> {
     let n = read_i16(frame)?;
     if n < 0 {
         return Err(CodecError::Malformed("Bind: negative format-code count"));
@@ -249,9 +249,32 @@ fn read_format_codes(frame: &mut BytesMut) -> Result<Vec<i16>, CodecError> {
     Ok(codes)
 }
 
-/// Parse a `B` (Bind): portal, statement name, parameter format codes,
-/// parameter values (each i32 length + bytes; -1 = NULL), result format codes.
+/// The input frame stays alive only through synchronous parameter decoding.
+/// A portal owns typed values and never pins a connection's receive buffer.
+pub(crate) struct BindView<'a> {
+    pub portal: String,
+    pub stmt_name: String,
+    pub param_formats: Vec<i16>,
+    pub param_values: smallvec::SmallVec<[Option<&'a [u8]>; 8]>,
+    pub result_formats: Vec<i16>,
+}
+
 fn parse_bind(frame: &mut BytesMut) -> Result<Option<FrontendMessage>, CodecError> {
+    let bind = bind_view(frame)?;
+    Ok(Some(FrontendMessage::Bind {
+        portal: bind.portal,
+        stmt_name: bind.stmt_name,
+        param_formats: bind.param_formats,
+        param_values: bind
+            .param_values
+            .into_iter()
+            .map(|v| v.map(<[u8]>::to_vec))
+            .collect(),
+        result_formats: bind.result_formats,
+    }))
+}
+
+pub(crate) fn bind_view(frame: &mut BytesMut) -> Result<BindView<'_>, CodecError> {
     let portal = read_cstring_req(frame, "Bind: portal name not NUL-terminated")?;
     let stmt_name = read_cstring_req(frame, "Bind: statement name not NUL-terminated")?;
     let param_formats = read_format_codes(frame)?;
@@ -262,30 +285,33 @@ fn parse_bind(frame: &mut BytesMut) -> Result<Option<FrontendMessage>, CodecErro
             "Bind: negative parameter-value count",
         ));
     }
-    let mut param_values = Vec::with_capacity(nvals as usize);
+    let mut data = &frame[..];
+    let mut param_values = smallvec::SmallVec::new();
     for _ in 0..nvals {
-        let len = read_i32(frame)?;
+        let len = read_i32(&mut data)?;
         if len == -1 {
             param_values.push(None); // SQL NULL
         } else if len < 0 {
             return Err(CodecError::Malformed("Bind: invalid parameter length"));
         } else {
             let len = len as usize;
-            if frame.len() < len {
+            if data.len() < len {
                 return Err(CodecError::Malformed("Bind: parameter value truncated"));
             }
-            param_values.push(Some(frame.split_to(len).to_vec()));
+            let (value, rest) = data.split_at(len);
+            param_values.push(Some(value));
+            data = rest;
         }
     }
 
-    let result_formats = read_format_codes(frame)?;
-    Ok(Some(FrontendMessage::Bind {
+    let result_formats = read_format_codes(&mut data)?;
+    Ok(BindView {
         portal,
         stmt_name,
         param_formats,
         param_values,
         result_formats,
-    }))
+    })
 }
 
 /// Parse a `D` (Describe): one kind byte (`S` statement | `P` portal) + name.
@@ -606,6 +632,25 @@ mod tests {
             })
         );
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn bind_view_borrows_bytes_and_distinguishes_empty_from_null() {
+        let mut body = BytesMut::from(&b"\0\0\0\0"[..]);
+        body.put_i16(10);
+        body.put_i32(3);
+        let start = body.len();
+        body.extend_from_slice(b"abc");
+        body.put_i32(0);
+        for _ in 2..10 {
+            body.put_i32(-1);
+        }
+        body.put_i16(0);
+        let ptr = body[start..].as_ptr();
+        let bind = bind_view(&mut body).unwrap();
+        assert_eq!(bind.param_values[0].unwrap().as_ptr(), ptr);
+        assert_eq!(bind.param_values[1], Some(&b""[..]));
+        assert_eq!(&bind.param_values[2..], &[None; 8]);
     }
 
     #[test]

@@ -1621,30 +1621,30 @@ pub(crate) mod tests {
         use std::cell::Cell;
 
         thread_local! {
-            static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+            static COUNT: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
         }
 
         struct CountingAllocator;
 
-        fn record() {
+        fn record(size: usize) {
             let _ = COUNT.try_with(|count| {
                 if let Some(value) = count.get() {
-                    count.set(Some(value + 1));
+                    count.set(Some((value.0 + 1, value.1 + size)));
                 }
             });
         }
 
         unsafe impl GlobalAlloc for CountingAllocator {
             unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-                record();
+                record(layout.size());
                 unsafe { System.alloc(layout) }
             }
             unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-                record();
+                record(layout.size());
                 unsafe { System.alloc_zeroed(layout) }
             }
             unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-                record();
+                record(size);
                 unsafe { System.realloc(ptr, layout, size) }
             }
             unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -1656,6 +1656,10 @@ pub(crate) mod tests {
         static ALLOCATOR: CountingAllocator = CountingAllocator;
 
         pub fn count(f: impl FnOnce()) -> usize {
+            measure(f).0
+        }
+
+        pub fn measure(f: impl FnOnce()) -> (usize, usize) {
             struct Reset;
             impl Drop for Reset {
                 fn drop(&mut self) {
@@ -1664,7 +1668,7 @@ pub(crate) mod tests {
             }
             COUNT.with(|count| {
                 assert!(count.get().is_none());
-                count.set(Some(0));
+                count.set(Some((0, 0)));
             });
             let reset = Reset;
             f();

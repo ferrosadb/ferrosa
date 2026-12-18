@@ -95,6 +95,12 @@ TCP accept (server::serve)
        statement touches storage (42501 on denial)
 ```
 
+The connection loop decodes Bind synchronously from the receive frame.
+Up to eight parameter slices fit inline. Larger binds spill descriptors to
+a vector. Typed portal values outlive the frame. The owned codec entry
+point uses the same validation and materializes raw parameter bytes for
+callers that require them.
+
 Note: the sans-IO `connection::Connection` also contains a minimal `Ready`-phase
 fallback (it answers `Q` with `0A000` "not yet implemented"); the **real**
 post-auth path is `server::query_loop`, which is what every driver test and the

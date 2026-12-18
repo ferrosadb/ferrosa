@@ -126,7 +126,9 @@ latest change have not yet been measured.
 - **Extended query protocol** — `Parse`/`Bind`/`Describe`/`Execute`/`Sync`/`Close`
   with a per-connection [`Session`] (prepared statements + portals), `$N`
   parameter type inference (`ParameterDescription`), text + binary parameter and
-  result encodings, and Postgres error-skip-until-`Sync` semantics. `SELECT`,
+  result encodings, and Postgres error-skip-until-`Sync` semantics. The server
+  decodes Bind parameters from borrowed frame slices. Only typed values
+  survive in the portal. `SELECT`,
   no-`FROM` expression selects (incl. scalar subqueries), AND parameterized
   `INSERT` / `UPDATE` / `DELETE` can be prepared. This is the path
   `Ecto.Repo.insert/update/delete/all` drives. **DDL can be prepared too**

@@ -337,6 +337,41 @@ where
     query_loop(&mut stream, &mut frames, ctx, session, buf).await
 }
 
+enum Request {
+    Bound,
+    Message(FrontendMessage),
+}
+
+// Decode Bind inline while its frame is alive. Parse malformed frames even
+// during error recovery, but suppress portal changes and replies until Sync.
+fn next_request(
+    frames: &mut BytesMut,
+    session: &mut Session,
+    out: &mut BytesMut,
+    limits: &ferrosa_jsonb::Limits,
+) -> Result<Option<Request>, CodecError> {
+    let Some((tag, mut frame)) = codec::take_frame(frames)? else {
+        return Ok(None);
+    };
+    if tag != b'B' {
+        return Ok(codec::parse_frame(tag, frame)?.map(Request::Message));
+    }
+    let bind = codec::bind_view(&mut frame)?;
+    if !session.is_error_pending() {
+        session
+            .bind_values(
+                bind.portal,
+                bind.stmt_name,
+                &bind.param_formats,
+                &bind.param_values,
+                bind.result_formats,
+                limits,
+            )
+            .encode(out);
+    }
+    Ok(Some(Request::Bound))
+}
+
 /// Frame and serve queries — both the **simple** (`Q`) and **extended**
 /// (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`/`Close`) protocols — until the
 /// client terminates or the socket closes. `frames` is seeded with any
@@ -359,8 +394,13 @@ where
         if session.is_advisory_fenced() {
             return terminate_fenced(stream, &mut output).await;
         }
-        match codec::read_frontend(frames) {
-            Ok(Some(msg)) => {
+        match next_request(frames, &mut session, &mut output, &ctx.jsonb_limits) {
+            Ok(Some(Request::Bound)) => {
+                if output.len() >= RESPONSE_BUFFER_BYTES {
+                    flush_output(stream, &mut output).await?;
+                }
+            }
+            Ok(Some(Request::Message(msg))) => {
                 // `COPY ... FROM STDIN` is the one statement that cannot be answered in a single
                 // step: the client sends the payload only AFTER `CopyInResponse`. So it is driven
                 // here, where the frame buffer, the stream and the read buffer are in scope,
@@ -6860,6 +6900,92 @@ pub(crate) mod txn_atomicity_tests {
 
     fn pg_sync() -> Vec<u8> {
         pg_frame(b'S', &[])
+    }
+
+    // One prepared statement per connection. Keep the client, input buffer and
+    // reply validation outside thread-local allocator accounting.
+    fn measure_prepared_requests(n: usize, size: usize, execute: bool) -> (f64, f64) {
+        use tokio::io::AsyncReadExt;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_dir, ctx) = runtime.block_on(make_ctx());
+        let mut frames = BytesMut::new();
+        frames.extend_from_slice(&pg_parse("INSERT INTO kv (k,v) VALUES ($1,$2)", &[25, 25]));
+        let value = "v".repeat(size);
+        for i in 0..n {
+            frames.extend_from_slice(&pg_bind(&[&i.to_string(), &value], 0));
+            if execute {
+                frames.extend_from_slice(&pg_execute());
+                frames.extend_from_slice(&pg_sync());
+            }
+        }
+        if !execute {
+            frames.extend_from_slice(&pg_sync());
+        }
+        frames.extend_from_slice(&pg_frame(b'X', &[]));
+        let (mut client, mut server) = tokio::io::duplex(1 << 20);
+        let session = Session::new(superuser());
+        let start = std::time::Instant::now();
+        let (calls, bytes) = crate::mvcc::tests::allocation_probe::measure(|| {
+            runtime
+                .block_on(query_loop(
+                    &mut server,
+                    &mut frames,
+                    &ctx,
+                    session,
+                    &mut [0; 4096],
+                ))
+                .unwrap();
+        });
+        let elapsed = start.elapsed();
+        drop(server);
+        let mut reply = Vec::new();
+        runtime.block_on(client.read_to_end(&mut reply)).unwrap();
+        let tags: Vec<_> = backend_frames(&reply)
+            .into_iter()
+            .map(|(tag, _)| tag)
+            .collect();
+        let expected = if execute {
+            format!("1{}", "2CZ".repeat(n))
+        } else {
+            format!("1{}Z", "2".repeat(n))
+        };
+        assert_eq!(
+            tags,
+            expected.as_bytes(),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
+        let per = (calls as f64 / n as f64, bytes as f64 / n as f64);
+        eprintln!(
+            "execute={execute} n={n} payload={size} calls/op={:.3} bytes/op={:.2} ns/op={}",
+            per.0,
+            per.1,
+            elapsed.as_nanos() / n as u128
+        );
+        per
+    }
+
+    #[test]
+    fn bind_only_owns_one_text_payload() {
+        let small = measure_prepared_requests(128, 16, false);
+        let large = measure_prepared_requests(128, 4096, false);
+        assert!(
+            large.1 - small.1 <= 4096.0,
+            "extra payload copy: {small:?} {large:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "explicit allocation and timing microbenchmark"]
+    fn prepared_request_cost() {
+        for execute in [false, true] {
+            for n in [1, 1000] {
+                measure_prepared_requests(n, 600, execute);
+            }
+        }
     }
 
     /// The backend frames of a reply, as (tag, body).

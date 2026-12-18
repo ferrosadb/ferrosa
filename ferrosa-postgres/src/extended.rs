@@ -750,6 +750,25 @@ impl Session {
         result_formats: Vec<i16>,
         jsonb_limits: &ferrosa_jsonb::Limits,
     ) -> BackendMessage {
+        self.bind_values(
+            portal,
+            stmt_name,
+            param_formats,
+            param_values,
+            result_formats,
+            jsonb_limits,
+        )
+    }
+
+    pub(crate) fn bind_values<T: AsRef<[u8]>>(
+        &mut self,
+        portal: String,
+        stmt_name: String,
+        param_formats: &[i16],
+        param_values: &[Option<T>],
+        result_formats: Vec<i16>,
+        jsonb_limits: &ferrosa_jsonb::Limits,
+    ) -> BackendMessage {
         let Some(stmt) = self.statements.get(&stmt_name) else {
             self.mark_error();
             return error_response(
@@ -779,7 +798,7 @@ impl Session {
                 let format = param_format_for(param_formats, i);
                 // A declared OID is matched positionally; unspecified ⇒ 0.
                 let oid = stmt.param_oids.get(i).copied().unwrap_or(0);
-                decode_param_checked(format, oid, bytes.as_deref(), jsonb_limits)
+                decode_param_checked(format, oid, bytes.as_ref().map(AsRef::as_ref), jsonb_limits)
             })
             .collect();
         let params = match params {
