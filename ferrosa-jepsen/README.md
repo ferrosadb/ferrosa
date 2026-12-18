@@ -55,6 +55,10 @@ graph. It calls `ferrosa-sim` for the simulator-backed endurance path.
   clock (skew small/large, strobe), disk (slow/fail), WAN/cross-DC (`wan_bridge`),
   and `composed` multi-fault nemeses. Registries: `phase1` (7), `phase2` (18),
   `full` (25+ incl. WAN + composed).
+  On a Docker cluster, `kill-minority` and `partition-halves` act from the host
+  (`docker kill`/`start`, `docker network disconnect`/`connect`), so the node
+  image needs no extra tools. The other process, network, clock and disk faults
+  still need SSH. A fault command that exits non-zero fails the run.
 - **Checkers** (`checker/`):
   - **Linearizability** — a native Rust WGL-style backtracking checker
     (`check_linearizability`) with a single-value register model
@@ -126,7 +130,8 @@ graph. It calls `ferrosa-sim` for the simulator-backed endurance path.
     six T3 endpoints); those endpoints are always dialed as a real CQL cluster
     and are never torn down by the driver. The multi-DC tier rejects a missing
     live cluster rather than silently using `MockCqlSession`. Uses
-    `container_runtime()` (docker→podman).
+    `container_runtime()` (docker→podman). `FERROSA_NIGHTLY_IMAGE` names a node
+    image to run as it is; without it compose builds one from the checkout.
   - **Firecracker** (`firecracker.rs`, `cluster.rs`) — microVM provisioning
     primitives exist but are **not wired** into the orchestrator/run path;
     `cluster.rs` is the only consumer and is itself unreferenced.
@@ -165,6 +170,8 @@ ferrosa-jepsen report list                       # (report subcommands are stubs
   are gated behind the `live-infra-tests` feature and `panic!` with setup
   instructions when their `FERROSA_TEST_*` prerequisite is absent —
   `live_infra_contract.rs` pins that contract. Zero `#[ignore]`.
+  The `jepsen-docker-tests` job of `nightly-slow-tests.yml` runs the ones that
+  need a Docker cluster started from `tests/docker/`.
 
 The scheduled T3 workflow additionally opens every host-mapped CQL socket and
 requires a native-protocol v4 `OPTIONS` → `SUPPORTED` exchange before starting

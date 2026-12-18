@@ -62,6 +62,23 @@ pub enum NemesisExecutor {
     },
 }
 
+/// Run the container runtime on this host, failing when it does.
+async fn docker(args: &[&str]) -> Result<String> {
+    let runtime = crate::docker_provision::container_runtime();
+    let output = tokio::process::Command::new(runtime)
+        .args(args)
+        .output()
+        .await?;
+    let output = crate::ssh::CommandOutput {
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        exit_code: output.status.code().unwrap_or(255),
+    };
+    Ok(output
+        .required(&format!("{runtime} {}", args.join(" ")))?
+        .stdout)
+}
+
 impl NemesisContext {
     /// Build a Fly-backed context. Machine order must match `node_ips`, so the
     /// first half remains DC-A and the second half DC-B for WAN nemeses.
@@ -165,6 +182,15 @@ impl NemesisContext {
                 })
             }
         }
+    }
+
+    /// The containers of the "minority" partition, or `None` when the nodes
+    /// are not Docker containers.
+    fn minority_containers(&self) -> Option<&[String]> {
+        let NemesisExecutor::Docker { container_names } = &self.executor else {
+            return None;
+        };
+        Some(&container_names[(container_names.len() / 2) + 1..])
     }
 
     /// Get IPs for "majority" partition (more than half).
@@ -478,6 +504,33 @@ mod tests {
             names.len(),
             set.len(),
             "duplicate nemesis names in full registry"
+        );
+    }
+
+    /// Every fault sends its commands through a call that fails when the
+    /// command fails. A fault that was not applied must not read as applied.
+    #[test]
+    fn no_fault_ignores_the_exit_code_of_its_command() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/chaos");
+        let mut unchecked = Vec::new();
+        for file in [
+            "clock.rs",
+            "disk.rs",
+            "network.rs",
+            "process.rs",
+            "wan_bridge.rs",
+        ] {
+            let source = std::fs::read_to_string(dir.join(file)).expect("read fault source");
+            for (number, line) in source.lines().enumerate() {
+                if line.contains("ssh.exec(") {
+                    unchecked.push(format!("{file}:{}", number + 1));
+                }
+            }
+        }
+        assert!(
+            unchecked.is_empty(),
+            "{} commands whose failure is ignored: {unchecked:?}",
+            unchecked.len()
         );
     }
 

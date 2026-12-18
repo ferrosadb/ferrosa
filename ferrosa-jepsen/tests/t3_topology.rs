@@ -279,7 +279,8 @@ fn t3_topology_brings_up_two_dcs() {
 
     // Bring up.
     let up = Command::new(runtime)
-        .args(["compose", "-f", compose_str, "up", "-d", "--build"])
+        .args(["compose", "-f", compose_str])
+        .args(ferrosa_jepsen::docker_provision::compose_up_args())
         .status()
         .expect("spawn compose up");
     assert!(up.success(), "compose up failed");

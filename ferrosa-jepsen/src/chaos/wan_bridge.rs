@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 
 use super::{NemesisAction, NemesisContext};
@@ -7,14 +7,10 @@ use super::{NemesisAction, NemesisContext};
 /// fail loudly if the remote node rejects it. This keeps Fly and direct-SSH
 /// runs on the same fault semantics.
 async fn exec_required(ctx: &NemesisContext, node_index: usize, command: &str) -> Result<()> {
-    let output = ctx.exec_on(node_index, command).await?;
-    if output.exit_code != 0 {
-        anyhow::bail!(
-            "WAN chaos command failed on node {node_index} with {}: {}",
-            output.exit_code,
-            output.stderr
-        );
-    }
+    ctx.exec_on(node_index, command)
+        .await?
+        .required(command)
+        .with_context(|| format!("WAN chaos command on node {node_index}"))?;
     Ok(())
 }
 
@@ -157,13 +153,13 @@ impl NemesisAction for DcAsymmetric {
         // High latency on DC-A outbound.
         for ip in &ctx.node_ips[..mid] {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("tc qdisc add dev eth0 root netem delay 300ms")
+            ssh.exec_required("tc qdisc add dev eth0 root netem delay 300ms")
                 .await?;
         }
         // Low latency on DC-B outbound.
         for ip in &ctx.node_ips[mid..] {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("tc qdisc add dev eth0 root netem delay 50ms")
+            ssh.exec_required("tc qdisc add dev eth0 root netem delay 50ms")
                 .await?;
         }
         tracing::info!("Injected dc-asymmetric");
@@ -173,7 +169,7 @@ impl NemesisAction for DcAsymmetric {
     async fn heal(&self, ctx: &NemesisContext) -> Result<()> {
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("tc qdisc del dev eth0 root 2>/dev/null || true")
+            ssh.exec_required("tc qdisc del dev eth0 root 2>/dev/null || true")
                 .await?;
         }
         Ok(())
@@ -197,7 +193,7 @@ impl NemesisAction for DcFlap {
             let remote_list = remote_ips.join(" ");
 
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec(&format!(
+            ssh.exec_required(&format!(
                 concat!(
                     "nohup sh -c 'while true; do ",
                     "for r in {}; do ",
@@ -217,9 +213,10 @@ impl NemesisAction for DcFlap {
     async fn heal(&self, ctx: &NemesisContext) -> Result<()> {
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("pkill -f 'while true.*iptables' || true").await?;
-            ssh.exec("iptables -F INPUT").await?;
-            ssh.exec("iptables -F OUTPUT").await?;
+            ssh.exec_required("pkill -f 'while true.*iptables' || true")
+                .await?;
+            ssh.exec_required("iptables -F INPUT").await?;
+            ssh.exec_required("iptables -F OUTPUT").await?;
         }
         tracing::info!("Healed dc-flap");
         Ok(())
@@ -239,7 +236,7 @@ impl NemesisAction for DcLossy {
         let mid = ctx.node_ips.len() / 2;
         for ip in &ctx.node_ips[mid..] {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("tc qdisc add dev eth0 root netem loss 5% corrupt 1%")
+            ssh.exec_required("tc qdisc add dev eth0 root netem loss 5% corrupt 1%")
                 .await?;
         }
         tracing::info!("Injected dc-lossy on DC-B");
@@ -250,7 +247,7 @@ impl NemesisAction for DcLossy {
         let mid = ctx.node_ips.len() / 2;
         for ip in &ctx.node_ips[mid..] {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("tc qdisc del dev eth0 root 2>/dev/null || true")
+            ssh.exec_required("tc qdisc del dev eth0 root 2>/dev/null || true")
                 .await?;
         }
         Ok(())
