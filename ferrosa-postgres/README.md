@@ -1495,3 +1495,14 @@ COPY looks up schema markers with stack storage for common identifiers. A local
 commit retains key and row images, while the Accord encoder also retains physical
 partition routing. The account allocation regression uses one current-thread batch of
 1,000 four-column rows. It excludes background workers.
+
+## Write frames name their columns (t_91e466cd)
+
+A staged write's frame ends with the column layout its rows were built under,
+so a replica whose `ALTER TABLE` state differs stores each value under the right
+column or refuses it. See `ferrosa-cluster/specs/row-column-layout.md`.
+
+A statement on one node is protected the same way: a write planned before an
+ALTER is stored by column name, or refused so that the client can retry it
+(SQLSTATE 40001, not retried automatically). A read that decides a write, such as `SET c = c + 1`, is matched to the statement's
+columns by name.

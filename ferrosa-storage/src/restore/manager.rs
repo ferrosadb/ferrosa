@@ -109,6 +109,79 @@ impl RestoreManager {
         Ok((metadata, manifest))
     }
 
+    /// The schema stored with a snapshot, or `None` if it has none. Snapshots
+    /// taken before 0.8.7 could be written without one.
+    pub async fn load_snapshot_schema(
+        &self,
+        snapshot_name: &str,
+    ) -> ferrosa_common::Result<Option<ferrosa_schema::SchemaSnapshot>> {
+        let path = ObjectPath::from(format!(
+            "{}/snapshots/{}/schema.json",
+            self.prefix, snapshot_name
+        ));
+        let schema = self.get_bytes(&path).await?;
+        if schema.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_slice(&schema).map(Some).map_err(|e| {
+            ferrosa_common::Error::InvalidFormat(format!(
+                "failed to parse the schema of snapshot '{snapshot_name}' at {path}: {e}"
+            ))
+        })
+    }
+
+    /// Make the live manifest list what the restored snapshot lists.
+    ///
+    /// Files written after the snapshot leave the live manifest, or the next
+    /// snapshot or cold start would bring their rows back. They are not
+    /// deleted: a snapshot named `pre-restore-<unix_ms>` lists the manifest as
+    /// it was, and keeps them until it is deleted.
+    ///
+    /// Call this before the restored engine opens: an engine publishes to the
+    /// live manifest, and its new files would be taken for undone ones.
+    pub async fn make_live(
+        &self,
+        restored: &SnapshotMetadata,
+        manifest: &Manifest,
+    ) -> ferrosa_common::Result<()> {
+        let store = self.store.as_ref();
+        let (live, _version) = Manifest::load(store, &self.prefix).await?;
+        let undone = entries_only_in(&live, manifest);
+        if !undone.is_empty() {
+            let keeper = format!("pre-restore-{}", super::set_aside::unix_millis()?);
+            let schema = crate::manifest::load_schema_snapshot(store, &self.prefix)
+                .await?
+                .unwrap_or_default();
+            crate::snapshot::SnapshotManager::new(Arc::clone(&self.store), self.prefix.clone())
+                .create_snapshot(
+                    &keeper,
+                    &live,
+                    &schema,
+                    restored.commit_log_position,
+                    &restored.node_id,
+                    None,
+                    false,
+                )
+                .await?;
+            tracing::warn!(
+                snapshot = %restored.name,
+                kept_by = keeper,
+                sstables = undone.iter().map(|(_, ids)| ids.len()).sum::<usize>(),
+                "restore: files written after the snapshot leave the live manifest; a snapshot \
+                 keeps them until it is deleted"
+            );
+        }
+        if crate::manifest::probe_conditional_put_support(store).await {
+            manifest
+                .save_with_retry_and_removals(store, &self.prefix, &undone)
+                .await
+        } else {
+            manifest
+                .save_without_cas_and_removals(store, &self.prefix, &undone)
+                .await
+        }
+    }
+
     /// Downloads all SSTable component files referenced in `manifest` to
     /// `dest_dir`.
     ///
@@ -461,6 +534,26 @@ impl RestoreManager {
             ferrosa_common::Error::InvalidFormat(format!("failed to read bytes from {path}: {e}"))
         })
     }
+}
+
+/// Per table, the SSTables `live` lists and `restored` does not.
+fn entries_only_in(live: &Manifest, restored: &Manifest) -> Vec<(String, Vec<String>)> {
+    live.sstables
+        .iter()
+        .filter_map(|(table, entries)| {
+            let kept: std::collections::HashSet<&str> = restored
+                .sstables
+                .get(table)
+                .map(|entries| entries.iter().map(|e| e.id.as_str()).collect())
+                .unwrap_or_default();
+            let only: Vec<String> = entries
+                .iter()
+                .filter(|entry| !kept.contains(entry.id.as_str()))
+                .map(|entry| entry.id.clone())
+                .collect();
+            (!only.is_empty()).then(|| (table.clone(), only))
+        })
+        .collect()
 }
 
 /// Returns the hex-encoded SHA-256 digest of `data`.

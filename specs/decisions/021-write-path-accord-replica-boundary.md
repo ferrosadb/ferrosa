@@ -68,7 +68,7 @@ Two-part decision:
    cluster layer can own the whole drive + per-key `ParticipantSet` build. This
    is added with Phase 5, not now.
 
-Both mirror the codebase's dependency-inversion idiom — `Arc<dyn DataStore>`,
+Both mirror the codebase's dependency-inversion idiom —
 `Arc<dyn StorageApplier>`, the new `AccordTransport`, the planned
 `TransactionCommitter` (Phase 6) — so they are consistent, not novel.
 

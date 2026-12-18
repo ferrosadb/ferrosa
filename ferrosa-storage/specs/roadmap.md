@@ -316,7 +316,7 @@ open work lives in specs and the items below.
   front-ends (`ferrosa-cql`, `ferrosa-postgres`, `ferrosa-sparql`,
   `ferrosa-graph`).
 - Cluster routing/consensus — owned by `ferrosa-cluster`; this crate exposes the
-  `DataStore` seam it routes through.
+  `StorageEngine` API it routes to.
 
 ### Pump wiring acceptance (T-045)
 

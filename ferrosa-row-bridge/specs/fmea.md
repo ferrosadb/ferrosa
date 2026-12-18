@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-row-bridge
 doc: fmea
-last_updated: 2026-09-17
+last_updated: 2026-12-17
 ---
 
 # ferrosa-row-bridge — FMEA / Known Issues
@@ -63,3 +63,4 @@ severities are high.
 | RB-T151-03 | Fault flattened to text inside a collection, tuple or UDT | Nested corruption loses its type | 6 | 3 | 3 | 54 | `AssembleError.jsonb` and `HasJsonbFault` carry it to `RowDecodeError`. Tests: `nested_jsonb_corruption_keeps_the_typed_fault`, `corrupt_jsonb_cells_fail_the_read_with_the_typed_fault`. |
 | RB-T151-04 | `From<RowBridgeError> for CqlError` maps a jsonb fault to a client error (0x2200) on a path that calls `decode_value` outside the row bridge | Client sees a request error for a server data fault | 5 | 3 | 5 | 75 | Open: no such path known; key-component decodes in the `ferrosa-cql` bridge keep no fault. |
 | RB-T151-05 | `ferrosa-postgres` does not map `RowDecodeError` to a typed server error | PG SELECT of a corrupt cell may surface a generic error | 5 | 3 | 5 | 75 | Open: not verified in this packet. |
+| RB-T2f8f982c | A row key with no clustering bytes: `''` or `0x` for a table's only clustering column, or a null. Storage reads no clustering bytes as the partition | A DELETE of one row deleted every row of the partition and answered success | 10 | 4 | 9 | 360 → 10 | **Fixed:** `build_row` and `build_delete_row` take a `RowKey`; `RowKey::row` refuses an empty lone value, a null, a missing column, extra values, and a component over 65535 bytes in a compound key (the length prefix was cast `as u16`), naming the column. Test: `row_key_tests`. Residual: storing `''` as a real row needs a partition-delete marker distinct from the row key; until then such a row cannot be written. |

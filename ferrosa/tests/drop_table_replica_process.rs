@@ -220,17 +220,7 @@ fn spawn_child(
     cmd.spawn().expect("spawn ferrosa node")
 }
 
-fn spawn_node(
-    dir: tempfile::TempDir,
-    ports: Ports,
-    host_id: String,
-    cluster_name: &str,
-    seed: Option<&str>,
-) -> Node {
-    spawn_node_with_env(dir, ports, host_id, cluster_name, seed, &[])
-}
-
-/// [`spawn_node`] with extra environment for the node process.
+/// Start a node on `dir`, with extra environment for its process.
 fn spawn_node_with_env(
     dir: tempfile::TempDir,
     ports: Ports,
@@ -339,6 +329,15 @@ fn mesh_seed(nodes: &[Node], i: usize) -> String {
 /// restarted if any listener loses its port — a partial retry would change the
 /// mesh the seeds describe.
 fn start_mesh_cluster(alloc: &mut PortAllocator, cluster_name: &str) -> Vec<Node> {
+    start_mesh_cluster_with_env(alloc, cluster_name, &[])
+}
+
+/// [`start_mesh_cluster`] with extra environment for every node process.
+fn start_mesh_cluster_with_env(
+    alloc: &mut PortAllocator,
+    cluster_name: &str,
+    extra_env: &[(&str, &str)],
+) -> Vec<Node> {
     let mut last_failure = String::new();
     for attempt in 1..=STARTUP_ATTEMPTS {
         // Allocate every node's ports up front, so each node can be given the
@@ -388,12 +387,13 @@ fn start_mesh_cluster(alloc: &mut PortAllocator, cluster_name: &str) -> Vec<Node
                 "{d:02x}{d:02x}{d:02x}{d:02x}-{d:02x}{d:02x}-{d:02x}{d:02x}-\
                  {d:02x}{d:02x}-{d:02x}{d:02x}{d:02x}{d:02x}{d:02x}{d:02x}"
             );
-            spawned.push(spawn_node(
+            spawned.push(spawn_node_with_env(
                 dir,
                 *ports,
                 host_id,
                 cluster_name,
                 Some(&seeds_for(i)),
+                extra_env,
             ));
         }
 
@@ -1186,6 +1186,265 @@ async fn a_refused_drop_on_a_real_node_process_fails_loud_and_never_resurrects()
             "after restarting the applying node, the dropped rows came back: {rows:?}"
         ),
         Err(_) => { /* relation does not exist — the durable drop held */ }
+    }
+}
+
+// ── a node that was away for the DROP ─────────────────────────────────────────
+
+/// Run `sql` until it succeeds. Right after formation the `public` keyspace and
+/// the Accord peer set are still being completed, and statements are refused.
+async fn run_once_formed(nodes: &[Node], client: &Client, sql: &str) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while let Err(e) = client.batch_execute(sql).await {
+        assert!(
+            Instant::now() < deadline,
+            "{sql}: never succeeded: {}{}",
+            describe(&e),
+            dump_all_logs(nodes, 40)
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Wait until `node`'s log since its last start contains `line`.
+async fn wait_log(node: &mut Node, line: &str, budget: Duration) {
+    let started = Instant::now();
+    loop {
+        let log = std::fs::read_to_string(node.log_path()).unwrap_or_default();
+        if log.contains(line) {
+            return;
+        }
+        if let Some(gone) = node_gone_message(node, started) {
+            panic!("{gone}");
+        }
+        assert!(
+            started.elapsed() < budget,
+            "node {} never logged {line:?}:\n{}",
+            node.host_id,
+            tail(&log, 80)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// t_d3bbf145. One node is down while a table is dropped. When it comes back it
+/// still holds the table and its rows. It sends the cluster every table it
+/// holds, so the dropped table could be created again on all nodes. It must
+/// stay dropped everywhere, and the name must be free for a new, empty table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_dropped_while_a_node_was_down_stays_dropped_when_it_returns() {
+    let cluster_name = format!("missed-drop-{}", std::process::id());
+    let mut alloc = PortAllocator::new();
+    let mut nodes = start_mesh_cluster(&mut alloc, &cluster_name);
+    let leader = wait_cluster_ddl_ready(&nodes, Duration::from_secs(240)).await;
+    let away = (leader + 1) % N_NODES;
+
+    let client = pg_connect(nodes[leader].ports.pg).await;
+    let create = format!("CREATE TABLE {TABLE} (id int PRIMARY KEY, v text)");
+    run_once_formed(&nodes, &client, &create).await;
+    run_once_formed(
+        &nodes,
+        &client,
+        &format!("INSERT INTO {TABLE} (id, v) VALUES (1, '{OLD_VALUE}')"),
+    )
+    .await;
+
+    nodes[away].stop();
+    client
+        .batch_execute(&format!("DROP TABLE {TABLE}"))
+        .await
+        .unwrap_or_else(|e| panic!("DROP with one node down: {}", describe(&e)));
+
+    let seed = mesh_seed(&nodes, away);
+    nodes[away].restart(&cluster_name, Some(&seed));
+    // Its tables have been sent to the leader once it says so.
+    wait_log(
+        &mut nodes[away],
+        "every local keyspace and table reached the leader",
+        Duration::from_secs(120),
+    )
+    .await;
+    wait_ready(&mut nodes[away], Duration::from_secs(90));
+    // Committed after whatever the returning node sent, so a node that has
+    // this table has applied all of that too.
+    run_once_formed(
+        &nodes,
+        &client,
+        "CREATE TABLE missed_drop_marker (id int PRIMARY KEY)",
+    )
+    .await;
+
+    let mut found = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let c = pg_connect(node.ports.pg).await;
+        run_once_formed(&nodes, &c, "SELECT id FROM missed_drop_marker").await;
+        if let Ok(rows) = read_rows(&c).await {
+            found.push(format!(
+                "node {i}{}: {rows:?}",
+                if i == away { " (was down)" } else { "" }
+            ));
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "the dropped table is back, with these rows: {found:?}{}",
+        dump_all_logs(&nodes, 30)
+    );
+}
+
+/// About 8 minutes: with a member down every filler statement takes the whole 5 s
+/// DDL limit (t_3c5eef9f).
+#[cfg(feature = "slow-tests")]
+mod compaction {
+    use super::*;
+
+    /// Nested, so the name contains the `::slow::` that CI selects on.
+    mod slow {
+        use super::*;
+
+        /// Log entries openraft keeps after a snapshot (`max_in_snapshot_log_to_keep`).
+        /// A member that missed fewer replays them; one that missed more gets the
+        /// snapshot instead.
+        const KEPT_LOG_ENTRIES: usize = 1000;
+
+        /// Put more schema changes in the leader's log than a snapshot keeps there.
+        ///
+        /// Setup only needs the entries in the log. When applying falls more than 5 s
+        /// behind, the leader answers "unconfirmed" for a change it has logged, or
+        /// "already exists" if the table appeared meanwhile (t_3c5eef9f). Every name here
+        /// is used once, so both mean the entry is in the log. They are counted and
+        /// printed; any other error fails the test.
+        async fn outrun_the_kept_log(nodes: &[Node], leader: usize) {
+            const CONNECTIONS: usize = 20;
+            let each = (KEPT_LOG_ENTRIES + 200) / CONNECTIONS;
+            let mut workers = tokio::task::JoinSet::new();
+            for worker in 0..CONNECTIONS {
+                let port = nodes[leader].ports.pg;
+                workers.spawn(async move {
+                    let client = pg_connect(port).await;
+                    let mut unconfirmed = 0usize;
+                    for i in 0..each {
+                        let statement =
+                            format!("CREATE TABLE filler_{worker}_{i} (id int PRIMARY KEY)");
+                        if let Err(e) = client.batch_execute(&statement).await {
+                            let why = describe(&e);
+                            let logged = why.contains("the DDL is unconfirmed")
+                                || why.contains("SQLSTATE 42P07");
+                            if !logged {
+                                return Err(format!("{statement}: {why}"));
+                            }
+                            unconfirmed += 1;
+                        }
+                    }
+                    Ok(unconfirmed)
+                });
+            }
+            let mut unconfirmed = 0;
+            while let Some(done) = workers.join_next().await {
+                match done.expect("a filler connection panicked") {
+                    Ok(count) => unconfirmed += count,
+                    Err(why) => panic!("{why}{}", dump_all_logs(nodes, 40)),
+                }
+            }
+            eprintln!("setup: {unconfirmed} filler statements were logged but refused");
+        }
+
+        /// As above, but the node is away for so long that the DROP has left the log.
+        /// It gets a snapshot, and nothing in that says the table was dropped.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_table_dropped_while_a_node_was_down_stays_dropped_after_log_compaction() {
+            let cluster_name = format!("missed-drop-snap-{}", std::process::id());
+            let mut alloc = PortAllocator::new();
+            let mut nodes = start_mesh_cluster_with_env(
+                &mut alloc,
+                &cluster_name,
+                &[("FERROSA_RAFT_SNAPSHOT_LOGS", "50")],
+            );
+            let leader = wait_cluster_ddl_ready(&nodes, Duration::from_secs(240)).await;
+            let away = (leader + 1) % N_NODES;
+
+            let client = pg_connect(nodes[leader].ports.pg).await;
+            let create = format!("CREATE TABLE {TABLE} (id int PRIMARY KEY, v text)");
+            run_once_formed(&nodes, &client, &create).await;
+            run_once_formed(
+                &nodes,
+                &client,
+                &format!("INSERT INTO {TABLE} (id, v) VALUES (1, '{OLD_VALUE}')"),
+            )
+            .await;
+
+            nodes[away].stop();
+            client
+                .batch_execute(&format!("DROP TABLE {TABLE}"))
+                .await
+                .unwrap_or_else(|e| panic!("DROP with one node down: {}", describe(&e)));
+            let filling = Instant::now();
+            outrun_the_kept_log(&nodes, leader).await;
+            eprintln!(
+                "compacted the DROP out of the log in {:?}",
+                filling.elapsed()
+            );
+
+            let seed = mesh_seed(&nodes, away);
+            nodes[away].restart(&cluster_name, Some(&seed));
+            // It sends its tables in name order, so the dropped one goes before every
+            // filler. Stop when the table is back, or when there is nothing left to send.
+            let returned = Instant::now();
+            loop {
+                let log = std::fs::read_to_string(nodes[away].log_path()).unwrap_or_default();
+                let sent_all = log.contains("every local keyspace and table reached the leader");
+                if sent_all || read_rows(&client).await.is_ok() {
+                    break;
+                }
+                assert!(
+                    returned.elapsed() < Duration::from_secs(300),
+                    "the returning node never finished sending its tables{}",
+                    dump_all_logs(&nodes, 60)
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            run_once_formed(
+                &nodes,
+                &client,
+                "CREATE TABLE missed_drop_marker (id int PRIMARY KEY)",
+            )
+            .await;
+
+            let mut wrong = Vec::new();
+            for (i, node) in nodes.iter().enumerate().filter(|(i, _)| *i != away) {
+                let c = pg_connect(node.ports.pg).await;
+                run_once_formed(&nodes, &c, "SELECT id FROM missed_drop_marker").await;
+                if let Ok(rows) = read_rows(&c).await {
+                    wrong.push(format!("node {i} has the dropped table again: {rows:?}"));
+                }
+            }
+            match wait_ready_outcome(&mut nodes[away], Duration::from_secs(90)) {
+                Err(why) => wrong.push(format!("the node that was down never rejoined: {why}")),
+                Ok(()) => {
+                    let c = pg_connect(nodes[away].ports.pg).await;
+                    if let Ok(rows) = read_rows(&c).await {
+                        wrong.push(format!("the node that was down still has it: {rows:?}"));
+                    }
+                }
+            }
+            let log = std::fs::read_to_string(nodes[away].log_path()).unwrap_or_default();
+            assert!(
+                log.contains("installed a peer snapshot") || log.contains("install_full_snapshot"),
+                "setup: the returning node replayed the log, so the DROP was still in it:\n{}",
+                tail(&log, 60)
+            );
+            let refusals: Vec<&str> = log
+                .lines()
+                .filter(|l| l.contains("snapshot") && (is_fatal_line(l) || l.contains("install")))
+                .take(6)
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "{}\nsnapshot lines on the node that was down:\n{}",
+                wrong.join("\n"),
+                refusals.join("\n")
+            );
+        }
     }
 }
 

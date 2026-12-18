@@ -714,6 +714,14 @@ writes output bytes, and unlimited anchor/PULL batches can still materialize.
 
 A `MATCH … CREATE` statement without `RETURN` sends no records, including when the match is empty. Declared non-frozen `list<text>` and `list<varchar>` relationship properties preserve order and duplicates. The graph writer accepts 1 to 16,384 strings per list and rejects mixed values. It uses the shared `ferrosa-row-bridge` collection codec.
 
+### Writes during an ALTER TABLE
+
+A write names the columns it was planned under, and so does each mutation of an
+explicit transaction. If an ALTER moved one of them, the write is stored by name
+or refused with nothing stored: HTTP 503, Bolt
+`Neo.TransientError.Transaction.Outdated`. Reads still decode by position, so
+`SET n.x = n.x + 1` is not protected yet (t_ebc63cd6).
+
 ### Cypher write results and counts
 
 A relationship created between matched nodes can project its type and properties. A node MERGE can apply ON CREATE SET and ON MATCH SET and return the resulting values. SET accepts a literal property map with `+=`. REMOVE can return the changed property, and DELETE or DETACH DELETE can return a count of one deleted variable. An unfiltered `MATCH (n) RETURN count(n)` counts all declared vertex labels in the selected keyspace. An unfiltered `MATCH (n) DETACH DELETE n` deletes across those labels.

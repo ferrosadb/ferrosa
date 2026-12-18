@@ -268,7 +268,7 @@ pub use row::{
     partition_to_rows_with_storage_mapping, projected_column_raw_encodable,
     projected_storage_to_table, visit_partition_rows_with_clustering,
     write_partition_raw_rows_projected, write_partition_raw_rows_with_storage_mapping,
-    OwnedPartitionRows,
+    OwnedPartitionRows, RowKey,
 };
 
 // Liveness helpers are re-exported for `ferrosa-cql`'s remaining metadata

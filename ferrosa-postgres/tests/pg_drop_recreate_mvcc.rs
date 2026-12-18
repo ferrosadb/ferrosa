@@ -310,7 +310,12 @@ fn replica_write(
 ) -> ferrosa_cluster::accord::apply::ApplyMutation {
     use ferrosa_common::CqlValue;
     let key = ferrosa_row_bridge::build_decorated_key(&[CqlValue::Int(id)], &[]).unwrap();
-    let row = ferrosa_row_bridge::build_row(&[(0, CqlValue::Int(value))], &[], 1, None);
+    let row = ferrosa_row_bridge::build_row(
+        &[(0, CqlValue::Int(value))],
+        ferrosa_row_bridge::RowKey::partition(),
+        1,
+        None,
+    );
     let mutation = ferrosa_storage::Mutation::new(
         table.keyspace.clone(),
         table.name.clone(),

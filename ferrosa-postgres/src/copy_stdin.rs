@@ -840,7 +840,12 @@ mod tests {
         ];
         let mut output = None;
         let total = crate::mvcc::tests::allocation_probe::count(|| {
-            output = Some(ferrosa_row_bridge::build_row(&cells, &[], 42, None));
+            output = Some(ferrosa_row_bridge::build_row(
+                &cells,
+                ferrosa_row_bridge::RowKey::partition(),
+                42,
+                None,
+            ));
         });
         let row = output.unwrap();
         assert_eq!(

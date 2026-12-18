@@ -487,14 +487,20 @@ impl Writer<'_> {
         let timestamp = crate::query::dml_timestamp();
         let key = ferrosa_row_bridge::build_decorated_key(pk, &[])
             .map_err(|e| error_response("22000", &e.to_string()))?;
-        let row = ferrosa_row_bridge::build_row(&cells, ck, timestamp, None);
+        let row = ferrosa_row_bridge::build_row(
+            &cells,
+            crate::query::row_key(meta, ck)?,
+            timestamp,
+            None,
+        );
         Ok(Mutation::new(
             self.target.ks.clone(),
             self.target.table.clone(),
             key,
             vec![Arc::new(row)],
             timestamp,
-        ))
+        )
+        .planned_under(&crate::query::planned_columns(meta)?))
     }
 
     /// D13: queue the row's trigger event (`OLD` is the new row with the assigned columns put
@@ -545,7 +551,13 @@ impl Writer<'_> {
         }
         crate::pg_fk::check_parent_row(self.env.engine, self.snap, self.target.meta, &values)
             .map_err(|(code, message)| error_response(&code, &message))?;
-        crate::query::build_delete_mutation(&self.target.ks, &self.target.table, pk, ck)
+        crate::query::build_delete_mutation(
+            &self.target.ks,
+            &self.target.table,
+            self.target.meta,
+            pk,
+            ck,
+        )
     }
 }
 

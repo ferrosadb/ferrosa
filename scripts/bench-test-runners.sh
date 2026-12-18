@@ -15,7 +15,7 @@ set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 SELECT=(--all-features --workspace --lib --tests
-        --exclude ferrosa-jepsen --exclude ferrosa-loadgen)
+        --exclude ferrosa-jepsen)
 
 # Exactly the ci.yml "Run tests" exclusion set. Keep in sync if that changes.
 # ci.yml additionally excludes the whole `accord_apply_decode_residency` binary
@@ -26,12 +26,9 @@ SKIP=(--skip ::slow:: --skip accord::perf --skip conflict_index_residency_projec
       --skip apply_writeset_borrowed_does_not_hold_the_decoded_batch_resident
       --skip a_materialized_decoded_batch_trips_the_residency_guard
       --skip a_retained_input_payload_trips_the_residency_guard
-      --skip batch_atomicity --skip pause_resume
-      --skip recovery_coordinator --skip cassandra_reads_compacted
-      --skip compaction_end_to_end_pipeline --skip dep_wait_ordering
-      --skip lwt_batch_atomicity_all --skip clock_skew_large_preaccept --skip binary_
-      --skip concurrent_write --skip many_flushes --skip flush_2000 --skip single_writer
-      --skip write_flush_compact --skip reads_never_panic_on_arbitrary_content
+      --skip cassandra_reads_compacted
+      --skip compaction_end_to_end_pipeline
+      --skip reads_never_panic_on_arbitrary_content
       --skip corrupt_sstable_bytes_never_panic_never_oom
       --skip peak_resident_readers_within_cap --skip streaming_equals_single_pass
       --skip bounded_fetch_reassembles_to_single_pass --skip read_merge_is_lww_no_data_loss
@@ -43,7 +40,7 @@ SKIP=(--skip ::slow:: --skip accord::perf --skip conflict_index_residency_projec
 
 echo "=== warming the build (shared target dir) ==="
 cargo build --all-features --workspace --lib --tests \
-  --exclude ferrosa-jepsen --exclude ferrosa-loadgen >/dev/null 2>&1
+  --exclude ferrosa-jepsen >/dev/null 2>&1
 echo "warm."
 
 # ci.yml builds the asc bundle before testing and points FERROSA_ASC_BUNDLE at it.

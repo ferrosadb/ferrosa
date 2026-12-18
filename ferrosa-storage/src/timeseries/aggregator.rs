@@ -3,6 +3,7 @@
 //! The aggregator inserts into ring buffers inline on the write path and
 //! sends consolidation tasks to an async worker via a bounded channel.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +13,9 @@ use parking_lot::Mutex;
 use dashmap::DashMap;
 use smallvec::SmallVec;
 
+use ferrosa_sstable::types::Row;
+
+use crate::column_layout::{ColumnLayout, UnknownColumn};
 use crate::commitlog::config::TableId;
 use crate::commitlog::mutation::Mutation;
 use crate::observer::{ObserverMode, WriteObserver};
@@ -104,6 +108,9 @@ pub struct TimeSeriesAggregator {
     table_id: TableId,
     /// Column indices to extract from mutations (by position in cells vec).
     value_column_indices: Vec<u16>,
+    /// The columns `value_column_indices` are positions in. `None` reads a
+    /// write's cells by the numbers they have.
+    source_columns: Option<Arc<ColumnLayout>>,
     /// CQL type names for each column (e.g., "double", "float", "int", "bigint").
     /// When present, enables type-aware decoding via `decode_typed_numeric`.
     /// Must be the same length as `value_column_indices`.
@@ -154,6 +161,7 @@ impl TimeSeriesAggregator {
             config,
             table_id,
             value_column_indices,
+            source_columns: None,
             column_types: vec![],
             timestamp_unit: TimeSeriesTimestampUnit::Micros,
             rings: DashMap::new(),
@@ -190,6 +198,14 @@ impl TimeSeriesAggregator {
         let mut agg = Self::new(config, table_id, value_column_indices, task_tx);
         agg.column_types = column_types;
         agg
+    }
+
+    /// Read each write by the names of `columns`: a write stored just after an
+    /// ALTER is numbered by the new columns, and this aggregator is replaced
+    /// only a moment later.
+    pub fn with_source_columns(mut self, columns: Arc<ColumnLayout>) -> Self {
+        self.source_columns = Some(columns);
+        self
     }
 
     pub fn with_timestamp_unit(mut self, timestamp_unit: TimeSeriesTimestampUnit) -> Self {
@@ -494,6 +510,28 @@ impl TimeSeriesAggregator {
         }
     }
 
+    /// The rows of `mutation` numbered by this aggregator's columns, or `None`
+    /// (logged and counted) when a column changed type.
+    fn source_rows<'m>(&self, mutation: &'m Mutation) -> Option<Cow<'m, [Arc<Row>]>> {
+        let Some(columns) = &self.source_columns else {
+            return Some(Cow::Borrowed(&mutation.rows));
+        };
+        match mutation.rows_numbered_by(columns, UnknownColumn::Omit) {
+            Ok(rows) => Some(rows),
+            Err(error) => {
+                tracing::warn!(
+                    table = %self.table_id,
+                    %error,
+                    "time-series consolidation skipped a write of another schema"
+                );
+                if let Some(metrics) = &self.shared_metrics {
+                    metrics.decode_failures.fetch_add(1, Ordering::Relaxed);
+                }
+                None
+            }
+        }
+    }
+
     fn extract_values(
         &self,
         row: &ferrosa_sstable::types::Row,
@@ -612,8 +650,11 @@ impl WriteObserver for TimeSeriesAggregator {
 
     fn on_write(&self, _table: &TableId, mutation: &Mutation) -> Vec<Mutation> {
         let partition_key = mutation.key.key.as_bytes().to_vec();
+        let Some(rows) = self.source_rows(mutation) else {
+            return Vec::new();
+        };
 
-        for row in &mutation.rows {
+        for row in rows.iter() {
             let Some((timestamp, values)) = self.extract_values(row) else {
                 continue;
             };
@@ -820,6 +861,7 @@ mod tests {
         use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 
         Mutation {
+            layout: None,
             mutation_id: [0x57u8; 16],
             keyspace: "ks".to_string(),
             table: "sensor".to_string(),
@@ -876,6 +918,52 @@ mod tests {
         }
     }
 
+    fn layout_of(columns: &[(&str, &str)]) -> Arc<ColumnLayout> {
+        let columns: Vec<_> = columns
+            .iter()
+            .map(|(name, cql)| ferrosa_common::schema::ColumnDefinition {
+                name: (*name).to_string(),
+                type_name: format!("org.apache.cassandra.db.marshal.{cql}Type"),
+            })
+            .collect();
+        Arc::new(ColumnLayout::from_columns(&[], &columns).unwrap())
+    }
+
+    /// Between an ALTER of the source and this aggregator's replacement, a
+    /// write is numbered by the new columns: `a` is now where `value` was.
+    #[test]
+    fn a_write_numbered_by_newer_columns_is_read_by_name() {
+        let config = ConsolidationConfig {
+            interval: std::time::Duration::from_secs(10),
+            functions: vec![ConsolidationFn::Avg],
+            ..ConsolidationConfig::default()
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<ConsolidationTask>(8);
+        let table = TableId::new("ks", "sensor");
+        let metrics = Arc::new(ConsolidationMetrics::new());
+        let aggregator =
+            TimeSeriesAggregator::with_metrics(config, table.clone(), vec![0], tx, metrics.clone())
+                .with_source_columns(layout_of(&[("value", "Double")]));
+
+        // Only `a` is written: nothing to aggregate.
+        let newer = layout_of(&[("a", "Double"), ("value", "Double")]);
+        let of_a = make_double_mutation("sensor-1", 0, 99.0).planned_under(&newer);
+        aggregator.on_write(&table, &of_a);
+        assert_eq!(aggregator.ring_count(), 0, "`a` was read as `value`");
+
+        let mut of_value = make_double_mutation("sensor-1", 0, 7.0).planned_under(&newer);
+        Arc::make_mut(&mut of_value.rows[0]).cells[0].0 = 1;
+        aggregator.on_write(&table, &of_value);
+        assert_eq!(aggregator.ring_count(), 1);
+
+        // A changed type is skipped and counted, never decoded as a double.
+        let retyped = layout_of(&[("value", "Long")]);
+        let of_long = make_double_mutation("sensor-2", 0, 7.0).planned_under(&retyped);
+        aggregator.on_write(&table, &of_long);
+        assert_eq!(aggregator.ring_count(), 1);
+        assert_eq!(metrics.decode_failures.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn aggregator_on_write_inserts_into_ring() {
         use ferrosa_common::key::{DecoratedKey, PartitionKey};
@@ -900,6 +988,7 @@ mod tests {
         // Simulate a write with a double value (8 bytes, big-endian).
         let value_bytes = 42.0_f64.to_be_bytes().to_vec();
         let mutation = Mutation {
+            layout: None,
             mutation_id: [0x50u8; 16],
             keyspace: "ks".to_string(),
             table: "sensor_1s".to_string(),
@@ -944,6 +1033,7 @@ mod tests {
         let aggregator = TimeSeriesAggregator::new(config, table_id.clone(), vec![0], tx);
 
         let make_mutation = |ts: i64, val: f64| Mutation {
+            layout: None,
             mutation_id: [0x51u8; 16],
             keyspace: "ks".to_string(),
             table: "sensor_1s".to_string(),
@@ -1402,6 +1492,7 @@ mod tests {
         let aggregator = TimeSeriesAggregator::new(config, table_id.clone(), vec![0], tx);
 
         let make_mutation = |ts: i64, val: f64| Mutation {
+            layout: None,
             mutation_id: [0x53u8; 16],
             keyspace: "ks".to_string(),
             table: "sensor".to_string(),
@@ -1457,6 +1548,7 @@ mod tests {
         use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 
         let make_mutation = |ts: i64, val: f64| Mutation {
+            layout: None,
             mutation_id: [0x52u8; 16],
             keyspace: "ks".to_string(),
             table: "sensor_1s".to_string(),
@@ -1504,6 +1596,7 @@ mod tests {
         use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 
         let make_mutation = |ts: i64, val: f64| Mutation {
+            layout: None,
             mutation_id: [0x53u8; 16],
             keyspace: "ks".to_string(),
             table: "sensor_1s".to_string(),
@@ -1652,6 +1745,7 @@ mod tests {
         // Send a mutation with non-decodable bytes (3 bytes -- not 4 or 8).
         let bad_bytes = vec![0xDE, 0xAD, 0xFF];
         let mutation = Mutation {
+            layout: None,
             mutation_id: [0x54u8; 16],
             keyspace: "ks".to_string(),
             table: "sensor".to_string(),
@@ -1707,6 +1801,7 @@ mod tests {
         // Encode a float32 value (42.5f32).
         let float_bytes = 42.5_f32.to_be_bytes().to_vec();
         let mutation = Mutation {
+            layout: None,
             mutation_id: [0x55u8; 16],
             keyspace: "ks".to_string(),
             table: "sensor".to_string(),

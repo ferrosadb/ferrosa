@@ -519,6 +519,15 @@ impl AccordCoordinator {
 // AccordCoordinatorDriver — network-aware wrapper for AccordCoordinator
 // ===========================================================================
 
+/// The row a refused condition was decided on.
+#[derive(Debug)]
+pub struct CurrentRow {
+    /// The serialized row; empty when the row is absent.
+    pub row: Vec<u8>,
+    /// The columns `row` is numbered by, when the read-vote named them.
+    pub columns: Option<Arc<ferrosa_storage::column_layout::ColumnLayout>>,
+}
+
 /// Error from `AccordCoordinatorDriver::run_transaction`.
 #[derive(Debug)]
 pub enum AccordDriverError {
@@ -533,8 +542,8 @@ pub enum AccordDriverError {
     /// The LWT response to the client must carry `[applied]=false` plus
     /// the current row value(s) returned by the read-vote phase (Gap 4).
     ConditionNotMet {
-        /// Serialized current row from the first dissenting replica.
-        current_row: Vec<u8>,
+        /// The row the condition was decided on.
+        current: Box<CurrentRow>,
     },
     /// The write's deadline passed before a quorum had durably committed it, or
     /// its execution time would not be before the deadline. Definite: no Apply
@@ -612,9 +621,16 @@ impl std::error::Error for AccordDriverError {}
 
 /// Generic-`IF` condition gate: given the F+1-agreed row bytes at `t`
 /// (`None` if the row was absent), returns `true` iff the IF predicate holds
-/// (the write should apply). Injected by the CQL router; see
+/// (the write should apply). The second argument is the columns the row is
+/// numbered by: the gate's schema can be one `ALTER` away from them, so it
+/// decodes by name. They are passed beside the row because appending them
+/// would copy it. Injected by the CQL router; see
 /// [`AccordCoordinatorDriver::with_condition_gate`].
-pub type ConditionGate = Box<dyn Fn(Option<&[u8]>) -> bool + Send + Sync>;
+pub type ConditionGate = Box<
+    dyn Fn(Option<&[u8]>, Option<&Arc<ferrosa_storage::column_layout::ColumnLayout>>) -> bool
+        + Send
+        + Sync,
+>;
 
 /// What the Apply fan-out observed — the evidence the abandon decision turns on.
 ///
@@ -836,68 +852,78 @@ pub fn classify_preaccept_response(result: Result<&Message, ()>) -> PreAcceptOut
     }
 }
 
-fn agreed_row(reads: &[Vec<u8>], quorum: usize) -> Option<Vec<u8>> {
-    if quorum == 0 || reads.len() < quorum {
-        return None;
-    }
+/// The rows replicas voted in one generic-`IF` read, counted per distinct row.
+///
+/// A vote is taken by value and put in canonical form once, when it arrives.
+/// Only distinct rows are held, so agreeing replicas cost one copy of the row
+/// however many answer.
+///
+/// F+1 votes for the same row decide, not unanimity: asking that every read be
+/// equal let a single lagging replica veto a genuine 2-of-3 majority, and every
+/// generic-IF LWT was refused as non-linearizable (observed live 2026-08-22).
+/// At most one row can reach a majority quorum, so the first one to do so is
+/// the only one.
+///
+/// Votes are compared in canonical form (t_b986c335): the same row can be
+/// encoded differently by replicas on different builds (an old one sends its
+/// stored nanosecond stamps, an upgraded one the same stamps normalised to
+/// microseconds, t_cf637b6e), and byte equality would fail F+1 on every LWT
+/// touching a legacy row until the roll completes.
+#[derive(Default)]
+struct RowVotes {
+    /// Each distinct canonical row with the number of votes for it.
+    tally: Vec<(Vec<u8>, usize)>,
+    received: usize,
+}
 
-    // Count votes per distinct value and take one that reaches the quorum.
-    //
-    // This asked `reads.iter().all(|r| r == first)` -- unanimity, not F+1. On
-    // RF=3 that let a single lagging replica veto a genuine 2-of-3 majority,
-    // so every generic-IF LWT was refused as non-linearizable while being
-    // perfectly decidable. Observed live on 2026-08-22:
-    //
-    //     generic IF read-vote lacked F+1 (2) agreement on the row at t
-    //     (got 3 reads) -- refusing a non-linearizable LWT
-    //
-    // Three reads, F+1 of two, and still refused. The function's own doc and
-    // that error message both said F+1; only the code said "all".
-    //
-    // At most one value can reach a quorum, because two disjoint groups of
-    // `quorum` votes would require `2 * quorum > reads.len()` to overlap --
-    // exactly the majority property the caller relies on for linearizability.
-    // So the first value to reach it is the only one, and returning it is
-    // unambiguous.
-    //
-    // Votes are compared in canonical form (t_b986c335): the same row can be
-    // encoded differently by replicas on different builds — an old one sends
-    // its stored nanosecond stamps, an upgraded one the same stamps normalised
-    // to microseconds (t_cf637b6e) — and byte equality would fail F+1 on every
-    // LWT touching a legacy row until the roll completes.
-    let canonical: Vec<Vec<u8>> = reads.iter().map(|r| canonical_read_vote(r)).collect();
-    let mut counts: std::collections::HashMap<&[u8], usize> = std::collections::HashMap::new();
-    for read in &canonical {
-        let n = counts.entry(read.as_slice()).or_insert(0);
-        *n += 1;
-        if *n >= quorum {
-            return Some(read.clone());
+impl RowVotes {
+    /// Count one replica's vote. An empty vote (row absent) is a value too.
+    fn push(&mut self, vote: Vec<u8>) {
+        let vote = canonical_read_vote(vote);
+        self.received += 1;
+        match self.tally.iter_mut().find(|(seen, _)| *seen == vote) {
+            Some((_, votes)) => *votes += 1,
+            None => self.tally.push((vote, 1)),
         }
     }
-    None
+
+    /// Whether some row has `quorum` votes.
+    fn is_decided(&self, quorum: usize) -> bool {
+        quorum > 0 && self.tally.iter().any(|(_, votes)| *votes >= quorum)
+    }
+
+    /// The row `quorum` replicas agree on, or `None` when none has that many.
+    fn into_agreed(self, quorum: usize) -> Option<Vec<u8>> {
+        if quorum == 0 {
+            return None;
+        }
+        self.tally
+            .into_iter()
+            .find_map(|(agreed, votes)| (votes >= quorum).then_some(agreed))
+    }
 }
 
 /// The canonical encoding of one read vote: decoded as a
 /// [`ferrosa_storage::Mutation`] (which normalises legacy nanosecond
-/// timestamps) and re-encoded. An empty vote (row absent) stays empty. Bytes
-/// that do not decode are compared as they are: the coordinator decodes the
-/// agreed row again before evaluating the condition and fails loud there, so
-/// a corrupt vote is never silently treated as agreement.
-fn canonical_read_vote(read: &[u8]) -> Vec<u8> {
-    if read.is_empty() {
-        return Vec::new();
+/// timestamps) and re-encoded into the same buffer. An empty vote (row absent)
+/// stays empty. Bytes that do not decode are compared as they are: the
+/// coordinator decodes the agreed row again before evaluating the condition and
+/// fails loud there, so a corrupt vote is never silently treated as agreement.
+fn canonical_read_vote(mut vote: Vec<u8>) -> Vec<u8> {
+    if vote.is_empty() {
+        return vote;
     }
-    match ferrosa_storage::Mutation::deserialize_from(read) {
+    match ferrosa_storage::Mutation::deserialize_from(&vote) {
         Ok(m) => {
-            let mut buf = vec![0u8; m.serialized_size()];
-            m.serialize_into(&mut buf);
-            buf
+            vote.clear();
+            vote.resize(m.serialized_size(), 0);
+            m.serialize_into(&mut vote);
         }
         Err(e) => {
-            tracing::debug!(%e, bytes = read.len(), "read vote does not decode; compared raw");
-            read.to_vec()
+            tracing::debug!(%e, bytes = vote.len(), "read vote does not decode; compared raw");
         }
     }
+    vote
 }
 
 async fn collect_until_decided<Fut, Response>(
@@ -2664,8 +2690,15 @@ impl AccordCoordinatorDriver {
                 key: key.clone(),
                 predicate: self.read_predicate.clone(),
             };
-            let read_bytes = bincode::serialize(&read_payload)
+            let mut read_bytes = bincode::serialize(&read_payload)
                 .map_err(|e| AccordDriverError::Codec(e.to_string()))?;
+            // Every replica, this node included, answers in these columns: the
+            // votes are compared byte for byte, and the gate decodes the result
+            // with this node's schema.
+            let layout = self.read_vote_layout().await?;
+            if let Some(layout) = &layout {
+                read_bytes.extend_from_slice(layout.encoded());
+            }
             let read_msg = Message::AccordRead(Bytes::from(read_bytes));
 
             let mut votes_true = 0usize;
@@ -2676,7 +2709,7 @@ impl AccordCoordinatorDriver {
             // bytes so we can require F+1 *agreement* on the row state before the
             // coordinator evaluates the IF predicate. Disagreement is a correctness
             // failure (non-linearizable read) and must abort, never silently pick one.
-            let mut read_rows: Vec<Vec<u8>> = Vec::new();
+            let mut row_votes = RowVotes::default();
             let is_generic = self.read_predicate.row_read().is_some();
             let is_snapshot_barrier = matches!(
                 self.read_predicate,
@@ -2732,17 +2765,19 @@ impl AccordCoordinatorDriver {
                         {
                             let predicate = self.read_predicate.clone();
                             let k = key.clone();
+                            let layout = layout.clone();
                             let row =
                                 crate::accord::handlers::on_state_machine(local_sm, move |sm| {
                                     let read = predicate
                                         .row_read()
-                                        .expect("a row-reading predicate names its row");
+                                        .expect("a row-reading predicate names its row")
+                                        .in_layout(layout.as_deref());
                                     sm.read_row_bytes_at(read, &k, commit_t)
                                 })
                                 .await;
-                            // `None` is a cancelled read (logged): abstain.
-                            if let Some(row) = row {
-                                read_rows.push(row.unwrap_or_default());
+                            // A cancelled or failed read (both logged): abstain.
+                            if let Some(Ok(row)) = row {
+                                row_votes.push(row.unwrap_or_default());
                             }
                         } else {
                             tracing::error!(
@@ -2753,8 +2788,8 @@ impl AccordCoordinatorDriver {
                             // fails loud below rather than treating a stale read as truth.
                         }
                     } else if let Some(reader) = &self.local_reader {
-                        match reader.read_for(read, &key, commit_t) {
-                            Ok(bytes) => read_rows.push(bytes.unwrap_or_default()),
+                        match reader.read_for(read.in_layout(layout.as_deref()), &key, commit_t) {
+                            Ok(bytes) => row_votes.push(bytes.unwrap_or_default()),
                             Err(e) => {
                                 return Err(AccordDriverError::Network(format!(
                                     "coordinator local read-at-t failed: {e}"
@@ -2800,13 +2835,13 @@ impl AccordCoordinatorDriver {
                                     // Generic IF: collect row bytes until F+1 matching
                                     // reads decide the result. A lagging minority must
                                     // not hold the read open after agreement is reached.
-                                    read_rows.push(vote.current_row.clone());
+                                    row_votes.push(vote.current_row);
                                 } else if vote.condition_holds {
                                     votes_true += 1;
                                 } else {
                                     votes_false += 1;
                                     if dissenting_row.is_empty() {
-                                        dissenting_row = vote.current_row.clone();
+                                        dissenting_row = vote.current_row;
                                     }
                                 }
                             }
@@ -2837,7 +2872,7 @@ impl AccordCoordinatorDriver {
                 }
 
                 if is_generic {
-                    agreed_row(&read_rows, sq).is_some()
+                    row_votes.is_decided(sq)
                 } else {
                     decide_existence_votes(votes_true, votes_false, sq)
                         != ExistenceVoteDecision::QuorumUnavailable
@@ -2860,24 +2895,13 @@ impl AccordCoordinatorDriver {
                 // Require F+1 replicas to agree on the SAME row bytes at `t`. This is
                 // the linearizable read: a divergent read is non-linearizable and must
                 // abort (fail loud) rather than have the coordinator guess.
-                let agreed = agreed_row(&read_rows, sq);
-                let agreed_row_bytes = match agreed {
-                    Some(row) => {
-                        self.last_read_row = if row.is_empty() {
-                            None
-                        } else {
-                            Some(row.clone())
-                        };
-                        row
-                    }
-                    None => {
-                        return Err(AccordDriverError::Network(format!(
-                            "generic IF read-vote lacked F+1 ({sq}) agreement on the row at t \
-                         (got {} reads) — refusing a non-linearizable LWT",
-                            read_rows.len()
-                        )));
-                    }
-                };
+                let received = row_votes.received;
+                let agreed_row = row_votes.into_agreed(sq).ok_or_else(|| {
+                    AccordDriverError::Network(format!(
+                        "generic IF read-vote lacked F+1 ({sq}) agreement on the row at t \
+                         (got {received} reads) — refusing a non-linearizable LWT"
+                    ))
+                })?;
 
                 // GATE THE WRITE on the IF condition. The coordinator owns the table
                 // schema (via the injected gate, which wraps the canonical
@@ -2890,12 +2914,8 @@ impl AccordCoordinatorDriver {
                 // Determinism: every replica sees the same `t` and the same agreed
                 // row bytes, so the gate's verdict is identical everywhere.
                 if let Some(gate) = &self.condition_gate {
-                    let row_arg: Option<&[u8]> = if agreed_row_bytes.is_empty() {
-                        None
-                    } else {
-                        Some(agreed_row_bytes.as_slice())
-                    };
-                    if !gate(row_arg) {
+                    let current = (!agreed_row.is_empty()).then_some(agreed_row.as_slice());
+                    if !gate(current, layout.as_ref()) {
                         tracing::debug!(
                             txn_id = ?txn_id,
                             "accord: generic IF condition not met — [applied]=false, no Apply"
@@ -2905,10 +2925,14 @@ impl AccordCoordinatorDriver {
                         // would stall later reads' dep-wait on this key.
                         self.finalize_no_write().await;
                         return Err(AccordDriverError::ConditionNotMet {
-                            current_row: agreed_row_bytes,
+                            current: Box::new(CurrentRow {
+                                row: agreed_row,
+                                columns: layout,
+                            }),
                         });
                     }
                 }
+                self.last_read_row = (!agreed_row.is_empty()).then_some(agreed_row);
             } else if !is_snapshot_barrier {
                 // F+1 matching votes decide BOTH outcomes. The legacy path only
                 // required a false quorum and treated every other shape — even
@@ -2927,7 +2951,10 @@ impl AccordCoordinatorDriver {
                         // would stall later reads' dep-wait on this key.
                         self.finalize_no_write().await;
                         return Err(AccordDriverError::ConditionNotMet {
-                            current_row: dissenting_row,
+                            current: Box::new(CurrentRow {
+                                row: dissenting_row,
+                                columns: None,
+                            }),
                         });
                     }
                     ExistenceVoteDecision::QuorumUnavailable => {
@@ -2947,6 +2974,29 @@ impl AccordCoordinatorDriver {
         residency!("order.readvote_done");
 
         Ok((commit_t, commit_deps))
+    }
+
+    /// The columns a row-reading read-vote asks its replicas to answer in: this
+    /// node's. `None` when the vote reads no row, or without storage (tests).
+    async fn read_vote_layout(
+        &self,
+    ) -> Result<Option<Arc<ferrosa_storage::column_layout::ColumnLayout>>, AccordDriverError> {
+        let Some(read) = self.read_predicate.row_read() else {
+            return Ok(None);
+        };
+        let layout = if let Some(local_sm) = &self.local_accord_state {
+            let (keyspace, table) = (read.keyspace.to_owned(), read.table.to_owned());
+            crate::accord::handlers::on_state_machine(local_sm, move |sm| {
+                sm.column_layout(&keyspace, &table)
+            })
+            .await
+            .ok_or_else(|| AccordDriverError::Network("the node is shutting down".into()))?
+        } else if let Some(reader) = &self.local_reader {
+            reader.column_layout(read.keyspace, read.table)
+        } else {
+            Ok(None)
+        };
+        layout.map_err(|e| AccordDriverError::Network(e.to_string()))
     }
 
     /// Phase 5 of [`Self::run_transaction`]: apply the committed transaction
@@ -4054,6 +4104,19 @@ mod tests {
         );
     }
 
+    /// The row `quorum` of `reads` agree on, counted as the coordinator does.
+    fn agreed_row(reads: &[Vec<u8>], quorum: usize) -> Option<Vec<u8>> {
+        let mut votes = RowVotes::default();
+        for read in reads {
+            votes.push(read.to_vec());
+        }
+        assert_eq!(votes.received, reads.len());
+        let decided = votes.is_decided(quorum);
+        let agreed = votes.into_agreed(quorum);
+        assert_eq!(decided, agreed.is_some(), "both must see the same quorum");
+        agreed
+    }
+
     /// F+1 agreement means a MAJORITY agrees, not that every replica does.
     ///
     /// `agreed_row` documented "Require F+1 replicas to agree on the SAME row
@@ -4144,6 +4207,7 @@ mod tests {
 
         let vote = |cell_ts: i64, mutation_ts: i64| {
             let m = Mutation {
+                layout: None,
                 mutation_id: [0u8; 16],
                 keyspace: "ks".to_string(),
                 table: "t".to_string(),
@@ -5070,69 +5134,10 @@ mod tests {
         }
     }
 
-    /// Process-global span collector for tracing tests.
-    ///
-    /// Installed once via `set_global_default` so that tracing callsites
-    /// are always interned with an active subscriber. This eliminates the
-    /// callsite-caching flakiness where a parallel test could intern a
-    /// callsite before any subscriber was installed, permanently disabling it.
-    mod global_span_collector {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::sync::{Mutex, OnceLock};
-
-        static NAMES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-        static INSTALLED: OnceLock<()> = OnceLock::new();
-
-        struct GlobalSpanCollector {
-            next_id: AtomicU64,
-        }
-
-        impl tracing::Subscriber for GlobalSpanCollector {
-            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-                true
-            }
-            fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                names()
-                    .lock()
-                    .unwrap()
-                    .push(span.metadata().name().to_string());
-                let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-                tracing::span::Id::from_u64(id)
-            }
-            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-            fn event(&self, _: &tracing::Event<'_>) {}
-            fn enter(&self, _: &tracing::span::Id) {}
-            fn exit(&self, _: &tracing::span::Id) {}
-        }
-
-        fn names() -> &'static Mutex<Vec<String>> {
-            NAMES.get_or_init(|| Mutex::new(Vec::new()))
-        }
-
-        /// Ensure the global collector is installed. Idempotent.
-        pub fn ensure_installed() {
-            INSTALLED.get_or_init(|| {
-                let collector = GlobalSpanCollector {
-                    next_id: AtomicU64::new(0),
-                };
-                // Ignore error if another test already set a global subscriber.
-                let _ = tracing::subscriber::set_global_default(collector);
-            });
-        }
-
-        /// Drain all recorded span names since the last call.
-        pub fn drain_names() -> Vec<String> {
-            names().lock().unwrap().drain(..).collect()
-        }
-    }
-
     #[test]
     fn accord_coordinator_creates_spans() {
-        global_span_collector::ensure_installed();
-
-        // Drain any spans from prior tests.
-        global_span_collector::drain_names();
+        let spans = crate::test_tracing::SpanNames::default();
+        let _guard = crate::test_tracing::set_default(spans.clone());
 
         let t0 = Timestamp {
             epoch: 1,
@@ -5151,7 +5156,7 @@ mod tests {
             deps: vec![],
         });
 
-        let recorded = global_span_collector::drain_names();
+        let recorded = spans.recorded();
         let has_accord_span = recorded.iter().any(|n| n.starts_with("accord."));
         assert!(
             has_accord_span,
@@ -8046,7 +8051,7 @@ mod tests {
             keyspace: "ks".into(),
             table: "t".into(),
         })
-        .with_condition_gate(Box::new(|row| row.is_some_and(|r| !r.is_empty())));
+        .with_condition_gate(Box::new(|row, _| row.is_some_and(|r| !r.is_empty())));
 
         let result = driver.run_transaction().await;
         assert!(
@@ -8054,6 +8059,83 @@ mod tests {
             "the only replica holds the row, so the condition holds: {result:?}"
         );
         assert_eq!(driver.last_read_row(), Some(&b"row-with-phase-offered"[..]));
+    }
+
+    /// Knows this node's columns and holds no row.
+    struct ColumnsOnlyReader(Arc<ferrosa_storage::column_layout::ColumnLayout>);
+
+    impl crate::accord::apply::StorageReader for ColumnsOnlyReader {
+        fn read_row_at(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+            _key: &[u8],
+            _t: Timestamp,
+        ) -> Result<Option<Vec<u8>>, crate::accord::apply::RowReadError> {
+            Ok(None)
+        }
+
+        fn column_layout(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+        ) -> Result<
+            Option<Arc<ferrosa_storage::column_layout::ColumnLayout>>,
+            crate::accord::apply::RowReadError,
+        > {
+            Ok(Some(Arc::clone(&self.0)))
+        }
+    }
+
+    /// The gate decodes the agreed row with the schema registry, which an
+    /// ALTER changes before storage. So the row comes with the columns the
+    /// replicas were asked to answer in.
+    #[tokio::test]
+    async fn the_agreed_row_names_the_columns_it_was_voted_in() {
+        let coordinator_host = uuid::Uuid::from_u128((0x3333_u128 << 64) | 0x3333);
+        let replica = uuid::Uuid::from_u128((0x1111_u128 << 64) | 0x1111);
+        let coordinator_node = node_id_of(coordinator_host);
+        let clock = HybridLogicalClock::new(coordinator_node, 0);
+        let columns = Arc::new(crate::partition_state_fixture::layout());
+
+        let partition = crate::partition_state_fixture::source_partition();
+        let row = crate::accord::apply::encode_partition_at(
+            "ks",
+            "t",
+            partition.key.clone(),
+            partition,
+            None,
+            None,
+            Timestamp {
+                time: u64::MAX / 2,
+                ..clock.now()
+            },
+        )
+        .expect("the partition has a live row");
+
+        let (seen, at_gate) = std::sync::mpsc::channel();
+        let mut driver = AccordCoordinatorDriver::new_multi_with_transport(
+            coordinator_node,
+            vec![replica],
+            Arc::new(RowHoldingReplicaTransport { row }),
+            false,
+            &clock,
+            vec![(b"k".to_vec(), b"m".to_vec())],
+        )
+        .with_local_reader(Arc::new(ColumnsOnlyReader(Arc::clone(&columns))))
+        .with_local_applier(Arc::new(crate::accord::apply::NoopStorageApplier::new()))
+        .with_read_predicate(crate::accord::wire::ReadPredicate::ReadRow {
+            keyspace: "ks".into(),
+            table: "t".into(),
+        })
+        .with_condition_gate(Box::new(move |row, columns| {
+            assert!(row.is_some(), "the row exists");
+            seen.send(columns.cloned()).expect("the test waits");
+            true
+        }));
+
+        driver.run_transaction().await.expect("the gate holds");
+        assert_eq!(at_gate.recv().unwrap(), Some(columns));
     }
 
     /// The same for `INSERT IF NOT EXISTS`: a non-replica coordinator's local

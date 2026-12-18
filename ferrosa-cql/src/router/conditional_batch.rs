@@ -62,9 +62,19 @@ impl ConditionalBatch {
         let timestamp = wall_clock_micros()?;
         let mut target: Option<(TableId, ferrosa_common::DecoratedKey)> = None;
         let mut rows = Vec::with_capacity(batch.statements.len());
+        let mut layout = None;
         let mut conditions = Vec::new();
         for member in &batch.statements {
             let (table_id, key, row) = materialize_member(state, ctx, member, timestamp)?;
+            let PlannedRow { row, columns } = row;
+            if !row.cells.is_empty() {
+                if layout.as_ref().is_some_and(|previous| previous != &columns) {
+                    return Err(CqlError::Invalid(
+                        "column layout changed during conditional batch".into(),
+                    ));
+                }
+                layout = Some(columns);
+            }
             require_one_row(&state.schema, &table_id, &row)?;
             if let Some(check) =
                 resolve_lwt_check(&state.schema, &table_id.keyspace, &table_id.table, member)?
@@ -75,7 +85,7 @@ impl ConditionalBatch {
                     conditions: statement_if_conditions(member).to_vec(),
                 });
             }
-            rows.push(Arc::new(row));
+            rows.push(row);
             match &target {
                 None => target = Some((table_id, key)),
                 Some(first) => require_same_partition(first, &table_id, &key)?,
@@ -89,7 +99,8 @@ impl ConditionalBatch {
             key.clone(),
             rows,
             timestamp,
-        );
+        )
+        .planned_under(&layout.unwrap_or_else(ColumnLayout::of_no_columns));
         Ok(Self {
             table_id,
             key,
@@ -167,8 +178,8 @@ impl ConditionalBatch {
         clock: Arc<ferrosa_common::accord::HybridLogicalClock>,
     ) -> Result<BytesMut, CqlError> {
         self.refuse_unvoted_columns(&state.schema)?;
-        let mut mutation = vec![0u8; self.mutation.serialized_size()];
-        self.mutation.serialize_into(&mut mutation);
+        let mut mutation = Vec::new();
+        self.mutation.serialize_planned_into(&mut mutation)?;
         let write = AccordLwt {
             keyspace: &self.table_id.keyspace,
             key: self.key.key.as_bytes().to_vec(),
@@ -182,8 +193,14 @@ impl ConditionalBatch {
         let table_id = self.table_id.clone();
         let conditions = Arc::new(self.conditions);
         let gate_conditions = Arc::clone(&conditions);
-        let gate = move |row: Option<&[u8]>| {
-            let partition = decode_agreed_partition(row)?;
+        let gate = move |row: Option<&[u8]>, columns: Option<&Arc<ColumnLayout>>| {
+            let partition = decode_agreed_partition(
+                &schema,
+                &table_id.keyspace,
+                &table_id.table,
+                row,
+                columns,
+            )?;
             let failed = first_failure(&schema, &table_id, &gate_conditions, partition)?;
             Ok(failed.is_none())
         };
@@ -193,7 +210,13 @@ impl ConditionalBatch {
             AccordLwtOutcome::Applied => Ok(encode_lwt_success(ks, table, self.deadline.is_some())),
             AccordLwtOutcome::DeadlineExceeded => Ok(encode_missed_deadline(ks, table)),
             AccordLwtOutcome::ConditionNotMet(row) => {
-                let partition = decode_agreed_partition(row.as_deref())?;
+                let partition = decode_agreed_partition(
+                    &state.schema,
+                    ks,
+                    table,
+                    (!row.row.is_empty()).then_some(row.row.as_slice()),
+                    row.columns.as_ref(),
+                )?;
                 let failed = first_failure(&state.schema, &self.table_id, &conditions, partition)?
                     .ok_or_else(|| {
                         CqlError::ServerError(
@@ -297,14 +320,7 @@ fn materialize_member(
     ctx: &RequestContext<'_>,
     member: &Statement,
     timestamp: i64,
-) -> Result<
-    (
-        TableId,
-        ferrosa_common::DecoratedKey,
-        ferrosa_sstable::types::Row,
-    ),
-    CqlError,
-> {
+) -> Result<(TableId, ferrosa_common::DecoratedKey, PlannedRow), CqlError> {
     match member {
         Statement::Insert(s) => {
             let (table_id, key, row, _) = materialize_insert(state, ctx, s, timestamp)?;
@@ -318,7 +334,7 @@ fn materialize_member(
                 ferrosa_cluster::ClusterStateHolder::Standalone
             ) {
                 // Only the Accord applier rebinds these to the agreed time.
-                flag_accord_list_append_cells(&mut row, &appended);
+                flag_accord_list_append_cells(Arc::make_mut(&mut row.row), &appended);
             }
             Ok((table_id, key, row))
         }

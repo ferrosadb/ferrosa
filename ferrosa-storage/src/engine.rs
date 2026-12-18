@@ -74,6 +74,7 @@ pub use durability::{
 };
 mod index_read;
 mod missing_index;
+mod range_read;
 mod write;
 pub use write::{InlineWrite, InlineWriteRefusal, PendingObserverDispatch};
 mod inline_read;
@@ -127,6 +128,19 @@ fn with_crash_override<R>(n: Option<usize>, f: impl FnOnce() -> R) -> R {
         }
         None => f(),
     }
+}
+
+/// How often a read starts again because an `ALTER` ran during it.
+const READ_LAYOUT_ATTEMPTS: usize = 5;
+
+fn columns_kept_changing(table_id: &TableId) -> ferrosa_common::Error {
+    ferrosa_common::ErrorKind::SchemaChanged {
+        table: table_id.to_string(),
+        detail: format!(
+            "the columns changed in each of {READ_LAYOUT_ATTEMPTS} attempts to read it"
+        ),
+    }
+    .into()
 }
 
 fn effective_compaction_input_bounds(
@@ -315,29 +329,35 @@ fn deletion_at(timestamp: i64) -> ferrosa_sstable::types::DeletionTime {
 /// [`Self::abort`] (or `Drop`) discards them with no I/O.
 pub struct BatchTxn<'e> {
     engine: &'e StorageEngine,
-    ops: Vec<BatchOp>,
+    mutations: Vec<Mutation>,
 }
 
 impl<'e> BatchTxn<'e> {
     /// Append an op to the pending set (no durable write yet).
     pub fn stage(&mut self, op: BatchOp) {
-        self.ops.push(op);
+        self.mutations.push(op.into_mutation());
+    }
+
+    /// [`Self::stage`] for a mutation, which says which columns its cells are
+    /// numbered by; a [`BatchOp`] uses the table's columns at commit.
+    pub fn stage_mutation(&mut self, mutation: Mutation) {
+        self.mutations.push(mutation);
     }
 
     /// Number of staged ops.
     pub fn len(&self) -> usize {
-        self.ops.len()
+        self.mutations.len()
     }
 
     /// `true` when no ops are staged.
     pub fn is_empty(&self) -> bool {
-        self.ops.is_empty()
+        self.mutations.is_empty()
     }
 
     /// Apply all staged ops atomically (delegates to
     /// [`StorageEngine::apply_batch`]). Fail-loud on engine error.
     pub fn commit(self) -> ferrosa_common::Result<()> {
-        self.engine.apply_batch(self.ops)
+        self.engine.apply_batch_mutations(self.mutations)
     }
 
     /// Discard all staged ops; no I/O. Equivalent to dropping the handle.
@@ -702,14 +722,30 @@ impl RebuildOutcome {
 /// Default `FERROSA_CACHE_HOT_WINDOW_SECS`: 15 minutes.
 const DEFAULT_CACHE_HOT_WINDOW_SECS: u64 = 900;
 
-/// Passes a snapshot makes to get its flushed SSTables into the live manifest
-/// before it refuses (t_7c6be59d). Each pass is one `sync_sstables_to_s3`,
-/// which awaits its uploads; retries only cover a concurrent sync that made
-/// the pass skip.
-const SNAPSHOT_PUBLISH_ATTEMPTS: u32 = 30;
-/// Pause between those passes: 30 × 1 s bounds the wait at about 30 s plus
-/// upload time.
-const SNAPSHOT_PUBLISH_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+/// An upload that a [`StorageEngine::sync_sstables_to_s3`] pass could not finish.
+#[derive(Debug, Clone)]
+struct FailedUpload {
+    table_id: TableId,
+    generation: String,
+    cause: String,
+}
+
+/// Marks an upload pass as running. Dropping it, also when the pass fails or
+/// is cancelled, lets the next one start and wakes whoever waits for this one.
+struct S3SyncGuard<'a> {
+    running: &'a AtomicBool,
+    finished: &'a tokio::sync::watch::Sender<Arc<Vec<FailedUpload>>>,
+    failed: Vec<FailedUpload>,
+}
+
+impl Drop for S3SyncGuard<'_> {
+    fn drop(&mut self) {
+        // In this order: a waiter starts its own pass as soon as it wakes.
+        self.running.store(false, Ordering::Release);
+        self.finished
+            .send_replace(Arc::new(std::mem::take(&mut self.failed)));
+    }
+}
 
 /// The fixed SSTable component files of one generation (index artifacts are
 /// named per index and listed separately).
@@ -1935,6 +1971,9 @@ pub struct StorageEngine {
     /// sync, compaction retry, and operator-triggered syncs can otherwise race
     /// from the same manifest snapshot and re-upload the same SSTables.
     s3_sync_running: AtomicBool,
+    /// Changes each time a sync pass ends, and holds the uploads that failed
+    /// in it. A snapshot waits here for its SSTables.
+    s3_sync_finished: tokio::sync::watch::Sender<Arc<Vec<FailedUpload>>>,
     /// Generations a prior sync pass found missing at least one
     /// `REQUIRED_SSTABLE_COMPONENTS` file, mapped to exactly which components
     /// were absent. Such a generation cannot be uploaded yet, so re-scanning and
@@ -3334,11 +3373,62 @@ fn observer_queue_gauges(states: &[AsyncObserverState], configured_capacity: usi
     (depth, capacity)
 }
 
+/// The columns a rollup writes, in result order: every function of the first
+/// source column, then of the next.
+fn rollup_columns(
+    config: &ConsolidationConfig,
+) -> ferrosa_common::Result<Arc<crate::column_layout::ColumnLayout>> {
+    let mut columns = Vec::with_capacity(config.columns.len() * config.functions.len());
+    for source_column in &config.columns {
+        for function in &config.functions {
+            // A function without a suffix keeps its place in the order. The
+            // worker refuses to materialize it.
+            let suffix = function.output_suffix().unwrap_or("unsupported");
+            columns.push(ferrosa_common::schema::ColumnDefinition {
+                name: format!("{source_column}_{suffix}"),
+                type_name: "org.apache.cassandra.db.marshal.DoubleType".to_string(),
+            });
+        }
+    }
+    crate::column_layout::ColumnLayout::from_columns(&[], &columns)
+        .map(Arc::new)
+        .map_err(|e| ferrosa_common::Error::InvalidFormat(format!("rollup columns: {e}")))
+}
+
+/// Refuse a consolidation whose target table lacks a column it would write.
+fn check_rollup_table(
+    config: &ConsolidationConfig,
+    table_id: &TableId,
+    target_table_id: &TableId,
+    target: &TableSchema,
+) -> ferrosa_common::Result<()> {
+    let names: HashSet<&str> = target
+        .static_columns
+        .iter()
+        .chain(&target.regular_columns)
+        .map(|column| column.name.as_str())
+        .collect();
+    for source_column in &config.columns {
+        for suffix in config.functions.iter().filter_map(|f| f.output_suffix()) {
+            let output_column = format!("{source_column}_{suffix}");
+            if !names.contains(output_column.as_str()) {
+                return Err(ferrosa_common::Error::InvalidFormat(format!(
+                    "invalid consolidation extensions for {table_id}: target table \
+                     '{target_table_id}' is missing rollup output column '{output_column}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 struct TimeSeriesConsolidatorHandle {
     aggregator: Arc<TimeSeriesAggregator>,
     observer: Arc<dyn crate::observer::WriteObserver>,
     task_rx: parking_lot::Mutex<std::sync::mpsc::Receiver<ConsolidationTask>>,
     target: MaterializationTarget,
+    /// The columns `source_column_indices` are positions in.
+    source_columns: Arc<crate::column_layout::ColumnLayout>,
     late_window: std::time::Duration,
     source_column_count: usize,
     source_column_indices: Vec<u16>,
@@ -3911,35 +4001,63 @@ impl StorageEngine {
     /// exactly one caller to run `statvfs` per ~1s window; everyone else reads
     /// the last cached value. On `statvfs` error we log and return the cached
     /// value rather than clobbering it (fail-visible, not fail-silent).
-    fn disk_free_bytes_cached(&self) -> u64 {
+    ///
+    /// Before the first measurement there is no value to serve, so each caller
+    /// measures for itself. `None` means free space has never been measured and
+    /// could not be now; it is not zero.
+    fn disk_free_bytes_cached(&self) -> Option<u64> {
         let now_ms = reference_instant().elapsed().as_millis() as u64;
         let last = self.disk_free_checked_at_ms.load(Ordering::Acquire);
-        let stale = last == u64::MAX || now_ms.saturating_sub(last) >= 1000;
-        if stale
+        if last == u64::MAX {
+            return self.measure_disk_free(Some(now_ms));
+        }
+        if now_ms.saturating_sub(last) >= 1000
             && self
                 .disk_free_checked_at_ms
                 .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            match fs2::available_space(&self.config.data_dir) {
-                Ok(available) => {
-                    self.cached_disk_free_bytes
-                        .store(available, Ordering::Release);
-                    if available < self.local_disk_eviction_low_water_bytes() {
-                        self.request_s3_sync();
-                    }
-                    return available;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        path = %self.config.data_dir.display(),
-                        error = %e,
-                        "statvfs failed during disk-free refresh; serving cached value"
-                    );
-                }
+            if let Some(available) = self.measure_disk_free(None) {
+                return Some(available);
             }
         }
-        self.cached_disk_free_bytes.load(Ordering::Acquire)
+        Some(self.cached_disk_free_bytes.load(Ordering::Acquire))
+    }
+
+    /// Run `statvfs` and cache the result. `first_at_ms` marks the cache as
+    /// measured, after the value is in place: a caller that sees the mark must
+    /// never read the initial 0.
+    fn measure_disk_free(&self, first_at_ms: Option<u64>) -> Option<u64> {
+        match fs2::available_space(&self.config.data_dir) {
+            Ok(available) => {
+                self.cached_disk_free_bytes
+                    .store(available, Ordering::Release);
+                if let Some(now_ms) = first_at_ms {
+                    self.disk_free_checked_at_ms
+                        .store(now_ms, Ordering::Release);
+                }
+                if available < self.local_disk_eviction_low_water_bytes() {
+                    self.request_s3_sync();
+                }
+                Some(available)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %self.config.data_dir.display(),
+                    error = %e,
+                    measured_before = first_at_ms.is_none(),
+                    "statvfs failed during disk-free refresh"
+                );
+                None
+            }
+        }
+    }
+
+    fn disk_free_unmeasured(&self) -> ferrosa_common::Error {
+        ferrosa_common::Error::InvalidData(format!(
+            "local disk free space could not be measured: path={}",
+            self.config.data_dir.display()
+        ))
     }
 
     /// Test-only override of the disk-free cache. Marks the cache fresh so the
@@ -3960,7 +4078,9 @@ impl StorageEngine {
             return Ok(());
         }
 
-        let available = self.disk_free_bytes_cached();
+        let available = self
+            .disk_free_bytes_cached()
+            .ok_or_else(|| self.disk_free_unmeasured())?;
         if available < reserve {
             // Cancellation requests reclamation; it does not prove space has
             // already been freed. Keep admission closed until the reserve recovers.
@@ -4320,6 +4440,7 @@ impl StorageEngine {
             object_store,
             s3_cas_supported: std::sync::atomic::AtomicBool::new(true),
             s3_sync_running: AtomicBool::new(false),
+            s3_sync_finished: tokio::sync::watch::Sender::new(Arc::default()),
             incomplete_generations: parking_lot::Mutex::new(std::collections::HashMap::new()),
             cache_hot_blocked: AtomicBool::new(false),
             manifest_drift_flagged: AtomicBool::new(false),
@@ -4609,6 +4730,7 @@ impl StorageEngine {
             object_store,
             s3_cas_supported: std::sync::atomic::AtomicBool::new(true),
             s3_sync_running: AtomicBool::new(false),
+            s3_sync_finished: tokio::sync::watch::Sender::new(Arc::default()),
             incomplete_generations: parking_lot::Mutex::new(std::collections::HashMap::new()),
             cache_hot_blocked: AtomicBool::new(false),
             manifest_drift_flagged: AtomicBool::new(false),
@@ -4923,6 +5045,7 @@ impl StorageEngine {
             object_store,
             s3_cas_supported: std::sync::atomic::AtomicBool::new(true),
             s3_sync_running: AtomicBool::new(false),
+            s3_sync_finished: tokio::sync::watch::Sender::new(Arc::default()),
             incomplete_generations: parking_lot::Mutex::new(std::collections::HashMap::new()),
             cache_hot_blocked: AtomicBool::new(false),
             manifest_drift_flagged: AtomicBool::new(false),
@@ -6542,6 +6665,21 @@ impl StorageEngine {
         self.remove_time_series_consolidator(table_id);
         self.install_time_series_consolidator(table_id.clone(), time_series_handle);
         Ok(())
+    }
+
+    /// Whether `table_id` was dropped here and no table of that name exists now.
+    ///
+    /// A table this node never had is not "dropped": only the durable drop
+    /// record answers yes. An unreadable record is an error, never a guess.
+    pub fn table_was_dropped(&self, table_id: &TableId) -> ferrosa_common::Result<bool> {
+        if self.table_schema(table_id).is_some() {
+            return Ok(false);
+        }
+        let drops = crate::table_drops::load(&self.config.data_dir)?;
+        Ok(drops.contains_key(&crate::table_drops::ledger_key(
+            table_id.keyspace(),
+            table_id.table(),
+        )))
     }
 
     /// Unregisters a table from the storage engine.
@@ -10070,6 +10208,14 @@ impl StorageEngine {
 
                 let source_key = DecoratedKey::new(PartitionKey::new(partition_key.clone()));
                 let mut results: SmallVec<[f64; 8]> = SmallVec::new();
+                let mut target = handle.target.clone();
+                target.target_result_column_indices.clear();
+                // The target may have been registered after its source, when its
+                // time unit was not known yet.
+                if let Some(state) = self.table_state(&target.target_table) {
+                    target.target_timestamp_unit = state.time_series_timestamp_unit();
+                }
+                let columns_before = self.require_table(table_id)?.store.serving_schema();
                 for source_column_ordinal in 0..handle.source_column_count {
                     let column_index = handle.source_column_indices[source_column_ordinal];
                     let column_type = &handle.source_column_types[source_column_ordinal];
@@ -10144,6 +10290,17 @@ impl StorageEngine {
                     if acc.count() == 0 {
                         continue;
                     }
+                    // Only a column that has values has results, so each group
+                    // of results names its own output columns.
+                    let outputs = handle.target.functions.len();
+                    target.target_result_column_indices.extend(
+                        handle
+                            .target
+                            .target_result_column_indices
+                            .iter()
+                            .skip(source_column_ordinal * outputs)
+                            .take(outputs),
+                    );
 
                     let mut wasm_invocations = wasm_invocations.into_iter().peekable();
                     for (function_index, function) in handle.target.functions.iter().enumerate() {
@@ -10175,13 +10332,21 @@ impl StorageEngine {
                     }
                 }
 
+                // The window was read by the positions this handle was built
+                // with. After an ALTER of the source they may mean other
+                // columns, and a new handle is about to replace this one.
+                let columns = self.layout_since(table_id, &columns_before)?;
+                if columns.as_deref() != Some(&*handle.source_columns) {
+                    return Err(columns_kept_changing(table_id));
+                }
+
                 if results.is_empty() {
                     return Ok(None);
                 }
 
                 Ok(Some(
                     MaterializedRollup {
-                        target: handle.target.clone(),
+                        target,
                         partition_key,
                         window_start_ts,
                     }
@@ -10200,7 +10365,21 @@ impl StorageEngine {
         };
 
         let target_table_id = TableId::new(&mutation.keyspace, &mutation.table);
-        self.apply_derived_mutation(&mutation);
+        let stored = self
+            .check_write_admission()
+            .and_then(|()| self.store_derived_mutation(&mutation));
+        if let Err(error) = stored {
+            tracing::error!(
+                %table_id,
+                target_table = %target_table_id,
+                %error,
+                "time-series rollup row not stored"
+            );
+            if let Some(handle) = self.time_series_consolidators.read().get(table_id) {
+                handle.note_materialization_failure(&error);
+            }
+            return Ok(true);
+        }
         self.dispatch_sync_observers(&target_table_id, &mutation);
         self.dispatch_async_observers(&target_table_id, || mutation);
         Ok(true)
@@ -10332,6 +10511,9 @@ impl StorageEngine {
             None => return Ok(None),
         };
 
+        let source_columns = crate::column_layout::ColumnLayout::from_schema(schema)
+            .map(Arc::new)
+            .map_err(|e| ferrosa_common::Error::InvalidData(format!("{table_id}: {e}")))?;
         let mut column_types_by_name = HashMap::new();
         let mut column_indices_by_name = HashMap::new();
         for (idx, column) in schema
@@ -10384,47 +10566,18 @@ impl StorageEngine {
             .map(TableState::time_series_timestamp_unit)
             .unwrap_or(source_timestamp_unit);
         let target_schema = target_state.as_ref().map(|state| state.schema());
-        let target_result_column_indices = if let Some(target_schema) = target_schema.as_deref() {
-            let mut target_indices_by_name = HashMap::new();
-            for (idx, column) in target_schema
-                .static_columns
-                .iter()
-                .chain(target_schema.regular_columns.iter())
-                .enumerate()
-            {
-                target_indices_by_name.insert(column.name.as_str(), idx as u16);
-            }
-
-            let mut indices = Vec::with_capacity(config.columns.len() * config.functions.len());
-            for source_column in &config.columns {
-                for function in &config.functions {
-                    let Some(suffix) = function.output_suffix() else {
-                        continue;
-                    };
-                    let output_column = format!("{source_column}_{suffix}");
-                    let Some(&column_index) = target_indices_by_name.get(output_column.as_str())
-                    else {
-                        return Err(ferrosa_common::Error::InvalidFormat(format!(
-                            "invalid consolidation extensions for {table_id}: target table \
-                             '{target_table_id}' is missing rollup output column '{output_column}'"
-                        )));
-                    };
-                    indices.push(column_index);
-                }
-            }
-            indices
-        } else {
-            (0..config.columns.len() * config.functions.len())
-                .map(|idx| idx as u16)
-                .collect()
-        };
+        let target_columns = rollup_columns(&config)?;
+        if let Some(target_schema) = target_schema.as_deref() {
+            check_rollup_table(&config, table_id, &target_table_id, target_schema)?;
+        }
         let target = MaterializationTarget {
             source_table: table_id.clone(),
             target_table: target_table_id,
             interval: config.interval,
             source_columns: config.columns.clone(),
             functions: config.functions.clone(),
-            target_result_column_indices,
+            target_result_column_indices: (0..target_columns.len()).map(|at| at as u16).collect(),
+            target_columns,
             target_timestamp_unit,
         };
         let source_column_count = value_column_indices.len();
@@ -10440,6 +10593,7 @@ impl StorageEngine {
                 Arc::clone(&self.time_series_runtime_settings),
                 metrics,
             )
+            .with_source_columns(Arc::clone(&source_columns))
             .with_timestamp_unit(source_timestamp_unit),
         );
         let observer: Arc<dyn crate::observer::WriteObserver> = aggregator.clone();
@@ -10449,6 +10603,7 @@ impl StorageEngine {
             observer,
             task_rx: parking_lot::Mutex::new(task_rx),
             target,
+            source_columns,
             late_window,
             source_column_count,
             source_column_indices: value_column_indices,
@@ -10590,29 +10745,12 @@ impl StorageEngine {
                         );
                         continue;
                     }
-                    // Durability: go through commit log.
-                    if let Err(e) = self.commit_log.append(&dm) {
-                        tracing::error!(%e, "observer: commit log append failed");
-                        continue;
-                    }
-                    let dtid = TableId::new(&dm.keyspace, &dm.table);
-                    let tables = self.tables.load();
-                    if let Some(state) = tables.get(&dtid) {
-                        for row in &dm.rows {
-                            if let Err(e) = state.store.write(&dm.key, row.clone()) {
-                                tracing::error!(
-                                    %e,
-                                    keyspace = %dm.keyspace,
-                                    table = %dm.table,
-                                    "observer: memtable write failed for derived mutation"
-                                );
-                            }
-                        }
-                    } else {
+                    if let Err(e) = self.store_derived_mutation(&dm) {
                         tracing::error!(
+                            %e,
                             keyspace = %dm.keyspace,
                             table = %dm.table,
-                            "observer: target table not registered; derived mutation dropped"
+                            "observer: derived mutation not stored"
                         );
                     }
                 }
@@ -10777,6 +10915,67 @@ impl StorageEngine {
             .load()
             .get(table_id)
             .map(|s| TableSchema::clone(&s.schema()))
+    }
+
+    /// The columns `table_id`'s cell ordinals stand for right now. An error when
+    /// the engine does not serve the table.
+    pub fn column_layout(
+        &self,
+        table_id: &TableId,
+    ) -> ferrosa_common::Result<Arc<crate::column_layout::ColumnLayout>> {
+        self.require_table(table_id)?.store.column_layout()
+    }
+
+    /// Run `read` and say which layout its ordinals use. `read` must fix the
+    /// schema it reads under before it returns (a point read does, and so does
+    /// opening a scan). An ALTER during `read` makes that unknown, so it runs
+    /// again; after a few tries this is an error, never a guess.
+    pub fn read_with_layout<T>(
+        &self,
+        table_id: &TableId,
+        mut read: impl FnMut() -> ferrosa_common::Result<T>,
+    ) -> ferrosa_common::Result<(T, Arc<crate::column_layout::ColumnLayout>)> {
+        for _ in 0..READ_LAYOUT_ATTEMPTS {
+            let before = self.require_table(table_id)?.store.serving_schema();
+            let value = read()?;
+            if let Some(layout) = self.layout_since(table_id, &before)? {
+                return Ok((value, layout));
+            }
+        }
+        Err(columns_kept_changing(table_id))
+    }
+
+    /// [`Self::read_with_layout`] for a read through the cluster: this node
+    /// asks its replicas to answer in the columns it has when the read starts.
+    pub async fn read_with_layout_async<T, E, F>(
+        &self,
+        table_id: &TableId,
+        mut read: impl FnMut() -> F,
+    ) -> Result<(T, Arc<crate::column_layout::ColumnLayout>), E>
+    where
+        E: From<ferrosa_common::Error>,
+        F: std::future::Future<Output = Result<T, E>>,
+    {
+        for _ in 0..READ_LAYOUT_ATTEMPTS {
+            let before = self.require_table(table_id)?.store.serving_schema();
+            let value = read().await?;
+            if let Some(layout) = self.layout_since(table_id, &before)? {
+                return Ok((value, layout));
+            }
+        }
+        Err(columns_kept_changing(table_id).into())
+    }
+
+    /// The table's columns, if `before` is still its schema. Compared by
+    /// identity: an ADD and a DROP of one column leave equal columns behind.
+    fn layout_since(
+        &self,
+        table_id: &TableId,
+        before: &Arc<TableSchema>,
+    ) -> ferrosa_common::Result<Option<Arc<crate::column_layout::ColumnLayout>>> {
+        let table = self.require_table(table_id)?;
+        let layout = table.store.column_layout()?;
+        Ok(Arc::ptr_eq(&table.store.serving_schema(), before).then_some(layout))
     }
 
     /// The clustering order of `table_id`'s rows (t_8f93be9a): how storage
@@ -11074,7 +11273,7 @@ impl StorageEngine {
             // so nothing needs the local `key` afterwards. The row is shared: the
             // memtable stores it and the observers read the same allocation.
             let row = Arc::new(row);
-            let mutation = Mutation::new(
+            let mut mutation = Mutation::new(
                 table_id.keyspace.clone(),
                 table_id.table.clone(),
                 key,
@@ -11083,10 +11282,8 @@ impl StorageEngine {
             );
 
             let _admitted = self.admit_plain_write(table_id, &mutation.key, timestamp)?;
-            // Append to commit log.
-            let cl_pos = self.commit_log.append(&mutation)?;
-
-            // Write to memtable and track commit log position (scoped read lock).
+            // Append to the commit log, then write to the memtable, in one
+            // admission: an ALTER cannot change the columns in between.
             {
                 let tables = self.tables.load();
                 let state = tables.get(table_id).ok_or_else(|| {
@@ -11094,7 +11291,11 @@ impl StorageEngine {
                         "table not registered: {table_id}"
                     ))
                 })?;
-                state.store.write(&mutation.key, row)?;
+                let memtable = state.store.admit()?;
+                mutation.layout = Some(state.store.admitted_layout(&memtable)?);
+                let cl_pos = self.commit_log.append(&mutation)?;
+                state.store.write_to(&memtable, &mutation.key, row)?;
+                drop(memtable);
                 state.last_commit_log_position.record(cl_pos);
                 if state
                     .first_unflushed_write_at_nanos
@@ -11235,6 +11436,36 @@ impl StorageEngine {
             }
         }
 
+        // Enter every target's memtable and hold them all until the last row
+        // is in. No ALTER can change a target's columns meanwhile, so the rows
+        // are logged and stored under the same numbers. Every row must fit its
+        // table's columns before the first append, or nothing is written.
+        let tables = self.tables.load();
+        let mut memtables = HashMap::new();
+        let mut columns = HashMap::new();
+        source.for_each_mutation(&mut |m| {
+            let table_id = TableId::new(&m.keyspace, &m.table);
+            if !columns.contains_key(&table_id) {
+                let state = tables.get(&table_id).ok_or_else(|| {
+                    ferrosa_common::Error::InvalidFormat(format!(
+                        "table not registered: {table_id}"
+                    ))
+                })?;
+                let memtable = state.store.admit()?;
+                columns.insert(table_id.clone(), state.store.admitted_layout(&memtable)?);
+                memtables.insert(table_id.clone(), memtable);
+            }
+            let fitted = write::renumbered(m, &columns[&table_id])?;
+            // The transaction record was encoded from the rows as planned.
+            if record.is_some() && matches!(fitted, std::borrow::Cow::Owned(_)) {
+                return Err(ferrosa_common::ErrorKind::SchemaChanged {
+                    table: format!("{}.{}", m.keyspace, m.table),
+                    detail: "an ALTER renumbered a column of this atomic batch".into(),
+                }
+                .into());
+            }
+            Ok(())
+        })?;
         // Phase 1: Append all mutations to the commit log, tracking positions.
         // Sync health must not refuse an append partway (that would leave a
         // torn prefix); the force_sync below is this batch's durability.
@@ -11260,7 +11491,8 @@ impl StorageEngine {
         } else {
             source.for_each_mutation(&mut |m| {
                 let table_id = batch_table(&mut last_table, m);
-                let cl_pos = self.commit_log.append_in_table(m, table_id)?;
+                let m = write::fit_batch_entry(&columns, table_id, m)?;
+                let cl_pos = self.commit_log.append_in_table(&m, table_id)?;
                 if let Some(previous) = positions.get_mut(table_id) {
                     *previous = cl_pos;
                 } else {
@@ -11283,14 +11515,16 @@ impl StorageEngine {
         self.commit_log.force_sync()?;
 
         // Phase 2: Apply to memtables and update commit log positions.
-        let tables = self.tables.load();
         source.for_each_mutation(&mut |m| {
             let table_id = batch_table(&mut last_table, m);
+            let m = write::fit_batch_entry(&columns, table_id, m)?;
             let state = tables.get(table_id).ok_or_else(|| {
                 ferrosa_common::Error::InvalidFormat(format!("table not registered: {table_id}"))
             })?;
             for row in &m.rows {
-                state.store.write(&m.key, row.clone())?;
+                state
+                    .store
+                    .write_to(&memtables[table_id], &m.key, row.clone())?;
             }
             if let Some(&cl_pos) = positions.get(table_id) {
                 state.last_commit_log_position.record(cl_pos);
@@ -11311,16 +11545,19 @@ impl StorageEngine {
             self.request_flush_if_needed(state);
             Ok(())
         })?;
+        // Left before the observers run: one may flush a target.
+        drop(memtables);
         drop(tables);
 
         // Phase 3: Notify observers, in the same order the log was appended.
         source.for_each_mutation(&mut |m| {
             let table_id = batch_table(&mut last_table, m);
+            let m = write::fit_batch_entry(&columns, table_id, m)?;
             if record.is_some() {
-                self.commit_log.publish_transaction_mutation(m);
+                self.commit_log.publish_transaction_mutation(&m);
             }
-            self.dispatch_sync_observers(table_id, m);
-            self.dispatch_async_observers(table_id, || m.clone());
+            self.dispatch_sync_observers(table_id, &m);
+            self.dispatch_async_observers(table_id, || m.as_ref().clone());
             Ok(())
         })?;
 
@@ -11335,7 +11572,7 @@ impl StorageEngine {
     pub fn begin_batch(&self) -> BatchTxn<'_> {
         BatchTxn {
             engine: self,
-            ops: Vec::new(),
+            mutations: Vec::new(),
         }
     }
 
@@ -12464,6 +12701,7 @@ impl StorageEngine {
         config: StorageEngineConfig,
         intent: &crate::restore::RestoreIntent,
         node_id: &str,
+        uploads: &tokio::runtime::Handle,
     ) -> ferrosa_common::Result<Self> {
         let os_config = config.object_store.clone().ok_or_else(|| {
             ferrosa_common::Error::InvalidFormat(format!(
@@ -12476,16 +12714,26 @@ impl StorageEngine {
         let store: std::sync::Arc<dyn object_store::ObjectStore> =
             std::sync::Arc::from(os_config.build_object_store()?);
 
-        Self::open_from_snapshot_with_store(
-            config,
-            &intent.snapshot,
-            point_in_time,
-            node_id,
-            intent.force,
-            store,
-            &os_config.prefix,
-        )
-        .await
+        // On the upload runtime, because the engine uploads on the runtime
+        // this is called from.
+        let (intent, node_id) = (intent.clone(), node_id.to_string());
+        uploads
+            .spawn(async move {
+                Self::open_from_snapshot_with_store(
+                    config,
+                    &intent.snapshot,
+                    point_in_time,
+                    &node_id,
+                    intent.force,
+                    store,
+                    &os_config.prefix,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| {
+                ferrosa_common::Error::InvalidFormat(format!("the snapshot restore stopped: {e}"))
+            })?
     }
 
     /// Opens a StorageEngine by restoring from a named snapshot.
@@ -12493,8 +12741,9 @@ impl StorageEngine {
     /// Steps:
     /// 1. Loads and validates the snapshot manifest (SHA-256 integrity check).
     /// 2. Validates the node ID (cross-node restore requires `force = true`).
-    /// 3. Downloads SSTables from the snapshot manifest to
-    ///    `{config.data_dir}/sstables/`.
+    /// 3. Writes the snapshot's schema to `{config.data_dir}/schema.json` and
+    ///    downloads its SSTables to `{config.data_dir}/sstables/`, after the
+    ///    local ones are set aside. The live manifest then lists the same.
     /// 4. Downloads archived commit log segments from S3 to
     ///    `{config.commit_log.log_dir}`.
     /// 5. Validates segment continuity from the snapshot's commit-log position.
@@ -12515,6 +12764,8 @@ impl StorageEngine {
     /// * `force` — allow restoring a snapshot from a different node
     /// * `store` — injected object store (use for tests; production uses S3)
     /// * `prefix` — S3 key prefix under which the snapshot lives
+    ///
+    /// The restored engine uploads on the tokio runtime this is called from.
     pub async fn open_from_snapshot_with_store(
         config: StorageEngineConfig,
         snapshot_name: &str,
@@ -12534,10 +12785,23 @@ impl StorageEngine {
         // 2. Validate node ID — cross-node restore requires force = true.
         crate::restore::validation::validate_node_id(&metadata.node_id, node_id, force)?;
 
+        // Read before anything local is touched: a schema that does not parse
+        // must not cost the node the one it has.
+        let schema = restore_mgr.load_snapshot_schema(snapshot_name).await?;
+        if schema.is_none() {
+            tracing::error!(
+                snapshot = snapshot_name,
+                "restore: the snapshot holds no schema; its files are read under the node's own"
+            );
+        }
+
         // 3. Set aside the local state the snapshot replaces (t_7c6be59d):
         //    SSTables, commit-log segments and checkpoint written after the
         //    snapshot would otherwise be served next to it.
-        crate::restore::set_aside::set_aside_local_state(&config, snapshot_name)?;
+        crate::restore::set_aside::set_aside_local_state(&config, snapshot_name, schema.is_some())?;
+        if let Some(schema) = &schema {
+            crate::schema_snapshot::SchemaSnapshotStore::new(&config.data_dir).persist(schema)?;
+        }
 
         // 3b. Download SSTables to {data_dir}/sstables/.
         let sstable_dir = config.data_dir.join("sstables");
@@ -12551,6 +12815,8 @@ impl StorageEngine {
             .download_sstables(&manifest, &sstable_dir)
             .await?;
 
+        let uploads = tokio::runtime::Handle::current();
+
         // A restore without a point in time IS the snapshot's state: replaying
         // the archive past the snapshot boundary (as this did before
         // t_7c6be59d) brought back every write the restore was asked to undo.
@@ -12559,7 +12825,8 @@ impl StorageEngine {
                 snapshot = snapshot_name,
                 "restore: no point in time, so the snapshot's state is served without replay"
             );
-            return StorageEngine::new(config, None);
+            restore_mgr.make_live(&metadata, &manifest).await?;
+            return StorageEngine::new(config, Some(&uploads));
         };
 
         // 4. Download archived commit log segments.
@@ -12581,7 +12848,8 @@ impl StorageEngine {
         )?;
 
         // 6. Open the engine normally; SSTables are on disk from step 3.
-        let engine = StorageEngine::new(config, None)?;
+        restore_mgr.make_live(&metadata, &manifest).await?;
+        let engine = StorageEngine::new(config, Some(&uploads))?;
 
         // 7. Replay archived commit log segments from the snapshot boundary
         //    forward to `point_in_time` (inclusive).
@@ -12654,91 +12922,164 @@ impl StorageEngine {
         Ok(engine)
     }
 
-    /// The live manifest, once it lists every complete local generation of
-    /// every unpinned table (t_7c6be59d).
+    /// The live manifest, once it lists every generation the node serves now
+    /// from its unpinned tables (t_7c6be59d, t_4b5c8a2b).
     ///
-    /// A snapshot is the live manifest's SSTable list. Uploads are
-    /// write-behind, so the generations the snapshot's own flush just wrote
-    /// were not listed yet and the snapshot silently left them out: a node
-    /// restored from it came back without the rows it was taken to keep. This
-    /// publishes them through [`Self::sync_sstables_to_s3`] (when an upload
-    /// manager runs; a concurrent sync makes it skip, hence the bounded retry)
-    /// and refuses the snapshot, naming the generations, if the manifest still
-    /// misses one after [`SNAPSHOT_PUBLISH_ATTEMPTS`] passes. Generations the
-    /// sync already found incomplete (crash leftovers it will never upload)
-    /// are not required.
-    async fn manifest_listing_every_flushed_generation(
+    /// A snapshot is the live manifest's SSTable list, and uploads are
+    /// write-behind: without this wait a snapshot leaves out what its own flush
+    /// just wrote. The wait has no time limit, because a slow upload is not a
+    /// failed one. It moves on when an upload pass ends, this one or another,
+    /// and it refuses the snapshot, with the cause, as soon as one of the
+    /// generations cannot arrive. Later flushes are not waited for.
+    ///
+    /// Each round either waits for a pass that is already running or runs one
+    /// itself. A generation its own pass leaves out is an error, so only a
+    /// compaction that replaces generations meanwhile adds rounds.
+    async fn manifest_listing_every_served_generation(
         &self,
         snapshot: &str,
         store: &dyn object_store::ObjectStore,
         prefix: &str,
     ) -> ferrosa_common::Result<crate::manifest::Manifest> {
-        let mut missing = Vec::new();
-        for attempt in 1..=SNAPSHOT_PUBLISH_ATTEMPTS {
-            if self.upload_manager.is_some() {
-                self.sync_sstables_to_s3().await?;
-            }
+        let mut covered = self.served_generations();
+        let mut finished = self.s3_sync_finished.subscribe();
+        // Failures from before the snapshot do not count: they are retried.
+        let mut failed: Arc<Vec<FailedUpload>> = Arc::default();
+        let mut offered = std::collections::HashSet::new();
+        loop {
             let (manifest, _version) = crate::manifest::Manifest::load(store, prefix).await?;
-            missing = self.local_generations_missing_from(&manifest);
+            self.follow_compactions(&mut covered);
+            let missing = Self::generations_missing_from(&manifest, &covered);
             if missing.is_empty() {
                 return Ok(manifest);
             }
+            if let Some(cause) = self.why_not_uploaded(&missing, &failed, &offered) {
+                let total: usize = covered.values().map(|generations| generations.len()).sum();
+                return Err(ferrosa_common::Error::InvalidFormat(format!(
+                    "snapshot {snapshot:?} refused: {} of {total} SSTables it covers are not in \
+                     the object store, so it would leave their rows out. {cause}",
+                    missing.len()
+                )));
+            }
             tracing::info!(
                 snapshot,
-                attempt,
                 missing = missing.len(),
-                "snapshot: waiting for flushed SSTables to reach the manifest"
+                "snapshot: waiting for its SSTables to be uploaded"
             );
-            tokio::time::sleep(SNAPSHOT_PUBLISH_PAUSE).await;
+            if self.run_s3_sync().await?.is_some() {
+                offered.extend(missing);
+            } else if finished.changed().await.is_err() {
+                return Err(ferrosa_common::Error::InvalidFormat(format!(
+                    "snapshot {snapshot:?} refused: the engine stopped"
+                )));
+            }
+            failed = finished.borrow_and_update().clone();
         }
-        Err(ferrosa_common::Error::InvalidFormat(format!(
-            "snapshot {snapshot:?} refused: {} flushed SSTable generation(s) never reached the \
-             object-store manifest after {SNAPSHOT_PUBLISH_ATTEMPTS} attempts, so the snapshot \
-             would leave their rows out: {missing:?}",
-            missing.len()
-        )))
     }
 
-    /// `table/generation` for every complete local generation of an unpinned
-    /// table that `manifest` does not list.
-    fn local_generations_missing_from(&self, manifest: &crate::manifest::Manifest) -> Vec<String> {
-        let tables = self.tables.load();
-        let mut missing = Vec::new();
-        for (id, _) in tables.iter().filter(|(_, state)| !state.is_pinned()) {
-            let table = id.to_string();
-            let dir = self.config.data_dir.join("sstables").join(&table);
-            if !dir.exists() {
-                continue;
-            }
-            let listed: std::collections::HashSet<&str> = manifest
-                .sstables
-                .get(&table)
-                .map(|entries| entries.iter().map(|e| e.id.as_str()).collect())
-                .unwrap_or_default();
-            for generation in Self::scan_generations(&dir) {
-                let key = format!("{table}/{generation}");
-                if !listed.contains(generation.to_string().as_str())
-                    && !self.generation_is_known_incomplete(&key)
-                {
-                    missing.push(key);
+    /// The generations in each unpinned table's view.
+    fn served_generations(&self) -> HashMap<TableId, std::collections::BTreeSet<String>> {
+        self.tables
+            .load()
+            .iter()
+            .filter(|(_, state)| !state.is_pinned())
+            .map(|(id, state)| {
+                let generations = state.store.sstable_generation_ids().into_iter().collect();
+                (id.clone(), generations)
+            })
+            .collect()
+    }
+
+    /// A generation that left its table's view was replaced, so its rows are
+    /// now in generations that `covered` may not have: take the view as it is.
+    fn follow_compactions(
+        &self,
+        covered: &mut HashMap<TableId, std::collections::BTreeSet<String>>,
+    ) {
+        let mut served = self.served_generations();
+        covered.retain(|table_id, _| served.contains_key(table_id));
+        for (table_id, generations) in covered {
+            if let Some(now) = served.remove(table_id) {
+                if !generations.is_subset(&now) {
+                    *generations = now;
                 }
             }
+        }
+    }
+
+    fn generations_missing_from(
+        manifest: &crate::manifest::Manifest,
+        covered: &HashMap<TableId, std::collections::BTreeSet<String>>,
+    ) -> Vec<(TableId, String)> {
+        let mut missing = Vec::new();
+        for (table_id, generations) in covered {
+            let listed: std::collections::HashSet<&str> = manifest
+                .sstables
+                .get(&table_id.to_string())
+                .map(|entries| entries.iter().map(|e| e.id.as_str()).collect())
+                .unwrap_or_default();
+            missing.extend(
+                generations
+                    .iter()
+                    .filter(|generation| !listed.contains(generation.as_str()))
+                    .map(|generation| (table_id.clone(), generation.clone())),
+            );
         }
         missing
     }
 
-    /// Creates a snapshot using an injected object store (for testing).
+    /// Why one of the `missing` generations will not reach the manifest by
+    /// waiting longer, or `None` if it still may. `offered` are the ones an
+    /// upload pass of this snapshot has already had its turn with.
+    fn why_not_uploaded(
+        &self,
+        missing: &[(TableId, String)],
+        failed: &[FailedUpload],
+        offered: &std::collections::HashSet<(TableId, String)>,
+    ) -> Option<String> {
+        if self.upload_manager.is_none() {
+            return Some("This node does not upload SSTables.".into());
+        }
+        missing.iter().find_map(|generation| {
+            let (table_id, id) = generation;
+            let name = format!("{table_id}/{id}");
+            if self.table_quarantined_sstable_gens(table_id).contains(id) {
+                return Some(format!(
+                    "{name} is damaged (quarantined after a failed checksum); repair the table first."
+                ));
+            }
+            let upload = failed
+                .iter()
+                .find(|f| f.table_id == *table_id && f.generation == *id);
+            if let Some(upload) = upload {
+                return Some(format!("Uploading {name} failed: {}", upload.cause));
+            }
+            offered
+                .contains(generation)
+                .then(|| match self.missing_components_for(&name) {
+                    Some(parts) => format!("{name} lacks the files {parts:?}."),
+                    None => format!("An upload pass left {name} out; see its log lines."),
+                })
+        })
+    }
+
+    /// Creates a snapshot in `store` under `prefix`.
     ///
     /// 1. Flushes all memtables to SSTables.
     /// 2. Records the commit log position.
-    /// 3. Loads the live manifest and schema from S3.
-    /// 4. Delegates to SnapshotManager to write snapshot objects.
+    /// 3. Waits until the live manifest lists every SSTable the node serves.
+    /// 4. Takes the schema from `current_schema`, the registry as it is then
+    ///    (t_86dfd17f). The object store's `schema.json` is written by a loop
+    ///    and can be 30 s older than the files. A served table with files that
+    ///    the schema lacks refuses the snapshot.
+    /// 5. Delegates to SnapshotManager to write snapshot objects. An engine
+    ///    snapshot is never ephemeral: it stays until deleted or expired.
     pub async fn create_snapshot_with_store(
         &self,
         name: &str,
         node_id: &str,
         expires_at: Option<String>,
-        ephemeral: bool,
+        current_schema: impl FnOnce() -> Arc<SchemaSnapshot>,
         store: std::sync::Arc<dyn object_store::ObjectStore>,
         prefix: &str,
     ) -> ferrosa_common::Result<crate::snapshot::metadata::SnapshotMetadata> {
@@ -12761,16 +13102,27 @@ impl StorageEngine {
                 "snapshot refused: local clustering range tombstones cannot be exported".into(),
             ));
         }
-        // Step 3: Load the live manifest once it lists what step 1 flushed, and
-        // the schema, from S3.
+        // Step 3: Load the live manifest once it lists what step 1 flushed.
         let manifest = self
-            .manifest_listing_every_flushed_generation(name, store.as_ref(), prefix)
+            .manifest_listing_every_served_generation(name, store.as_ref(), prefix)
             .await?;
-        let schema_json = crate::manifest::load_schema_snapshot(store.as_ref(), prefix)
-            .await?
-            .unwrap_or_default();
+        // Step 4: The schema now, after the flush, so it names every table
+        // the files belong to.
+        let schema = current_schema();
+        let unnamed = self.served_tables_missing_from(&manifest, &schema);
+        if !unnamed.is_empty() {
+            return Err(ferrosa_common::Error::InvalidData(format!(
+                "snapshot {name:?} refused: it lists files of {unnamed:?}, which the schema \
+                 does not hold, so a restore could not read them"
+            )));
+        }
+        let schema_json = serde_json::to_vec_pretty(&*schema).map_err(|e| {
+            ferrosa_common::Error::InvalidFormat(format!(
+                "snapshot {name:?} refused: its schema does not serialize: {e}"
+            ))
+        })?;
 
-        // Step 4: Create snapshot via manager.
+        // Step 5: Create snapshot via manager.
         let manager = crate::snapshot::SnapshotManager::new(
             std::sync::Arc::clone(&store),
             prefix.to_string(),
@@ -12784,9 +13136,38 @@ impl StorageEngine {
                 position,
                 node_id,
                 expires_at,
-                ephemeral,
+                false,
             )
             .await
+    }
+
+    /// The user tables this engine serves that `manifest` lists files of and
+    /// `schema` does not hold, as `keyspace.table`.
+    fn served_tables_missing_from(
+        &self,
+        manifest: &crate::manifest::Manifest,
+        schema: &SchemaSnapshot,
+    ) -> Vec<String> {
+        let mut missing: Vec<String> = self
+            .tables
+            .load()
+            .keys()
+            .filter(|table| !ferrosa_schema::is_system_keyspace(&table.keyspace))
+            .filter(|table| {
+                manifest
+                    .sstables
+                    .get(&table.to_string())
+                    .is_some_and(|entries| !entries.is_empty())
+            })
+            .filter(|table| {
+                !schema
+                    .tables
+                    .contains_key(&(table.keyspace.clone(), table.table.clone()))
+            })
+            .map(|table| table.to_string())
+            .collect();
+        missing.sort();
+        missing
     }
 
     /// Lists all snapshots from S3 using an injected store (for testing).
@@ -12799,15 +13180,69 @@ impl StorageEngine {
         manager.list_snapshots().await
     }
 
-    /// Deletes a snapshot from S3 using an injected store (for testing).
+    /// Deletes a snapshot from S3, and then the SSTables only it still listed.
+    ///
+    /// Compaction leaves an SSTable in the object store while a snapshot lists
+    /// it, so the last snapshot to go must release it. The upload manager checks
+    /// again after the grace period that no other snapshot needs the file.
     pub async fn delete_snapshot_with_store(
         &self,
         name: &str,
         store: std::sync::Arc<dyn object_store::ObjectStore>,
         prefix: &str,
     ) -> ferrosa_common::Result<()> {
-        let manager = crate::snapshot::SnapshotManager::new(store, prefix.to_string());
-        manager.delete_snapshot(name).await
+        let manager = crate::snapshot::SnapshotManager::new(Arc::clone(&store), prefix.to_string());
+        let listed = match manager.load_snapshot_manifest(name).await {
+            Ok(manifest) => manifest.sstables,
+            Err(error) => {
+                tracing::error!(snapshot = name, %error,
+                    "snapshot delete: its manifest cannot be read, so SSTables only it listed \
+                     stay in the object store");
+                HashMap::default()
+            }
+        };
+        manager.delete_snapshot(name).await?;
+
+        let (live, _version) = crate::manifest::Manifest::load(store.as_ref(), prefix).await?;
+        for (table_id, entries) in listed {
+            let in_use: std::collections::HashSet<&str> = live
+                .sstables
+                .get(&table_id)
+                .map(|entries| entries.iter().map(|e| e.id.as_str()).collect())
+                .unwrap_or_default();
+            for entry in entries {
+                if !in_use.contains(entry.id.as_str()) {
+                    self.release_uploaded_sstable(&table_id, entry.id).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete an uploaded SSTable after the grace period, unless something
+    /// still needs it then.
+    async fn release_uploaded_sstable(
+        &self,
+        table_id: &str,
+        sstable_id: String,
+    ) -> ferrosa_common::Result<()> {
+        let Some(uploads) = self.upload_manager.as_ref() else {
+            tracing::error!(
+                table = table_id,
+                sstable = sstable_id,
+                "snapshot delete: no upload manager runs, so an SSTable only the snapshot listed \
+                 stays in the object store"
+            );
+            return Ok(());
+        };
+        uploads
+            .submit(crate::upload::UploadTask::DeleteSSTable {
+                table_id: table_id.to_string(),
+                sstable_id,
+                grace_period: std::time::Duration::from_secs(3600),
+                on_complete: None,
+            })
+            .await
     }
 
     /// Force-syncs the commit log to disk.
@@ -14978,7 +15413,9 @@ impl StorageEngine {
         }
 
         let input_bytes = inputs.iter().map(|input| input.size_bytes).sum::<u64>();
-        let available_bytes = self.disk_free_bytes_cached();
+        let available_bytes = self
+            .disk_free_bytes_cached()
+            .ok_or_else(|| self.disk_free_unmeasured())?;
         let required_bytes = incremental_compaction_disk_reservation(
             input_bytes,
             self.config.local_disk_free_reserve_bytes,
@@ -16359,45 +16796,46 @@ impl StorageEngine {
     /// files for each generation, uploads them via UploadManager, and
     /// updates the S3 manifest with new entries.
     pub async fn sync_sstables_to_s3(&self) -> ferrosa_common::Result<usize> {
-        struct S3SyncGuard<'a>(&'a AtomicBool);
-        impl Drop for S3SyncGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
+        Ok(self.run_s3_sync().await?.unwrap_or(0))
+    }
 
-        let _guard = match self.s3_sync_running.compare_exchange(
+    /// [`Self::sync_sstables_to_s3`], or `None` when another pass is running.
+    async fn run_s3_sync(&self) -> ferrosa_common::Result<Option<usize>> {
+        let mut guard = match self.s3_sync_running.compare_exchange(
             false,
             true,
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => S3SyncGuard(&self.s3_sync_running),
+            Ok(_) => S3SyncGuard {
+                running: &self.s3_sync_running,
+                finished: &self.s3_sync_finished,
+                failed: Vec::new(),
+            },
             Err(_) => {
                 tracing::debug!("s3-sync: skipped because another sync is already running");
-                return Ok(0);
+                return Ok(None);
             }
         };
 
         // A pass fails when the manifest cannot be loaded or saved, or when
         // any upload fails at the store. Consecutive failed passes are what
         // "the object store is down" means (`upload_release`).
-        let mut store_failures = 0usize;
-        let result = self.sync_sstables_pass(&mut store_failures).await;
+        let result = self.sync_sstables_pass(&mut guard.failed).await;
         if self.has_object_store() {
-            self.note_object_store_sync(result.is_ok() && store_failures == 0);
+            self.note_object_store_sync(result.is_ok() && guard.failed.is_empty());
             // If that pass tipped the node into degraded mode, compaction
             // inputs held for an upload are let go now.
             self.retire_released_compaction_inputs(|_, _| false).await;
         }
-        result
+        result.map(Some)
     }
 
-    /// One pass of [`Self::sync_sstables_to_s3`]. `store_failures` counts
+    /// One pass of [`Self::sync_sstables_to_s3`]. `failed` receives the
     /// uploads the object store refused or dropped.
     async fn sync_sstables_pass(
         &self,
-        store_failures: &mut usize,
+        failed: &mut Vec<FailedUpload>,
     ) -> ferrosa_common::Result<usize> {
         let (os_config, store) = self.object_store_and_config()?;
         let prefix = os_config.prefix.clone();
@@ -16570,16 +17008,19 @@ impl StorageEngine {
                             // repair of its token range.
                             self.note_upload_checksum_failure(table_id, &gen_str, &msg);
                         } else {
-                            *store_failures += 1;
                             tracing::error!(
                                 table = table_id_str,
                                 sstable = gen_str,
                                 "S3 upload failed — NOT adding to manifest: {msg}"
                             );
+                            failed.push(FailedUpload {
+                                table_id: table_id.clone(),
+                                generation: gen_str,
+                                cause: msg,
+                            });
                         }
                     }
                     Err(_) => {
-                        *store_failures += 1;
                         crate::metrics::observe_upload_phase(
                             crate::metrics::UploadPhase::SyncAwait,
                             phase_start.elapsed(),
@@ -16589,6 +17030,11 @@ impl StorageEngine {
                             sstable = gen_str,
                             "S3 upload worker dropped channel — NOT adding to manifest"
                         );
+                        failed.push(FailedUpload {
+                            table_id: table_id.clone(),
+                            generation: gen_str,
+                            cause: "the upload worker stopped".into(),
+                        });
                     }
                 }
             }
@@ -17088,7 +17534,9 @@ impl StorageEngine {
             .candidates
             .iter()
             .fold(0u64, |acc, c| acc.saturating_add(c.size));
-        let mut free = self.disk_free_bytes_cached();
+        let mut free = self
+            .disk_free_bytes_cached()
+            .ok_or_else(|| self.disk_free_unmeasured())?;
         let mut restored = 0usize;
         for (dir_name, gens) in evicted {
             let Some((keyspace, table)) = dir_name.split_once('.') else {
@@ -18256,6 +18704,7 @@ impl StorageEngine {
             object_store: Some(Arc::clone(&store)),
             s3_cas_supported: std::sync::atomic::AtomicBool::new(true),
             s3_sync_running: AtomicBool::new(false),
+            s3_sync_finished: tokio::sync::watch::Sender::new(Arc::default()),
             incomplete_generations: parking_lot::Mutex::new(std::collections::HashMap::new()),
             cache_hot_blocked: AtomicBool::new(false),
             manifest_drift_flagged: AtomicBool::new(false),
@@ -18387,11 +18836,9 @@ impl StorageEngine {
             .await
             .unwrap();
 
-        // Schema snapshot — collect under lock, drop before await.
-        let schema_json = {
-            let tables = self.tables.load();
-            serde_json::to_vec_pretty(&StorageSchemaView(&tables)).unwrap()
-        };
+        // The registry owns this file in production. An engine test has no
+        // registry, so it publishes an empty one, not the engine's own list.
+        let schema_json = serde_json::to_vec_pretty(&SchemaSnapshot::new()).unwrap();
         crate::manifest::save_schema_snapshot(store.as_ref(), prefix, &schema_json)
             .await
             .unwrap();
@@ -18551,6 +18998,7 @@ mod tests {
     include!("engine_page_cache_tests.rs");
     include!("engine_finalize_offload_tests.rs");
     include!("rrd_segment_tests.rs");
+    include!("engine_snapshot_tests.rs");
 
     use super::*;
 
@@ -25081,6 +25529,7 @@ mod tests {
                 return;
             }
             out.push(Mutation {
+                layout: None,
                 mutation_id: [0x5a; 16],
                 keyspace: self.derived_table.keyspace.clone(),
                 table: self.derived_table.table.clone(),
@@ -27685,7 +28134,7 @@ mod tests {
                 .save_with_retry(store.as_ref(), prefix)
                 .await
                 .unwrap();
-            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
                 .await
                 .unwrap();
 
@@ -27696,7 +28145,15 @@ mod tests {
                 offset: 0,
             };
             snap_mgr
-                .create_snapshot("test-snap", &manifest, b"{}", pos, "node-1", None, false)
+                .create_snapshot(
+                    "test-snap",
+                    &manifest,
+                    EMPTY_SCHEMA,
+                    pos,
+                    "node-1",
+                    None,
+                    false,
+                )
                 .await
                 .unwrap();
 
@@ -27741,7 +28198,7 @@ mod tests {
                 .save_with_retry(store.as_ref(), prefix)
                 .await
                 .unwrap();
-            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
                 .await
                 .unwrap();
 
@@ -27752,7 +28209,15 @@ mod tests {
                 offset: 0,
             };
             snap_mgr
-                .create_snapshot("test-snap", &manifest, b"{}", pos, "node-1", None, false)
+                .create_snapshot(
+                    "test-snap",
+                    &manifest,
+                    EMPTY_SCHEMA,
+                    pos,
+                    "node-1",
+                    None,
+                    false,
+                )
                 .await
                 .unwrap();
 
@@ -27805,7 +28270,7 @@ mod tests {
                 .save_with_retry(store.as_ref(), prefix)
                 .await
                 .unwrap();
-            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
                 .await
                 .unwrap();
 
@@ -27819,7 +28284,7 @@ mod tests {
                 .create_snapshot(
                     "test-snap-force",
                     &manifest,
-                    b"{}",
+                    EMPTY_SCHEMA,
                     pos,
                     "node-1",
                     None,
@@ -27901,7 +28366,7 @@ mod tests {
                 .save_with_retry(store.as_ref(), prefix)
                 .await
                 .unwrap();
-            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+            crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
                 .await
                 .unwrap();
 
@@ -27932,7 +28397,7 @@ mod tests {
                     "test-snap",
                     "node-1",
                     None,
-                    false,
+                    registry_of(&engine),
                     std::sync::Arc::clone(&store),
                     prefix,
                 )
@@ -27977,7 +28442,7 @@ mod tests {
             .save_with_retry(store.as_ref(), prefix)
             .await
             .unwrap();
-        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
             .await
             .unwrap();
 
@@ -28074,7 +28539,7 @@ mod tests {
                     "snap-1",
                     "node-1",
                     None,
-                    false,
+                    registry_of(&engine),
                     Arc::clone(&store),
                     prefix,
                 )
@@ -28222,7 +28687,7 @@ mod tests {
                     "multi-snap",
                     "node-1",
                     None,
-                    false,
+                    registry_of(&engine),
                     Arc::clone(&store),
                     prefix,
                 )
@@ -28313,7 +28778,7 @@ mod tests {
                     "protect-me",
                     "node-1",
                     None,
-                    false,
+                    registry_of(&engine),
                     Arc::clone(&store),
                     prefix,
                 )
@@ -28402,7 +28867,7 @@ mod tests {
             .save_with_retry(store.as_ref(), prefix)
             .await
             .unwrap();
-        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
             .await
             .unwrap();
 
@@ -28458,7 +28923,7 @@ mod tests {
                 "pitr-snap",
                 "node-1",
                 None,
-                false,
+                registry_of(&engine),
                 Arc::clone(&store),
                 prefix,
             )
@@ -28596,7 +29061,7 @@ mod tests {
             .save_with_retry(store.as_ref(), prefix)
             .await
             .unwrap();
-        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
             .await
             .unwrap();
 
@@ -28644,7 +29109,7 @@ mod tests {
                 "intent-snap",
                 "node-1",
                 None,
-                false,
+                registry_of(&engine),
                 Arc::clone(&store),
                 prefix,
             )
@@ -28783,7 +29248,7 @@ mod tests {
             .save_with_retry(store.as_ref(), prefix)
             .await
             .unwrap();
-        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
             .await
             .unwrap();
         let config = StorageEngineConfig {
@@ -28820,7 +29285,14 @@ mod tests {
             .upload_manifest_for_test(Arc::clone(&store), prefix)
             .await;
         engine
-            .create_snapshot_with_store("snap", "node-1", None, false, Arc::clone(&store), prefix)
+            .create_snapshot_with_store(
+                "snap",
+                "node-1",
+                None,
+                registry_of(&engine),
+                Arc::clone(&store),
+                prefix,
+            )
             .await
             .unwrap();
         for i in 0..5i64 {
@@ -29059,7 +29531,7 @@ mod tests {
                     "sha-test",
                     "node-1",
                     None,
-                    false,
+                    registry_of(&engine),
                     Arc::clone(&store),
                     prefix,
                 )
@@ -29116,7 +29588,7 @@ mod tests {
                     "expired-snap",
                     "node-1",
                     Some("2020-01-01T00:00:00Z".to_string()), // already expired
-                    false,
+                    registry_of(&engine),
                     Arc::clone(&store),
                     prefix,
                 )
@@ -29127,7 +29599,7 @@ mod tests {
                     "permanent-snap",
                     "node-1",
                     None, // no expiry
-                    false,
+                    registry_of(&engine),
                     Arc::clone(&store),
                     prefix,
                 )
@@ -32406,6 +32878,7 @@ mod tests {
 
         let mutations = vec![
             Mutation {
+                layout: None,
                 mutation_id: [0xA1u8; 16],
                 keyspace: "ks".to_string(),
                 table: "tbl_a".to_string(),
@@ -32422,6 +32895,7 @@ mod tests {
                 timestamp: 100,
             },
             Mutation {
+                layout: None,
                 mutation_id: [0xA2u8; 16],
                 keyspace: "ks".to_string(),
                 table: "tbl_b".to_string(),
@@ -32502,6 +32976,7 @@ mod tests {
     fn stream_mutation(table: &str, pk: &[u8], value: &[u8], ts: i64) -> Mutation {
         use ferrosa_common::Token;
         Mutation {
+            layout: None,
             mutation_id: [0x5Au8; 16],
             keyspace: "ks".to_string(),
             table: table.to_string(),
@@ -34637,6 +35112,60 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(engine.sstable_count(&tid), 0);
+    }
+
+    /// A new node refused its first 64 inserts with `available=0` and 1.6 TB
+    /// free: one caller was still measuring and the others read the cache's
+    /// initial 0.
+    #[test]
+    fn the_first_concurrent_writes_are_admitted_on_a_disk_with_room() {
+        const WRITERS: usize = 32;
+        // The window is as long as one statvfs, so give it several new engines.
+        for _ in 0..40 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = StorageEngineConfig::test_config(dir.path());
+            config.local_disk_free_reserve_bytes = 1;
+            let engine = StorageEngine::new(config, None).unwrap();
+            let start = std::sync::Barrier::new(WRITERS);
+            std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..WRITERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            engine.check_write_admission()
+                        })
+                    })
+                    .collect();
+                for writer in writers {
+                    writer.join().unwrap().unwrap();
+                }
+            });
+        }
+    }
+
+    /// Free space that cannot be measured is not a full disk: the write is
+    /// refused for that reason, and no running compaction is cancelled for it.
+    #[tokio::test]
+    async fn unmeasurable_free_space_is_not_reported_as_a_full_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, _store, _prefix, _tid) = make_engine_with_pending_compaction(&dir).await;
+        let result = engine.compaction_executor.poll_results().pop().unwrap();
+        engine.config.local_disk_free_reserve_bytes = 1;
+        engine.config.data_dir = dir.path().join("gone");
+        engine
+            .disk_free_checked_at_ms
+            .store(u64::MAX, Ordering::Release);
+
+        let refused = engine.check_write_admission().unwrap_err().to_string();
+
+        assert!(!result.cancel.is_cancelled(), "cancelled a compaction");
+        assert!(refused.contains("could not be measured"), "{refused}");
+        assert!(!refused.contains("available=0"), "{refused}");
+        crate::compaction::executor::remove_staged_output_components(
+            &result.output.path,
+            &result.output.id,
+        );
+        engine.compaction_executor.release_task_inputs(&result.task);
     }
 
     #[tokio::test]
@@ -38600,7 +39129,7 @@ mod tests {
             .save_with_retry(store.as_ref(), prefix)
             .await
             .unwrap();
-        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, b"{}")
+        crate::manifest::save_schema_snapshot(store.as_ref(), prefix, EMPTY_SCHEMA)
             .await
             .unwrap();
         let pos = crate::commitlog::CommitLogPosition {
@@ -38608,7 +39137,15 @@ mod tests {
             offset: 0,
         };
         crate::snapshot::SnapshotManager::new(Arc::clone(&store), prefix.to_string())
-            .create_snapshot("adopt-snap", &manifest, b"{}", pos, "node-1", None, false)
+            .create_snapshot(
+                "adopt-snap",
+                &manifest,
+                EMPTY_SCHEMA,
+                pos,
+                "node-1",
+                None,
+                false,
+            )
             .await
             .unwrap();
         StorageEngine::open_from_snapshot_with_store(

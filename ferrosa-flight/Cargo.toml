@@ -29,6 +29,8 @@ ferrosa-cluster = { path = "../ferrosa-cluster" }
 ferrosa-schema = { path = "../ferrosa-schema" }
 
 [dev-dependencies]
+# Per-thread allocation counter for the tests that bound allocations.
+ferrosa-alloc-count = { path = "../tools/alloc-count" }
 num-bigint = "0.4"
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }

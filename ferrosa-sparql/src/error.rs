@@ -15,6 +15,9 @@ pub enum SparqlError {
     KeyspaceNotFound(String),
     /// Authentication or authorization failure.
     AccessDenied(String),
+    /// An `ALTER` ran during the request and nothing was written. The same
+    /// request can succeed when retried.
+    SchemaChanged(String),
     /// Internal error.
     Internal(String),
 }
@@ -27,6 +30,7 @@ impl fmt::Display for SparqlError {
             Self::Execution(msg) => write!(f, "SPARQL execution error: {msg}"),
             Self::KeyspaceNotFound(ks) => write!(f, "keyspace not found: {ks}"),
             Self::AccessDenied(msg) => write!(f, "access denied: {msg}"),
+            Self::SchemaChanged(msg) => write!(f, "{msg}"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
         }
     }
@@ -36,6 +40,9 @@ impl std::error::Error for SparqlError {}
 
 impl From<ferrosa_common::Error> for SparqlError {
     fn from(e: ferrosa_common::Error) -> Self {
+        if matches!(e.kind(), ferrosa_common::ErrorKind::SchemaChanged { .. }) {
+            return Self::SchemaChanged(e.to_string());
+        }
         Self::Execution(e.to_string())
     }
 }
@@ -43,5 +50,22 @@ impl From<ferrosa_common::Error> for SparqlError {
 impl From<ferrosa_cluster::error::ClusterError> for SparqlError {
     fn from(e: ferrosa_cluster::error::ClusterError) -> Self {
         Self::Execution(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_an_alter_refused_keeps_its_kind() {
+        let refused = ferrosa_common::Error::from(ferrosa_common::ErrorKind::SchemaChanged {
+            table: "ks.rdf_triples".to_string(),
+            detail: "an ALTER".to_string(),
+        });
+        assert!(matches!(
+            SparqlError::from(refused),
+            SparqlError::SchemaChanged(_)
+        ));
     }
 }

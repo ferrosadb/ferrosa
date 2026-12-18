@@ -773,14 +773,58 @@ impl UploadManager {
         }
     }
 
+    /// What still needs an SSTable that is due for deletion: a snapshot that
+    /// lists it (deleting the snapshot releases it), or the live manifest.
+    ///
+    /// Asked after the grace period, so a snapshot taken meanwhile counts. If
+    /// it cannot be answered the file stays, and the error says so.
+    async fn still_needed(
+        store: &Arc<dyn ObjectStore>,
+        prefix: &str,
+        table_id: &str,
+        sstable_id: &str,
+    ) -> Result<Option<String>, String> {
+        let kept = |e: ferrosa_common::Error| {
+            let msg = format!("{table_id}/{sstable_id} kept, it may still be needed: {e}");
+            tracing::error!(table = table_id, sstable = sstable_id, error = %e,
+                "uploaded SSTable kept: cannot tell whether it is still needed");
+            msg
+        };
+        let (live, _version) = crate::manifest::Manifest::load(store.as_ref(), prefix)
+            .await
+            .map_err(kept)?;
+        let in_live_manifest = live
+            .sstables
+            .get(table_id)
+            .is_some_and(|entries| entries.iter().any(|entry| entry.id == sstable_id));
+        if in_live_manifest {
+            return Ok(Some("the live manifest lists it".into()));
+        }
+        let listing = crate::snapshot::SnapshotManager::new(Arc::clone(store), prefix)
+            .snapshot_listing(table_id, sstable_id)
+            .await
+            .map_err(kept)?;
+        Ok(listing.map(|name| format!("snapshot '{name}' lists it")))
+    }
+
     async fn delete_sstable_after_grace(
-        store: &dyn ObjectStore,
+        store: &Arc<dyn ObjectStore>,
         prefix: &str,
         table_id: &str,
         sstable_id: &str,
         grace_period: Duration,
     ) -> Result<(), String> {
         tokio::time::sleep(grace_period).await;
+
+        if let Some(reason) = Self::still_needed(store, prefix, table_id, sstable_id).await? {
+            tracing::info!(
+                table = table_id,
+                sstable = sstable_id,
+                reason,
+                "uploaded SSTable kept: it is still needed"
+            );
+            return Ok(());
+        }
 
         let hex_prefix = hex_prefix_for(sstable_id);
         let components = [

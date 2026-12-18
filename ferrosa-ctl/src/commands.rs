@@ -936,20 +936,21 @@ pub async fn snapshot_delete(
     }
 }
 
-/// Restore from a snapshot, optionally to a point in time.
+/// Ask a node to restore from a snapshot, optionally to a point in time.
 ///
-/// Will issue `POST /api/restore` once the endpoint exists.
+/// `POST /api/restore` records the request and the node applies it at its
+/// next start. The body's field names are the server's `RestoreRequest`.
 pub async fn restore(
     host: &str,
     web_port: u16,
-    snapshot_name: &str,
+    snapshot: &str,
     point_in_time: Option<&str>,
     force: bool,
     credentials: Option<&crate::credentials::Credentials>,
 ) -> Result<(), WebError> {
     let url = format!("http://{host}:{web_port}/api/restore");
     let mut body = serde_json::json!({
-        "snapshot_name": snapshot_name,
+        "snapshot": snapshot,
         "force": force,
     });
     if let Some(pit) = point_in_time {
@@ -1896,30 +1897,6 @@ mod tests {
         assert_eq!(url, "http://127.0.0.1:9090/api/restore");
     }
 
-    #[test]
-    fn restore_body_with_point_in_time() {
-        let body = serde_json::json!({
-            "snapshot_name": "daily-backup",
-            "point_in_time": "2026-03-18T12:00:00Z",
-            "force": false,
-        });
-        assert_eq!(body["snapshot_name"], "daily-backup");
-        assert_eq!(body["point_in_time"], "2026-03-18T12:00:00Z");
-        assert_eq!(body["force"], false);
-    }
-
-    #[test]
-    fn restore_body_without_point_in_time() {
-        let pit: Option<&str> = None;
-        let body = serde_json::json!({
-            "snapshot_name": "my-snap",
-            "point_in_time": pit,
-            "force": true,
-        });
-        assert!(body["point_in_time"].is_null());
-        assert_eq!(body["force"], true);
-    }
-
     // ── CT-001: CQL command output formatting ──────────────────────────────────
 
     #[test]
@@ -2512,24 +2489,6 @@ mod tests {
         let value = serde_json::json!([]);
         let snapshots = value.as_array().unwrap();
         assert!(snapshots.is_empty());
-    }
-
-    #[test]
-    fn restore_body_full_serialization() {
-        // Complete restore request body with all fields.
-        let snapshot_name = "backup-2026-03-30";
-        let point_in_time: Option<&str> = Some("2026-03-30T06:00:00Z");
-        let force = true;
-
-        let body = serde_json::json!({
-            "snapshot_name": snapshot_name,
-            "point_in_time": point_in_time,
-            "force": force,
-        });
-
-        assert_eq!(body["snapshot_name"], "backup-2026-03-30");
-        assert_eq!(body["point_in_time"], "2026-03-30T06:00:00Z");
-        assert_eq!(body["force"], true);
     }
 
     // ── CT-002/CT-004: Ring table rendering with tabled ────────────────────────

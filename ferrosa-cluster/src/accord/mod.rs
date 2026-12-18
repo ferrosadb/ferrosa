@@ -72,7 +72,7 @@ pub use clock_validation::{
 };
 pub use coordinator::{
     fast_quorum_size, slow_quorum_size, AccordCoordinator, AccordCoordinatorDriver,
-    AccordDriverError, ConditionGate, CoordinatorDecision, CoordinatorPhase,
+    AccordDriverError, ConditionGate, CoordinatorDecision, CoordinatorPhase, CurrentRow,
 };
 pub use cross_dc_adapter::{
     cross_dc_vote_commit_count, CrossDcAccordAdapter, CROSS_DC_VOTE_COMMITS,

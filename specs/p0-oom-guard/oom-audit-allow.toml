@@ -124,13 +124,6 @@ owner = "storage"
 expires = "2026-12-31"
 
 [[allow]]
-path = "ferrosa-storage/src/data_store.rs"
-rule = "returns-vec-partition-or-row"
-reason = "t_110dd8a5: storage data_store read_range materialization; migrate with the streaming engine API."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
 path = "ferrosa-storage/src/engine.rs"
 rule = "returns-vec-partition-or-row"
 reason = "t_110dd8a5: storage engine range/index/ann read materialization; migrate with the streaming engine API."
@@ -159,13 +152,6 @@ owner = "storage"
 expires = "2026-12-31"
 
 [[allow]]
-path = "ferrosa-cluster/src/accord/apply.rs"
-rule = "collect-vec-partition-or-row"
-reason = "t_110dd8a5 (collect-vec-partition-or-row): accord apply collects a bounded partition batch, not a broad scan."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
 path = "ferrosa-cluster/src/coordinator/read.rs"
 rule = "collect-vec-partition-or-row"
 reason = "t_110dd8a5 (collect-vec-partition-or-row): coordinator read collects a bounded window; migrate with streaming rework."
@@ -176,13 +162,6 @@ expires = "2026-12-31"
 path = "ferrosa-cluster/src/repair/executor.rs"
 rule = "collect-vec-partition-or-row"
 reason = "t_110dd8a5 (collect-vec-partition-or-row): repair executor collects a bounded token-range batch."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
-path = "ferrosa-cluster/src/repair/mod.rs"
-rule = "collect-vec-partition-or-row"
-reason = "t_110dd8a5 (collect-vec-partition-or-row): repair collects a bounded token-range batch."
 owner = "storage"
 expires = "2026-12-31"
 
@@ -208,30 +187,9 @@ owner = "storage"
 expires = "2026-12-31"
 
 [[allow]]
-path = "ferrosa-cluster/src/accord/apply.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): pre-existing row clone predating the move-based guard."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
-path = "ferrosa-cluster/src/accord/coordinator.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): pre-existing row clone predating the move-based guard."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
 path = "ferrosa-cluster/src/coordinator/batch.rs"
 rule = "clone-on-row-data"
 reason = "t_110dd8a5 (clone-on-row-data): pre-existing per-batch row clones predating the move-based guard."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
-path = "ferrosa-cluster/src/coordinator/read.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): pre-existing row clone predating the move-based guard."
 owner = "storage"
 expires = "2026-12-31"
 
@@ -250,41 +208,6 @@ owner = "storage"
 expires = "2026-12-31"
 
 [[allow]]
-path = "ferrosa-cluster/src/repair/executor.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): repair executor row clones over bounded token ranges."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
-path = "ferrosa-cluster/src/repair/rpc.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): repair RPC row clone over a bounded token range."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
-path = "ferrosa-cluster/src/streaming/sstable_transfer.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): sstable-transfer partition-boundary clone in the streaming merge (legit per-boundary copy)."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
-path = "ferrosa-cluster/src/write_path.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): write_path row clone predating the move-based guard."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
-path = "ferrosa-cql/src/accord_router.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): accord router row clones predating the move-based guard."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
 path = "ferrosa-cql/src/router.rs"
 rule = "clone-on-row-data"
 reason = "t_110dd8a5 (clone-on-row-data): router result-encoding row clones; convert with the SELECT streaming work."
@@ -292,30 +215,9 @@ owner = "storage"
 expires = "2026-12-31"
 
 [[allow]]
-path = "ferrosa-storage/src/commitlog/mod.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): commitlog row clone on the write/replay path, not a broad scan."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
 path = "ferrosa-storage/src/engine.rs"
 rule = "clone-on-row-data"
 reason = "t_110dd8a5 (clone-on-row-data): engine row clones predating the move-based guard; migrate with the streaming engine API."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
-path = "ferrosa-storage/src/flush.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): flush-path row clones over a bounded memtable snapshot."
-owner = "storage"
-expires = "2026-12-31"
-
-[[allow]]
-path = "ferrosa-storage/src/memtable/skiplist.rs"
-rule = "clone-on-row-data"
-reason = "t_110dd8a5 (clone-on-row-data): memtable skiplist row clone over an in-memory bounded set."
 owner = "storage"
 expires = "2026-12-31"
 

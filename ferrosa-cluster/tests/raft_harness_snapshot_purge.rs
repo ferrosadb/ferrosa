@@ -115,6 +115,7 @@ async fn lagging_follower_catches_up_after_log_purge_via_builder_snapshot() {
         HarnessRaftKnobs {
             snapshot_policy: openraft::SnapshotPolicy::Never,
             max_in_snapshot_log_to_keep: 0,
+            ..HarnessRaftKnobs::default()
         },
     )
     .await;

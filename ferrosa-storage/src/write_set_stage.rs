@@ -627,11 +627,7 @@ impl WriteSetSource for StagedWriteSet {
     fn for_each_mutation(&self, visit: &mut dyn FnMut(&Mutation) -> Result<()>) -> Result<()> {
         for index in 0..self.len() {
             let frame = self.entry(index)?;
-            let mutation = Mutation::deserialize_from(frame).map_err(|e| {
-                Error::InvalidData(format!(
-                    "write-set stage: staged entry {index} is not a decodable mutation frame: {e}"
-                ))
-            })?;
+            let mutation = decode_frame(frame, index)?;
             visit(&mutation)?;
         }
         Ok(())
@@ -642,15 +638,21 @@ impl WriteSetSource for StagedWriteSet {
     fn for_each_owned_mutation(&self, visit: &mut dyn FnMut(Mutation) -> Result<()>) -> Result<()> {
         for index in 0..self.len() {
             let frame = self.entry(index)?;
-            let mutation = Mutation::deserialize_from(frame).map_err(|e| {
-                Error::InvalidData(format!(
-                    "write-set stage: staged entry {index} is not a decodable mutation frame: {e}"
-                ))
-            })?;
+            let mutation = decode_frame(frame, index)?;
             visit(mutation)?;
         }
         Ok(())
     }
+}
+
+/// One staged frame: a mutation and, when its writer said so, the columns its
+/// cells are numbered by.
+fn decode_frame(frame: &[u8], index: usize) -> Result<Mutation> {
+    Mutation::deserialize_planned(frame).map_err(|e| {
+        Error::InvalidData(format!(
+            "write-set stage: staged entry {index} is not a decodable mutation frame: {e}"
+        ))
+    })
 }
 
 /// Create a fresh staging directory under `root` and return the reservation that
@@ -972,6 +974,7 @@ mod tests {
         use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 
         let mutation = Mutation {
+            layout: None,
             mutation_id: [0x3Cu8; 16],
             keyspace: keyspace.to_string(),
             table: table.to_string(),

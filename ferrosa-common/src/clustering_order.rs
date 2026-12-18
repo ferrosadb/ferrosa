@@ -370,6 +370,44 @@ impl ClusteringComparator {
         }
     }
 
+    /// Compare `key` with a clustering prefix: `Equal` when `key` starts with
+    /// every component of `prefix`. For a table with one clustering column the
+    /// prefix is the whole key.
+    pub fn compare_to_prefix(&self, key: &[u8], prefix: &[u8]) -> Ordering {
+        let cols = self.cols();
+        if cols.len() < 2 {
+            return self.compare(key, prefix);
+        }
+        let mut left = Components::new(key);
+        let mut right = Components::new(prefix);
+        let mut idx = 0usize;
+        loop {
+            let col = cols.get(idx).copied().unwrap_or(BYTES_ASC);
+            idx += 1;
+            let ordering = match (left.next(), right.next()) {
+                (_, None) => return Ordering::Equal,
+                (None, Some(_)) => return Ordering::Less,
+                (Some(Component::Value(x)), Some(Component::Value(y))) => compare_column(col, x, y),
+                (Some(x), Some(y)) => compare_malformed_parts(x, y),
+            };
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+    }
+
+    /// Append to `out` the bytes that the sort key ([`Self::encode_sort_key`])
+    /// of every clustering key starting with `prefix`, and of no other, starts
+    /// with.
+    pub fn encode_sort_key_prefix(&self, prefix: &[u8], out: &mut Vec<u8>) {
+        self.encode_sort_key(prefix, out);
+        if self.cols().len() > 1 {
+            // Drop the end-of-key mark: these keys go on.
+            let mark = out.pop();
+            debug_assert_eq!(mark, Some(0x00), "a composite sort key ends in its mark");
+        }
+    }
+
     /// Append to `out` a byte string whose bytewise order equals
     /// [`Self::compare`] on `clustering`, prefix-free per component.
     pub fn encode_sort_key(&self, clustering: &[u8], out: &mut Vec<u8>) {

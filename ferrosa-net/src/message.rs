@@ -193,6 +193,11 @@ pub enum Message {
     SchemaDropRecordRequest(Bytes),
     /// Reply to [`Message::SchemaDropRecordRequest`].
     SchemaDropRecordResponse(Bytes),
+    /// Asks a voter to answer once it has applied a committed DDL. Sent only to
+    /// a peer advertising [`crate::handshake::CAP_SCHEMA_APPLIED`].
+    SchemaAppliedRequest(Bytes),
+    /// Reply to [`Message::SchemaAppliedRequest`]: the applied Raft index.
+    SchemaAppliedResponse(Bytes),
 
     // Data — opaque payloads
     MutationForward(Bytes),
@@ -442,6 +447,8 @@ impl Message {
             Self::RaftRepairSnapshotResponse(_) => MsgType::RaftRepairSnapshotResponse,
             Self::SchemaDropRecordRequest(_) => MsgType::SchemaDropRecordRequest,
             Self::SchemaDropRecordResponse(_) => MsgType::SchemaDropRecordResponse,
+            Self::SchemaAppliedRequest(_) => MsgType::SchemaAppliedRequest,
+            Self::SchemaAppliedResponse(_) => MsgType::SchemaAppliedResponse,
             Self::MutationGroup(_) => MsgType::MutationGroup,
             Self::MutationForward(_) => MsgType::MutationForward,
             Self::MutationAck(_) => MsgType::MutationAck,
@@ -663,6 +670,8 @@ impl Message {
             | Self::RaftRepairSnapshotResponse(b)
             | Self::SchemaDropRecordRequest(b)
             | Self::SchemaDropRecordResponse(b)
+            | Self::SchemaAppliedRequest(b)
+            | Self::SchemaAppliedResponse(b)
             | Self::MutationForward(b)
             | Self::MutationAck(b)
             | Self::ReadRequest(b)
@@ -909,6 +918,12 @@ impl Message {
             }
             MsgType::SchemaDropRecordResponse => {
                 Self::SchemaDropRecordResponse(body.split_to(body.remaining()))
+            }
+            MsgType::SchemaAppliedRequest => {
+                Self::SchemaAppliedRequest(body.split_to(body.remaining()))
+            }
+            MsgType::SchemaAppliedResponse => {
+                Self::SchemaAppliedResponse(body.split_to(body.remaining()))
             }
             MsgType::MutationGroup => {
                 let Some(&count) = body.first() else {
@@ -1551,6 +1566,14 @@ mod tests {
             (
                 MsgType::SchemaDropRecordResponse,
                 Message::SchemaDropRecordResponse(Bytes::from_static(b"drop-response")),
+            ),
+            (
+                MsgType::SchemaAppliedRequest,
+                Message::SchemaAppliedRequest(Bytes::from_static(b"applied-request")),
+            ),
+            (
+                MsgType::SchemaAppliedResponse,
+                Message::SchemaAppliedResponse(Bytes::from_static(b"applied-response")),
             ),
         ];
 

@@ -46,6 +46,7 @@ use ferrosa_sql::{
     InsertStmt, MapCatalog, OnConflict, QueryResult, Returning, Row, ScalarExpr, ScalarItem,
     ScalarValue, SelectStmt, SetExpr, Statement, Term, UpdateStmt, Value as SqlValue,
 };
+use ferrosa_storage::column_layout::{ColumnLayout, ReadPartition};
 use ferrosa_storage::{Mutation, StorageEngine};
 
 use crate::messages::{BackendMessage, FieldDescription};
@@ -2059,8 +2060,24 @@ mod direct_row_tests {
 /// `Error::is_backpressure()` is the shared classifier (it covers
 /// `ferrosa_common::ErrorKind::Overloaded` and the disk-reserve refusal), so this stays in step with
 /// the CQL front end rather than re-deciding what counts as backpressure.
+/// A read that could not say which columns its cells use answers like a write
+/// that met an `ALTER`; any other failure is a storage error.
+fn read_error_response(error: &ferrosa_common::Error) -> BackendMessage {
+    match error.kind() {
+        ferrosa_common::ErrorKind::SchemaChanged { .. } => write_error_response(error),
+        _ => error_response("58000", &error.to_string()),
+    }
+}
+
 pub(crate) fn write_error_response(error: &ferrosa_common::Error) -> BackendMessage {
-    if error.is_backpressure() {
+    if matches!(
+        error.kind(),
+        ferrosa_common::ErrorKind::SchemaChanged { .. }
+    ) {
+        // Nothing was written, and the same statement fits once the ALTER is
+        // done: the class PostgreSQL clients already retry.
+        error_response("40001", &format!("could not serialize access: {error}"))
+    } else if error.is_backpressure() {
         // `is_backpressure()` has two branches: the typed `ferrosa_common::ErrorKind::Overloaded`,
         // and a legacy STRING match on `InvalidData` (`starts_with("overloaded:")`)
         // that exists only because the error type is flattened on some paths.
@@ -2604,7 +2621,8 @@ pub(crate) async fn execute_truncate(
             ferrosa_storage::table_tombstone::table_tombstone_key(),
             vec![Arc::new(marker)],
             marked_for_delete_at,
-        );
+        )
+        .planned_under(&ColumnLayout::of_no_columns());
         if let Err(messages) = apply_or_buffer_silent(
             engine,
             schema,
@@ -3001,13 +3019,18 @@ impl<'a> AccordWriteSetBuilder<'a> {
 
         while let Some(mutation) = chunk.pop_front() {
             let table = self.table_keys.key_for(&mutation.keyspace, &mutation.table);
-            // Reuse the ONE buffer: `clear` + `resize` to this mutation's exact
-            // `serialized_size` writes exactly what a fresh zeroed buffer would, so a
+            // Reuse the ONE buffer: it is cleared and resized to this mutation's exact
+            // size, which writes exactly what a fresh zeroed buffer would, so a
             // previous (larger) mutation's tail can never leak into this frame.
-            self.bytes.clear();
-            self.bytes.resize(mutation.serialized_size(), 0);
+            //
+            // The columns travel with the rows: the frame goes to replicas that may
+            // not have applied the same ALTERs.
+            let columns = engine.column_layout(&ferrosa_storage::TableId::new(
+                &mutation.keyspace,
+                &mutation.table,
+            ))?;
             let serialize_started = self.profile.then(std::time::Instant::now);
-            mutation.serialize_into(&mut self.bytes);
+            mutation.serialize_with_layout_into(&columns, &mut self.bytes);
             if let Some(started) = serialize_started {
                 self.serialize_ns +=
                     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -3692,6 +3715,10 @@ pub(crate) async fn execute_insert(
         jsonb_limits,
     };
 
+    let columns_planned = match planned_columns(meta) {
+        Ok(columns) => columns,
+        Err(msg) => return vec![msg],
+    };
     // D13: the column names every trigger image of this statement shares.
     let column_names = crate::procedural::triggers::column_names(meta);
     // Supplied columns and compiled defaults are fixed for this statement.
@@ -3912,7 +3939,11 @@ pub(crate) async fn execute_insert(
             Ok(k) => k,
             Err(e) => return vec![error_response("22000", &e.to_string())],
         };
-        let row = ferrosa_row_bridge::build_row(&regular_cells, &ck_values, timestamp, None);
+        let row_key = match row_key(meta, &ck_values) {
+            Ok(row_key) => row_key,
+            Err(error) => return vec![error],
+        };
+        let row = ferrosa_row_bridge::build_row(&regular_cells, row_key, timestamp, None);
         mutations.push(PgWrite(
             Mutation::new(
                 ks.to_string(),
@@ -3920,7 +3951,8 @@ pub(crate) async fn execute_insert(
                 key,
                 vec![Arc::new(row)],
                 timestamp,
-            ),
+            )
+            .planned_under(&columns_planned),
             meta.id,
         ));
         // D13: a table with triggers queues this row's event for the statement's end.
@@ -5197,14 +5229,16 @@ fn build_update_mutation(
     let timestamp = dml_timestamp();
     let key = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
         .map_err(|error| error_response("22000", &error.to_string()))?;
-    let row = ferrosa_row_bridge::build_row(&regular_cells, ck_values, timestamp, None);
+    let row =
+        ferrosa_row_bridge::build_row(&regular_cells, row_key(meta, ck_values)?, timestamp, None);
     let mutation = Mutation::new(
         ctx.ks.to_string(),
         ctx.table.to_string(),
         key,
         vec![Arc::new(row)],
         timestamp,
-    );
+    )
+    .planned_under(&planned_columns(meta)?);
     Ok((mutation, assigned_sql))
 }
 
@@ -5680,10 +5714,21 @@ async fn update_rows_by_predicate(
     complete_tag("UPDATE", written)
 }
 
+/// The storage key of the row with these clustering values.
+pub(crate) fn row_key(
+    meta: &ferrosa_schema::metadata::table::TableMetadata,
+    ck_values: &[CqlValue],
+) -> Result<ferrosa_row_bridge::RowKey, BackendMessage> {
+    let names = meta.clustering_key.iter().map(|(name, _)| name.as_str());
+    ferrosa_row_bridge::RowKey::row(names, ck_values)
+        .map_err(|error| error_response("22000", &error.to_string()))
+}
+
 /// Build the storage mutation a resolved-row `DELETE` writes for ONE row.
 pub(crate) fn build_delete_mutation(
     ks: &str,
     table: &str,
+    meta: &ferrosa_schema::metadata::table::TableMetadata,
     pk_values: &[CqlValue],
     ck_values: &[CqlValue],
 ) -> Result<Mutation, BackendMessage> {
@@ -5691,14 +5736,23 @@ pub(crate) fn build_delete_mutation(
     let key = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
         .map_err(|error| error_response("22000", &error.to_string()))?;
     // Empty delete-columns => row-level tombstone.
-    let row = ferrosa_row_bridge::build_delete_row(&[], ck_values, timestamp);
+    let row = ferrosa_row_bridge::build_delete_row(&[], row_key(meta, ck_values)?, timestamp);
     Ok(Mutation::new(
         ks.to_string(),
         table.to_string(),
         key,
         vec![Arc::new(row)],
         timestamp,
-    ))
+    )
+    .planned_under(&ColumnLayout::of_no_columns()))
+}
+
+/// The columns a statement numbers its cells by, from the metadata it took the
+/// numbers from.
+pub(crate) fn planned_columns(
+    meta: &ferrosa_schema::TableMetadata,
+) -> Result<Arc<ColumnLayout>, BackendMessage> {
+    ColumnLayout::for_table(meta).map_err(|error| write_error_response(&error))
 }
 
 /// Write ONE resolved-row `DELETE`; `Err` carries the error response(s) to send.
@@ -5745,8 +5799,9 @@ async fn apply_delete_row(
     {
         return Err(vec![error_response(&code, &message)]);
     }
-    let mutation = build_delete_mutation(ctx.ks, ctx.table, &row.pk_values, &row.ck_values)
-        .map_err(|message| vec![message])?;
+    let mutation =
+        build_delete_mutation(ctx.ks, ctx.table, ctx.meta, &row.pk_values, &row.ck_values)
+            .map_err(|message| vec![message])?;
     apply_or_buffer_silent(
         ctx.engine,
         ctx.schema,
@@ -6018,6 +6073,7 @@ pub(crate) async fn execute_update(
     // aborts the statement (40001) instead of being overwritten.
     let fetched = match fetch_keyed_row(
         cluster_read.as_ref(),
+        engine,
         schema,
         ks,
         table,
@@ -6030,14 +6086,14 @@ pub(crate) async fn execute_update(
         Err(error) => return vec![error],
     };
     let current = match matching_keyed_row(
-        &KeyedRow {
+        KeyedRow {
             engine,
             schema,
             meta,
             ks,
             table,
             jsonb_limits,
-            fetched: fetched.as_ref().map(Option::as_ref),
+            fetched,
         },
         &pk_values,
         &ck_values,
@@ -6100,7 +6156,7 @@ struct KeyedRow<'a> {
     jsonb_limits: &'a ferrosa_jsonb::Limits,
     /// The committed row as the cluster read returned it ([`fetch_keyed_row`]);
     /// `None` reads this node's storage (standalone).
-    fetched: Option<Option<&'a ferrosa_sstable::types::Partition>>,
+    fetched: Option<Option<ReadPartition>>,
 }
 
 /// The committed row a keyed `UPDATE`/`DELETE` addresses, read through the cluster.
@@ -6118,14 +6174,13 @@ struct KeyedRow<'a> {
 /// local fallback.
 async fn fetch_keyed_row(
     cluster_read: Option<&Arc<dyn crate::RangeRead>>,
+    engine: &StorageEngine,
     schema: &Schema,
     ks: &str,
     table: &str,
     pk_values: &[CqlValue],
     ck_values: &[CqlValue],
-) -> Result<Option<Option<ferrosa_sstable::types::Partition>>, BackendMessage> {
-    use futures::StreamExt;
-
+) -> Result<Option<Option<ReadPartition>>, BackendMessage> {
     let Some(reader) = cluster_read else {
         return Ok(None);
     };
@@ -6149,10 +6204,32 @@ async fn fetch_keyed_row(
         .map_err(|e| error_response("22000", &e.to_string()))?;
     let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
     let table_id = ferrosa_storage::TableId::new(ks, table);
-    let mut stream = reader
-        .stream_key(&table_id, &decorated, cl, &strategy)
+    let (partition, columns) = engine
+        .read_with_layout_async(&table_id, || async {
+            let read =
+                stream_keyed_row(&**reader, &table_id, &decorated, &clustering, cl, &strategy);
+            Ok::<_, ferrosa_common::Error>(read.await)
+        })
         .await
-        .map_err(refused)?;
+        .map_err(|error| read_error_response(&error))?;
+    let partition = partition.map_err(refused)?;
+    Ok(Some(
+        partition.map(|partition| ReadPartition { partition, columns }),
+    ))
+}
+
+/// The partition at `key` narrowed to the row at `clustering`.
+async fn stream_keyed_row(
+    reader: &dyn crate::RangeRead,
+    table_id: &ferrosa_storage::TableId,
+    decorated: &ferrosa_common::DecoratedKey,
+    clustering: &[u8],
+    cl: ferrosa_cluster::consistency::ConsistencyLevel,
+    strategy: &ferrosa_cluster::ring::strategy::ReplicationStrategy,
+) -> Result<Option<ferrosa_sstable::types::Partition>, String> {
+    use futures::StreamExt;
+
+    let mut stream = reader.stream_key(table_id, decorated, cl, strategy).await?;
     let mut found: Option<ferrosa_sstable::types::Partition> = None;
     while let Some(item) = stream.next().await {
         let ferrosa_sstable::types::Partition {
@@ -6160,8 +6237,8 @@ async fn fetch_keyed_row(
             deletion,
             static_row,
             rows,
-        } = item.map_err(refused)?;
-        if key != decorated {
+        } = item?;
+        if key != *decorated {
             continue;
         }
         let rows: Vec<_> = rows
@@ -6180,7 +6257,7 @@ async fn fetch_keyed_row(
             found = Some(narrowed);
         }
     }
-    Ok(Some(found))
+    Ok(found)
 }
 
 /// The row a `WHERE` naming the full storage key addresses, as `name -> value`, if it
@@ -6191,7 +6268,7 @@ async fn fetch_keyed_row(
 /// with the open transaction's own writes overlaid, so a statement sees its
 /// transaction's earlier writes.
 fn matching_keyed_row(
-    target: &KeyedRow<'_>,
+    target: KeyedRow<'_>,
     pk_values: &[CqlValue],
     ck_values: &[CqlValue],
     predicate: &std::collections::HashMap<String, CqlValue>,
@@ -6259,7 +6336,7 @@ pub(crate) fn read_current_row_for_update(
     pk_values: &[CqlValue],
     ck_values: &[CqlValue],
     txn: Option<&mut TxnWriteSet>,
-    fetched: Option<Option<&ferrosa_sstable::types::Partition>>,
+    fetched: Option<Option<ReadPartition>>,
 ) -> Result<Option<Row>, BackendMessage> {
     read_current_row_in_table(
         engine,
@@ -6279,7 +6356,7 @@ fn read_current_row_in_table(
     pk_values: &[CqlValue],
     ck_values: &[CqlValue],
     txn: Option<&mut TxnWriteSet>,
-    fetched: Option<Option<&ferrosa_sstable::types::Partition>>,
+    fetched: Option<Option<ReadPartition>>,
 ) -> Result<Option<Row>, BackendMessage> {
     let ks = table_id.keyspace();
     let table = table_id.table();
@@ -6330,22 +6407,23 @@ fn read_current_row_in_table(
         // Not written by this transaction: the committed row. A cluster deployment has
         // already read it through the ring (`fetched`); otherwise this node's storage
         // is the complete answer.
-        let local;
-        let partition = match fetched {
+        let found = match fetched {
             Some(found) => found,
             None => {
                 let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
-                local = engine
-                    .read_clustering_row(table_id, &decorated, &clustering)
-                    .map_err(|e| error_response("58000", &e.to_string()))?;
-                local.as_ref()
+                let (partition, columns) = engine
+                    .read_with_layout(table_id, || {
+                        engine.read_clustering_row(table_id, &decorated, &clustering)
+                    })
+                    .map_err(|e| read_error_response(&e))?;
+                partition.map(|partition| ReadPartition { partition, columns })
             }
         };
-        match partition {
-            Some(partition) => {
+        match found {
+            Some(found) => {
                 let codec = TableCodec::build(ks, table, schema)
                     .map_err(|e| error_response("58000", &e))?;
-                crate::storage_provider::partition_row_image(&codec, ks, table, partition)
+                crate::storage_provider::partition_row_image(&codec, ks, table, found)
                     .map_err(|e| error_response("58000", &e))?
                     .map(|(_, row)| row)
             }
@@ -6636,6 +6714,7 @@ pub(crate) async fn execute_delete(
     // equalities reject, is `DELETE 0` and writes no tombstone.
     let fetched = match fetch_keyed_row(
         cluster_read.as_ref(),
+        engine,
         schema,
         ks,
         table,
@@ -6648,14 +6727,14 @@ pub(crate) async fn execute_delete(
         Err(error) => return vec![error],
     };
     let row = match matching_keyed_row(
-        &KeyedRow {
+        KeyedRow {
             engine,
             schema,
             meta,
             ks,
             table,
             jsonb_limits,
-            fetched: fetched.as_ref().map(Option::as_ref),
+            fetched,
         },
         &pk_values,
         &ck_values,
@@ -6674,7 +6753,7 @@ pub(crate) async fn execute_delete(
         return vec![error_response(&code, &message)];
     }
 
-    let mutation = match build_delete_mutation(ks, table, &pk_values, &ck_values) {
+    let mutation = match build_delete_mutation(ks, table, meta, &pk_values, &ck_values) {
         Ok(mutation) => mutation,
         Err(msg) => return vec![msg],
     };
@@ -9444,6 +9523,88 @@ mod txn_buffer_tests {
         }
     }
 
+    /// Creates the table, then reports the DDL as unconfirmed: what the cluster
+    /// path does when its limit expires just after the apply.
+    struct AppliedThenUnconfirmed<'a> {
+        schema: &'a Schema,
+        /// The id the table gets, when another client's CREATE is the one applied.
+        others_id: Option<uuid::Uuid>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ddl::DdlExecutor for AppliedThenUnconfirmed<'_> {
+        async fn create_table(&self, mut table: TableMetadata) -> Result<(), String> {
+            if let Some(id) = self.others_id {
+                table.id = id;
+            }
+            self.schema
+                .create_table_internal(table)
+                .map_err(|e| e.to_string())?;
+            Err("DDL proposal not agreed".to_string())
+        }
+        async fn drop_table(&self, _keyspace: &str, _table: &str) -> Result<(), String> {
+            Err("not used".to_string())
+        }
+        async fn alter_table(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+            _updates: ferrosa_schema::TableUpdates,
+        ) -> Result<(), String> {
+            Err("not used".to_string())
+        }
+        async fn create_index(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+            _name: &str,
+            _columns: &[String],
+        ) -> Result<(), String> {
+            Err("not used".to_string())
+        }
+    }
+
+    async fn create_unconfirmed(others_id: Option<uuid::Uuid>) -> Vec<BackendMessage> {
+        let schema = schema_with_kv();
+        let ddl = AppliedThenUnconfirmed {
+            schema: &schema,
+            others_id,
+        };
+        let sql = "CREATE TABLE fresh (id int PRIMARY KEY)";
+        let Ok(Statement::CreateTable(stmt)) = ferrosa_sql::parse_statement(sql) else {
+            panic!("expected CreateTable");
+        };
+        crate::ddl::execute_create_table(
+            crate::ddl::DdlEnv {
+                executor: Some(&ddl),
+                schema: &schema,
+                view: schema.snapshot(),
+                default_schema: "public",
+                probe: None,
+            },
+            &stmt,
+        )
+        .await
+    }
+
+    /// t_3c5eef9f. The client must not be told that the table it has just created
+    /// "already exists": it would take its own table for someone else's.
+    #[tokio::test]
+    async fn a_create_table_that_was_applied_is_not_answered_already_exists() {
+        let msgs = create_unconfirmed(None).await;
+        assert!(
+            matches!(&msgs[..], [BackendMessage::CommandComplete { tag }] if tag == "CREATE TABLE"),
+            "this statement created the table: {msgs:?}"
+        );
+    }
+
+    /// The table in the schema is another client's: that is a name clash.
+    #[tokio::test]
+    async fn a_create_table_that_lost_to_another_client_is_answered_already_exists() {
+        let msgs = format!("{:?}", create_unconfirmed(Some(uuid::Uuid::new_v4())).await);
+        assert!(msgs.contains("42P07"), "{msgs}");
+    }
+
     fn alter(sql: &str) -> ferrosa_sql::AlterTableStmt {
         match ferrosa_sql::parse_statement(sql) {
             Ok(Statement::AlterTable(a)) => *a,
@@ -10182,7 +10343,12 @@ mod txn_buffer_tests {
                 (0u16, CqlValue::Text(k.into())),
                 (1u16, CqlValue::Text(v.into())),
             ];
-            let row = ferrosa_row_bridge::build_row(&cells, &[], 1, None);
+            let row = ferrosa_row_bridge::build_row(
+                &cells,
+                ferrosa_row_bridge::RowKey::partition(),
+                1,
+                None,
+            );
             mutations.push(Mutation::new(
                 "public".into(),
                 "kv".into(),
@@ -10243,7 +10409,7 @@ mod txn_buffer_tests {
             ferrosa_row_bridge::build_decorated_key(&[CqlValue::Text("key".into())], &[]).unwrap();
         let row = Arc::new(ferrosa_row_bridge::build_row(
             &[(0, CqlValue::Text("payload".repeat(512).into()))],
-            &[],
+            ferrosa_row_bridge::RowKey::partition(),
             1,
             None,
         ));
@@ -10289,7 +10455,7 @@ mod txn_buffer_tests {
                     .unwrap();
                     let row = Arc::new(ferrosa_row_bridge::build_row(
                         &[(0, CqlValue::Text(value.into()))],
-                        &[],
+                        ferrosa_row_bridge::RowKey::partition(),
                         1,
                         None,
                     ));
@@ -10332,7 +10498,7 @@ mod txn_buffer_tests {
         for meta in [&old, &keep] {
             let row = ferrosa_row_bridge::build_row(
                 &[(0, CqlValue::Text("pending".into()))],
-                &[],
+                ferrosa_row_bridge::RowKey::partition(),
                 1,
                 None,
             );
@@ -10344,7 +10510,8 @@ mod txn_buffer_tests {
                         key.clone(),
                         vec![Arc::new(row)],
                         1,
-                    ),
+                    )
+                    .planned_under(&planned_columns(meta).unwrap()),
                     meta.id,
                 ))
                 .unwrap();
@@ -10391,7 +10558,8 @@ mod txn_buffer_tests {
         let key =
             ferrosa_row_bridge::build_decorated_key(&[CqlValue::Text("x".into())], &[]).unwrap();
         let dummy = PgWrite(
-            Mutation::new("public".into(), "kv".into(), key, vec![], 0),
+            Mutation::new("public".into(), "kv".into(), key, vec![], 0)
+                .planned_under(&ColumnLayout::of_no_columns()),
             schema.snapshot().tables[&("public".into(), "kv".into())].id,
         );
         for _ in 0..OLD_PG_WRITE_CAP {
@@ -10552,7 +10720,8 @@ mod txn_buffer_tests {
         let key =
             ferrosa_row_bridge::build_decorated_key(&[CqlValue::Text("x".into())], &[]).unwrap();
         let dummy = PgWrite(
-            Mutation::new("public".into(), "kv".into(), key, vec![], 0),
+            Mutation::new("public".into(), "kv".into(), key, vec![], 0)
+                .planned_under(&ColumnLayout::of_no_columns()),
             schema.snapshot().tables[&("public".into(), "kv".into())].id,
         );
         let mut buffer = TxnWriteSet::default();
@@ -11745,6 +11914,79 @@ mod txn_buffer_tests {
             Some("11"),
             "c must be old + 1 — neither the old value (a no-op) nor NULL (an unread column): {rows:?}"
         );
+        engine.shutdown().unwrap();
+    }
+
+    /// `ALTER TABLE t ADD a int` with the registry changed and storage not yet.
+    /// `a` sorts first, so every column's position moves by one.
+    fn add_a_to_the_registry_only(schema: &Schema) {
+        let mut a = arith_table_metadata().columns["c"].clone();
+        a.name = "a".into();
+        schema
+            .alter_table_internal(
+                "public",
+                "t",
+                ferrosa_schema::metadata::table::TableUpdates {
+                    params: None,
+                    add_columns: vec![a],
+                    drop_columns: vec![],
+                    extensions: None,
+                },
+            )
+            .unwrap();
+    }
+
+    fn alter_storage_to_match(engine: &StorageEngine, schema: &Schema) {
+        let table = &schema.snapshot().tables[&("public".to_string(), "t".to_string())];
+        let id = ferrosa_storage::TableId::new("public", "t");
+        engine
+            .update_table_schema(&id, table.to_storage_schema())
+            .unwrap();
+    }
+
+    /// Read by position, `c` is `p`'s value: 501 is stored as `c`.
+    #[tokio::test]
+    async fn an_arithmetic_update_during_an_alter_adds_to_its_own_column() {
+        let (_dir, engine, schema) = new_engine_with_arith_table();
+        exec_ok(
+            &engine,
+            &schema,
+            "INSERT INTO t (id, c, p) VALUES (1, 10, 500)",
+        )
+        .await;
+        add_a_to_the_registry_only(&schema);
+        let msgs = run_sql(&engine, &schema, "UPDATE t SET c = c + 1 WHERE id = 1").await;
+        assert_completed(&msgs, "UPDATE 1");
+        alter_storage_to_match(&engine, &schema);
+
+        let rows = read_arith_rows(&engine, &schema).await;
+        assert_eq!(rows[0][1].as_deref(), Some("11"), "c: {rows:?}");
+        assert_eq!(rows[0][2].as_deref(), Some("500"), "p: {rows:?}");
+        engine.shutdown().unwrap();
+    }
+
+    /// A write naming the column storage does not have yet is refused with the
+    /// SQLSTATE clients retry, stores nothing, and fits once the ALTER is done.
+    #[tokio::test]
+    async fn a_write_of_a_column_storage_lacks_is_refused_as_retryable() {
+        let (_dir, engine, schema) = new_engine_with_arith_table();
+        add_a_to_the_registry_only(&schema);
+        let insert = "INSERT INTO t (id, a, c) VALUES (1, 7, 10)";
+        let msgs = run_sql(&engine, &schema, insert).await;
+        let code = msgs.iter().find_map(|m| match m {
+            BackendMessage::ErrorResponse { fields } => fields
+                .iter()
+                .find(|(kind, _)| *kind == b'C')
+                .map(|(_, value)| value.as_str()),
+            _ => None,
+        });
+        assert_eq!(code, Some("40001"), "{msgs:?}");
+
+        alter_storage_to_match(&engine, &schema);
+        assert!(read_arith_rows(&engine, &schema).await.is_empty());
+        exec_ok(&engine, &schema, insert).await;
+        let rows = read_arith_rows(&engine, &schema).await;
+        assert_eq!(rows[0][1].as_deref(), Some("10"), "c: {rows:?}");
         engine.shutdown().unwrap();
     }
 

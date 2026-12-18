@@ -23,6 +23,7 @@ use ferrosa_storage::engine::StorageEngine;
 
 use crate::error::{ClusterError, Result};
 use crate::pair::ddl::{DdlCoordinator, DdlOperation};
+use crate::raft::schema_applied::Voters;
 use crate::raft::{FerrosRaft, RaftCommand, RaftOp};
 use crate::system_table_writer::SystemTableWriter;
 
@@ -294,9 +295,13 @@ impl DdlPath {
                         .get(&leader_node_id)
                         .copied()
                 };
-                let committed = match route_ddl_to_leader(raft, &op, resolve).await {
-                    // Leader applied the DDL (client_write awaits leader apply),
-                    // so read-your-writes already holds on this node.
+                let voters = Voters {
+                    peers: peer_manager,
+                    node_map,
+                };
+                let committed = match route_ddl(raft, &op, resolve, Some(&voters)).await {
+                    // The leader has applied the DDL (client_write awaits that),
+                    // and so has every voter that confirmed it.
                     Ok(DdlRoute::Committed(_index)) => Ok(()),
                     // Forward to the leader; `forward_ddl_to_leader` waits for
                     // THIS node to apply before returning, so the client sees
@@ -1079,8 +1084,9 @@ pub async fn wait_for_local_apply(
 ///
 /// Propose a DDL operation through Raft consensus.
 ///
-/// On success the state machine has applied the command on all live nodes
-/// (subject to `DDL_AGREEMENT_TIMEOUT`).
+/// On success this node has applied the command, and the other voters have
+/// stored it (subject to `DDL_AGREEMENT_TIMEOUT`). The client paths also wait
+/// until the voters have applied it ([`crate::raft::schema_applied`]).
 ///
 /// On `ForwardToLeader` the caller receives [`crate::error::ClusterErrorKind::NotLeader`] with
 /// the leader hint. The [`DdlPath::Cluster`] arm in `execute()` catches this
@@ -1128,13 +1134,24 @@ pub async fn route_ddl_to_leader(
     op: &DdlOperation,
     resolve: impl Fn(u64) -> Option<Uuid>,
 ) -> Result<DdlRoute> {
+    route_ddl(raft, op, resolve, None).await
+}
+
+/// [`route_ddl_to_leader`], waiting for `voters` to apply the DDL when this node
+/// commits it.
+async fn route_ddl(
+    raft: &FerrosRaft,
+    op: &DdlOperation,
+    resolve: impl Fn(u64) -> Option<Uuid>,
+    voters: Option<&Voters<'_>>,
+) -> Result<DdlRoute> {
     let retry = crate::raft_forward::LeaderRetry::within(
         ddl_leader_wait(raft),
         std::time::Duration::from_millis(20),
         std::time::Duration::from_millis(500),
     );
     let attempt = || async {
-        match (execute_via_raft(raft, op).await).map_err(ClusterError::into_kind) {
+        match (commit_ddl(raft, op, voters).await).map_err(ClusterError::into_kind) {
             Ok(index) => Ok(DdlRoute::Committed(index)),
             Err(crate::error::ClusterErrorKind::NotLeader {
                 leader_id: Some(leader),
@@ -1161,6 +1178,17 @@ pub async fn route_ddl_to_leader(
 
 #[doc(hidden)]
 pub async fn execute_via_raft(raft: &FerrosRaft, op: &DdlOperation) -> Result<u64> {
+    commit_ddl(raft, op, None).await
+}
+
+/// Commit `op` on this node, then wait for the other voters: until they have
+/// stored it, and, given `voters` to ask, until they have applied it. One budget
+/// covers all three.
+async fn commit_ddl(
+    raft: &FerrosRaft,
+    op: &DdlOperation,
+    voters: Option<&Voters<'_>>,
+) -> Result<u64> {
     // Name the statement for the failure path before the op is consumed: a DDL
     // that cannot be committed has to say which statement was left unconfirmed.
     let operation = ddl_op_target(op);
@@ -1237,6 +1265,13 @@ pub async fn execute_via_raft(raft: &FerrosRaft, op: &DdlOperation) -> Result<u6
             // forwarding follower is handled by `wait_for_local_apply` once the
             // forward path returns the committed index (below).
             wait_for_replication_to_catch_up(raft, resp.log_id.index, deadline).await;
+            // Stored is not applied: a client reading through a voter in that
+            // window is told the new object does not exist (CL-117).
+            if let Some(voters) = voters {
+                voters
+                    .confirm_applied(raft, resp.log_id.index, deadline)
+                    .await;
+            }
             Ok(resp.log_id.index)
         }
         Ok(Err(raft_err)) => {
@@ -1353,7 +1388,13 @@ impl ferrosa_net::rpc::handler::RpcHandler for ClusterDdlForwardHandler {
             }
         };
 
-        match (execute_via_raft(&self.raft, &op).await).map_err(ClusterError::into_kind) {
+        let voters = Voters {
+            peers: &self.peer_manager,
+            node_map: &self.node_map,
+        };
+        // A membership change is not a schema change: no client reads it back.
+        let voters = (!matches!(op, DdlOperation::JoinNode(_))).then_some(&voters);
+        match (commit_ddl(&self.raft, &op, voters).await).map_err(ClusterError::into_kind) {
             Ok(committed_index) => {
                 // P0-21: after a successful JoinNode commit, promote the new
                 // node to openraft voter via change_membership so the leader

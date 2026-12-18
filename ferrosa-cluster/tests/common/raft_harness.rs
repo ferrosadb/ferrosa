@@ -153,6 +153,9 @@ pub struct SnapshotSend {
 pub struct HarnessRaftKnobs {
     pub snapshot_policy: openraft::SnapshotPolicy,
     pub max_in_snapshot_log_to_keep: u64,
+    /// One bootstrap node `(id, min, max)` with its own election timeout range
+    /// in ms, so a test can decide whose timer fires first.
+    pub election_timeout_of: Option<(u64, u64, u64)>,
 }
 
 impl Default for HarnessRaftKnobs {
@@ -161,6 +164,7 @@ impl Default for HarnessRaftKnobs {
             snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(10_000),
             // openraft's own default.
             max_in_snapshot_log_to_keep: 1000,
+            election_timeout_of: None,
         }
     }
 }
@@ -508,6 +512,12 @@ impl SharedStateMachine {
         state
     }
 
+    /// Stop this node from applying committed entries until the guard drops.
+    /// It keeps replicating and voting: the state of a node whose apply lags.
+    pub async fn hold_apply(&self) -> tokio::sync::OwnedMutexGuard<FerrosStateMachine> {
+        self.retained_inner().lock_owned().await
+    }
+
     /// Synchronous variant of [`Self::snapshot_state`] for use from non-
     /// async test contexts.  Uses `try_lock` and panics if the state
     /// machine is currently being mutated by an apply call.
@@ -777,13 +787,13 @@ impl TestCluster {
 
         let mut nodes = Vec::with_capacity(n);
         for &node_id in &node_ids {
-            let node = build_test_node(
-                node_id,
-                raft_lib_config.clone(),
-                registry.clone(),
-                with_engine,
-            )
-            .await;
+            let mut config = raft_lib_config.clone();
+            if let Some((_, min, max)) = knobs.election_timeout_of.filter(|o| o.0 == node_id) {
+                let config = Arc::make_mut(&mut config);
+                config.election_timeout_min = min;
+                config.election_timeout_max = max;
+            }
+            let node = build_test_node(node_id, config, registry.clone(), with_engine).await;
             nodes.push(node);
         }
 

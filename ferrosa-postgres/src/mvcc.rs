@@ -266,6 +266,7 @@ pub(crate) struct LocalChange {
 // Immutable HAMT paths and row payloads are structurally shared. A snapshot
 // owns its root through the registry; expiry drops ownership without a sweep.
 type SharedRow = Arc<Option<Row>>;
+type RowKeys = PersistentSet<RowKey>;
 type RelationId = (Arc<str>, uuid::Uuid);
 type TableRows<V> = PersistentMap<RelationId, PersistentMap<Arc<[Value]>, V>>;
 type LocalRows = TableRows<LocalVersion>;
@@ -319,13 +320,13 @@ struct ActiveSnapshot {
     lifetime: Arc<TransactionLifetime>,
     local: LocalRows,
     cluster: ClusterRows,
-    reads: PersistentSet<RowKey>,
+    reads: RowKeys,
     relations: PersistentMap<String, uuid::Uuid>,
 }
 #[derive(Clone)]
 struct Reservation {
-    writes: PersistentSet<RowKey>,
-    reads: PersistentSet<RowKey>,
+    writes: RowKeys,
+    reads: RowKeys,
     tables: HashSet<RelationId>,
 }
 #[derive(Clone, Default)]
@@ -879,12 +880,12 @@ impl MvccManager {
         &self,
         snapshot: &MvccSnapshot,
         table: &str,
-    ) -> Result<HashMap<Vec<Value>, Option<Row>>, MvccCommitError> {
+    ) -> Result<HashMap<Vec<Value>, SharedRow>, MvccCommitError> {
         self.table_view(snapshot, table, uuid::Uuid::nil())
             .rows()?
             .map(|image| {
                 let (key, row) = image?;
-                Ok((key.to_vec(), Arc::unwrap_or_clone(row)))
+                Ok((key.to_vec(), row))
             })
             .collect()
     }
@@ -1760,7 +1761,7 @@ pub(crate) mod tests {
                 .table_overlay(&retained, "public.keep")
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Some(row("kept")))
+            Some(&Arc::new(Some(row("kept"))))
         );
         assert!(
             manager.history_stats().local_versions >= 2,
@@ -1780,7 +1781,7 @@ pub(crate) mod tests {
         expected: Option<Row>,
     ) {
         let overlay = manager.table_overlay(snapshot, table).unwrap();
-        assert_eq!(overlay.get(key), Some(&expected));
+        assert_eq!(overlay.get(key).map(Arc::as_ref), Some(&expected));
     }
 
     fn change(before: Option<Row>, after: Option<Row>) -> RowChange {
@@ -1839,8 +1840,7 @@ pub(crate) mod tests {
                 .table_overlay(&snapshot, "public.items")
                 .unwrap()
                 .get(&vec![Value::Int(1)])
-                .cloned()
-                .flatten();
+                .cloned();
             read_tx.send(value).unwrap();
         });
         let observed = read_rx.recv_timeout(Duration::from_secs(5));
@@ -1852,7 +1852,7 @@ pub(crate) mod tests {
             observed.is_ok(),
             "snapshot read waited for a paused storage apply"
         );
-        assert_eq!(observed.unwrap(), Some(row("before")));
+        assert_eq!(observed.unwrap().as_deref(), Some(&Some(row("before"))));
     }
 
     #[test]
@@ -2043,10 +2043,13 @@ pub(crate) mod tests {
         let latest = manager
             .table_overlay(&manager.snapshot(), "public.items")
             .unwrap();
-        assert_eq!(latest.get(&vec![Value::Int(1)]), Some(&Some(row("after"))));
+        assert_eq!(
+            latest.get(&vec![Value::Int(1)]),
+            Some(&Arc::new(Some(row("after"))))
+        );
         assert_eq!(
             latest.get(&vec![Value::Int(2)]),
-            Some(&Some(row("disjoint")))
+            Some(&Arc::new(Some(row("disjoint"))))
         );
         assert_eq!(
             view.row(&[Value::Int(1)]).unwrap().unwrap().as_ref(),
@@ -2111,7 +2114,7 @@ pub(crate) mod tests {
                 .table_overlay(&manager.snapshot(), "public.items")
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Some(row("after")))
+            Some(&Arc::new(Some(row("after"))))
         );
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = manager.commit(
@@ -2136,7 +2139,7 @@ pub(crate) mod tests {
                 .table_overlay(&manager.snapshot(), "public.items")
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Some(row("retry")))
+            Some(&Arc::new(Some(row("retry"))))
         );
     }
 
@@ -2183,7 +2186,7 @@ pub(crate) mod tests {
                 .table_overlay(&old, "public.items")
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Some(row("before")))
+            Some(&Arc::new(Some(row("before"))))
         );
     }
 
@@ -2233,7 +2236,7 @@ pub(crate) mod tests {
                         .table_overlay(&manager.snapshot(), "public.items")
                         .unwrap()
                         .get(&vec![Value::Int(1)]),
-                    Some(&Some(row(value)))
+                    Some(&Arc::new(Some(row(value))))
                 ),
                 Err(MvccCommitError::SerializationFailure) => {}
                 Err(error) => panic!("unexpected refusal: {error:?}"),
@@ -2277,7 +2280,7 @@ pub(crate) mod tests {
                 .table_overlay(&cloned, "public.items")
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Some(row("v1")))
+            Some(&Arc::new(Some(row("v1"))))
         );
         drop(cloned);
         assert!(
@@ -2358,7 +2361,7 @@ pub(crate) mod tests {
                     .table_overlay(snapshot, "public.items")
                     .unwrap()
                     .get(&vec![Value::Int(1)]),
-                Some(&Some(row(expected)))
+                Some(&Arc::new(Some(row(expected))))
             );
         }
         let seq = manager.current_commit_seq();
@@ -2377,7 +2380,7 @@ pub(crate) mod tests {
                 )
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Some(row("v30")))
+            Some(&Arc::new(Some(row("v30"))))
         );
         drop(early);
         drop(middle);
@@ -2660,7 +2663,7 @@ pub(crate) mod tests {
                     .table_overlay(&manager.snapshot(), "public.items")
                     .unwrap()
                     .get(&vec![Value::Int(size - 1)]),
-                Some(&Some(row("resident")))
+                Some(&Arc::new(Some(row("resident"))))
             );
         }
         if let Ok(path) = env::var("FERROSA_MVCC_SCALE_EVIDENCE") {
@@ -2672,6 +2675,65 @@ pub(crate) mod tests {
         // variation while rejecting whole-root copying (64x). No timing gate.
         assert!(curve[2].1 < curve[0].1 * 4, "allocation curve {curve:?}");
     }
+
+    /// Recording one more point read costs the same however many reads the
+    /// transaction already recorded: the read set shares its keys, it does not
+    /// copy the recorded ones that sit beside the new one.
+    #[test]
+    fn recording_a_point_read_does_not_copy_the_recorded_keys() {
+        let key = |i: i64| RowKey {
+            table: "public.items".into(),
+            table_id: uuid::Uuid::nil(),
+            key: vec![Value::Int(i)].into(),
+        };
+        let mut curve = Vec::new();
+        for size in [16, 256, 4096] {
+            let manager = MvccManager::default();
+            let reader = manager.snapshot();
+            for i in 0..size {
+                manager.record_point_read(&reader, key(i));
+            }
+            // The average over several keys, so one lucky trie position does
+            // not stand for all of them.
+            let probes = 32;
+            let next: Vec<_> = (size..size + probes).map(key).collect();
+            let allocations = allocation_probe::count(|| {
+                for key in next {
+                    manager.record_point_read(&reader, key);
+                }
+            });
+            curve.push((size, allocations / probes as usize));
+
+            // The set holds what was recorded: the first and the last read each
+            // conflict with a later write of that key, an unread key does not.
+            for (written, conflicts) in [(0, true), (size + probes - 1, true), (-1, false)] {
+                let manager = MvccManager::default();
+                let reader = manager.snapshot();
+                for i in 0..size + probes {
+                    manager.record_point_read(&reader, key(i));
+                }
+                let mut write = change(None, Some(row("new")));
+                write.key = vec![Value::Int(written)];
+                manager
+                    .commit(&manager.snapshot(), &HashSet::new(), vec![write], || Ok(()))
+                    .unwrap();
+                let verdict = manager.validate_commit(&reader, &HashSet::new());
+                assert_eq!(
+                    matches!(verdict, Err(MvccCommitError::SerializationFailure)),
+                    conflicts,
+                    "write of key {written} after {size} recorded reads: {verdict:?}"
+                );
+            }
+        }
+        // Measured: 4 / 5 / 5 allocations at 16 / 256 / 4096 recorded reads with
+        // shared keys, 38 / 22 / 19 with owned ones. The count is the trie path
+        // (its depth), so it does not depend on the host.
+        assert!(
+            curve.iter().all(|(_, allocations)| *allocations < 12),
+            "allocations per recorded read {curve:?}"
+        );
+    }
+
     #[test]
     fn mvcc_config_defaults_scan_buffer_and_snapshot_max_age() {
         let config = MvccConfig::from_overrides(None, None, None).unwrap();
@@ -2787,7 +2849,7 @@ pub(crate) mod tests {
                 .table_overlay(&old_snapshot, "public.items")
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Some(row("v1")))
+            Some(&Arc::new(Some(row("v1"))))
         );
         let expired = manager.expire_snapshots_before(deadline);
         assert_eq!(expired, 1);
@@ -2806,7 +2868,7 @@ pub(crate) mod tests {
                 .table_overlay(&fresh, "public.items")
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Some(row("v2")))
+            Some(&Arc::new(Some(row("v2"))))
         );
         assert!(manager.validate_commit(&fresh, &HashSet::new()).is_ok());
     }
@@ -2852,23 +2914,27 @@ pub(crate) mod tests {
             .unwrap();
 
         assert_eq!(
-            old_rows.get(&vec![Value::Int(1)]).and_then(Option::as_ref),
+            old_rows
+                .get(&vec![Value::Int(1)])
+                .and_then(|image| Option::as_ref(image)),
             Some(&row("left-before"))
         );
         assert_eq!(
-            old_rows.get(&vec![Value::Int(2)]).and_then(Option::as_ref),
+            old_rows
+                .get(&vec![Value::Int(2)])
+                .and_then(|image| Option::as_ref(image)),
             Some(&row("right-before"))
         );
         assert_eq!(
             committed_rows
                 .get(&vec![Value::Int(1)])
-                .and_then(Option::as_ref),
+                .and_then(|image| Option::as_ref(image)),
             Some(&row("left-after"))
         );
         assert_eq!(
             committed_rows
                 .get(&vec![Value::Int(2)])
-                .and_then(Option::as_ref),
+                .and_then(|image| Option::as_ref(image)),
             Some(&row("right-after"))
         );
     }

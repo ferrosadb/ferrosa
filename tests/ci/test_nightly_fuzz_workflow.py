@@ -30,11 +30,20 @@ class NightlyFuzzWorkflowTest(unittest.TestCase):
             run_block,
             "do not drop ferrosa-loadgen property coverage to avoid binary_smoke",
         )
-        self.assertIn(
-            "--skip binary_",
-            run_block,
-            "nightly fuzz should intentionally skip loadgen binary smoke tests that require FERROSA_TEST_LOADGEN",
-        )
+        # By full name: `--skip` matches any part of any test's name in any
+        # crate, and the bare prefix hid 33 unrelated tests (t_803d03be).
+        self.assertNotRegex(run_block, r"--skip binary_(?!\w)")
+        for smoke_test in (
+            "binary_list_profiles",
+            "binary_help",
+            "binary_short_load_test",
+            "binary_write_heavy_no_resource_abort",
+        ):
+            self.assertRegex(
+                run_block,
+                rf"--skip {smoke_test}(?!\w)",
+                "nightly fuzz has no FERROSA_TEST_LOADGEN, so it skips the loadgen binary smoke tests",
+            )
         self.assertIn(
             "--skip ucs_load_s3_",
             run_block,

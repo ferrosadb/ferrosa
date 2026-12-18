@@ -17,7 +17,7 @@ pub mod sstable_transfer;
 
 pub use handler::{SstableStreamHandler, StreamHandler};
 pub use receiver::{SstableStreamReceiver, SstableStreamResult, StreamReceiver, StreamResult};
-pub use sender::StreamSender;
+pub use sender::{NumberedRows, StreamSender};
 
 // ---------------------------------------------------------------------------
 // Wire types

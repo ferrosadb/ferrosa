@@ -197,8 +197,8 @@ impl TxnWriteSet {
     }
 
     fn encode(stage: &mut WriteSetStage, mutation: &Mutation) -> Result<()> {
-        let mut frame = vec![0u8; mutation.serialized_size()];
-        mutation.serialize_into(&mut frame);
+        let mut frame = Vec::new();
+        mutation.serialize_planned_into(&mut frame)?;
         stage.append(&frame)
     }
 
@@ -297,7 +297,7 @@ impl TxnWriteSet {
         self.stage.for_each_staged(&mut |frame| {
             #[cfg(test)]
             PENDING_DECODED.set(PENDING_DECODED.get() + 1);
-            let mutation = Mutation::deserialize_from(frame).map_err(|e| {
+            let mutation = Mutation::deserialize_planned(frame).map_err(|e| {
                 Error::InvalidData(format!(
                     "txn write-set: staged entry is not a decodable mutation frame: {e}"
                 ))
@@ -435,7 +435,12 @@ mod ownership_tests {
     fn copy_cost_resident_replay_shares_the_original_row_and_spill_keeps_order() {
         use std::sync::Arc;
         let id = uuid::Uuid::new_v4();
-        let row = Arc::new(ferrosa_row_bridge::build_row(&[], &[], 123, None));
+        let row = Arc::new(ferrosa_row_bridge::build_row(
+            &[],
+            ferrosa_row_bridge::RowKey::partition(),
+            123,
+            None,
+        ));
         let write = |ts| {
             PgWrite(
                 Mutation::new(
@@ -444,7 +449,8 @@ mod ownership_tests {
                     ferrosa_common::DecoratedKey::new(ferrosa_common::PartitionKey::new(vec![ts])),
                     vec![row.clone()],
                     i64::from(ts),
-                ),
+                )
+                .planned_under(&ferrosa_storage::column_layout::ColumnLayout::of_no_columns()),
                 id,
             )
         };
@@ -511,7 +517,8 @@ mod ownership_tests {
         // COPY uses this synchronous staging seam, before acquiring writer ownership.
         writes
             .push(PgWrite(
-                Mutation::new("ks".into(), "t".into(), key.clone(), vec![], 1),
+                Mutation::new("ks".into(), "t".into(), key.clone(), vec![], 1)
+                    .planned_under(&ferrosa_storage::column_layout::ColumnLayout::of_no_columns()),
                 id,
             ))
             .unwrap();

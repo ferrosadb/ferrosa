@@ -946,6 +946,124 @@ pub fn encode_clustering(values: &[CqlValue]) -> Vec<u8> {
     buf
 }
 
+/// What a write or a tombstone applies to: one row, or the whole partition.
+///
+/// Storage keeps both in one field, the clustering bytes: none means the
+/// partition (its static row, or every row for a tombstone). A lone clustering
+/// value of `''` encodes to none too, so a DELETE of that row deleted the
+/// partition (t_2f8f982c). Building a row takes this type, so a caller says
+/// which one it means and a row key that would read as the partition is an
+/// error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowKey(Vec<u8>);
+
+impl RowKey {
+    /// The partition itself, not a row in it.
+    pub fn partition() -> Self {
+        Self(Vec::new())
+    }
+
+    /// The row at `values`, one for each of the table's clustering columns
+    /// `names`. A table without clustering columns has one row per partition.
+    ///
+    /// # Errors
+    /// Names the clustering column that has no value, is null, is longer than
+    /// 65535 bytes in a compound key, or is empty when it is the only one.
+    pub fn row<'n>(
+        names: impl ExactSizeIterator<Item = &'n str>,
+        values: &[CqlValue],
+    ) -> Result<Self, RowBridgeError> {
+        let refuse = |name: &str, why: &str| {
+            Err(RowBridgeError::invalid(format!(
+                "clustering column '{name}' {why}"
+            )))
+        };
+        let columns = names.len();
+        if values.len() > columns {
+            return Err(RowBridgeError::invalid(format!(
+                "{} clustering values for {columns} clustering columns",
+                values.len(),
+            )));
+        }
+        let mut clustering = Vec::new();
+        for (position, name) in names.enumerate() {
+            let Some(value) = values.get(position) else {
+                return refuse(name, "has no value");
+            };
+            if matches!(value, CqlValue::Null) {
+                return refuse(name, "cannot be null");
+            }
+            let encoded = encode_value(value);
+            if columns == 1 {
+                if encoded.is_empty() {
+                    return refuse(
+                        name,
+                        "is empty, which is not supported when it is the only clustering column",
+                    );
+                }
+                return Ok(Self(encoded));
+            }
+            let Ok(len) = u16::try_from(encoded.len()) else {
+                return refuse(name, "is longer than 65535 bytes");
+            };
+            clustering.extend_from_slice(&len.to_be_bytes());
+            clustering.extend_from_slice(&encoded);
+        }
+        Ok(Self(clustering))
+    }
+
+    /// [`Self::row`] for values already encoded, one per clustering column
+    /// `names`, as the graph front-end produces them.
+    ///
+    /// # Errors
+    /// As [`Self::row`], except that encoded bytes cannot be null.
+    pub fn from_encoded<'n>(
+        names: impl ExactSizeIterator<Item = &'n str>,
+        mut components: Vec<Vec<u8>>,
+    ) -> Result<Self, RowBridgeError> {
+        let refuse = |name: &str, why: &str| {
+            Err(RowBridgeError::invalid(format!(
+                "clustering column '{name}' {why}"
+            )))
+        };
+        let columns = names.len();
+        if components.len() > columns {
+            return Err(RowBridgeError::invalid(format!(
+                "{} clustering values for {columns} clustering columns",
+                components.len(),
+            )));
+        }
+        if columns == 1 {
+            let only = names.into_iter().next().unwrap_or_default();
+            return match components.pop() {
+                None => refuse(only, "has no value"),
+                Some(encoded) if encoded.is_empty() => refuse(
+                    only,
+                    "is empty, which is not supported when it is the only clustering column",
+                ),
+                Some(encoded) => Ok(Self(encoded)),
+            };
+        }
+        let mut clustering = Vec::new();
+        for (position, name) in names.enumerate() {
+            let Some(encoded) = components.get(position) else {
+                return refuse(name, "has no value");
+            };
+            let Ok(len) = u16::try_from(encoded.len()) else {
+                return refuse(name, "is longer than 65535 bytes");
+            };
+            clustering.extend_from_slice(&len.to_be_bytes());
+            clustering.extend_from_slice(encoded);
+        }
+        Ok(Self(clustering))
+    }
+
+    /// The clustering bytes storage keeps.
+    pub fn into_clustering(self) -> Vec<u8> {
+        self.0
+    }
+}
+
 /// The stored local deletion time for a TTL write: the write's wall-clock second
 /// plus one, plus the TTL.
 ///
@@ -973,10 +1091,10 @@ pub fn ttl_local_deletion_time(ttl_secs: i32) -> i32 {
     i32::try_from(now_secs.saturating_add(ttl_secs as u64)).unwrap_or(i32::MAX)
 }
 
-/// Build a storage [`Row`] from non-key column values + clustering values.
+/// Build a storage [`Row`] from non-key column values and its key.
 ///
 /// - `column_values`: `(storage_column_index, value)` for non-key columns.
-/// - `clustering_values`: clustering-column values.
+/// - `key`: the row, or the partition for a row of static cells.
 /// - `timestamp`: write timestamp (microseconds); `ttl`: optional seconds.
 ///
 /// An explicit `Null` emits a cell tombstone (Cassandra delete semantics), not a
@@ -984,11 +1102,11 @@ pub fn ttl_local_deletion_time(ttl_secs: i32) -> i32 {
 /// them in index order, so out-of-order cells corrupt reads.
 pub fn build_row(
     column_values: &[(u16, CqlValue)],
-    clustering_values: &[CqlValue],
+    key: RowKey,
     timestamp: i64,
     ttl: Option<i32>,
 ) -> Row {
-    let clustering = encode_clustering(clustering_values);
+    let clustering = key.into_clustering();
     let mut cells: Vec<(u16, CellValue)> = column_values
         .iter()
         .map(|(idx, val)| {
@@ -1043,13 +1161,9 @@ pub fn build_row(
 
 /// Build a storage [`Row`] representing a deletion. Empty `delete_columns` is a
 /// row-level deletion (a partition/row tombstone); a non-empty list tombstones
-/// each named column. `clustering_values` locate the row; `timestamp` is micros.
-pub fn build_delete_row(
-    delete_columns: &[u16],
-    clustering_values: &[CqlValue],
-    timestamp: i64,
-) -> Row {
-    let clustering = encode_clustering(clustering_values);
+/// each named column. `key` is what is deleted; `timestamp` is micros.
+pub fn build_delete_row(delete_columns: &[u16], key: RowKey, timestamp: i64) -> Row {
+    let clustering = key.into_clustering();
 
     // System clock: the one allowed unwrap.
     let now_secs = SystemTime::now()
@@ -1791,5 +1905,79 @@ mod tests {
             column_projection(&all, &selected),
             vec![Some(2), None, Some(0)]
         );
+    }
+}
+
+#[cfg(test)]
+mod row_key_tests {
+    use super::*;
+
+    fn key(names: &[&str], values: &[CqlValue]) -> Result<Vec<u8>, String> {
+        RowKey::row(names.iter().copied(), values)
+            .map(RowKey::into_clustering)
+            .map_err(RowBridgeError::into_message)
+    }
+
+    fn text(value: &str) -> CqlValue {
+        CqlValue::Text(value.into())
+    }
+
+    #[test]
+    fn a_row_key_is_what_a_read_of_the_row_looks_for() {
+        for values in [
+            vec![],
+            vec![text("a")],
+            vec![text(""), text("")],
+            vec![text("a"), CqlValue::Int(1)],
+        ] {
+            let names = ["a", "b"];
+            assert_eq!(
+                key(&names[..values.len()], &values),
+                Ok(encode_clustering(&values))
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_that_would_read_as_another_one_is_refused_by_name() {
+        let long = text(&"x".repeat(1 << 16));
+        for (names, values) in [
+            (vec!["ck"], vec![text("")]),
+            (vec!["ck"], vec![CqlValue::Null]),
+            (vec!["ck"], vec![]),
+            (vec!["a", "ck"], vec![text("a"), CqlValue::Null]),
+            (vec!["a", "ck"], vec![text("a")]),
+            (vec!["a", "ck"], vec![text("a"), long]),
+        ] {
+            let refused = key(&names, &values).unwrap_err();
+            assert!(refused.contains("'ck'"), "{refused}");
+        }
+        assert!(key(&["a"], &[text("a"), text("b")]).is_err());
+    }
+
+    #[test]
+    fn encoded_components_make_the_same_key_as_their_values() {
+        let encoded = |names: &[&str], parts: &[&[u8]]| {
+            let parts = parts.iter().map(|p| p.to_vec()).collect();
+            RowKey::from_encoded(names.iter().copied(), parts)
+                .map(RowKey::into_clustering)
+                .map_err(RowBridgeError::into_message)
+        };
+        assert_eq!(encoded(&["a"], &[b"x"]), key(&["a"], &[text("x")]));
+        assert_eq!(
+            encoded(&["a", "b"], &[b"", b"y"]),
+            key(&["a", "b"], &[text(""), text("y")])
+        );
+        assert_eq!(encoded(&[], &[]), Ok(Vec::new()));
+        let long = vec![0u8; 1 << 16];
+        for (names, parts) in [
+            (&["ck"][..], &[&b""[..]][..]),
+            (&["ck"][..], &[][..]),
+            (&["a", "ck"][..], &[&b"a"[..]][..]),
+            (&["a", "ck"][..], &[&b"a"[..], &long[..]][..]),
+        ] {
+            let refused = encoded(names, parts).unwrap_err();
+            assert!(refused.contains("'ck'"), "{refused}");
+        }
     }
 }

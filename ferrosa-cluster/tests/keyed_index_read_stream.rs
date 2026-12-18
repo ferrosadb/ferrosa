@@ -25,7 +25,7 @@ use ferrosa_common::schema::{ColumnDefinition, TableSchema};
 use ferrosa_common::CellValue;
 use ferrosa_index::IndexKey;
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
-use ferrosa_storage::{StorageEngine, StorageEngineConfig, TableId};
+use ferrosa_storage::{BatchOp, StorageEngine, StorageEngineConfig, TableId};
 
 use ferrosa_cluster::consistency::ConsistencyLevel;
 use ferrosa_cluster::coordinator::stream_frame_router::StreamFrameRouter;
@@ -70,6 +70,8 @@ fn engine(dir: &std::path::Path) -> Arc<StorageEngine> {
     // hundreds of tiny SSTables would make every point read probe them all.
     let mut config = StorageEngineConfig::test_config(dir);
     config.flush_threshold_bytes = 256 * 1024 * 1024;
+    // A logged batch must fit one commit-log segment; test_config has 4 KB.
+    config.commit_log.segment_size = 1024 * 1024;
     let engine = StorageEngine::new(config, None).unwrap();
     engine
         .register_table_with_indexes(
@@ -94,22 +96,31 @@ fn engine(dir: &std::path::Path) -> Arc<StorageEngine> {
     Arc::new(engine)
 }
 
+/// Rows per logged batch. The test engine syncs its commit log on every write,
+/// so one write per row spent minutes of the test waiting for the disk
+/// (t_742063ad: 15 ms a row, 30,000 rows).
+const LOAD_BATCH: usize = 500;
+
 fn write_rows(engine: &StorageEngine, partition: &str, value: &[u8], rows: std::ops::Range<i32>) {
     let key = key(partition);
-    for ck in rows {
-        engine
-            .write(
-                &table(),
-                &key,
-                Arc::new(Row {
+    let clusterings: Vec<i32> = rows.collect();
+    for chunk in clusterings.chunks(LOAD_BATCH) {
+        let batch = chunk
+            .iter()
+            .map(|ck| BatchOp::Write {
+                keyspace: KS.into(),
+                table: TBL.into(),
+                key: key.clone(),
+                row: Arc::new(Row {
                     clustering: ck.to_be_bytes().to_vec(),
                     cells: vec![(0, CellValue::live(value.to_vec(), 1000))],
                     deletion: DeletionTime::LIVE,
                     primary_key_liveness: LivenessInfo::with_timestamp(1000),
                 }),
-                1000,
-            )
-            .unwrap();
+                timestamp: 1000,
+            })
+            .collect();
+        engine.apply_batch(batch).unwrap();
     }
 }
 

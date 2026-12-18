@@ -11,15 +11,15 @@
 //! chunk compression on `compression_pool()`'s rayon worker threads — a
 //! thread-local counter (the pattern `compress_into_alloc.rs` uses for a
 //! single-threaded measurement) would silently miss allocations on either of
-//! those threads. So this file uses one **process-wide** atomic counter, and
+//! those threads. So this file counts every thread but libtest's main thread
+//! (`support/worker_alloc.rs`), whose own bookkeeping lands in the measured
+//! window on a busy machine, and
 //! serializes its tests behind `MEASURE_LOCK` so they don't attribute one
 //! another's background-thread activity to the wrong measurement window —
 //! `pump_async_alloc.rs` accepts that risk for two tests in one file; this
 //! file has four times two compression codecs, so it removes the risk
 //! instead of hoping for lucky scheduling.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -29,34 +29,9 @@ use ferrosa_sstable::statistics::SerializationHeader;
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Partition, Row};
 use ferrosa_sstable::writer::{SSTableWriter, WriteOptions};
 
-struct CountingAllocator;
-
-static ALLOC_EVENTS: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.alloc_zeroed(layout) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: CountingAllocator = CountingAllocator;
-
-fn alloc_events() -> usize {
-    ALLOC_EVENTS.load(Ordering::Relaxed)
-}
+#[path = "support/worker_alloc.rs"]
+mod worker_alloc;
+use worker_alloc::{alloc_events, assert_measuring_off_main_thread};
 
 /// Serializes every test's measured window against every other's — see the
 /// module doc comment. Held for the whole test, not just the measured
@@ -118,6 +93,7 @@ fn ordered_partitions(prefix: &str, count: usize, value: &[u8]) -> Vec<Partition
 #[test]
 fn data_sink_alloc_re5_64mib_row_through_1mib_pump_no_row_sized_allocation() {
     let _guard = MEASURE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    assert_measuring_off_main_thread();
     let dir = tempfile::tempdir().expect("tempdir");
     let staging_dir = dir.path().join("staging");
     let options = WriteOptions {
@@ -168,6 +144,7 @@ fn data_sink_alloc_re5_64mib_row_through_1mib_pump_no_row_sized_allocation() {
 #[test]
 fn data_sink_alloc_zero_after_open_uncompressed_10x_chunk_estimate() {
     let _guard = MEASURE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    assert_measuring_off_main_thread();
     let dir = tempfile::tempdir().expect("tempdir");
     let staging_dir = dir.path().join("staging");
     let value = vec![0x11u8; 4096];
@@ -219,6 +196,7 @@ fn data_sink_alloc_zero_after_open_uncompressed_10x_chunk_estimate() {
 /// `compression_pool()` worker thread has been touched once.
 fn assert_zero_after_open_compressed(compression: Compression) {
     let _guard = MEASURE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    assert_measuring_off_main_thread();
     let dir = tempfile::tempdir().expect("tempdir");
     let staging_dir = dir.path().join("staging");
     let value = vec![0x22u8; 4096];

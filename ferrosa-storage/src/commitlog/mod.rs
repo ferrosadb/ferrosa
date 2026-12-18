@@ -1216,8 +1216,7 @@ impl CommitLog {
     /// Publishes a `WrittenOnNode` CDC event for a just-appended mutation.
     ///
     /// No-op (and no allocation) when no bus is attached or no subscriber is
-    /// listening — the row clone happens only when an event will be delivered,
-    /// so this stays off the cost path for the common no-CDC case.
+    /// listening. The event shares the written rows; it never copies them.
     /// Publish individual members after the transaction's durable apply. Never
     /// publish the internal WAL envelope as a user mutation.
     pub(crate) fn publish_transaction_mutation(&self, mutation: &Mutation) {
@@ -1250,7 +1249,7 @@ impl CommitLog {
             keyspace: keyspace.to_string(),
             table: table.to_string(),
             key: key.clone(),
-            rows: rows.to_vec(),
+            rows: rows.iter().map(Arc::clone).collect(),
             timestamp,
             accord_ts: None,
             mutation_id,
@@ -2430,6 +2429,7 @@ mod tests {
     /// Helper to create a simple mutation for testing.
     fn simple_mutation() -> Mutation {
         Mutation {
+            layout: None,
             mutation_id: [0x12u8; 16],
             keyspace: "test_ks".to_string(),
             table: "test_table".to_string(),
@@ -2766,6 +2766,7 @@ mod tests {
     /// Helper to create a mutation targeting a different table.
     fn mutation_for_table(keyspace: &str, table: &str) -> Mutation {
         Mutation {
+            layout: None,
             mutation_id: [0x13u8; 16],
             keyspace: keyspace.to_string(),
             table: table.to_string(),

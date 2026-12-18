@@ -19,6 +19,7 @@ static POST_QUORUM_DRAINER_OVERFLOW: AtomicU64 = AtomicU64::new(0);
 static REPLICA_WRITE_LOST: AtomicU64 = AtomicU64::new(0);
 static HINTS_STORED: AtomicU64 = AtomicU64::new(0);
 static HINTS_REJECTED: AtomicU64 = AtomicU64::new(0);
+static HINTS_DISCARDED_DROPPED_TABLE: AtomicU64 = AtomicU64::new(0);
 static INBOUND_MUTATION_FORWARDS: AtomicU64 = AtomicU64::new(0);
 static INBOUND_MUTATION_ROWS: AtomicU64 = AtomicU64::new(0);
 static INBOUND_MUTATION_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -132,6 +133,11 @@ pub fn inc_hint_stored(count: usize) {
 
 pub fn inc_hint_rejected() {
     HINTS_REJECTED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A stored hint was discarded at delivery: its table has been dropped.
+pub fn inc_hint_discarded_dropped_table() {
+    HINTS_DISCARDED_DROPPED_TABLE.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn inc_inbound_mutation_forward(rows: usize) {
@@ -281,6 +287,7 @@ pub fn render_prometheus() -> String {
     let mut out = render_replica_write_counters();
     out.push_str(&render_local_write_paths());
     out.push_str(&render_local_read_paths());
+    out.push_str(&crate::row_layout::render_prometheus());
     out
 }
 
@@ -316,6 +323,9 @@ fn render_replica_write_counters() -> String {
          # HELP ferrosa_coordinator_hints_rejected_total Hint writes rejected by bounded hint backpressure.\n\
          # TYPE ferrosa_coordinator_hints_rejected_total counter\n\
          ferrosa_coordinator_hints_rejected_total {}\n\
+         # HELP ferrosa_coordinator_hints_discarded_dropped_table_total Stored hints discarded at delivery because their table was dropped.\n\
+         # TYPE ferrosa_coordinator_hints_discarded_dropped_table_total counter\n\
+         ferrosa_coordinator_hints_discarded_dropped_table_total {}\n\
          # HELP ferrosa_coordinator_inbound_mutation_forwards_total MutationForward RPCs applied on this node.\n\
          # TYPE ferrosa_coordinator_inbound_mutation_forwards_total counter\n\
          ferrosa_coordinator_inbound_mutation_forwards_total {}\n\
@@ -355,6 +365,7 @@ fn render_replica_write_counters() -> String {
         REPLICA_WRITE_LOST.load(Ordering::Relaxed),
         HINTS_STORED.load(Ordering::Relaxed),
         HINTS_REJECTED.load(Ordering::Relaxed),
+        HINTS_DISCARDED_DROPPED_TABLE.load(Ordering::Relaxed),
         INBOUND_MUTATION_FORWARDS.load(Ordering::Relaxed),
         INBOUND_MUTATION_ROWS.load(Ordering::Relaxed),
         INBOUND_MUTATION_FAILURES.load(Ordering::Relaxed),

@@ -17,7 +17,8 @@ use ferrosa_common::accord::{
     AcceptedBallot, BallotGenerator, BallotNumber, Timestamp, TxnId, TxnPhase, TxnState,
     WriteDeadline,
 };
-use std::collections::{HashMap, HashSet};
+use ferrosa_common::accord_deps::DepSet;
+use std::collections::HashMap;
 
 /// Node identifier (same as `openraft::NodeId`).
 pub type NodeId = u64;
@@ -31,10 +32,7 @@ pub type NodeId = u64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryDecision {
     /// A value was accepted at some ballot — commit it with these deps and timestamp.
-    Commit {
-        deps: HashSet<TxnId>,
-        timestamp: Timestamp,
-    },
+    Commit { deps: DepSet, timestamp: Timestamp },
     /// No replica has seen this transaction — run the PreAccept phase from scratch.
     RunPreAccept,
     /// Transaction should be aborted (e.g., superseded by a conflicting transaction).
@@ -388,7 +386,7 @@ mod tests {
     ) -> TxnState {
         let mut state = TxnState::new(txn_id, t0);
         state.t = t;
-        state.deps = deps;
+        state.deps = deps.into();
         // Set ballots — max_ballot_seen must be >= accepted_ballot.
         state.accepted_ballot = AcceptedBallot(accepted_ballot);
         state.max_ballot_seen = PromisedBallot(max_ballot_seen);

@@ -185,6 +185,45 @@ fn measure_observer_write_allocations() {
     }
 }
 
+/// A change-data-capture subscriber costs a write the same however wide the
+/// row is: the event carries a handle on the written row.
+#[test]
+fn a_cdc_event_shares_the_written_row() {
+    let mut extra = Vec::new();
+    for cells in [1usize, 128] {
+        let write = |subscribed: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = engine(dir.path(), cells);
+            let bus = ferrosa_cdc::CdcBus::new(16);
+            engine.set_cdc_bus(bus.clone());
+            let mut events =
+                subscribed.then(|| bus.subscribe(ferrosa_cdc::CdcStream::WrittenOnNode));
+            let table = TableId::new("payload_probe", "rows");
+            let key = DecoratedKey::new(PartitionKey::new(b"key".to_vec()));
+            let timestamp = 1_800_000_000_000_000;
+            let written = Arc::new(row(cells, timestamp));
+            let input = Arc::clone(&written);
+            let (result, _, bytes) = measured(|| engine.write(&table, &key, input, timestamp));
+            result.unwrap();
+            if let Some(events) = &mut events {
+                let event = events.try_recv().unwrap();
+                assert_eq!(event.key, key);
+                assert_eq!(event.rows.len(), 1);
+                assert!(
+                    Arc::ptr_eq(&event.rows[0], &written),
+                    "the event copied the row"
+                );
+            }
+            bytes
+        };
+        extra.push(write(true) - write(false));
+    }
+    assert!(
+        extra[1] < extra[0] + 256,
+        "bytes a subscriber adds to a write of 1 and of 128 cells: {extra:?}"
+    );
+}
+
 #[test]
 fn observers_share_the_same_immutable_payload() {
     let dir = tempfile::tempdir().unwrap();

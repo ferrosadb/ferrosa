@@ -31,6 +31,7 @@ fn target() -> MaterializationTarget {
             },
         ],
         target_result_column_indices: vec![0, 1, 2, 3],
+        target_columns: ferrosa_storage::column_layout::ColumnLayout::of_no_columns(),
         target_timestamp_unit: TimeSeriesTimestampUnit::Micros,
     }
 }
@@ -938,4 +939,165 @@ async fn background_materialization_worker_eventually_writes_rollups() {
 
     let value = value.expect("background materialization worker wrote target row");
     assert!((value - 4.5).abs() < f64::EPSILON);
+}
+
+/// `sensor_row` with the second value column set as well, or left out.
+fn two_value_row(ts: i64, humidity: Option<f64>, value: f64) -> Row {
+    let mut row = sensor_row(ts, value);
+    row.cells[0].0 = 1;
+    if let Some(humidity) = humidity {
+        let cell = CellValue::live(humidity.to_be_bytes().to_vec(), ts);
+        row.cells.insert(0, (0, cell));
+    }
+    row
+}
+
+/// The cells of the only rollup row, as (position, value).
+fn rollup_cells(engine: &StorageEngine, table: &TableId, key: &DecoratedKey) -> Vec<(u16, f64)> {
+    let partition = engine.read(table, key).unwrap().expect("a rollup row");
+    assert_eq!(partition.rows.len(), 1);
+    let cells = partition.rows[0].cells.iter();
+    cells
+        .map(|(column, cell)| {
+            let bytes = cell.value.as_deref().expect("a live cell");
+            (*column, f64::from_be_bytes(bytes.try_into().unwrap()))
+        })
+        .collect()
+}
+
+/// The rollup's column positions were taken when the source was registered.
+/// An ALTER of the rollup table moves its columns.
+#[test]
+fn a_rollup_lands_in_its_own_column_after_the_rollup_table_is_altered() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = make_engine(dir.path());
+    let source_table = TableId::new("ks", "sensor");
+    let target_table = TableId::new("ks", "sensor_10s");
+    let sensor = key(b"sensor-1");
+    engine.register_table(sensor_10s_schema()).unwrap();
+    engine.register_table(live_consolidation_schema()).unwrap();
+    engine
+        .update_table_schema(
+            &target_table,
+            rollup_schema("sensor_10s", &["a_added", "value_avg"], HashMap::new()),
+        )
+        .unwrap();
+
+    for ts in 0..=10 {
+        let at = ts * 1_000_000;
+        let row = Arc::new(sensor_row(at, ts as f64));
+        engine.write(&source_table, &sensor, row, at).unwrap();
+    }
+    let drained = engine.process_pending_time_series_materializations(8);
+    assert_eq!(drained.unwrap(), 1);
+
+    assert_eq!(rollup_cells(&engine, &target_table, &sensor), [(1, 4.5)]);
+}
+
+/// A source column with no value in the window has no rollup. The next
+/// column's result must not move up into its place.
+#[test]
+fn a_rollup_of_an_empty_column_does_not_shift_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = make_engine(dir.path());
+    let source_table = TableId::new("ks", "sensor");
+    let target_table = TableId::new("ks", "sensor_10s");
+    let sensor = key(b"sensor-1");
+    engine
+        .register_table(rollup_schema(
+            "sensor_10s",
+            &["humidity_avg", "value_avg"],
+            HashMap::new(),
+        ))
+        .unwrap();
+    let mut source = live_consolidation_schema();
+    let mut humidity = source.regular_columns[0].clone();
+    humidity.name = "humidity".to_string();
+    source.regular_columns.insert(0, humidity);
+    source.extensions.insert(
+        "consolidation.columns".to_string(),
+        "humidity,value".to_string(),
+    );
+    engine.register_table(source).unwrap();
+
+    // Window [0 s, 10 s): its only humidity is deleted before the window ends.
+    let mut deleted = two_value_row(0, None, 4.0);
+    deleted.cells.insert(0, (0, CellValue::tombstone(1, 0)));
+    let writes = [
+        (0, two_value_row(0, Some(50.0), 4.0)),
+        (1, deleted),
+        (10_000_000, two_value_row(10_000_000, Some(60.0), 9.0)),
+    ];
+    for (at, row) in writes {
+        engine
+            .write(&source_table, &sensor, Arc::new(row), at)
+            .unwrap();
+    }
+    let drained = engine.process_pending_time_series_materializations(8);
+    assert_eq!(drained.unwrap(), 1);
+
+    assert_eq!(rollup_cells(&engine, &target_table, &sensor), [(1, 4.0)]);
+}
+
+/// On a restart tables are loaded by name, so `sensor` is registered before
+/// `sensor_10s`. The rollup must not depend on that order: here the functions
+/// are listed min, max and the columns sort max, min.
+#[test]
+fn a_rollup_lands_in_its_own_columns_when_its_source_is_registered_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = make_engine(dir.path());
+    let source_table = TableId::new("ks", "sensor");
+    let target_table = TableId::new("ks", "sensor_10s");
+    let sensor = key(b"sensor-1");
+    let mut source = live_consolidation_schema();
+    source
+        .extensions
+        .insert("consolidation.functions".to_string(), "min,max".to_string());
+    engine.register_table(source).unwrap();
+    engine
+        .register_table(rollup_schema(
+            "sensor_10s",
+            &["value_max", "value_min"],
+            HashMap::new(),
+        ))
+        .unwrap();
+
+    for ts in 0..=10 {
+        let at = ts * 1_000_000;
+        let row = Arc::new(sensor_row(at, ts as f64));
+        engine.write(&source_table, &sensor, row, at).unwrap();
+    }
+    let drained = engine.process_pending_time_series_materializations(8);
+    assert_eq!(drained.unwrap(), 1);
+
+    let rollup = rollup_cells(&engine, &target_table, &sensor);
+    assert_eq!(rollup, [(0, 9.0), (1, 0.0)]);
+}
+
+/// The source keys its rows by `bigint` microseconds and the rollup by CQL
+/// `timestamp`, which is milliseconds.
+#[test]
+fn a_rollup_row_has_its_own_time_unit_when_its_source_is_registered_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = make_engine(dir.path());
+    let source_table = TableId::new("ks", "sensor");
+    let target_table = TableId::new("ks", "sensor_10s");
+    let sensor = key(b"sensor-1");
+    let mut target = sensor_10s_schema();
+    target.clustering_columns[0].type_name =
+        "org.apache.cassandra.db.marshal.TimestampType".to_string();
+    engine.register_table(live_consolidation_schema()).unwrap();
+    engine.register_table(target).unwrap();
+
+    for ts in 10..=20 {
+        let at = ts * 1_000_000;
+        let row = Arc::new(sensor_row(at, ts as f64));
+        engine.write(&source_table, &sensor, row, at).unwrap();
+    }
+    let drained = engine.process_pending_time_series_materializations(8);
+    assert_eq!(drained.unwrap(), 1);
+
+    let partition = engine.read(&target_table, &sensor).unwrap().unwrap();
+    let window_start_millis = 10_000_i64.to_be_bytes();
+    assert_eq!(partition.rows[0].clustering, window_start_millis);
 }

@@ -19,45 +19,19 @@
 //!
 //! Note `add_document` is retained precisely so it can serve as the oracle here.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
+use ferrosa_alloc_count::thread_allocations;
 use ferrosa_index::fulltext::analyzer::Analyzer;
 use ferrosa_index::fulltext::builder::FullTextIndexBuilder;
 
 use ferrosa_storage::fulltext_scratch::RowScratch;
 
-struct CountingAlloc;
-static ARMED: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if ARMED.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
-        System.alloc(layout)
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        System.dealloc(ptr, layout);
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if ARMED.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
-        System.realloc(ptr, layout, new_size)
-    }
-}
-
 #[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc;
+static GLOBAL: ferrosa_alloc_count::CountingAllocator = ferrosa_alloc_count::CountingAllocator;
 
 fn count_allocs<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    ALLOCS.store(0, Ordering::Relaxed);
-    ARMED.store(true, Ordering::Relaxed);
+    let before = thread_allocations();
     let out = f();
-    ARMED.store(false, Ordering::Relaxed);
-    (out, ALLOCS.load(Ordering::Relaxed))
+    (out, thread_allocations() - before)
 }
 
 /// One "row": the concatenated text plus the document key the caller would build.
@@ -195,20 +169,7 @@ fn per_row_allocation_does_not_grow_with_index_size() {
                 scratch.tokens = tokens;
             }
         });
-        // Subtract a same-shaped noise window. The counter is process-wide and
-        // not thread-aware, so tests running concurrently in this binary land in
-        // our window; a constant background of that shape cancels out of the
-        // comparison, which is what the assertion is about. Without this the test
-        // is only correct when run with `--test-threads=1`, which a test file
-        // cannot impose on its own runner.
-        let (_, noise) = count_allocs(|| {
-            let mut sink = 0usize;
-            for i in 0..batch.len() {
-                sink += i;
-            }
-            std::hint::black_box(sink);
-        });
-        allocs.saturating_sub(noise)
+        allocs
     }
 
     let small = batch_cost_with_prior_rows(100);

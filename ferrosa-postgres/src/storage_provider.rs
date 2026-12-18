@@ -106,6 +106,7 @@ use std::sync::{Arc, Mutex};
 use ferrosa_common::{CqlType, CqlValue};
 use ferrosa_schema::{ColumnKind, Schema, TableMetadata};
 use ferrosa_sql::{Column, RelSchema, Row, TableProvider, Value};
+use ferrosa_storage::column_layout::{ColumnLayout, ReadPartition, UnknownColumn};
 use ferrosa_storage::{StorageEngine, TableId};
 use futures::{FutureExt, StreamExt};
 use tokio::runtime::Handle;
@@ -346,6 +347,8 @@ pub(crate) struct TableCodec {
     ck: Vec<usize>,
     /// Storage ordinal -> declared-index map for regular/static columns.
     storage_to_table: Vec<usize>,
+    /// The columns `storage_to_table` is indexed by.
+    columns: Arc<ColumnLayout>,
 }
 
 impl TableCodec {
@@ -378,6 +381,7 @@ impl TableCodec {
             pk: pk_indices(meta),
             ck: ck_indices(meta),
             storage_to_table: storage_to_table_indices(meta),
+            columns: ColumnLayout::for_table(meta).map_err(|error| error.to_string())?,
         })
     }
 
@@ -1401,8 +1405,11 @@ where
         if ferrosa_storage::table_tombstone::is_table_tombstone_key(&mutation.key) {
             continue;
         }
-
-        for mutation_row in &mutation.rows {
+        // The statement may have numbered its cells before an ALTER.
+        let rows = mutation
+            .rows_numbered_by(&codec.columns, UnknownColumn::Refuse)
+            .map_err(|error| error.to_string())?;
+        for mutation_row in rows.iter() {
             let ck_parts =
                 ferrosa_row_bridge::decode_clustering(&mutation_row.clustering, codec.ck.len());
             let mut key = Vec::with_capacity(codec.pk.len() + codec.ck.len());
@@ -1504,13 +1511,16 @@ pub(crate) fn read_row_image(
     {
         return Err("MVCC image codec belongs to a different table".into());
     }
-    let looked_up = engine
-        .read_clustering_row(&codec.storage_table, &mutation.key, clustering)
+    let (looked_up, columns) = engine
+        .read_with_layout(&codec.storage_table, || {
+            engine.read_clustering_row(&codec.storage_table, &mutation.key, clustering)
+        })
         .map_err(|error| error.to_string())?;
     let Some(partition) = looked_up else {
         return Ok(None);
     };
-    partition_row_image(codec, &mutation.keyspace, &mutation.table, &partition)
+    let found = ReadPartition { partition, columns };
+    partition_row_image(codec, &mutation.keyspace, &mutation.table, found)
 }
 
 /// Decode one storage [`Partition`](ferrosa_sstable::types::Partition) into a SQL
@@ -1523,10 +1533,14 @@ pub(crate) fn partition_row_image(
     codec: &TableCodec,
     keyspace: &str,
     table: &str,
-    partition: &ferrosa_sstable::types::Partition,
+    found: ReadPartition,
 ) -> Result<Option<(Vec<Value>, Row)>, String> {
+    // Storage and the registry take an ALTER one after the other.
+    let partition = found
+        .numbered_by(&codec.columns)
+        .map_err(|error| error.to_string())?;
     let rows = ferrosa_row_bridge::partition_to_rows_with_clustering(
-        partition,
+        &partition,
         &codec.names,
         &codec.types,
         &codec.pk,
@@ -1614,13 +1628,17 @@ where
         return Ok(cache);
     }
     let table_id = TableId::new(keyspace, table);
-    let images = engine
-        .read_clustering_rows_batch(&table_id, &requests)
+    let (images, columns) = engine
+        .read_with_layout(&table_id, || {
+            engine.read_clustering_rows_batch(&table_id, &requests)
+        })
         .map_err(|error| error.to_string())?;
     for (key, partition) in keys.into_iter().zip(images) {
         let image = match partition {
             Some(partition) => {
-                partition_row_image(codec, keyspace, table, &partition)?.map(|(_, row)| row)
+                let columns = Arc::clone(&columns);
+                let found = ReadPartition { partition, columns };
+                partition_row_image(codec, keyspace, table, found)?.map(|(_, row)| row)
             }
             None => None,
         };
@@ -2947,6 +2965,7 @@ mod tests {
         // before-image); the rest are MISSING (no storage row).
         let mutations: Vec<ferrosa_storage::Mutation> = (0..TOTAL)
             .map(|i| ferrosa_storage::Mutation {
+                layout: None,
                 mutation_id: [0x42u8; 16],
                 keyspace: "ks".to_string(),
                 table: "t".to_string(),
@@ -3011,8 +3030,14 @@ mod tests {
             saw_present_before |= got.iter().any(|change| change.before.is_some());
             saw_missing_before |= got.iter().any(|change| change.before.is_none());
 
-            let mut bytes = vec![0; mutation.serialized_size()];
-            mutation.serialize_into(&mut bytes);
+            let mut bytes = Vec::new();
+            let columns = engine
+                .column_layout(&ferrosa_storage::TableId::new(
+                    &mutation.keyspace,
+                    &mutation.table,
+                ))
+                .unwrap();
+            mutation.serialize_with_layout_into(&columns, &mut bytes);
             assert_eq!(
                 storage,
                 bytes.as_slice(),
@@ -3055,6 +3080,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, width)| ferrosa_storage::Mutation {
+                layout: None,
                 mutation_id: [0x5Au8; 16],
                 keyspace: "ks".to_string(),
                 table: "t".to_string(),
@@ -3073,8 +3099,14 @@ mod tests {
         let fresh: Vec<Vec<u8>> = mutations
             .iter()
             .map(|mutation| {
-                let mut bytes = vec![0; mutation.serialized_size()];
-                mutation.serialize_into(&mut bytes);
+                let mut bytes = Vec::new();
+                let columns = engine
+                    .column_layout(&ferrosa_storage::TableId::new(
+                        &mutation.keyspace,
+                        &mutation.table,
+                    ))
+                    .unwrap();
+                mutation.serialize_with_layout_into(&columns, &mut bytes);
                 bytes
             })
             .collect();
@@ -3151,6 +3183,7 @@ mod tests {
 
         let mutations: Vec<ferrosa_storage::Mutation> = (0..TOTAL)
             .map(|i| ferrosa_storage::Mutation {
+                layout: None,
                 mutation_id: [0x33u8; 16],
                 keyspace: "ks".to_string(),
                 table: "t".to_string(),

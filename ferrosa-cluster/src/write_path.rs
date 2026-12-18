@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use ferrosa_common::key::DecoratedKey;
 use ferrosa_sstable::types::{Partition, Row};
+use ferrosa_storage::column_layout::PlannedRow;
 use ferrosa_storage::engine::StorageEngine;
 use ferrosa_storage::{Mutation, TableId};
 use futures::{Stream, StreamExt};
@@ -35,9 +36,8 @@ mod write;
 /// (`FERROSA_BULK_STREAMING_RANGE_READ=0`); the streaming path every query uses
 /// by default is uncapped and bounds memory instead, not result count.
 ///
-/// It is **never** applied as a server-side result cap on a query path: not on
-/// `range_read_limited_rows` (a user/page bound), nor on the streaming
-/// `*_stream_all_*` scans. `DEFAULT_RANGE_READ_LIMIT` — the old 10_000-row
+/// It is **never** applied as a server-side result cap on a query path: the
+/// streaming `*_stream_all_*` scans have none. `DEFAULT_RANGE_READ_LIMIT` — the old 10_000-row
 /// *result* cap — is gone; the value survives under this name only as the
 /// legacy replica window and as the historical reference the regression tests
 /// compare against.
@@ -331,6 +331,22 @@ fn bounded_partition_stream(
     Box::pin(stream)
 }
 
+/// A failed pair batch. A refused schema keeps its kind, so the client is told
+/// to retry.
+fn pair_error_to_common(err: ClusterError) -> ferrosa_common::Error {
+    match err.into_kind() {
+        crate::error::ClusterErrorKind::Storage(error)
+            if matches!(
+                error.kind(),
+                ferrosa_common::ErrorKind::SchemaChanged { .. }
+            ) =>
+        {
+            error
+        }
+        other => ferrosa_common::Error::InvalidData(format!("pair: {other}")),
+    }
+}
+
 /// Carry a coordinator error across the storage-typed `WritePath` boundary.
 ///
 /// Read/write timeouts and unavailability stay typed: flattened into a message
@@ -372,6 +388,15 @@ fn cluster_error_to_common(err: ClusterError) -> ferrosa_common::Error {
         crate::error::ClusterErrorKind::Overloaded(msg) => {
             ferrosa_common::Error::InvalidData(format!("overloaded: {msg}"))
         }
+        // The caller must be able to tell "retry, nothing was written".
+        crate::error::ClusterErrorKind::Storage(error)
+            if matches!(
+                error.kind(),
+                ferrosa_common::ErrorKind::SchemaChanged { .. }
+            ) =>
+        {
+            error
+        }
         other => ferrosa_common::Error::InvalidData(format!("cluster: {other}")),
     }
 }
@@ -393,7 +418,7 @@ fn decode_staged(
     batch: &ferrosa_storage::write_set_stage::StagedWriteSet,
     index: usize,
 ) -> ferrosa_common::Result<Mutation> {
-    Mutation::deserialize_from(batch.entry(index)?).map_err(|e| {
+    Mutation::deserialize_planned(batch.entry(index)?).map_err(|e| {
         ferrosa_common::Error::InvalidData(format!(
             "staged write-set entry {index} is not a decodable mutation frame: {e}"
         ))
@@ -407,8 +432,7 @@ fn decode_staged(
 /// coordinator achieves its consistency level (the caller publishes only after
 /// the write returns `Ok`). Ordered by the write `timestamp` — there is no
 /// Accord timestamp for non-Accord writes (decision O-8). Returns the bus +
-/// event so the row is cloned only when a subscriber is actually listening; the
-/// caller publishes after success. `None` (no allocation) otherwise.
+/// event, which shares the written rows; the caller publishes after success. `None` (no allocation) otherwise.
 fn committed_cdc_event(
     storage: &StorageEngine,
     table_id: &TableId,
@@ -425,7 +449,7 @@ fn committed_cdc_event(
         keyspace: table_id.keyspace.clone(),
         table: table_id.table.clone(),
         key: key.clone(),
-        rows: rows.to_vec(),
+        rows: rows.iter().map(Arc::clone).collect(),
         timestamp,
         accord_ts: None,
         mutation_id: ferrosa_common::mutation_id::next_mutation_id(),
@@ -537,6 +561,14 @@ impl WritePath {
         }
     }
 
+    /// The engine on this node, whether or not it may take writes now.
+    pub(crate) fn local_engine(&self) -> Option<&StorageEngine> {
+        match self {
+            Self::DegradedPair(coordinator) => Some(coordinator.local_storage()),
+            other => other.admission_storage(),
+        }
+    }
+
     async fn await_write_admission(&self, table_id: &TableId) -> ferrosa_common::Result<()> {
         if let Some(storage) = self.admission_storage() {
             storage.await_write_admission(table_id).await?;
@@ -581,6 +613,9 @@ impl WritePath {
         cl: ConsistencyLevel,
         rf: usize,
     ) -> ferrosa_common::Result<()> {
+        for mutation in &mutations {
+            crate::row_layout::planned_columns(mutation).map_err(cluster_error_to_common)?;
+        }
         if let Some(storage) = self.admission_storage() {
             for mutation in &mutations {
                 let table_id = TableId::new(&mutation.keyspace, &mutation.table);
@@ -599,7 +634,7 @@ impl WritePath {
                 let committed = coordinator
                     .coordinate_batch_returning(mutations, uuid::Uuid::new_v4(), cl, rf)
                     .await
-                    .map_err(|e| ferrosa_common::Error::InvalidData(format!("pair: {e}")))?;
+                    .map_err(pair_error_to_common)?;
                 for mutation in &committed {
                     if let Some((bus, event)) = committed_cdc_event(
                         coordinator.local_storage(),
@@ -692,7 +727,7 @@ impl WritePath {
                     coordinator
                         .coordinate_write_with(&mutation, cl, rf)
                         .await
-                        .map_err(|e| ferrosa_common::Error::InvalidData(format!("pair: {e}")))?;
+                        .map_err(pair_error_to_common)?;
                     if let Some((bus, event)) = committed_cdc_event(
                         coordinator.local_storage(),
                         &TableId::new(&mutation.keyspace, &mutation.table),
@@ -948,27 +983,6 @@ impl WritePath {
         }
     }
 
-    /// Scatter a full-table range read to all nodes that hold data for
-    /// `table_id` and return the deduplicated union of all partitions.
-    ///
-    /// - `Direct` / `Pair`: reads from local storage only (single-node case).
-    /// - `Cluster`: fans out to every ring node and merges results.
-    /// - `Unavailable`: returns error (degraded mode).
-    ///
-    /// Errors are propagated — callers MUST handle them. Silently returning
-    /// empty results on failure causes data loss (see BUG: large-write-causes-
-    /// data-loss-in-partition).
-    pub async fn range_read(&self, table_id: &TableId) -> crate::error::Result<Vec<Partition>> {
-        self.range_read_with(
-            table_id,
-            ConsistencyLevel::One,
-            &ReplicationStrategy::Simple {
-                replication_factor: 1,
-            },
-        )
-        .await
-    }
-
     /// Scatter a full-table range read with caller consistency and keyspace
     /// replication strategy, then collect the streamed partitions.
     pub async fn range_read_with(
@@ -1002,8 +1016,7 @@ impl WritePath {
 
     /// Stream every partition for full-scan consumers.
     ///
-    /// This is the unbounded counterpart to `range_read_limited_rows`: callers
-    /// pull one partition at a time and can cancel once protocol LIMIT/page
+    /// Callers pull one partition at a time and can cancel once protocol LIMIT/page
     /// semantics are satisfied. Cluster mode currently supports only local-only
     /// unbounded scans; if the configured CL/RF would require remote duplicate
     /// merge, it fails loudly instead of materializing the entire result.
@@ -1311,104 +1324,6 @@ impl WritePath {
         }
     }
 
-    /// Read up to `limit` partitions for unordered full-scan consumers.
-    ///
-    /// This lets CQL `LIMIT` and protocol page-size produce the first page
-    /// promptly instead of materializing the full default scan window before
-    /// applying row-level bounds. `limit` is the caller's OWN bound and is
-    /// never re-clamped to a server-side cap; the storage layer's
-    /// Vec-materialization OOM guard fail-louds if a caller asks this
-    /// `Vec`-returning API for more than it can safely materialize, so large
-    /// user `LIMIT`s route through the streaming scan instead.
-    pub async fn range_read_limited(
-        &self,
-        table_id: &TableId,
-        limit: usize,
-    ) -> crate::error::Result<Vec<Partition>> {
-        self.range_read_limited_rows(table_id, limit, 0).await
-    }
-
-    /// Read up to `limit` partitions and, when `row_limit > 0`, include at most
-    /// `row_limit` rows from each returned partition. The row cap is intended
-    /// for safe query shapes where predicates are partition-key-only and any row
-    /// from a matching partition satisfies the filter.
-    pub async fn range_read_limited_rows(
-        &self,
-        table_id: &TableId,
-        limit: usize,
-        row_limit: usize,
-    ) -> crate::error::Result<Vec<Partition>> {
-        // The `limit` here is the caller's OWN bound — a user `LIMIT N` or the
-        // protocol page size — so it must NOT be re-clamped to a server-side
-        // result cap. A user asking for `LIMIT 20000` must receive up to 20000
-        // rows; memory is bounded by the caller's chosen `limit`, not a magic
-        // 10_000. `limit == 0` is meaningless for a bounded read, so floor it
-        // at 1.
-        let limit = limit.max(1);
-        self.range_read_partitions_inner(table_id, limit, row_limit)
-            .await
-    }
-
-    /// Shared range-read dispatch with an explicit partition `limit` and no
-    /// hard-cap clamping. Callers are responsible for bounding `limit`.
-    async fn range_read_partitions_inner(
-        &self,
-        table_id: &TableId,
-        limit: usize,
-        row_limit: usize,
-    ) -> crate::error::Result<Vec<Partition>> {
-        match self {
-            Self::Direct(engine) => engine
-                .read_range_limited_rows(table_id, None, None, limit, row_limit)
-                .map_err(crate::error::ClusterError::Storage),
-            Self::Pair(coordinator) | Self::DegradedPair(coordinator) => coordinator
-                .local_storage()
-                .read_range_limited_rows(table_id, None, None, limit, row_limit)
-                .map_err(crate::error::ClusterError::Storage),
-            Self::Cluster(coordinator) => {
-                coordinator
-                    .coordinate_range_read_limited_rows(table_id, limit, row_limit)
-                    .await
-            }
-            Self::Unavailable => Err(crate::error::ClusterError::Internal(
-                "range read unavailable: write path is in degraded mode".into(),
-            )),
-        }
-    }
-
-    /// Truncation-aware variant of [`Self::range_read_limited_rows`].
-    ///
-    /// Reads up to `limit + 1` partitions internally and returns at most the
-    /// first `limit`, plus a `truncated` flag that is `true` when more than
-    /// `limit` partitions existed (i.e. the bound clipped the result). Retained
-    /// for callers that need an explicit truncation signal on an
-    /// intentionally-bounded read.
-    ///
-    /// No query path uses this any more. Every full-scan shape is served by
-    /// streaming (and, where it must buffer, spilling) rather than by refusing
-    /// a query: a refusal is not a correctness guarantee, it is an outage for a
-    /// query the engine can answer. Kept as a bounded reader for callers that
-    /// genuinely want `limit` partitions and a truncation flag.
-    ///
-    /// The internal probe of `limit + 1` is bounded only by `limit` itself.
-    pub async fn range_read_limited_rows_checked(
-        &self,
-        table_id: &TableId,
-        limit: usize,
-        row_limit: usize,
-    ) -> crate::error::Result<(Vec<Partition>, bool)> {
-        let effective_limit = limit.max(1);
-        let probe_limit = effective_limit.saturating_add(1);
-        let mut partitions = self
-            .range_read_partitions_inner(table_id, probe_limit, row_limit)
-            .await?;
-        let truncated = partitions.len() > effective_limit;
-        if truncated {
-            partitions.truncate(effective_limit);
-        }
-        Ok((partitions, truncated))
-    }
-
     /// Whether THIS node's engine declares `index_name` on `table_id`.
     ///
     /// [`index_read_stream`](Self::index_read_stream) refuses an index a node
@@ -1672,24 +1587,23 @@ impl WritePath {
     /// the marker reaches nodes outside the reserved key's RF replica set. It
     /// fails loud if any serving node does not acknowledge — an unconfirmed
     /// truncate is a lie, so there is no quorum degrade and no hint fallback.
-    pub async fn write_all_serving_nodes(
-        &self,
-        table_id: &TableId,
-        key: &DecoratedKey,
-        rows: Vec<Arc<Row>>,
-        timestamp: i64,
-    ) -> ferrosa_common::Result<()> {
+    pub async fn write_all_serving_nodes(&self, marker: Mutation) -> ferrosa_common::Result<()> {
+        let columns = crate::row_layout::planned_columns(&marker)
+            .map_err(cluster_error_to_common)?
+            .clone();
+        let table_id = &TableId::new(&marker.keyspace, &marker.table);
+        let (key, rows, timestamp) = (&marker.key, marker.rows, marker.timestamp);
         match self {
             Self::Direct(engine) => {
                 for row in rows {
-                    engine.write(table_id, key, row, timestamp)?;
+                    engine.write_planned(table_id, key, row, timestamp, &columns)?;
                 }
                 Ok(())
             }
             Self::Pair(coordinator) | Self::DegradedPair(coordinator) => {
                 let engine = coordinator.local_storage();
                 for row in rows {
-                    engine.write(table_id, key, row, timestamp)?;
+                    engine.write_planned(table_id, key, row, timestamp, &columns)?;
                 }
                 Ok(())
             }
@@ -1699,7 +1613,7 @@ impl WritePath {
                         .coordinate_all_serving_write(
                             table_id,
                             key,
-                            row,
+                            PlannedRow::new(row, Arc::clone(&columns)),
                             timestamp,
                             ConsistencyLevel::All,
                         )
@@ -1803,14 +1717,23 @@ impl crate::accord::ReplicaRowReader for WritePathReplicaRowReader {
         })?;
         let table_id = TableId::new(&read.keyspace, &read.table);
         let key = DecoratedKey::new(ferrosa_common::PartitionKey::new(read.key.clone()));
-        let partition = self
-            .write_path
-            .load()
-            .pk_read(&table_id, &key, ConsistencyLevel::Quorum, &strategy)
+        let write_path = self.write_path.load_full();
+        let engine =
+            write_path
+                .local_engine()
+                .ok_or_else(|| crate::accord::apply::RowReadError {
+                    reason: format!("QUORUM read of {table_id} failed: this node has no storage"),
+                })?;
+        let (partition, columns) = engine
+            .read_with_layout_async(&table_id, || {
+                write_path.pk_read(&table_id, &key, ConsistencyLevel::Quorum, &strategy)
+            })
             .await
-            .map_err(|error| crate::accord::apply::RowReadError {
-                reason: format!("QUORUM read of {table_id} failed: {error}"),
-            })?;
+            .map_err(
+                |error: ferrosa_common::Error| crate::accord::apply::RowReadError {
+                    reason: format!("QUORUM read of {table_id} failed: {error}"),
+                },
+            )?;
         Ok(partition.and_then(|partition| {
             crate::accord::apply::encode_partition_at(
                 &read.keyspace,
@@ -1818,6 +1741,7 @@ impl crate::accord::ReplicaRowReader for WritePathReplicaRowReader {
                 key,
                 partition,
                 None,
+                Some(&columns),
                 at,
             )
         }))
@@ -1829,11 +1753,16 @@ impl crate::accord::AllServingMarkerWriter for WritePathAllServingMarkerWriter {
     async fn write_marker_to_all_serving_nodes(&self, mutation_bytes: &[u8]) -> Result<(), String> {
         // Fail loud on garbage: a marker we cannot decode cannot be replicated,
         // and reporting success would truncate nothing while claiming to.
-        let mutation = Mutation::deserialize_from(mutation_bytes).map_err(|e| e.to_string())?;
-        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
-        self.write_path
-            .load()
-            .write_all_serving_nodes(&table_id, &mutation.key, mutation.rows, mutation.timestamp)
+        let (mut mutation, sender) =
+            Mutation::deserialize_with_layout(mutation_bytes, None).map_err(|e| e.to_string())?;
+        let write_path = self.write_path.load_full();
+        let storage = write_path
+            .local_engine()
+            .ok_or("this node has no storage to number the marker's columns by")?;
+        crate::row_layout::map_to_local(storage, &mut mutation, sender.as_ref())
+            .map_err(|e| e.to_string())?;
+        write_path
+            .write_all_serving_nodes(mutation)
             .await
             .map_err(|error| error.to_string())
     }
@@ -1937,7 +1866,7 @@ mod tests {
             &wp,
             &table_id,
             &key,
-            Arc::new(row),
+            crate::row_layout::planned_now(&storage, &table_id, Arc::new(row)),
             1000,
             ConsistencyLevel::One,
             &strategy,
@@ -1983,21 +1912,25 @@ mod tests {
             primary_key_liveness: LivenessInfo::with_timestamp(1000),
         };
 
+        let row = Arc::new(row);
+
         // No committed-stream subscriber → no event built (no allocation).
         assert!(
-            committed_cdc_event(&storage, &table_id, &key, &[Arc::new(row.clone())], 1000)
-                .is_none()
+            committed_cdc_event(&storage, &table_id, &key, &[Arc::clone(&row)], 1000).is_none()
         );
 
         // With a subscriber → event built with the right fields, accord_ts None.
         let _sub = bus.subscribe(ferrosa_cdc::CdcStream::CommittedToCluster);
-        let (_bus, ev) =
-            committed_cdc_event(&storage, &table_id, &key, &[Arc::new(row.clone())], 1000)
-                .expect("committed CDC event built when subscribed");
+        let (_bus, ev) = committed_cdc_event(&storage, &table_id, &key, &[Arc::clone(&row)], 1000)
+            .expect("committed CDC event built when subscribed");
         assert_eq!(ev.stream, ferrosa_cdc::CdcStream::CommittedToCluster);
         assert_eq!(ev.keyspace, "ks");
         assert_eq!(ev.table, "t");
-        assert_eq!(ev.rows, vec![Arc::new(row)]);
+        assert_eq!(ev.rows.len(), 1);
+        assert!(
+            Arc::ptr_eq(&ev.rows[0], &row),
+            "the event must share the written row, not copy it"
+        );
         assert!(ev.accord_ts.is_none());
     }
 
@@ -2148,15 +2081,6 @@ mod tests {
             !source.contains("async fn collect_uncapped_local_range"),
             "unbounded local range reads must be exposed as streams, not collected into Vec<Partition>"
         );
-        let range_read_body = source
-            .split("pub async fn range_read(&self, table_id: &TableId)")
-            .nth(1)
-            .and_then(|rest| rest.split("pub async fn read").next())
-            .expect("range_read body must be present");
-        assert!(
-            !range_read_body.contains("coordinate_range_read_stream_all(table_id, 0)"),
-            "cluster range_read must not call the Vec-returning unbounded streaming coordinator"
-        );
         let stream_all_with_body = source
             .split("pub async fn range_read_stream_all_with(")
             .nth(1)
@@ -2175,7 +2099,7 @@ mod tests {
         let projected_body = source
             .split("pub async fn range_read_projected_stream_all_with")
             .nth(1)
-            .and_then(|rest| rest.split("/// Read up to `limit` partitions").next())
+            .and_then(|rest| rest.split("\n    pub ").next())
             .expect("projected streaming range-read body must be present");
         assert!(
             projected_body.contains("local_projected_range_stream")
@@ -2580,8 +2504,7 @@ mod tests {
         );
     }
 
-    /// A zero bound must not mean "return nothing" — it floors at 1, matching
-    /// `range_read_limited`.
+    /// A zero bound must not mean "return nothing": it floors at 1.
     #[tokio::test]
     async fn bounded_projected_stream_floors_a_zero_bound_at_one() {
         let inner: ClusterPartitionStream =

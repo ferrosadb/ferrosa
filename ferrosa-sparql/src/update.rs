@@ -22,6 +22,7 @@ use spargebra::term::{
 
 use ferrosa_common::CellValue;
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+use ferrosa_storage::column_layout::PlannedRow;
 use ferrosa_storage::engine::StorageEngine;
 
 use crate::error::SparqlError;
@@ -942,17 +943,18 @@ async fn write_row(
     row: Row,
     timestamp: i64,
 ) -> Result<(), SparqlError> {
+    let row = PlannedRow::new(Arc::new(row), triple_store::triple_columns());
     match path {
         WritePath::Cluster(coordinator) => {
             coordinator
-                .coordinate_write(table, key, Arc::new(row), timestamp)
+                .coordinate_write(table, key, row, timestamp)
                 .await?;
         }
         _ => {
             path.write(
                 table,
                 key,
-                Arc::new(row),
+                row,
                 timestamp,
                 ferrosa_cluster::consistency::ConsistencyLevel::Quorum,
                 &ferrosa_cluster::ring::strategy::ReplicationStrategy::Simple {

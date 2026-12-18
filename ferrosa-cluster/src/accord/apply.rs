@@ -27,11 +27,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ferrosa_common::accord::{Timestamp, TxnId};
+use ferrosa_common::accord_deps::DepSet;
+use ferrosa_storage::column_layout::{ColumnLayout, UnknownColumn};
 use ferrosa_storage::write_set_spill::WriteSetSpill;
 use ferrosa_storage::{Mutation, StorageEngine};
 use parking_lot::Mutex;
 
 use crate::accord::dep_wait::{DepWaitGraph, SlowSearchEdge, SlowSearchReporter};
+use crate::row_layout::{LocalLayouts, Refusal};
 
 // ---------------------------------------------------------------------------
 // Stalled-apply reporting tunables
@@ -115,12 +118,16 @@ struct ParkedApply {
 /// arrives is the OOM case, and it must be bounded by the configured buffer
 /// rather than by how much was parked. So a write-set whose payloads reach the
 /// staged floor is written to a [`WriteSetSpill`] and the park keeps only the
-/// `Arc<WriteSetSpill>` plus the per-entry index/`(t, deps)` metadata; the bytes
-/// are read back exactly once, when the park resolves.
+/// `Arc<WriteSetSpill>` plus the per-entry index and `t`; the bytes are read back
+/// when the park resolves.
+///
+/// No dependency list is kept: the wait graph holds the one this park waits on,
+/// and every entry of it has resolved by the time the payloads are used. A copy
+/// per park grew with the length of the backlog (t_243e5110).
 enum ParkedWriteSet {
     /// Small write-set (below the staging floor): the payloads stay resident,
     /// because a disk round-trip costs more than the bytes it would save.
-    Resident(Vec<ApplyMutation>),
+    Resident(Vec<ParkedMutation>),
     /// Large write-set: payloads live in `spill`, addressed by `entries`. The
     /// `Arc<WriteSetSpill>` keeps the staging file AND its mapping alive for as
     /// long as the park can be needed, and frees both on its last drop.
@@ -130,12 +137,16 @@ enum ParkedWriteSet {
     },
 }
 
-/// One staged park entry: where its payload lives in the spill, plus the small
-/// per-entry metadata (`t`, `deps`) that stays resident.
+/// One payload that has to outlive the call it arrived in.
+struct ParkedMutation {
+    data: Vec<u8>,
+    t: Timestamp,
+}
+
+/// One staged park entry: where its payload lives in the spill, and its `t`.
 struct StagedMutation {
     index: usize,
     t: Timestamp,
-    deps: Vec<TxnId>,
 }
 
 impl ParkedWriteSet {
@@ -167,7 +178,17 @@ impl ParkedWriteSet {
         f: impl FnOnce(&[MutationView<'_>]) -> Result<T, ApplyError>,
     ) -> Result<T, ApplyError> {
         match self {
-            Self::Resident(mutations) => f(&borrow_mutations(mutations)),
+            Self::Resident(mutations) => {
+                let views: Vec<MutationView<'_>> = mutations
+                    .iter()
+                    .map(|m| MutationView {
+                        data: &m.data,
+                        t: m.t,
+                        deps: &[],
+                    })
+                    .collect();
+                f(&views)
+            }
             Self::Staged { spill, entries } => {
                 let views = entries
                     .iter()
@@ -184,7 +205,7 @@ impl ParkedWriteSet {
                         Ok(MutationView {
                             data,
                             t: entry.t,
-                            deps: &entry.deps,
+                            deps: &[],
                         })
                     })
                     .collect::<Result<Vec<_>, ApplyError>>()?;
@@ -206,14 +227,24 @@ fn borrow_mutations(mutations: &[ApplyMutation]) -> Vec<MutationView<'_>> {
         .collect()
 }
 
-/// Owned copies of borrowed mutations, for a write-set that must outlive its call.
-fn own_mutations(mutations: &[MutationView<'_>]) -> Vec<ApplyMutation> {
+/// Owned copies of borrowed payloads, for a write-set that must outlive its call.
+fn own_mutations(mutations: &[MutationView<'_>]) -> Vec<ParkedMutation> {
     mutations
         .iter()
-        .map(|m| ApplyMutation {
+        .map(|m| ParkedMutation {
             data: m.data.to_vec(),
             t: m.t,
-            deps: m.deps.to_vec(),
+        })
+        .collect()
+}
+
+/// The payloads of an owned write-set, moved out of it.
+fn take_mutations(mutations: Vec<ApplyMutation>) -> Vec<ParkedMutation> {
+    mutations
+        .into_iter()
+        .map(|m| ParkedMutation {
+            data: m.data,
+            t: m.t,
         })
         .collect()
 }
@@ -225,7 +256,7 @@ fn own_mutations(mutations: &[MutationView<'_>]) -> Vec<ApplyMutation> {
 /// peak residency is one payload, not the whole set.
 fn build_parked_set(
     txn_id: TxnId,
-    mutations: Vec<ApplyMutation>,
+    mutations: Vec<ParkedMutation>,
     floor: u64,
 ) -> Result<ParkedWriteSet, ApplyError> {
     let total: u64 = mutations.iter().map(|m| m.data.len() as u64).sum();
@@ -233,10 +264,10 @@ fn build_parked_set(
         return Ok(ParkedWriteSet::Resident(mutations));
     }
     let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(mutations.len());
-    let mut meta: Vec<(Timestamp, Vec<TxnId>)> = Vec::with_capacity(mutations.len());
+    let mut meta: Vec<Timestamp> = Vec::with_capacity(mutations.len());
     for m in mutations {
         blobs.push(m.data);
-        meta.push((m.t, m.deps));
+        meta.push(m.t);
     }
     let reservation = ferrosa_storage::write_set_spill::reserve_write_set_stage().map_err(|e| {
         ApplyError::from(crate::accord::apply::ApplyErrorInfo {
@@ -253,7 +284,7 @@ fn build_parked_set(
     let entries = meta
         .into_iter()
         .enumerate()
-        .map(|(index, (t, deps))| StagedMutation { index, t, deps })
+        .map(|(index, t)| StagedMutation { index, t })
         .collect();
     Ok(ParkedWriteSet::Staged {
         spill: Arc::new(spill),
@@ -261,21 +292,13 @@ fn build_parked_set(
     })
 }
 
-/// The union of every write-set entry's dependency set, first-seen order preserved.
+/// The union of every write-set entry's dependency set.
 ///
 /// Dependencies are **Txn-level**: the dep-wait graph is keyed by `TxnId` (deps are a
 /// property of the transaction, not of the key), so a multi-key write-set is gated by
-/// the union of its entries' deps. Preserving first-seen order keeps the wait edges
-/// registered in the same order the owned path registered them.
-fn union_write_set_deps<'a, I: IntoIterator<Item = &'a TxnId>>(deps: I) -> Vec<TxnId> {
-    let mut seen: HashSet<TxnId> = HashSet::new();
-    let mut out: Vec<TxnId> = Vec::new();
-    for dep in deps {
-        if seen.insert(*dep) {
-            out.push(*dep);
-        }
-    }
-    out
+/// the union of its entries' deps.
+fn union_write_set_deps<'a, I: IntoIterator<Item = &'a TxnId>>(deps: I) -> DepSet {
+    deps.into_iter().copied().collect()
 }
 
 /// Resident cost of the parked write-sets — the observability surface for the
@@ -405,7 +428,9 @@ pub struct MutationView<'a> {
     pub data: &'a [u8],
     /// Agreed execution timestamp for this transaction.
     pub t: Timestamp,
-    /// Dependency set (transactions that must be applied before this one).
+    /// Dependency set (transactions that must be applied before this one). Empty
+    /// where the set travels on its own ([`DepWaitApplier::try_apply_waiting_on`])
+    /// and once every dependency has resolved: storage never reads it.
     pub deps: &'a [TxnId],
 }
 
@@ -531,6 +556,22 @@ pub trait StorageApplier: Send + Sync + 'static {
         self.apply_writeset(txn_id, owned)
     }
 
+    /// Why these writes cannot be stored until this node applies a schema change
+    /// it has not applied yet (a table, or a column, the coordinator already
+    /// has); `None` when the schema is not what stands in their way.
+    ///
+    /// Asked only after an apply failed, so the normal path never pays for it.
+    fn awaiting_schema(&self, _mutations: &[MutationView<'_>]) -> Option<String> {
+        None
+    }
+
+    /// Decode one write under this node's columns, as it is stored. An applier
+    /// without a schema (tests) returns it as sent.
+    fn decode_write(&self, data: &[u8], t: Timestamp) -> Result<Mutation, String> {
+        let (storage_data, _) = ferrosa_storage::accord::decode_postgres_mvcc_mutation(data)?;
+        Mutation::deserialize_from_rebinding_list_paths(storage_data, t).map_err(|e| e.to_string())
+    }
+
     /// Forget the idempotency record of every transaction at or below `watermark`,
     /// returning how many records were dropped.
     ///
@@ -595,7 +636,7 @@ pub trait StorageReader: Send + Sync + 'static {
     /// execution timestamp `t`.
     ///
     /// Returns the serialized single-partition [`Mutation`] bytes (decodable by
-    /// the coordinator), or `Ok(None)` if no live row exists at `t`.
+    /// the coordinator), followed by the columns its cells are numbered by, or `Ok(None)` if no live row exists at `t`.
     fn read_row_at(
         &self,
         keyspace: &str,
@@ -623,7 +664,19 @@ pub trait StorageReader: Send + Sync + 'static {
         }
     }
 
-    /// Dispatch a read-vote's [`RowRead`](crate::accord::RowRead).
+    /// This node's columns of `keyspace.table`, sent with a read-vote so every
+    /// replica answers in them. `Ok(None)`: this reader has no schema (tests),
+    /// and the vote carries none.
+    fn column_layout(
+        &self,
+        _keyspace: &str,
+        _table: &str,
+    ) -> Result<Option<Arc<ColumnLayout>>, RowReadError> {
+        Ok(None)
+    }
+
+    /// Dispatch a read-vote's [`RowRead`](crate::accord::RowRead). An
+    /// implementation that has a schema must honour `read.layout`.
     fn read_for(
         &self,
         read: crate::accord::wire::RowRead<'_>,
@@ -689,7 +742,7 @@ impl StorageReader for EngineStorageReader {
         key: &[u8],
         t: Timestamp,
     ) -> Result<Option<Vec<u8>>, RowReadError> {
-        self.read_rows_at(keyspace, table, key, None, t)
+        self.read_rows_at(keyspace, table, key, None, Numbering::Named, t)
     }
 
     fn read_clustering_row_at(
@@ -700,19 +753,63 @@ impl StorageReader for EngineStorageReader {
         clustering: &[u8],
         t: Timestamp,
     ) -> Result<Option<Vec<u8>>, RowReadError> {
-        self.read_rows_at(keyspace, table, key, Some(clustering), t)
+        self.read_rows_at(keyspace, table, key, Some(clustering), Numbering::Named, t)
     }
+
+    fn column_layout(
+        &self,
+        keyspace: &str,
+        table: &str,
+    ) -> Result<Option<Arc<ColumnLayout>>, RowReadError> {
+        self.engine
+            .column_layout(&ferrosa_storage::TableId::new(keyspace, table))
+            .map(Some)
+            .map_err(|e| RowReadError {
+                reason: format!("the columns of {keyspace}.{table}: {e}"),
+            })
+    }
+
+    fn read_for(
+        &self,
+        read: crate::accord::wire::RowRead<'_>,
+        key: &[u8],
+        t: Timestamp,
+    ) -> Result<Option<Vec<u8>>, RowReadError> {
+        self.read_rows_at(
+            read.keyspace,
+            read.table,
+            key,
+            read.clustering,
+            read.layout.map_or(Numbering::Own, Numbering::AskedFor),
+            t,
+        )
+    }
+}
+
+/// Which columns number the cells of an encoded read.
+#[derive(Clone, Copy)]
+enum Numbering<'a> {
+    /// This node's, and the bytes name them. For a caller on this node.
+    Named,
+    /// This node's, unnamed: a voter asked by a coordinator that predates
+    /// layouts and compares the votes of all replicas byte for byte.
+    Own,
+    /// The coordinator's, which it sent.
+    AskedFor(&'a ColumnLayout),
 }
 
 impl EngineStorageReader {
     /// The live rows of the partition as of `t`, optionally only the row at
-    /// `clustering`, encoded as a single-partition [`Mutation`].
+    /// `clustering`, encoded as a single-partition [`Mutation`] with its cells
+    /// numbered as `numbering` says. A column the asked-for layout lacks is left out before the rows are judged live, as on a replica that has
+    /// not applied its `ALTER` yet, so the two still answer alike.
     fn read_rows_at(
         &self,
         keyspace: &str,
         table: &str,
         key: &[u8],
         clustering: Option<&[u8]>,
+        numbering: Numbering<'_>,
         t: Timestamp,
     ) -> Result<Option<Vec<u8>>, RowReadError> {
         use ferrosa_common::{DecoratedKey, PartitionKey};
@@ -721,15 +818,46 @@ impl EngineStorageReader {
         let table_id = TableId::new(keyspace, table);
         let decorated = DecoratedKey::new(PartitionKey::new(key.to_vec()));
 
-        let partition = self
-            .engine
-            .read(&table_id, &decorated)
-            .map_err(|e| RowReadError {
-                reason: format!("engine read for {keyspace}.{table} failed: {e}"),
-            })?;
+        let failed = |e: String| RowReadError {
+            reason: format!("engine read for {keyspace}.{table} failed: {e}"),
+        };
+        let read = || self.engine.read(&table_id, &decorated);
+        let mut named = None;
+        let partition = match numbering {
+            Numbering::Own => read().map_err(|e| failed(e.to_string()))?,
+            Numbering::Named => {
+                let (partition, own) = self
+                    .engine
+                    .read_with_layout(&table_id, read)
+                    .map_err(|e| failed(e.to_string()))?;
+                named = Some(own);
+                partition
+            }
+            Numbering::AskedFor(wanted) => {
+                let (mut partition, own) = self
+                    .engine
+                    .read_with_layout(&table_id, read)
+                    .map_err(|e| failed(e.to_string()))?;
+                if let Some(partition) = &mut partition {
+                    let omitted = crate::row_layout::mapping(Some(&own), Some(wanted))
+                        .map_partition(partition, UnknownColumn::Omit)
+                        .map_err(|e| failed(e.to_string()))?;
+                    crate::row_layout::note_omitted(omitted);
+                }
+                partition
+            }
+        };
 
         Ok(partition.and_then(|partition| {
-            encode_partition_at(keyspace, table, decorated, partition, clustering, t)
+            encode_partition_at(
+                keyspace,
+                table,
+                decorated,
+                partition,
+                clustering,
+                named.as_deref(),
+                t,
+            )
         }))
     }
 }
@@ -738,12 +866,15 @@ impl EngineStorageReader {
 /// `clustering`, encoded as a single-partition [`Mutation`]; `None` when no
 /// row was live at `t`. Shared by the local reader and the replica reader a
 /// non-replica coordinator uses (CL-92(b)), so both answer in one encoding.
+/// `columns`, when given, follow the row and name what its cells are numbered
+/// by ([`Mutation::deserialize_planned`]).
 pub fn encode_partition_at(
     keyspace: &str,
     table: &str,
     decorated: ferrosa_common::DecoratedKey,
     partition: ferrosa_sstable::types::Partition,
     clustering: Option<&[u8]>,
+    columns: Option<&ColumnLayout>,
     t: Timestamp,
 ) -> Option<Vec<u8>> {
     // Keep only cells written at or before the agreed `t` — the row state
@@ -794,6 +925,7 @@ pub fn encode_partition_at(
     // read snapshot.
     let cell_ts = accord_cell_timestamp(t);
     let mutation = Mutation {
+        layout: None,
         mutation_id: [0u8; 16],
         keyspace: keyspace.to_string(),
         table: table.to_string(),
@@ -803,6 +935,9 @@ pub fn encode_partition_at(
     };
     let mut buf = vec![0u8; mutation.serialized_size()];
     mutation.serialize_into(&mut buf);
+    if let Some(columns) = columns {
+        buf.extend_from_slice(columns.encoded());
+    }
     Some(buf)
 }
 
@@ -1256,6 +1391,25 @@ impl StorageApplier for EngineStorageApplier {
         // memory map, decoded in place with no owned copy per entry.
         self.apply_writeset_views(txn_id, mutations)
     }
+
+    fn awaiting_schema(&self, mutations: &[MutationView<'_>]) -> Option<String> {
+        let mut layouts = LocalLayouts::default();
+        mutations.iter().find_map(|view| {
+            let (storage_data, _) =
+                ferrosa_storage::accord::decode_postgres_mvcc_mutation(view.data).ok()?;
+            match layouts.decode(&self.engine, storage_data, view.t) {
+                Ok(_) | Err(Refusal::Decode(_)) => None,
+                Err(e) => Some(e.to_string()),
+            }
+        })
+    }
+
+    fn decode_write(&self, data: &[u8], t: Timestamp) -> Result<Mutation, String> {
+        let (storage_data, _) = ferrosa_storage::accord::decode_postgres_mvcc_mutation(data)?;
+        LocalLayouts::default()
+            .decode(&self.engine, storage_data, t)
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// A [`ferrosa_storage::write_set_stage::WriteSetSource`] over a committed Accord
@@ -1276,6 +1430,8 @@ struct AccordWriteSet<'s, 'v> {
     mutations: &'s [MutationView<'v>],
     /// Indices into `mutations` the idempotency gate let through, ascending.
     survivors: &'s [usize],
+    /// The columns the resolve pass renumbered each table's rows to.
+    layouts: &'s LocalLayouts,
     /// Total rows across the surviving partitions. Read by `write_atomic_batch`
     /// only to decide the empty ⇒ no-op case, never as a capacity bound.
     op_count: usize,
@@ -1301,7 +1457,9 @@ impl ferrosa_storage::write_set_stage::WriteSetSource for AccordWriteSet<'_, '_>
             let (storage_data, _) =
                 ferrosa_storage::accord::decode_postgres_mvcc_mutation(view.data)
                     .map_err(ferrosa_common::Error::InvalidData)?;
-            let mut decoded = Mutation::deserialize_from_rebinding_list_paths(storage_data, view.t)
+            let mut decoded = self
+                .layouts
+                .decode_again(storage_data, view.t)
                 .map_err(|e| {
                     ferrosa_common::Error::InvalidData(format!(
                         "failed to decode apply mutation: {e}"
@@ -1342,7 +1500,45 @@ impl ferrosa_storage::write_set_stage::WriteSetSource for AccordWriteSet<'_, '_>
     }
 }
 
+/// How often a transaction is renumbered again because an `ALTER` of one of its
+/// tables landed between the resolve pass and the store. Each retry needs
+/// another `ALTER`, and those are serialized, so more than one is already rare.
+const SCHEMA_RACE_ATTEMPTS: usize = 5;
+
 impl EngineStorageApplier {
+    /// Store the surviving partitions as one atomic batch. Storage refuses the
+    /// whole batch when a table's columns changed since `layouts` was read;
+    /// nothing is stored then, so the same frames are renumbered to the new
+    /// columns and stored again.
+    fn store_survivors(
+        &self,
+        mutations: &[MutationView<'_>],
+        survivors: &[usize],
+        mut layouts: LocalLayouts,
+        op_count: usize,
+    ) -> Result<(), String> {
+        let mut attempt = 1;
+        loop {
+            let stored = self.engine.write_committed_transaction(AccordWriteSet {
+                mutations,
+                survivors,
+                layouts: &layouts,
+                op_count,
+            });
+            match stored {
+                Err(e)
+                    if attempt < SCHEMA_RACE_ATTEMPTS
+                        && matches!(e.kind(), ferrosa_common::ErrorKind::SchemaChanged { .. }) =>
+                {
+                    tracing::info!(%e, attempt, "accord apply: an ALTER landed first; renumbering");
+                    layouts.reload(&self.engine).map_err(|e| e.to_string())?;
+                    attempt += 1;
+                }
+                other => return other.map_err(|e| e.to_string()),
+            }
+        }
+    }
+
     /// Decode + restamp every partition of a write-set and commit it atomically,
     /// driven from a BORROWED view of the payloads, **without materializing the
     /// decoded batch**.
@@ -1397,6 +1593,9 @@ impl EngineStorageApplier {
         // single term of the measured COMMIT peak (+495 MiB over 329 873 ops on
         // node1 at N=1 000 114; see ferrosa-cluster/specs/fmea.md CL-54).
         let mut survivors: Vec<usize> = Vec::new();
+        // A row whose column this node lacks is refused in this pass, before
+        // anything is stored.
+        let mut layouts = LocalLayouts::default();
         // The (txn,key,t) triples this call will newly persist — recorded only
         // AFTER the batch is durable, so a failed apply leaves them re-appliable.
         let mut newly_applied: Vec<(TxnId, Vec<u8>, u64)> = Vec::new();
@@ -1438,14 +1637,14 @@ impl EngineStorageApplier {
                 if let Some(metadata) = metadata.filter(|metadata| !metadata.is_empty()) {
                     postgres_mvcc_metadata.push(metadata.to_vec());
                 }
-                let decoded =
-                    Mutation::deserialize_from_rebinding_list_paths(storage_data, mutation.t)
-                        .map_err(|e| {
-                            ApplyError::from(crate::accord::apply::ApplyErrorInfo {
-                                txn_id,
-                                reason: format!("failed to decode apply mutation: {e}"),
-                            })
-                        })?;
+                let decoded = layouts
+                    .decode(&self.engine, storage_data, mutation.t)
+                    .map_err(|e| {
+                        ApplyError::from(crate::accord::apply::ApplyErrorInfo {
+                            txn_id,
+                            reason: format!("failed to decode apply mutation: {e}"),
+                        })
+                    })?;
 
                 // Idempotency gate: an already-applied (txn,key,t) is a no-op.
                 // Checked AFTER decode so the partition key is available — this is
@@ -1529,16 +1728,11 @@ impl EngineStorageApplier {
         // decoded write-set is never resident — the `Vec<BatchOp>`/`Vec<Mutation>`
         // this replaces is gone, not merely consumed. Atomicity is unchanged: it is
         // still a single all-or-nothing batch, never split across calls.
-        self.engine
-            .write_committed_transaction(AccordWriteSet {
-                mutations,
-                survivors: &survivors,
-                op_count,
-            })
-            .map_err(|e| {
+        self.store_survivors(mutations, &survivors, layouts, op_count)
+            .map_err(|reason| {
                 ApplyError::from(crate::accord::apply::ApplyErrorInfo {
                     txn_id,
-                    reason: format!("storage apply_batch failed for writeset: {e}"),
+                    reason: format!("storage apply_batch failed for writeset: {reason}"),
                 })
             })?;
         if let Some(started) = apply_started {
@@ -1688,7 +1882,7 @@ impl DepWaitApplier {
     fn park(
         &self,
         txn_id: TxnId,
-        mutations: Vec<ApplyMutation>,
+        mutations: Vec<ParkedMutation>,
         refused: Option<String>,
     ) -> Result<(), ApplyError> {
         let set = build_parked_set(txn_id, mutations, self.park_spill_floor_bytes)?;
@@ -1710,7 +1904,7 @@ impl DepWaitApplier {
     /// Keep a write-set storage refused, for [`Self::retry_refused`]. The
     /// transaction is committed and its Apply is not sent again, so this replica
     /// holds the only copy that can still reach its storage.
-    fn hold_refused(&self, txn_id: TxnId, mutations: Vec<ApplyMutation>, error: &ApplyError) {
+    fn hold_refused(&self, txn_id: TxnId, mutations: Vec<ParkedMutation>, error: &ApplyError) {
         match self.park(txn_id, mutations, Some(error.reason.clone())) {
             Ok(()) => tracing::error!(
                 %error,
@@ -1819,8 +2013,8 @@ impl DepWaitApplier {
         let graph = self.graph.lock();
         let mut root = txn_id;
         for _ in 0..=max_hops {
-            match graph.deps_of(&root).and_then(|deps| deps.iter().min()) {
-                Some(dep) => root = *dep,
+            match graph.earliest_dep_of(&root) {
+                Some(dep) => root = dep,
                 None => break,
             }
         }
@@ -1831,6 +2025,11 @@ impl DepWaitApplier {
     /// [`PARKED_APPLY_RECLAIM_ENV`], resolved once in [`Self::new`]).
     pub fn stalled_default(&self) -> Option<StalledApplies> {
         self.stalled(self.stall_bound)
+    }
+
+    /// How long a write-set may wait before it is reported as stalled.
+    pub fn stall_bound(&self) -> Duration {
+        self.stall_bound
     }
 
     /// Number of write-sets currently parked (test-only).
@@ -1918,7 +2117,7 @@ impl DepWaitApplier {
     fn register_waits_or_refuse(
         &self,
         txn_id: TxnId,
-        deps: &[TxnId],
+        deps: &DepSet,
     ) -> Result<Option<Vec<TxnId>>, ApplyError> {
         let started = Instant::now();
         let (outcome, parked_total) = {
@@ -2007,13 +2206,13 @@ impl DepWaitApplier {
     ) -> Result<Vec<(TxnId, Vec<u8>)>, ApplyError> {
         // Txn-level deps: the union across every write in the set (the graph is
         // TxnId-keyed; deps are a property of the transaction, not the key).
-        let deps: Vec<TxnId> = union_write_set_deps(mutations.iter().flat_map(|m| m.deps.iter()));
+        let deps = union_write_set_deps(mutations.iter().flat_map(|m| m.deps.iter()));
 
         if let Some(added) = self.register_waits_or_refuse(txn_id, &deps)? {
             // Park the WHOLE write-set so the cascade replays every key's REAL
             // data when the last dependency resolves — not an empty placeholder,
             // and not just the first key.
-            if let Err(e) = self.park(txn_id, mutations, None) {
+            if let Err(e) = self.park(txn_id, take_mutations(mutations), None) {
                 // Staging the parked payloads failed: fail loud and roll back
                 // exactly the waits this call registered, so the apply can be
                 // retried rather than the write silently dropped.
@@ -2029,7 +2228,7 @@ impl DepWaitApplier {
             .applier
             .apply_writeset_borrowed(txn_id, &borrow_mutations(&mutations));
         if let Err(error) = outcome {
-            self.hold_refused(txn_id, mutations, &error);
+            self.hold_refused(txn_id, take_mutations(mutations), &error);
             return Err(error);
         }
         self.forget_held(&txn_id);
@@ -2062,12 +2261,30 @@ impl DepWaitApplier {
         txn_id: TxnId,
         mutations: &[MutationView<'_>],
     ) -> Result<Vec<(TxnId, Vec<u8>)>, ApplyError> {
-        let deps: Vec<TxnId> = union_write_set_deps(mutations.iter().flat_map(|m| m.deps.iter()));
+        let deps = union_write_set_deps(mutations.iter().flat_map(|m| m.deps.iter()));
+        self.try_apply_waiting_on(txn_id, &deps, mutations)
+    }
 
-        if let Some(added) = self.register_waits_or_refuse(txn_id, &deps)? {
+    /// [`Self::try_apply_writeset_borrowed`] for a caller that holds the
+    /// transaction's dependency set itself, and not a copy in every view.
+    ///
+    /// The set is shared, not copied, when the write-set parks: the state machine
+    /// passes the one in its `TxnState`, so a stalled transaction's dependencies
+    /// are held once.
+    pub fn try_apply_waiting_on(
+        &self,
+        txn_id: TxnId,
+        deps: &DepSet,
+        mutations: &[MutationView<'_>],
+    ) -> Result<Vec<(TxnId, Vec<u8>)>, ApplyError> {
+        if let Some(added) = self.register_waits_or_refuse(txn_id, deps)? {
             // Park the WHOLE write-set: the parked representation must outlive this
             // call, so the borrowed payloads are materialized here (a large set spills
             // to disk in `build_parked_set`).
+            // This includes one whose columns this node has not learned yet. Nothing
+            // sends it again, so refusing it here would lose it; if the schema is
+            // still missing when the cascade reaches it, storage refuses it then
+            // and `retry_refused` offers it until the schema arrives (CL-109).
             if let Err(e) = self.park(txn_id, own_mutations(mutations), None) {
                 self.graph.lock().unregister_waits(txn_id, &added);
                 return Err(e);
@@ -2093,6 +2310,14 @@ impl DepWaitApplier {
     /// applied through another call, or was finalized without a write.
     fn forget_held(&self, txn_id: &TxnId) {
         self.pending.lock().remove(txn_id);
+    }
+
+    /// Take back a park made for a transaction that had already applied: its Apply
+    /// was delivered twice, and the first copy was released while the second was
+    /// outside the state lock. Whatever waited on it was woken by the first.
+    pub fn discard_park(&self, txn_id: TxnId) {
+        self.graph.lock().clear_waits(txn_id);
+        self.forget_held(&txn_id);
     }
 
     /// Mark `just_applied` as applied and apply — in dependency order — every
@@ -2122,11 +2347,7 @@ impl DepWaitApplier {
 
     /// The dependencies `waiter` is still parked on (empty when it is not parked).
     pub fn parked_deps_of(&self, waiter: &TxnId) -> Vec<TxnId> {
-        self.graph
-            .lock()
-            .deps_of(waiter)
-            .map(|deps| deps.iter().copied().collect())
-            .unwrap_or_default()
+        self.graph.lock().deps_of(waiter).unwrap_or_default()
     }
 
     /// Release `waiter` from its wait on `dep`, which executes after it and so
@@ -2265,9 +2486,10 @@ impl CdcPublishingApplier {
         // Rebind list paths to the agreed `t` so the CDC event mirrors the
         // durably-applied rows (not the coordinator-clock paths), matching
         // `EngineStorageApplier::apply_writeset`.
-        let (storage_data, _) =
-            ferrosa_storage::accord::decode_postgres_mvcc_mutation(&mutation.data)?;
-        let m = Mutation::deserialize_from_rebinding_list_paths(storage_data, mutation.t)
+        // Under this node's columns: a subscriber reads the event with them.
+        let m = self
+            .inner
+            .decode_write(&mutation.data, mutation.t)
             .map_err(|error| format!("decode applied mutation for CDC: {error}"))?;
         // `m` is a freshly-decoded local used only to build the event, so its
         // fields are MOVED in rather than cloned — the row set in particular is
@@ -2286,6 +2508,14 @@ impl CdcPublishingApplier {
 }
 
 impl StorageApplier for CdcPublishingApplier {
+    fn awaiting_schema(&self, mutations: &[MutationView<'_>]) -> Option<String> {
+        self.inner.awaiting_schema(mutations)
+    }
+
+    fn decode_write(&self, data: &[u8], t: Timestamp) -> Result<Mutation, String> {
+        self.inner.decode_write(data, t)
+    }
+
     fn register_postgres_mvcc_observer(
         &self,
         observer: Arc<dyn ferrosa_storage::accord::PostgresMvccApplyObserver>,
@@ -4743,8 +4973,8 @@ mod engine_applier_tests {
     // (CdcPublishingApplier -> CommittedToCluster). Subscribers on each node
     // measure write->deliver latency, PROVING delivery is event-driven push:
     //   * delivery is dominated by the commit cost, with NO poll-interval floor;
-    //   * after a long idle gap a single committed write is delivered
-    //     immediately — a poll-based CDC would be bounded by its interval.
+    //   * a committed write's event is already queued when its apply returns;
+    //     a poll-based CDC would deliver it at a later tick.
     //
     // (A fully network-formed cluster latency number additionally needs the
     // live-infra cluster harness; this models the replica apply + CDC fan-out,
@@ -4814,32 +5044,18 @@ mod engine_applier_tests {
             &mut b_committed_ns,
         );
 
-        // --- Push-vs-poll discriminator: idle, then ONE committed write. A
-        //     poll-based CDC would deliver no sooner than its next tick; a push
-        //     bus delivers as soon as the apply commits. ---
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        // --- Push-vs-poll discriminator: the apply itself delivers the event, so
+        //     it is already in the subscriber's queue when the apply returns. A
+        //     poll-based CDC would deliver it at some later tick. No clock: a slow
+        //     disk makes the apply slow, not the delivery late. ---
         let t = accord_ts(900_000);
         let m = encoded_mutation(make_key("idle"), b"x", 900_000, t, vec![]);
-        let t0 = std::time::Instant::now();
         applier_b
             .apply(txn(2, 900_000), m)
             .expect("post-idle apply");
         let ev = sub_b_committed
-            .recv()
-            .await
-            .expect("post-idle CommittedToCluster delivered");
-        let idle_deliver = t0.elapsed();
-        eprintln!("after 250ms idle, CommittedToCluster delivered in {idle_deliver:?}");
+            .try_recv()
+            .expect("the committed event is queued before the apply returns");
         assert_eq!(ev.accord_ts, Some(t));
-        // Load-robust bound: the measured number (printed above) is the real
-        // proof — it is dominated by the commit fsync (~ms), NOT a poll interval.
-        // A poll-based CDC (e.g. a segment-reader on a multi-second checkpoint
-        // interval) could not deliver this fast regardless of CPU contention.
-        assert!(
-            idle_deliver < std::time::Duration::from_secs(1),
-            "real-time push CDC must deliver promptly after the commit \
-             (got {idle_deliver:?}); a poll-based stream would be bounded by its \
-             poll interval regardless of the idle gap"
-        );
     }
 }

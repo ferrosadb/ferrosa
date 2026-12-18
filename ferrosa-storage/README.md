@@ -27,8 +27,8 @@ local NVMe, and are then asynchronously uploaded to S3 (the durable store).
 Local disk is a write-behind cache; S3 is authoritative.
 
 Every query front-end (CQL, Postgres, SPARQL, Graph) and the cluster layer reach
-data through this crate, almost always via the `Arc<dyn DataStore>` indirection
-(`LocalDataStore` in standalone/pair mode; a cluster-routing impl otherwise).
+data through `StorageEngine`, directly on a single node or behind
+`ferrosa-cluster`'s `WritePath`, which routes to the replicas of a cluster.
 
 ## Count allocation
 
@@ -66,6 +66,17 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   write errors and observer panics retain their existing error handling.
   `tests/observer_payload_alloc.rs` measures allocation requests at the real
   write entry point and checks payload sharing plus stored/queued values.
+- **Pages of a clustering range** (`range_page.rs`) — `merge_range_page` merges
+  what several sources each read of a range up to a row limit. The page ends
+  where the first source that hit its limit stopped, since that source has not
+  said what it holds after it, and `RangePage::rest` is the range left to read.
+- **Reading part of a partition** (`store/range_read.rs`, `engine/range_read.rs`)
+  — `StorageEngine::read_partition_range` returns one such page of a clustering
+  range, in either direction, from the memtables and SSTables, with row, range,
+  partition and table deletions applied. Every page but the last holds exactly
+  the number of rows asked for, so replicas with the same rows return the same
+  page. An SSTable it cannot read fails it, as for a full read. CQL, Postgres and replica reads still use
+  `read_limited_rows`, which has neither property (t_321e923b, t_9f9249c0).
 - **Memtable** — sharded write buffer behind the `Memtable` trait. Default build
   uses `SkipListMemtable` (crossbeam skiplist, feature `skiplist-memtable`);
   `ShardedBTreeMemtable` (64 `parking_lot::RwLock` shards) is the alternative.
@@ -94,7 +105,7 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   Both backings store a memtable-internal `MemPartition` per key
   (`memtable/mem_partition.rs`) and write through its one `upsert`, so they
   cannot diverge on merge rules; the point reads (`partition_deletion`,
-  `get_row`, `read_slice`) run on it under the partition's (skiplist) or
+  `get_row`, `read_slice`, `read_range`) run on it under the partition's (skiplist) or
   shard's (sharded) read lock. A `MemPartition` holds its clustered rows two
   ways. Up to `[storage] memtable_small_partition_rows` rows (default 128,
   `0..=4096`, `FERROSA_MEMTABLE_SMALL_PARTITION_ROWS`; t_c79b0200) they are the
@@ -109,7 +120,9 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   sorted `Vec`). It never converts back: a memtable partition never loses a
   row. Point reads seek in the trie; scans of a trie partition take an O(1)
   clone under the lock and build their `Partition` after releasing it, which
-  is O(rows) (FMEA ST-143). A proptest runs both representations against the
+  is O(rows) (FMEA ST-143). `read_range` returns the rows between two clustering
+  positions, from either end, in O(log rows + rows returned) (FMEA ST-150);
+  store reads do not call it yet (t_321e923b). A proptest runs both representations against the
   sorted-`Vec` merge across the threshold; the model proof is
   `specs/lean4/Ferrosa/Storage/MemtableRowTrie.lean`.
   `benches/memtable_wide_partition.rs` times append, overwrite and
@@ -1188,9 +1201,27 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   moved, not deleted, with a WARN naming the dir; nothing prunes these dirs
   yet). Without a point in time the node serves exactly the snapshot, with no
   replay; with one, it replays the archive from the snapshot boundary up to the
-  cutoff. A snapshot first gets the SSTables its own flush wrote into the live
-  manifest (`sync_sstables_to_s3`), and refuses after 30 attempts rather than
-  silently leaving them out.
+  cutoff.
+
+  The snapshot's schema replaces `schema.json` too (FMEA ST-158), so an empty
+  node can name its tables; the old schema files are set aside with the rest. A
+  snapshot without a schema (older builds could write one) is restored under
+  the node's own schema, with an ERROR. The restored engine uploads like any
+  other. Before it opens, `RestoreManager::make_live` makes the live manifest
+  list what the snapshot lists, or the next snapshot or cold start would bring
+  the undone writes back. Files that leave the manifest are not deleted: a
+  snapshot named `pre-restore-<unix_ms>` lists the manifest as it was. This
+  relies on each node having an object-store prefix of its own.
+
+  A snapshot lists every SSTable the node serves from its unpinned tables
+  (FMEA ST-156). It waits for upload passes to end, with no time limit, and is
+  refused, naming the cause, when a file cannot be uploaded. Its schema is the
+  registry's as it is after the flush, passed in by the caller (FMEA ST-159),
+  not the object store's copy, which a loop writes every 30 s; it is refused
+  when that schema lacks a table whose files it lists. Files a snapshot lists outlive their
+  compaction (FMEA ST-157): the delayed delete asks the live manifest and every
+  snapshot first, and keeps the file if it cannot get an answer. Deleting a
+  snapshot releases the files nothing else lists.
 - **Quarantine + self-heal** (`quarantine.rs`, `self_heal/`) — malformed rows
   found at flush/replay are written to a durable `quarantine/*.jsonl` sidecar
   instead of crashing; the self-heal controller detects corrupt SSTables and
@@ -1333,7 +1364,9 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   resolves to the key it READ — `postgres_read_lookup_key` — so two readers never
   conflict while a reader still sees a writer of the key it read).
 - **Time-series** (`timeseries/`) — ring-buffer aggregation, late-data handling,
-  WASM aggregate execution, materialization queues.
+  WASM aggregate execution, materialization queues. A rollup names its output
+  columns, so it lands in them whatever an ALTER of the target did. One that
+  cannot be stored is logged and counted as a failed materialization.
 - **Virtual tables / observability** (`virtual_tables.rs`, `metrics.rs`) —
   `system_observability.storage_stats`, `system_views.secondary_indexes`.
 - **RAM budget + spill threshold** (`spill_budget.rs`) — detects the process
@@ -1477,6 +1510,32 @@ controls already passed before the fix (`tests/count_payload_alloc.rs`).
   boundary returns the same way and is re-admitted by the supervisor; no
   producer waits on its thread for anything.
 
+## Column layouts (t_91e466cd)
+
+Cell ordinals only mean something beside the column list they index, and
+`ALTER TABLE` changes that list. `column_layout::ColumnLayout` is the list of
+one schema version: names, kinds and type hashes, with a byte encoding. It maps
+rows from one list to another by name and never by position.
+
+- `StorageEngine::column_layout` returns a table's current layout, cached beside
+  its schema. `read_with_layout` runs a read and returns the layout it ran
+  under, repeating it if an ALTER lands in between.
+- A write names the columns it was planned under (`write_planned`,
+  `Mutation::planned_under`, `BatchTxn::stage_mutation`). Storage maps it by
+  name inside the memtable admission, before the commit-log append, or refuses
+  it with `ErrorKind::SchemaChanged` and stores nothing (t_54e2cb63).
+- `read_with_layout_async` does the same for a read through the cluster. A
+  caller that decodes by its own columns uses `ReadPartition::numbered_by`.
+- Observers get the layout of the row they are shown.
+- `Mutation::serialize_with_layout_into` and `deserialize_with_layout` put a
+  layout after a mutation's rows. Older decoders stop at the last row.
+- A batchlog entry keeps the layout of each mutation.
+- A read renumbers a memtable that an ALTER sealed, until its SSTable is
+  installed. Readers take the schema from the view they read, not the store's.
+- The commit log stores none: an ALTER flushes the table first.
+
+How nodes use it: `ferrosa-cluster/specs/row-column-layout.md`.
+
 ## Standalone clustering range deletions
 
 A clustering slice consists of a partition key, a prefix of equality components
@@ -1613,7 +1672,6 @@ oversized Ok, pinned so it cannot grow). `MutationError::Truncated` boxes its
 | Maintenance | `flush`, `flush_if_needed`, `flush_all`, `poll_compactions`, `truncate`, `sync_sstables_to_s3` |
 | Snapshot/PITR | `create_snapshot_with_store`, `open_from_snapshot_with_store`, `open_from_snapshot` (builds the object store from `config.object_store`; the restore-on-boot entry point), `list/delete_snapshot_with_store` |
 | Restore intent | `restore::RestoreIntent` (`from_env`, `from_vars`, `point_in_time_micros`, `already_applied`, `mark_applied`), `restore::parse_rfc3339_micros`, `ENV_RESTORE_SNAPSHOT` / `ENV_RESTORE_POINT_IN_TIME` / `ENV_RESTORE_FORCE` |
-| Abstraction | `DataStore` / `LocalDataStore` (the `Arc<dyn DataStore>` boundary) |
 | Spill/sort | `ExternalSorter`, `RowOrder`, `SortedRows`, `spill_budget::process_spill_threshold_bytes`, `reserve_order_by_temp_sort_table`/`TempSortTableReservation`, `WriteSetSpill`/`reserve_write_set_stage` (write-set payload staging) |
 | Config types | `CommitLogConfig`, `SyncStrategyConfig`, `CompactionConfig`, `ObjectStoreConfig`, `Mutation`, `TableId` |
 

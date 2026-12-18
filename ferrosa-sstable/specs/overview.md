@@ -55,7 +55,8 @@ async/S3 wrapper (`S3ReadAt`) deliberately lives one layer up in
 | `checksum` (`src/checksum.rs`) | ~230 | `DigestCrc32`/`ChunkCrc` (write-time), `ChunkCrcTable` (read-time) — Cassandra-compatible `Digest.crc32`/`CRC.db` formats (T-011) |
 | `data` (`src/data.rs`) | ~2700 | Data.db row/cell codec, delta-decode vs header |
 | `io` (`src/io.rs`) | ~1200 | Shared immutable small-index buffers, demand-paged larger indexes and bounded positional fallback; defaults/byte reservations are described below. Operation-scoped descriptors retain direct I/O ownership; `read_exact_slice` borrows buffered/mapped bytes. |
-| `trie/{node,builder,walker,mod}` | ~2160 | On-disk trie used by both indexes |
+| `reader::range_read` (`src/reader/range_read.rs`) | ~230 | The rows of one partition between two clustering positions, from either end, entered through the row index |
+| `trie/{node,builder,walker,seek,mod}` | ~2400 | On-disk trie used by both indexes; `seek` finds the first entry from a position and the last before it |
 | `statistics` (`src/statistics.rs`) | ~1006 | Statistics.db, `SerializationHeader` |
 | `partition_index` / `row_index` | ~875 | Trie-backed Partitions.db / Rows.db |
 | `byte_comparable` | ~347 | Byte-comparable key encoding for the index |
