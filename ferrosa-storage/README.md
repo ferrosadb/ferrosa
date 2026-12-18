@@ -74,6 +74,10 @@ age exceed the configured bounds, degraded mode allows local release while
 uploads retry. Inspect [durability gauges](src/engine/durability.rs) before
 relying on a remote copy.
 
+Flush and compaction both offer their output to the resident chunk cache.
+Compaction uses spare capacity so a large rewrite cannot evict hot chunks
+during admission. A cache miss falls back to the published SSTable.
+
 ## Workspace connections
 
 - **Direct dependencies** · [ferrosa-cdc](../ferrosa-cdc/README.md), [ferrosa-common](../ferrosa-common/README.md), [ferrosa-index](../ferrosa-index/README.md), [ferrosa-row-bridge](../ferrosa-row-bridge/README.md), [ferrosa-sched](../ferrosa-sched/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-sstable](../ferrosa-sstable/README.md)

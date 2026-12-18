@@ -46,6 +46,11 @@ few bytes can cause a much larger physical read. Compare the returned cell
 size with the chunk size and the number of overlapping files before treating
 the difference as a cache failure.
 
+Compaction uses `DirectWriteThrough` to bypass the OS page cache while
+writing. It admits decoded chunks only when metadata and buffers fit without
+evicting existing entries. After verification the final reader adopts the
+cache handle. If admission fails, the reader can still use the file.
+
 ## Which file format is this?
 
 BTI is the default. The preview [Ferrosa native format](src/fnf/mod.rs) wraps

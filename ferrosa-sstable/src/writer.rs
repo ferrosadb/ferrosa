@@ -251,7 +251,7 @@ fn default_compression_chunk_bytes() -> usize {
 }
 
 /// Whether a write that asks to bypass the page cache
-/// ([`OutputCache::Bypass`], compaction output) may do so through
+/// ([`OutputCache::Bypass`] or [`OutputCache::DirectWriteThrough`]) may do so through
 /// [`DirectWriter`](crate::direct::DirectWriter) (O_DIRECT on Linux, `F_NOCACHE`
 /// on macOS). Flush output never bypasses it.
 ///
@@ -1158,12 +1158,15 @@ pub enum OutputCache {
     /// without reading the file. Admission evicts like any other: nothing
     /// assumes the file fits. `fnf` files are not written through.
     WriteThrough,
-    /// Background work (compaction): around the OS page cache (`O_DIRECT` on
+    /// Direct output without admission goes around the OS page cache (`O_DIRECT` on
     /// Linux, `F_NOCACHE` on macOS) and into no chunk cache, so cleanup never
     /// pushes data reads are using out of memory.
     /// `FERROSA_SSTABLE_DIRECT_IO=0` (or `FERROSA_DIRECT_IO=0`) keeps the
     /// writes in the page cache even here.
     Bypass,
+    /// Direct writes with best-effort resident admission into spare space.
+    /// A background merge cannot evict serving chunks to make room.
+    DirectWriteThrough,
 }
 
 impl Default for WriteOptions {
@@ -1183,15 +1186,24 @@ impl WriteOptions {
     /// Whether this write bypasses the page cache: the caller asked for it
     /// and the operator has not switched direct I/O off.
     fn direct(&self) -> bool {
-        self.output_cache == OutputCache::Bypass && sstable_direct_io_enabled()
+        matches!(
+            self.output_cache,
+            OutputCache::Bypass | OutputCache::DirectWriteThrough
+        ) && sstable_direct_io_enabled()
     }
 
     /// The write-through handle for a new file's chunks, when this write asks
     /// for one and the resident cache is in use.
     fn written_chunks(&self) -> Option<crate::resident_cache::WrittenChunks> {
-        (self.output_cache == OutputCache::WriteThrough
-            && self.format != crate::fnf::SstableFormat::Fnf)
-            .then(crate::resident_cache::WrittenChunks::open)
+        (matches!(
+            self.output_cache,
+            OutputCache::WriteThrough | OutputCache::DirectWriteThrough
+        ) && self.format != crate::fnf::SstableFormat::Fnf)
+            .then(|| {
+                crate::resident_cache::WrittenChunks::open(
+                    self.output_cache == OutputCache::WriteThrough,
+                )
+            })
             .flatten()
     }
 }

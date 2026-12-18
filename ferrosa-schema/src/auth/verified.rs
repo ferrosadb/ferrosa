@@ -18,7 +18,7 @@
 //! Last changed: Coalesce repeated checks without caching authorization.
 
 use crate::SchemaSnapshot;
-use hmac::{digest::CtOutput, Hmac, Mac};
+use hmac::{digest::CtOutput, Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
