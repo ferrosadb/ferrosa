@@ -17,6 +17,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -36,7 +37,7 @@ class DependencyChecksTest(unittest.TestCase):
             for lock in locks:
                 path = root / lock
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("# fixture lock\n")
+                path.write_text('version = 4\n\n[[package]]\nname = "fixture"\nversion = "0.1.0"\n')
                 path.with_name("Cargo.toml").write_text("# fixture manifest\n")
             (root / "deny.toml").write_text("[advisories]\n")
             subprocess.run(["git", "-C", str(root), "add", "."], check=True)
@@ -110,6 +111,27 @@ elif os.environ["GATE_FAILURE"] in ("fetch", "check"):
         self.assertIn("entry: python3 scripts/check-dependencies.py", gate)
         self.assertIn("always_run: true", gate)
         self.assertIn("stages: [pre-push]", gate)
+
+
+version_errors = runpy.run_path(str(SCRIPT))["version_errors"]
+
+
+class DependencyVersions(unittest.TestCase):
+    def test_direct_split_fails_even_if_preexisting(self):
+        pkgs = [{"name": "client", "dependencies": ["codec 1.0.0"]},
+                {"name": "server", "dependencies": ["codec 2.0.0"]}]
+        self.assertEqual(len(list(version_errors("Cargo.lock", pkgs, pkgs))), 1)
+
+    def test_no_trading_one_transitive_duplicate_for_another(self):
+        before = [{"name": n, "source": "registry"} for n in ("a", "a", "b")]
+        after = [{"name": n, "source": "registry"} for n in ("a", "b", "b")]
+        errors = list(version_errors("Cargo.lock", after, before))
+        self.assertEqual(errors, ["Cargo.lock: b grew from 1 to 2 copies"])
+
+    def test_single_new_package_and_reduced_counts_pass(self):
+        old = [{"name": "a"}] * 2
+        new = [{"name": "a"}, {"name": "b"}]
+        self.assertFalse(list(version_errors("Cargo.lock", new, old)))
 
 
 if __name__ == "__main__":

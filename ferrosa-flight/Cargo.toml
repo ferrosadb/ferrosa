@@ -11,8 +11,8 @@ repository.workspace = true
 arrow = { version = "53", features = ["ipc"] }
 arrow-flight = "53"
 tonic = "0.12"
-hmac = "0.12"
-sha2 = "0.10"
+hmac.workspace = true
+sha2.workspace = true
 hex = "0.4"
 futures = "0.3"
 tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time"] }
@@ -38,6 +38,6 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tempfile = "3"
 ferrosa-cql = { path = "../ferrosa-cql", features = ["test-util"] }
 # TLS client for tls_listener.rs: a tonic Channel over a tokio-rustls stream.
-rcgen = "0.14"
+rcgen.workspace = true
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { version = "0.5", features = ["util"] }

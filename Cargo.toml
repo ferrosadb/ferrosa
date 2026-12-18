@@ -39,6 +39,16 @@ members = [
 # `d.quarter()`. Run it with `--manifest-path ferrosa-jsonb-conformance/Cargo.toml`.
 exclude = ["ferrosa-jsonb-conformance"]
 
+[workspace.dependencies]
+hmac = "0.13"
+lz4_flex = "0.14"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+# Both terminal clients use only crossterm. Avoid optional backends and widgets.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache", "macros"] }
+rcgen = "0.14"
+sha2 = "0.11"
+toml = "1"
+
 [patch.crates-io]
 # Sprint 3 (ADR-012): the ferrosadb/openraft fork carries PreVote +
 # CheckQuorum + Leadership Transfer + the separate-replication-timeout
@@ -229,7 +239,7 @@ opt-level = 3
 opt-level = 3
 
 [workspace.package]
-version = "0.43.1"
+version = "0.43.2"
 edition = "2021"
 license = "Apache-2.0"
 # No workspace crate is published to crates.io. Saying so lets cargo-deny
