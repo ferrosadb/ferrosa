@@ -211,6 +211,13 @@ owner = "bkearns"
 date = "2026-11-04"
 
 [[crate]]
+name = "ferrosa-jobs"
+kind = "own"
+reason = "Job transitions, worker restart order and UTC scheduling determine which effects can run."
+owner = "bkearns"
+date = "2026-12-18"
+
+[[crate]]
 name = "ferrosa-search"
 kind = "own"
 reason = "Document search HTTP front end"
