@@ -41,6 +41,46 @@ stores each document and mapping in a separate row in
 Each index has a separate document partition. A new field and the document
 that introduced it commit together.
 
+## Batch writes and retries
+
+The [NDJSON reader](src/documents.rs) consumes one header and its payload
+at a time, up to 1,024 lines. A delete has no payload. Each bulk item gets
+a status. A mapping error rejects that item. A malformed final header
+rejects the request and discards every staged mutation.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Handler
+    participant Catalog
+    participant Accord
+    Client->>Handler: POST /books/_bulk
+    Handler->>Catalog: Load a bounded snapshot
+    loop One action at a time
+        Handler->>Catalog: Validate and stage the document
+        Catalog-->>Handler: Item status
+    end
+    alt Invalid framing
+        Handler-->>Client: HTTP 400, discard the batch
+    else Complete cluster request
+        Handler->>Accord: Commit reads and staged mutations
+        Accord-->>Handler: Commit outcome
+        Handler-->>Client: Results in request order
+    end
+```
+
+The blocking worker and retry loop share the request through one `Arc`.
+An aborted transaction can reuse the bytes. An uncertain commit cannot
+safely replay a write. The [store](src/store.rs) keeps the row alive while
+the size and mutation maps reference its clustering key. Partial updates
+serialize the existing fields and patch into one storage cell before
+moving the patch into the catalog.
+
+[Query-based writes](src/query.rs) require an explicit query. A delete
+marks matching documents as deleted. An update writes new versions without
+running scripts. Reindexing copies live documents and mappings to a new
+index. It leaves aliases on the source.
+
 ## Replication
 
 The [HTTP handler](src/cluster.rs) reads the current deployment from
@@ -142,8 +182,17 @@ a subset of the Elasticsearch 8.17 REST API. Ferrosa reports its own identity.
 Clients requiring Elasticsearch product identification can reject the server.
 
 - Search is disabled by default. During a topology transition a request can return 503.
-- Requests serialize on each node and read the entire catalog into memory.
-  Writes are immediately searchable. Refresh has no additional work to do.
+- Standalone and pair requests serialize locally to protect read-modify-write
+  operations. Cluster requests use Accord conflict checks. Each search snapshot
+  still holds the bounded catalog in memory. Completed writes are searchable
+  immediately. Refresh has no additional work to do.
+- The [v8 comparison](../bench/nmbrs/README.md#elasticsearch-v8-api-inventory)
+  separates successful requests from errors. [Input validation](src/validation.rs)
+  can reject requests for services Ferrosa does not implement.
+- [HTTP projections](src/api.rs) support integer constants in SQL SELECT
+  and ES|QL ROW expressions. Inline search templates accept literal JSON.
+  Async submission executes to completion without a stored search handle.
+  Term vectors report frequencies. Token positions and offsets are unavailable.
 - The catalog holds at most 10,000 records and 64 MiB of serialized values.
   Mappings and deleted document versions count toward those limits.
   Deleting an index removes its records.

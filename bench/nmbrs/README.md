@@ -44,7 +44,7 @@ python3 -m venv target/nmbrs-venv
 . target/nmbrs-venv/bin/activate
 python -m pip install PyYAML==6.0.3
 git clone --no-checkout https://github.com/ferrosadb/nmbrs.git target/nmbrs-source
-git -C target/nmbrs-source checkout --detach 0782913952d6decbd095e366eabedc3a90747a89
+git -C target/nmbrs-source checkout --detach dcd187744fa1d340898ffa3a44b5cd855a09c874
 (
   cd target/nmbrs-source
   RUSTFLAGS="-C force-frame-pointers=yes -C link-arg=-lz" cargo build --locked -p nmbrs --bin nmbrs
@@ -86,6 +86,39 @@ and CQL IDs are compared, including generated serial IDs.
 
 The CQL comparison checks the non-frozen UDT field update and the entire
 row read back, including both address columns. There are no UDT exclusions.
+
+## Elasticsearch v8 API inventory
+
+The [nmbrs fork](https://github.com/ferrosadb/nmbrs/tree/dcd187744fa1d340898ffa3a44b5cd855a09c874/workloads/elasticsearch)
+pairs each operation in the [v8 OpenAPI document](https://www.elastic.co/docs/api/doc/elasticsearch/v8.json)
+with a concrete request. Its reference came from a single Elasticsearch
+8.19.0 node with security and ML disabled. The 540 operations span 422 paths.
+
+| Reference result | Requests | Ferrosa matches |
+| --- | ---: | ---: |
+| Success | 134 | 61 |
+| Validation, missing resources and disabled features | 369 | 369 |
+| Deliberately invalid parameters on disruptive operations | 37 | 37 |
+
+A match covers one request. Error matches establish rejection behavior.
+They say nothing about successful use of a feature. The comparison checks
+the HTTP status, response keys and selected values, including search results,
+write counts and SQL rows. CAT arrays and text reports have type checks only.
+
+Follow the setup above to build the pinned driver. Run from the Ferrosa root.
+
+```sh
+python bench/nmbrs/elastic_api.py --ferrosa-bin target/debug/ferrosa \
+  --source target/nmbrs-source --nmbrs-bin target/nmbrs-source/target/debug/nmbrs \
+  --report target/elastic-api.json
+```
+
+The [runner](elastic_api.py) starts a fresh loopback node and writes the
+operation IDs and mismatch reasons to the report. CI publishes it as
+`elastic-api`. The job fails on transport failures, server errors, missing
+cycles or a change to the [73 known gaps](elastic_gaps.txt). Use `--strict`
+to fail on every mismatch. After fixing a route, remove its ID from the gap
+list and rerun the workload. The separate 78-case suite below must stay green.
 
 ## Search HTTP conformance
 
@@ -145,7 +178,8 @@ python bench/nmbrs/ctl_pair.py --ferrosa-bin target/debug/ferrosa --ctl-bin targ
 The [upgrade test](cluster_search.py) starts with one document on a single
 node. It adds a read replica, checks primary-only writes, then adds a third
 node. Two coordinators race to replace the same version. Exactly one must
-succeed. The test repeats all 78 operations, changing only the expected node
+succeed. It repeats the race through one coordinator and reads the winner
+from another replica. The test repeats all 78 operations, changing only the expected node
 count. It then stops the Raft leader, checks a write after the next election
 and verifies that one remaining node cannot commit.
 

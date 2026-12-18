@@ -42,8 +42,16 @@ def main():
         req = urllib.request.Request(
             url + path,
             method=method,
-            data=json.dumps(body).encode() if body is not None else None,
-            headers={"Content-Type": "application/json"},
+            data=body
+            if isinstance(body, bytes)
+            else json.dumps(body).encode()
+            if body is not None
+            else None,
+            headers={
+                "Content-Type": "application/x-ndjson"
+                if isinstance(body, bytes)
+                else "application/json"
+            },
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.load(resp)
@@ -65,7 +73,15 @@ def main():
         )
         try:
             server.start()
-            send("/")
+            info = send("/")
+            local = send("/_nodes/_local/_all")
+            if (
+                local["cluster_name"] != info["cluster_name"]
+                or info["name"] not in local["nodes"]
+            ):
+                raise ValueError("local node metadata disagrees with service root")
+            if send("/_cat/health?format=json")[0]["cluster"] != info["cluster_name"]:
+                raise ValueError("CAT health lost the configured cluster name")
             rows = search.run(args.nmbrs_bin, url, "nmbrs-search-live")
             failures = search.compare(rows, search.reference())
             print(f"{len(rows)} operations, {len(failures)} failures")
@@ -79,14 +95,40 @@ def main():
                 {"mappings": {"properties": {"name": {"type": "text"}}}},
             )
             send("/restart/_doc/123", "PUT", {"name": "river"})
+            copied = send(
+                "/_reindex",
+                "POST",
+                {"source": {"index": "restart"}, "dest": {"index": "rivers"}},
+            )
+            if copied["created"] != 1:
+                raise ValueError("wrong reindex count")
+            send("/rivers/_update_by_query", "POST", {"query": {"match_all": {}}})
+            send("/rivers/_doc/delete", "PUT", {"name": "stream"})
+            send(
+                "/rivers/_delete_by_query",
+                "POST",
+                {"query": {"match": {"name": "stream"}}},
+            )
             server.stop()
             server.start()
             restored = send("/restart/_doc/123")
+            copy = send("/rivers/_doc/123")
+            if copy["_source"] != {"name": "river"} or copy["_version"] != 2:
+                raise ValueError("reindexed data or update lost on restart")
+            expect("/rivers/_doc/delete", 404)
             if restored["_source"] != {"name": "river"} or restored["_version"] != 1:
                 raise ValueError("lost document on restart")
             expect("/nmbrs-search-live/_mapping", 404)
             expect("/restart/_search", 400, "POST", {"query": {"unknown": {}}})
             expect("/restart/_bulk", 400, "POST", {"create": {"_id": "x"}})
+            # A late framing error must discard the first staged write.
+            expect(
+                "/restart/_bulk",
+                400,
+                "POST",
+                b'{"index":{"_id":"staged"}}\n{"name":"brook"}\n{"index":{}}\n',
+            )
+            expect("/restart/_doc/staged", 404)
             send("/restart/_doc/id%20space", "PUT", {"name": "escaped"})
             if send("/restart/_doc/id%20space")["_id"] != "id space":
                 raise ValueError("document IDs must be URL decoded")

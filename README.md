@@ -65,8 +65,11 @@ commits the document and any new field mappings together.
 
 The [search preview](ferrosa-search/README.md) implements a subset of the
 Elasticsearch REST API. The [78 conformance cases](bench/nmbrs/README.md#search-http-conformance)
-compare Ferrosa replies with Elasticsearch 8.17.0. Clients that check for
-Elasticsearch product identity may reject the connection.
+compare Ferrosa replies with Elasticsearch 8.17.0. The [v8 API inventory](bench/nmbrs/README.md#elasticsearch-v8-api-inventory)
+tests one request per documented operation against an 8.19.0 reference.
+See the [remaining gaps](bench/nmbrs/elastic_gaps.txt) before choosing a
+client. Clients that check for Elasticsearch product identity may reject
+the connection.
 
 ## Report a compatibility bug
 

@@ -12,27 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Document writes and incremental NDJSON decoding. A failed request discards staged writes.
+
 use super::*;
 use std::time::Instant;
 
 impl Meta {
-    pub fn extend(&mut self, update: &V) -> Result<()> {
-        for key in object(update)?.keys() {
+    pub fn extend(&mut self, mut update: V) -> Result<()> {
+        for key in object(&update)?.keys() {
             if !matches!(key.as_str(), "properties" | "dynamic") {
                 return Err(bad("unsupported mapping option"));
             }
         }
-        if let Some(dynamic) = update.get("dynamic") {
+        if let Some(dynamic) = update.get_mut("dynamic") {
             if !dynamic.is_boolean() && dynamic != "strict" {
                 return Err(bad("unsupported dynamic mode"));
             }
-            self.mapping["dynamic"] = dynamic.clone();
+            self.mapping["dynamic"] = dynamic.take();
         }
-        if let Some(props) = update.get("properties") {
-            for (field, spec) in object(props)? {
+        if let Some(props) = update.get_mut("properties") {
+            let V::Object(properties) = props.take() else {
+                return Err(parse("expected properties object"));
+            };
+            for (field, spec) in properties {
                 let kind = required(&spec["type"])?;
                 if field.is_empty()
-                    || object(spec)?.len() != 1
+                    || object(&spec)?.len() != 1
                     || !matches!(
                         kind,
                         "text"
@@ -47,17 +52,22 @@ impl Meta {
                 {
                     return Err(bad("unsupported field mapping"));
                 }
-                let old = &self.mapping["properties"][field];
-                if !old.is_null() && old != spec {
+                let old = &self.mapping["properties"][&field];
+                if !old.is_null() && old != &spec {
                     return Err(bad("field type cannot change"));
                 }
-                self.mapping["properties"][field] = spec.clone();
+                self.mapping["properties"]
+                    .as_object_mut()
+                    .ok_or_else(|| bad("invalid mapping"))?
+                    .insert(field, spec);
             }
         }
         Ok(())
     }
 
-    fn check(&mut self, source: &V) -> Result<()> {
+    // Only newly inferred fields need rollback if storage rejects the item.
+    fn additions<'a>(&self, source: &'a V) -> Result<Vec<(&'a str, &'static str)>> {
+        let mut additions = Vec::new();
         for (field, value) in object(source)? {
             if value.is_null() {
                 continue;
@@ -81,7 +91,7 @@ impl Meta {
                     V::Number(_) => "double",
                     _ => return Err(bad("nested documents are unsupported")),
                 };
-                self.mapping["properties"][field] = json!({"type":kind});
+                additions.push((field.as_str(), kind));
             } else {
                 let valid = match mapped {
                     Some("boolean") => value.is_boolean(),
@@ -99,7 +109,33 @@ impl Meta {
                 }
             }
         }
-        Ok(())
+        Ok(additions)
+    }
+}
+
+// Serialize a partial update directly into its storage cell. The catalog
+// is changed only after the item and its inferred mapping pass the size limit.
+struct Patch<'a> {
+    current: &'a V,
+    changes: &'a V,
+}
+impl Serialize for Patch<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut out = serializer.serialize_map(None)?;
+        let changes = self.changes.as_object().expect("validated patch");
+        for (key, value) in self.current.as_object().expect("validated document") {
+            if !changes.contains_key(key) {
+                out.serialize_entry(key, value)?;
+            }
+        }
+        for (key, value) in changes {
+            out.serialize_entry(key, value)?;
+        }
+        out.end()
     }
 }
 
@@ -148,6 +184,18 @@ impl Index {
 
 impl Catalog {
     pub fn write(&mut self, name: &str, id: &str, action: &str, body: V, p: &Params) -> Reply {
+        self.write_item(name, id, action, body, p, &V::Null)
+    }
+
+    fn write_item(
+        &mut self,
+        name: &str,
+        id: &str,
+        action: &str,
+        mut body: V,
+        p: &Params,
+        meta: &V,
+    ) -> Reply {
         if id.is_empty() || id.len() > 512 {
             return Err(bad("invalid document id"));
         }
@@ -167,7 +215,12 @@ impl Catalog {
         if action == "create" && live.is_some() {
             return Err(conflict());
         }
-        match (p.get("if_seq_no"), p.get("if_primary_term")) {
+        let seq = meta.get("if_seq_no").map(V::to_string);
+        let term = meta.get("if_primary_term").map(V::to_string);
+        match (
+            seq.as_ref().or_else(|| p.get("if_seq_no")),
+            term.as_ref().or_else(|| p.get("if_primary_term")),
+        ) {
             (None, None) => {}
             (Some(seq), Some(term)) => {
                 let seq = seq
@@ -201,17 +254,17 @@ impl Catalog {
                 }
                 let patch = object(&body["doc"])?;
                 if let Some(current) = live {
-                    let mut data = object(current)?.clone();
-                    data.extend(patch.clone());
-                    let updated = V::Object(data);
-                    if body["detect_noop"] != false && *current == updated {
-                        result = "noop"
+                    let data = object(current)?;
+                    if body["detect_noop"] != false
+                        && patch.iter().all(|(k, v)| data.get(k) == Some(v))
+                    {
+                        result = "noop";
                     }
-                    Some(updated)
-                } else if let Some(upsert) = body.get("upsert") {
-                    Some(upsert.clone())
+                    Some(body["doc"].take())
+                } else if let Some(upsert) = body.get_mut("upsert") {
+                    Some(upsert.take())
                 } else if body["doc_as_upsert"] == true {
-                    Some(body["doc"].clone())
+                    Some(body["doc"].take())
                 } else {
                     return Err(error(404, "document_missing_exception", "document missing"));
                 }
@@ -226,22 +279,66 @@ impl Catalog {
             idx.next
         };
         if !noop {
-            let mut meta = idx.meta.clone();
-            if let Some(data) = &source {
-                meta.check(data)?;
+            let patch = action == "update" && live.is_some();
+            let additions = source
+                .as_ref()
+                .map(|data| idx.meta.additions(data))
+                .transpose()?
+                .unwrap_or_default();
+            let bytes =
+                if let (true, Some(current), Some(changes)) = (patch, live, source.as_ref()) {
+                    serde_json::to_vec(&Doc {
+                        source: Some(Patch { current, changes }),
+                        seq,
+                        version,
+                    })
+                } else {
+                    serde_json::to_vec(&Doc {
+                        source: source.as_ref(),
+                        seq,
+                        version,
+                    })
+                }
+                .map_err(internal)?;
+            let mut changes = vec![(id, Some(bytes))];
+            for &(field, kind) in &additions {
+                idx.meta.mapping["properties"][field] = json!({"type":kind});
             }
-            let doc = Doc {
-                source,
-                seq,
-                version,
-            };
-            let mut changes = vec![(id, Some(serde_json::to_vec(&doc).map_err(internal)?))];
-            if meta.mapping != idx.meta.mapping {
-                changes.push(("", Some(serde_json::to_vec(&meta).map_err(internal)?)))
+            if !additions.is_empty() {
+                changes.push(("", Some(serde_json::to_vec(&idx.meta).map_err(internal)?)));
             }
-            self.store.save(name, changes)?;
-            idx.meta = meta;
-            idx.docs.insert(id.into(), doc);
+            if let Err(err) = self.store.save(name, changes) {
+                for (field, _) in additions {
+                    idx.meta.mapping["properties"]
+                        .as_object_mut()
+                        .expect("properties")
+                        .remove(field);
+                }
+                return Err(err);
+            }
+            if patch {
+                let current = idx.docs.get_mut(id).expect("live document");
+                let Some(V::Object(delta)) = source else {
+                    unreachable!("validated patch")
+                };
+                current
+                    .source
+                    .as_mut()
+                    .and_then(V::as_object_mut)
+                    .expect("validated document")
+                    .extend(delta);
+                current.version = version;
+                current.seq = seq;
+            } else {
+                idx.docs.insert(
+                    id.into(),
+                    Doc {
+                        source,
+                        seq,
+                        version,
+                    },
+                );
+            }
             idx.next += 1;
         }
         let mut out = json!({"_index":name,"_id":id,"_version":version,"_seq_no":seq,"_primary_term":1,"result":result,"_shards":shards()});
@@ -283,9 +380,12 @@ impl Catalog {
 
     pub fn bulk(&mut self, default: Option<&str>, p: &Params, data: &[u8]) -> Reply {
         let start = Instant::now();
-        let mut lines = lines(data)?.into_iter();
-        let mut ops = Vec::new();
+        let mut lines = lines(data)?;
+        let mut items = Vec::new();
+        let mut errors = false;
+        let mut budget = REPLY_LIMIT;
         while let Some(header) = lines.next() {
+            let header = header?;
             let (action, meta) = single(&header)?;
             if !matches!(action, "index" | "create" | "delete" | "update") {
                 return Err(bad("invalid bulk action"));
@@ -294,83 +394,98 @@ impl Catalog {
                 .as_str()
                 .or(default)
                 .ok_or_else(|| bad("missing index"))?;
+            let generated;
             let id = match meta["_id"].as_str() {
-                Some(id) => id.into(),
+                Some(id) => id,
                 None if matches!(action, "create" | "index") => {
-                    uuid::Uuid::new_v4().simple().to_string()
+                    generated = uuid::Uuid::new_v4().simple().to_string();
+                    &generated
                 }
                 None => return Err(bad("missing id")),
             };
             let payload = if action == "delete" {
                 V::Null
             } else {
-                lines.next().ok_or_else(|| bad("missing payload"))?
+                lines.next().ok_or_else(|| bad("missing payload"))??
             };
-            let mut opts = p.clone();
-            for (key, v) in object(meta)? {
-                match key.as_str() {
-                    "_index" | "_id" => {}
-                    "if_seq_no" | "if_primary_term" => {
-                        opts.insert(key.into(), v.to_string());
-                    }
-                    _ => return Err(bad("unsupported bulk metadata")),
-                }
+            if object(meta)?.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "_index" | "_id" | "if_seq_no" | "if_primary_term"
+                )
+            }) {
+                return Err(bad("unsupported bulk metadata"));
             }
-            ops.push((name.to_string(), id, action.to_string(), payload, opts));
-        }
-        let mut items = Vec::new();
-        let mut errors = false;
-        for (name, id, action, payload, opts) in ops {
             let result = self
-                .resolve(&name)
-                .and_then(|n| self.write(&n, &id, &action, payload, &opts));
+                .resolve(name)
+                .and_then(|n| self.write_item(&n, id, action, payload, p, meta));
             let (status, mut item) = result.unwrap_or_else(|Failure(code, err)| {
                 errors = true;
                 (code, json!({"_index":name,"_id":id,"error":err}))
             });
             item["status"] = json!(status);
-            items.push(json!({action:item}));
+            let mut entry = json!({});
+            entry[action] = item;
+            charge(&mut budget, &entry)?;
+            items.push(entry);
         }
-        ok(json!({"took":start.elapsed().as_millis(),"errors":errors,"items":items}))
+        let mut reply = json!({"took":start.elapsed().as_millis(),"errors":errors});
+        reply["items"] = V::Array(items);
+        ok(reply)
     }
 
     pub fn multi_search(&self, default: &str, data: &[u8]) -> Reply {
         let start = Instant::now();
-        let lines = lines(data)?;
-        let (pairs, remainder) = lines.as_chunks::<2>();
-        if !remainder.is_empty() {
-            return Err(bad("missing search body"));
-        }
+        let mut lines = lines(data)?;
         let mut responses = Vec::new();
         let mut budget = REPLY_LIMIT;
-        for pair in pairs {
-            if object(&pair[0])?.keys().any(|k| k != "index") {
+        while let Some(header) = lines.next() {
+            let header = header?;
+            let body = lines.next().ok_or_else(|| bad("missing search body"))??;
+            if object(&header)?.keys().any(|k| k != "index") {
                 return Err(bad("unsupported multi-search option"));
             }
-            let name = pair[0]["index"].as_str().unwrap_or(default);
+            let name = header["index"].as_str().unwrap_or(default);
             let (code, mut item) = self
                 .resolve(name)
-                .and_then(|n| self.indexes[&n].search(&n, pair[1].clone(), &Params::new(), false))
+                .and_then(|n| self.indexes[&n].search(&n, body, &Params::new(), false))
                 .unwrap_or_else(|Failure(code, err)| (code, json!({"error":err})));
             item["status"] = json!(code);
             charge(&mut budget, &item)?;
             responses.push(item);
         }
-        ok(json!({"took":start.elapsed().as_millis(),"responses":responses}))
+        let mut reply = json!({"took":start.elapsed().as_millis()});
+        reply["responses"] = V::Array(responses);
+        ok(reply)
     }
 }
 
-fn lines(data: &[u8]) -> Result<Vec<V>> {
+fn lines(data: &[u8]) -> Result<impl Iterator<Item = Result<V>> + '_> {
     if !data.ends_with(b"\n") {
         return Err(bad("NDJSON must end with a newline"));
     }
     let text = std::str::from_utf8(data).map_err(|_| bad("invalid UTF-8"))?;
-    let mut out = Vec::new();
-    for line in text.lines() {
-        if out.len() >= 1024 {
+    Ok(text.lines().enumerate().map(|(n, line)| {
+        if n >= 1024 {
             return Err(bad("too many operations"));
         }
-        out.push(decode(line.as_bytes())?);
+        decode(line.as_bytes())
+    }))
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn ndjson_decodes_on_demand_and_bounds_each_request() {
+        assert!(lines(b"{}").is_err());
+        let mut stream = lines(b"{}\r\ninvalid\n").unwrap();
+        assert_eq!(stream.next().unwrap().unwrap(), json!({}));
+        assert!(stream.next().unwrap().is_err());
+        let input = b"{}\n".repeat(1025);
+        let mut stream = lines(&input).unwrap();
+        assert!(stream.by_ref().take(1024).all(|item| item.is_ok()));
+        assert!(stream.next().unwrap().is_err());
     }
-    Ok(out)
 }

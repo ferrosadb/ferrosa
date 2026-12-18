@@ -21,12 +21,20 @@ use ferrosa_sstable::types::{DeletionTime, Row};
 const LIMIT: usize = 10000;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
-pub type Pending = BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, Arc<Row>>>;
+// Index the existing clustering bytes. The Arc keeps them alive for both maps.
+struct RowKey(Arc<Row>);
+impl AsRef<[u8]> for RowKey {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.clustering
+    }
+}
+
+pub type Pending = BTreeMap<Vec<u8>, BTreeMap<Bytes, Arc<Row>>>;
 
 #[derive(Default)]
 pub struct Store {
     pub pending: Pending,
-    sizes: BTreeMap<Vec<u8>, usize>,
+    sizes: BTreeMap<Bytes, usize>,
     bytes: usize,
     last: i64,
 }
@@ -34,9 +42,13 @@ pub struct Store {
 impl Store {
     pub fn load(part: Option<ferrosa_sstable::types::Partition>) -> Result<Catalog> {
         let mut store = Self::default();
-        let mut indexes = BTreeMap::new();
+        let mut indexes = BTreeMap::<Arc<str>, Index>::new();
         if let Some(part) = part {
-            store.include(&mut indexes, part, None)?;
+            store.include(part, None, |name, _, bytes| {
+                indexes.entry(name.into()).or_default().meta =
+                    serde_json::from_slice(bytes).map_err(internal)?;
+                Ok(())
+            })?;
         }
         if indexes.values().any(|i| i.meta.mapping.is_null()) {
             return Err(internal("missing index metadata"));
@@ -44,13 +56,27 @@ impl Store {
         Ok(Catalog { indexes, store })
     }
 
-    pub fn include(
+    pub fn include_documents(
         &mut self,
-        indexes: &mut BTreeMap<String, Index>,
+        name: &str,
+        idx: &mut Index,
+        part: ferrosa_sstable::types::Partition,
+    ) -> Result<()> {
+        self.include(part, Some(name), |_, id, bytes| {
+            let doc: Doc = serde_json::from_slice(bytes).map_err(internal)?;
+            idx.next = idx.next.max(doc.seq + 1);
+            idx.docs.insert(id, doc);
+            Ok(())
+        })
+    }
+
+    fn include(
+        &mut self,
         part: ferrosa_sstable::types::Partition,
         expected: Option<&str>,
+        mut apply: impl FnMut(String, String, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        for row in &part.rows {
+        for row in part.rows {
             let Some((_, cell)) = row.cells.first() else {
                 continue;
             };
@@ -61,16 +87,13 @@ impl Store {
             if (!id.is_empty()).then_some(name.as_str()) != expected {
                 return Err(internal("unexpected search record in partition"));
             }
-            let idx = indexes.entry(name).or_default();
-            if id.is_empty() {
-                idx.meta = serde_json::from_slice(bytes.as_slice()).map_err(internal)?;
-            } else {
-                let doc: Doc = serde_json::from_slice(bytes.as_slice()).map_err(internal)?;
-                idx.next = idx.next.max(doc.seq + 1);
-                idx.docs.insert(id, doc);
-            }
             self.bytes += bytes.as_slice().len();
-            self.sizes.insert(key.clone(), bytes.as_slice().len());
+            if self.sizes.len() >= LIMIT || self.bytes > MAX_BYTES {
+                return Err(internal("search catalog exceeds size limit"));
+            }
+            apply(name, id, bytes.as_slice())?;
+            let len = bytes.as_slice().len();
+            self.sizes.insert(Bytes::from_owner(RowKey(row)), len);
         }
         Ok(())
     }
@@ -83,12 +106,11 @@ impl Store {
             .as_micros() as i64;
         let ts = now.max(self.last + 1);
         let mut rows = Vec::new();
-        let mut delta = Vec::new();
         let mut bytes = self.bytes;
         let mut count = self.sizes.len();
         for (id, value) in changes {
             let key = serde_json::to_vec(&(name, id)).map_err(internal)?;
-            if let Some(old) = self.sizes.get(&key) {
+            if let Some(old) = self.sizes.get(key.as_slice()) {
                 bytes -= old;
                 count -= 1;
             }
@@ -100,13 +122,16 @@ impl Store {
             } else {
                 CellValue::tombstone(ts, (ts / 1000000) as i32)
             };
-            delta.push((key.clone(), size));
-            rows.push(Arc::new(Row {
-                clustering: key,
-                cells: vec![(0, cell)],
-                deletion: DeletionTime::LIVE,
-                primary_key_liveness: Default::default(),
-            }));
+            rows.push((
+                id.is_empty(),
+                size,
+                Arc::new(Row {
+                    clustering: key,
+                    cells: vec![(0, cell)],
+                    deletion: DeletionTime::LIVE,
+                    primary_key_liveness: Default::default(),
+                }),
+            ));
         }
         if count > LIMIT || bytes > MAX_BYTES {
             return Err(error(
@@ -116,21 +141,17 @@ impl Store {
             ));
         }
         self.last = ts;
-        for row in rows {
-            let (_, id): (String, String) =
-                serde_json::from_slice(&row.clustering).map_err(internal)?;
-            let key = cluster::routing_key((!id.is_empty()).then_some(name));
-            self.pending
-                .entry(key)
-                .or_default()
-                .insert(row.clustering.clone(), row);
-        }
-        for (key, size) in delta {
+        for (metadata, size, row) in rows {
+            let key = Bytes::from_owner(RowKey(Arc::clone(&row)));
             if let Some(n) = size {
-                self.sizes.insert(key, n);
+                self.sizes.insert(key.slice(..), n);
             } else {
                 self.sizes.remove(&key);
             }
+            self.pending
+                .entry(cluster::routing_key((!metadata).then_some(name)))
+                .or_default()
+                .insert(key, row);
         }
         self.bytes = bytes;
         Ok(())

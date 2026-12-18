@@ -109,7 +109,7 @@ async fn schema(core: &SessionCore, writable: bool) -> Result<ReplicationStrateg
                 }
                 return Ok(strategy);
             }
-            (1, DdlOperation::CreateTable(Box::new(expected.clone())))
+            (1, DdlOperation::CreateTable(Box::new(table())))
         } else {
             (
                 0,
@@ -117,9 +117,10 @@ async fn schema(core: &SessionCore, writable: bool) -> Result<ReplicationStrateg
                     name: KS.into(),
                     replication: ReplicationParams {
                         strategy: "SimpleStrategy".into(),
-                        options: [("replication_factor".into(), "3".into())]
-                            .into_iter()
-                            .collect(),
+                        options: std::collections::HashMap::from([(
+                            "replication_factor".into(),
+                            "3".into(),
+                        )]),
                     },
                     durable_writes: true,
                 }),
@@ -168,19 +169,17 @@ async fn read(
 ) -> Result<Option<ferrosa_sstable::types::Partition>> {
     let key = routing_key(index);
     check_key(path, strategy, &key)?;
+    let decorated = DecoratedKey::new(PartitionKey::new(key));
+    let part = path
+        .pk_read(&TableId::new(KS, TABLE), &decorated, Cl::Quorum, strategy)
+        .await
+        .map_err(unavailable)?;
     reads.push(TransactionRead {
         keyspace: KS.into(),
         table: TABLE.into(),
-        key: key.clone(),
+        key: decorated.key.into_bytes(),
     });
-    path.pk_read(
-        &TableId::new(KS, TABLE),
-        &DecoratedKey::new(PartitionKey::new(key)),
-        Cl::Quorum,
-        strategy,
-    )
-    .await
-    .map_err(unavailable)
+    Ok(part)
 }
 
 fn mutations(pending: store::Pending, layout: Arc<ColumnLayout>) -> Vec<Mutation> {
@@ -199,7 +198,7 @@ fn mutations(pending: store::Pending, layout: Arc<ColumnLayout>) -> Vec<Mutation
                 rows.into_values().collect(),
                 ts,
             );
-            m.layout = Some(layout.clone());
+            m.layout = Some(Arc::clone(&layout));
             m
         })
         .collect()
@@ -217,26 +216,39 @@ fn encode(batch: Vec<Mutation>) -> Result<Vec<TransactionWrite>> {
             m.serialize_with_layout_into(layout, &mut mutation);
             Ok(TransactionWrite {
                 keyspace: KS.into(),
-                key: m.key.key.as_bytes().to_vec(),
+                key: m.key.key.into_bytes(),
                 mutation,
             })
         })
         .collect()
 }
 
+// Accord validates the whole read set at commit, including the catalog
+// partition. Direct and pair batches lack that conflict check.
+async fn local_snapshot_guard(
+    serial: &tokio::sync::Mutex<()>,
+    mode: Mode,
+) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+    if mode == Mode::Cluster {
+        None
+    } else {
+        Some(serial.lock().await)
+    }
+}
+
 pub async fn execute(
     service: &Service,
-    method: &str,
-    uri: &str,
+    method: Method,
+    uri: Uri,
     params: Params,
     body: Bytes,
     pair_one: bool,
 ) -> Reply {
     let core = &service.core;
     let controller = &core.mode_controller;
-    let _guard = service.serial.lock().await;
-    let path = core.write_path.load_full();
     let mode = controller.mode();
+    let _guard = local_snapshot_guard(&service.serial, mode).await;
+    let path = core.write_path.load_full();
     let admission = controller.recovery_admission();
     let epoch = admission.epoch();
     let ready = || {
@@ -298,7 +310,7 @@ pub async fn execute(
                 ));
             }
             (
-                path.clone(),
+                Arc::clone(&path),
                 Some(
                     core.accord_transaction_committer()
                         .ok_or_else(|| unavailable("Accord unavailable"))?,
@@ -307,7 +319,7 @@ pub async fn execute(
             )
         }
     } else {
-        (path.clone(), None, nodes)
+        (Arc::clone(&path), None, nodes)
     };
     if committer.is_some() {
         check_key(
@@ -319,6 +331,9 @@ pub async fn execute(
     // Two coordinators can both invalidate their snapshots and immediately
     // collide again. Jitter only clean aborts. An uncertain result must not
     // replay an update or a bulk request.
+    // The blocking worker owns its input. Accord may need that same input
+    // after a clean abort, so share one allocation across attempts.
+    let request = Arc::new((method, uri, params, body));
     for attempt in 0..8 {
         if attempt > 0 {
             let window = 8_u64 << attempt;
@@ -336,24 +351,18 @@ pub async fn execute(
         let mut catalog = store::Store::load(read(&path, &strategy, &mut reads, None).await?)?;
         // A bulk item can override the URL index. Include every partition in
         // the bounded catalog so the size limit covers the whole request.
-        for name in catalog.indexes.keys().cloned().collect::<Vec<_>>() {
-            if let Some(part) = read(&path, &strategy, &mut reads, Some(&name)).await? {
-                catalog
-                    .store
-                    .include(&mut catalog.indexes, part, Some(&name))?;
+        for (name, index) in &mut catalog.indexes {
+            if let Some(part) = read(&path, &strategy, &mut reads, Some(name)).await? {
+                catalog.store.include_documents(name, index, part)?;
             }
         }
         let layout =
             Arc::new(ColumnLayout::from_schema(&table().to_storage_schema()).map_err(internal)?);
         let (mut reply, batch) = {
-            let (method, uri, params, body) = (
-                method.to_owned(),
-                uri.to_owned(),
-                params.clone(),
-                body.clone(),
-            );
+            let request = Arc::clone(&request);
             tokio::task::spawn_blocking(move || {
-                let result = catalog.dispatch(&method, &uri, &params, &body);
+                let (method, uri, params, body) = request.as_ref();
+                let result = catalog.dispatch(method.as_str(), uri.path(), params, body);
                 let batch = if result.is_ok() {
                     mutations(catalog.store.pending, layout)
                 } else {
@@ -390,9 +399,23 @@ pub async fn execute(
                 .await
                 .map_err(unavailable)?;
         }
-        if uri.trim_matches('/') == "_cluster/health" {
-            if let Ok((200, data)) = &mut reply {
+        let route = request.1.path().trim_matches('/');
+        if let Ok((200, data)) = &mut reply {
+            if route.is_empty() {
+                data["name"] = json!(core.node_config.host_id);
+                data["cluster_name"] = json!(core.node_config.cluster_name);
+            } else if matches!(route, "_cat/health" | "_cluster/health")
+                || route.starts_with("_cluster/health/")
+            {
                 health(core, &strategy, nodes, writable, cl, data, view.as_deref()).await;
+                if route == "_cat/health" {
+                    *data = json!([{"cluster":data["cluster_name"],"status":data["status"],"node.total":data["number_of_nodes"].to_string(),"node.data":data["number_of_data_nodes"].to_string(),"shards":data["active_shards"].to_string(),"pri":data["active_primary_shards"].to_string()}]);
+                } else if route != "_cluster/health" {
+                    // Quorum diagnostics belong to cluster-wide health.
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.remove("ferrosa");
+                    }
+                }
             }
         }
         return reply;
@@ -426,13 +449,15 @@ async fn health(
         _ => strategy.replication_factor(),
     };
     let raft = controller.raft().map(|r| {
-        let m = r.metrics().borrow().clone();
+        let leader_live = controller.raft_leader_liveness(&r).reason().is_none();
+        let metrics = r.metrics();
+        let m = metrics.borrow();
         let voters = m.membership_config.membership().voter_ids().count();
         json!({
             "voters":voters,"majority":voters/2+1,
             "term":m.current_term,"leader":m.current_leader,
             "last_applied":m.last_applied.map(|l|l.index),
-            "leader_live":controller.raft_leader_liveness(&r).reason().is_none(),
+            "leader_live":leader_live,
             "stalled_peers":controller.replication_health().stalled_peers().len()
         })
     });
@@ -444,7 +469,7 @@ async fn health(
         })
     });
     let mut live = nodes;
-    let mut reachable_by_dc = BTreeMap::<String, usize>::new();
+    let mut reachable_by_dc = BTreeMap::<&str, usize>::new();
     if clustered {
         live = 0;
         if let (Some(ring), Some(pm)) = (view, &core.peer_manager) {
@@ -454,7 +479,9 @@ async fn health(
                         || pm.is_reachable(node.host_id).await
                     {
                         live += 1;
-                        *reachable_by_dc.entry(node.data_center.clone()).or_default() += 1;
+                        *reachable_by_dc
+                            .entry(node.data_center.as_str())
+                            .or_default() += 1;
                     }
                 }
             }
@@ -523,5 +550,24 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn accord_does_not_wait_for_a_local_snapshot_writer() {
+    let serial = tokio::sync::Mutex::default();
+    let held = serial.lock().await;
+    let guard = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        local_snapshot_guard(&serial, Mode::Cluster),
+    )
+    .await
+    .unwrap();
+    assert!(guard.is_none());
+    drop(held);
+    for mode in [Mode::Standalone, Mode::Pair] {
+        let guard = local_snapshot_guard(&serial, mode).await;
+        assert!(guard.is_some() && serial.try_lock().is_err());
     }
 }

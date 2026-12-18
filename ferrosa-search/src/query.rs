@@ -567,3 +567,216 @@ impl Index {
         ok(result)
     }
 }
+
+impl Index {
+    pub(super) fn explain(&self, name: &str, id: &str, query: &V) -> Reply {
+        let predicate = Compiler::new(self).compile(query)?;
+        let doc = self
+            .docs
+            .get(id)
+            .and_then(|doc| doc.source.as_ref())
+            .ok_or_else(|| error(404, "document_missing_exception", "document missing"))?;
+        let score = predicate(id, doc);
+        ok(
+            json!({"_index":name,"_id":id,"matched":score.is_some(),"explanation":{"value":score.unwrap_or_default(),"description":single(query)?.0,"details":[]}}),
+        )
+    }
+}
+
+// The catalog lives for one request. Only the staged SSTable rows cross
+// the commit boundary, so reindex can serialize directly from borrowed sources.
+impl Catalog {
+    pub(super) fn reindex(&mut self, body: &V) -> Reply {
+        let start = Instant::now();
+        if object(body)?.len() != 2
+            || single(&body["source"])?.0 != "index"
+            || single(&body["dest"])?.0 != "index"
+        {
+            return Err(bad("expected only source.index and dest.index"));
+        }
+        let source = self.resolve(required(&body["source"]["index"])?)?;
+        let dest = required(&body["dest"]["index"])?;
+        valid_name(dest)?;
+        if self.resolve(dest).is_ok() {
+            return Err(bad("reindex requires a new destination"));
+        }
+        let idx = &self.indexes[&source];
+        // Serialize the borrowed mapping once, without carrying aliases to the destination.
+        #[derive(Serialize)]
+        struct Destination<'a> {
+            mapping: &'a V,
+            aliases: [String; 0],
+        }
+        let mapping = Destination {
+            mapping: &idx.meta.mapping,
+            aliases: [],
+        };
+        self.store.save(
+            dest,
+            vec![("", Some(serde_json::to_vec(&mapping).map_err(internal)?))],
+        )?;
+        let mut n = 0;
+        for (id, row) in &idx.docs {
+            let Some(src) = row.source.as_ref() else {
+                continue;
+            };
+            let doc = Doc {
+                source: Some(src),
+                version: 1,
+                seq: n,
+            };
+            self.store.save(
+                dest,
+                vec![(id, Some(serde_json::to_vec(&doc).map_err(internal)?))],
+            )?;
+            n += 1;
+        }
+        let mut result = batch_stats(start, n, false);
+        result["created"] = n.into();
+        ok(result)
+    }
+
+    pub(super) fn mutate_matching(&mut self, name: &str, body: &V, delete: bool) -> Reply {
+        let start = Instant::now();
+        let (key, query) = single(body)?;
+        if key != "query" {
+            return Err(bad("an explicit query is required"));
+        }
+        let idx = self
+            .indexes
+            .get_mut(name)
+            .ok_or_else(|| bad("index missing"))?;
+        let matches = Compiler::new(idx).compile(query)?;
+        let mut n = 0;
+        for (id, row) in &mut idx.docs {
+            let Some(source) = row.source.as_ref() else {
+                continue;
+            };
+            if matches(id, source).is_none() {
+                continue;
+            }
+            if delete {
+                row.source = None;
+            }
+            row.version += 1;
+            row.seq = idx.next;
+            idx.next += 1;
+            self.store.save(
+                name,
+                vec![(id, Some(serde_json::to_vec(row).map_err(internal)?))],
+            )?;
+            n += 1;
+        }
+        let mut result = batch_stats(start, n, delete);
+        if !delete {
+            result["updated"] = n.into();
+        }
+        ok(result)
+    }
+}
+
+fn batch_stats(start: Instant, n: u64, delete: bool) -> V {
+    let mut result = json!({"took":start.elapsed().as_millis(),"timed_out":false,"total":n,"deleted":if delete {n}else{0},"batches":u64::from(n>0),"version_conflicts":0,"noops":0,"retries":{"bulk":0,"search":0},"throttled_millis":0,"requests_per_second":-1.0,"throttled_until_millis":0,"failures":[]});
+    if !delete {
+        result["updated"] = 0.into();
+    }
+    result
+}
+
+impl Index {
+    pub(super) fn completed_search(&self, name: &str, body: V) -> Reply {
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(internal)?
+            .as_millis();
+        let elapsed = Instant::now();
+        let (_, response) = self.search(name, body, &Params::default(), false)?;
+        let mut result = json!({"start_time_in_millis":start,"completion_time_in_millis":start+elapsed.elapsed().as_millis(),"expiration_time_in_millis":start+432000000,"is_partial":false,"is_running":false});
+        result["response"] = response;
+        ok(result)
+    }
+
+    pub(super) fn terms(&self, body: &V) -> Reply {
+        if object(body)?
+            .keys()
+            .any(|key| !matches!(key.as_str(), "field" | "string" | "size"))
+        {
+            return Err(bad("unsupported terms option"));
+        }
+        let field = required(&body["field"])?;
+        let prefix = body.get("string").map(required).transpose()?.unwrap_or("");
+        let limit = body
+            .get("size")
+            .map(|v| {
+                v.as_u64()
+                    .filter(|n| *n <= 10000)
+                    .ok_or_else(|| bad("invalid terms size"))
+            })
+            .transpose()?
+            .unwrap_or(10) as usize;
+        let mut terms = BTreeSet::default();
+        if self.meta.mapping["properties"][field]["type"] == "keyword" {
+            for value in self
+                .docs
+                .values()
+                .filter_map(|d| d.source.as_ref()?.get(field)?.as_str())
+            {
+                if value.starts_with(prefix) {
+                    terms.insert(value);
+                    if terms.len() > limit {
+                        terms.pop_last();
+                    }
+                }
+            }
+        }
+        ok(json!({"_shards":shards(),"complete":true,"terms":terms}))
+    }
+
+    pub(super) fn vectors(&self, name: &str, id: &str) -> Reply {
+        let start = Instant::now();
+        let mut result = json!({"_index":name,"_id":id,"found":false});
+        if let Some(doc) = self.docs.get(id).filter(|d| d.source.is_some()) {
+            let mut fields = json!({});
+            let mut budget = REPLY_LIMIT;
+            for (field, value) in object(doc.source.as_ref().expect("live document"))? {
+                let Some(text) = value.as_str() else { continue };
+                let mut terms = json!({});
+                let mut add = |word: &str| -> Result<()> {
+                    let freq = &mut terms[word]["term_freq"];
+                    *freq = (freq.as_u64().unwrap_or(0) + 1).into();
+                    Ok(())
+                };
+                match self.meta.mapping["properties"][field]["type"].as_str() {
+                    Some("keyword") => add(text)?,
+                    Some("text") => {
+                        for word in tokens(text) {
+                            add(&word)?
+                        }
+                    }
+                    _ => continue,
+                }
+                charge(&mut budget, &terms)?;
+                fields[field]["terms"] = terms;
+            }
+            result["term_vectors"] = fields;
+            result["_version"] = doc.version.into();
+            result["found"] = true.into();
+        }
+        result["took"] = json!(start.elapsed().as_millis());
+        ok(result)
+    }
+
+    pub(super) fn multi_vectors(&self, name: &str, body: &V) -> Reply {
+        if single(body)?.0 != "ids" {
+            return Err(bad("expected ids"));
+        }
+        let mut result = json!({"docs":[]});
+        let mut budget = REPLY_LIMIT;
+        for id in array(&body["ids"])? {
+            let (_, doc) = self.vectors(name, required(id)?)?;
+            charge(&mut budget, &doc)?;
+            result["docs"].as_array_mut().expect("docs array").push(doc);
+        }
+        ok(result)
+    }
+}

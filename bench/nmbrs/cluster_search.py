@@ -226,6 +226,20 @@ def run(args, root, servers):
     print(
         "Cross-node writes, readback, competing updates and search passed", flush=True
     )
+    # Both writers now enter the same coordinator without a search mutex.
+    code, read = call(a, "/places/_doc/one")
+    check(code == 200, (code, read))
+    path = f"/places/_doc/one?if_seq_no={read['_seq_no']}&if_primary_term={read['_primary_term']}"
+    with ThreadPoolExecutor(2) as pool:
+        results = list(
+            pool.map(
+                lambda city: call(a, path, "PUT", {"city": city}), ["Rome", "Oslo"]
+            )
+        )
+    check(sorted(x[0] for x in results) == [200, 409], results)
+    winner = "Rome" if results[0][0] == 200 else "Oslo"
+    code, read = call(c, "/places/_doc/one")
+    check(code == 200 and read["_source"] == {"city": winner}, (code, read))
     rows = search.run(args.nmbrs_bin, f"http://127.0.0.1:{c}", "nmbrs-cluster")
     expected = search.reference()
     for row in expected:
