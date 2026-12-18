@@ -1403,6 +1403,13 @@ pub(crate) async fn concurrent_request(mut request: ConcurrentRequest) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // Installed only on the dedicated single-threaded coalescing test pool.
+    pub(crate) static RESPONSE_QUEUED: std::cell::OnceCell<std::sync::mpsc::Sender<i16>> =
+        const { std::cell::OnceCell::new() };
+}
+
 async fn run_request(req: ConcurrentRequest, worker: IdleWorker) {
     let ConcurrentRequest {
         opcode,
@@ -1497,6 +1504,14 @@ async fn run_request(req: ConcurrentRequest, worker: IdleWorker) {
             _permit: permit,
         })
         .await;
+    #[cfg(test)]
+    if delivered.is_ok() {
+        RESPONSE_QUEUED.with(|probe| {
+            if let Some(tx) = probe.get() {
+                let _ = tx.send(stream_id);
+            }
+        });
+    }
     if delivered.is_err() {
         // The connection loop has ended (client gone or a write failed);
         // the request ran, its response has nowhere to go.
