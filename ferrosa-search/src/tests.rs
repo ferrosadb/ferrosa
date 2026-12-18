@@ -656,3 +656,31 @@ fn failed_bulk_patch_preserves_prior_fields_and_mapping() {
     );
     assert!(idx.meta.mapping["properties"].get("author").is_none());
 }
+
+#[test]
+fn preflight_denies_before_storage() {
+    let mut auth = AuthContext {
+        role: "a".into(),
+        is_superuser: false,
+        must_change_password: false,
+    };
+    let mut calls = 0;
+    let mut attempt = |user: &AuthContext, path: &str| preflight(user, path).map(|_| calls += 1);
+    assert_eq!(attempt(&auth, "/books/_pit").unwrap_err().0, 403);
+    auth.is_superuser = true;
+    auth.must_change_password = true;
+    assert!(attempt(&auth, "/_cat/nodes").is_err());
+    auth.must_change_password = false;
+    for path in [
+        "/_flush",
+        "/books/_forcemerge",
+        "/books,private/_refresh",
+        "/%2A/_refresh",
+        "/books/%5Fflush",
+    ] {
+        assert!(attempt(&auth, path).is_err(), "{path}");
+    }
+    assert_eq!(calls, 0);
+    assert!(preflight(&auth, "/books/_refresh").is_ok());
+    assert!(preflight(&auth, "/books/_doc/_flush").is_ok());
+}

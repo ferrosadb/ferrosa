@@ -220,3 +220,10 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+## Request admission
+
+The listener authenticates each request. Search checks superuser status and
+password expiry before reading the catalog. A refresh must name one index
+or alias. Flush and force merge are unsupported. Neither operation can
+trigger storage maintenance through this listener.

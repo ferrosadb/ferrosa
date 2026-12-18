@@ -15,8 +15,10 @@
 //! Opt-in document HTTP API on the live Ferrosa deployment.
 mod api;
 mod cluster;
+mod discovery;
 mod documents;
 mod multidc;
+mod pit;
 mod query;
 mod store;
 mod validation;
@@ -143,6 +145,41 @@ pub fn router(core: Arc<SessionCore>) -> Router {
     })
 }
 
+// Reject maintenance before schema creation or a partition read. Split first
+// so a document ID containing an encoded slash cannot become a route.
+fn preflight(auth: &AuthContext, path: &str) -> Result<()> {
+    if !auth.is_superuser || auth.must_change_password {
+        return Err(error(
+            403,
+            "security_exception",
+            "search requires a superuser",
+        ));
+    }
+    let mut parts = path.trim_matches('/').split('/');
+    let first = parts.next().unwrap_or_default();
+    let second = parts.next();
+    if parts.next().is_some() {
+        return Ok(());
+    }
+    let op = percent_encoding::percent_decode_str(second.unwrap_or(first))
+        .decode_utf8()
+        .map_err(|_| bad("invalid path"))?;
+    match op.as_ref() {
+        "_flush" | "_forcemerge" => Err(error(
+            404,
+            "resource_not_found_exception",
+            "unsupported maintenance operation",
+        )),
+        "_refresh" | "_pit" | "_search_shards" if second.is_some() => valid_name(
+            &percent_encoding::percent_decode_str(first)
+                .decode_utf8()
+                .map_err(|_| bad("invalid index"))?,
+        ),
+        "_refresh" => Err(bad("refresh requires a single index")),
+        _ => Ok(()),
+    }
+}
+
 async fn handle(
     State(state): State<Service>,
     Extension(auth): Extension<AuthContext>,
@@ -152,12 +189,9 @@ async fn handle(
     Query(params): Query<Params>,
     body: Bytes,
 ) -> Response {
-    if !auth.is_superuser || auth.must_change_password {
-        return response(Err(error(
-            403,
-            "security_exception",
-            "search requires a superuser",
-        )));
+    if let Err(denied) = preflight(&auth, uri.path()) {
+        tracing::warn!(status = denied.0, "search request denied before storage");
+        return response(Err(denied));
     }
     let pair_one = match headers.get("x-ferrosa-consistency") {
         None => false,
