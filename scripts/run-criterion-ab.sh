@@ -65,7 +65,12 @@ from pathlib import Path
 out = Path(sys.argv[3])/'bin'
 out.mkdir(exist_ok=True)
 for label, tree in [('base',sys.argv[1]),('head',sys.argv[2])]:
-    run = subprocess.run(['cargo','bench','-p','ferrosa-common','--bench','task_pool',
+    # Both worktrees can inherit one CARGO_TARGET_DIR. Cargo may then
+    # report the second crate as fresh and benchmark the first binary twice.
+    # Keep both build trees under the disposable checkout, outside artifacts.
+    target = Path(sys.argv[1]) / 'target' / label
+    run = subprocess.run(['cargo','bench','--target-dir',str(target),
+        '-p','ferrosa-common','--bench','task_pool',
         '--no-run','--message-format=json'], cwd=tree, capture_output=True, text=True)
     (out.parent/(label+'-build.jsonl')).write_text(run.stdout)
     (out.parent/(label+'-build.stderr')).write_text(run.stderr)

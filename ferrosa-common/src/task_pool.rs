@@ -468,15 +468,40 @@ fn lock_registry() -> std::sync::MutexGuard<'static, Admissions> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SNAPSHOT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Immutable map publication: registered-name reads never acquire the cold
 /// registration mutex. Only first registration/configuration clones the map;
 /// every value names the same process-lifetime Admission, so publication cannot split a budget.
 fn admission_snapshot() -> &'static arc_swap::ArcSwap<Admissions> {
+    #[cfg(test)]
+    SNAPSHOT_VISITS.with(|count| count.set(count.get() + 1));
     static SNAPSHOT: OnceLock<arc_swap::ArcSwap<Admissions>> = OnceLock::new();
     SNAPSHOT.get_or_init(|| arc_swap::ArcSwap::from_pointee(HashMap::new()))
 }
 
+thread_local! {
+    // Registrations are permanent and cannot be resized or replaced. Borrow
+    // the last one on this worker, including its live counters and semaphore.
+    static LAST_ADMISSION: std::cell::Cell<Option<&'static Admission>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn admission_for(name: &'static str) -> &'static Admission {
+    if let Some(previous) = LAST_ADMISSION.get() {
+        if previous.name == name {
+            return previous;
+        }
+    }
+    let admission = lookup_admission(name);
+    LAST_ADMISSION.set(Some(admission));
+    admission
+}
+
+fn lookup_admission(name: &'static str) -> &'static Admission {
     if let Some(existing) = admission_snapshot().load().get(name) {
         return existing;
     }
@@ -852,6 +877,26 @@ mod tests {
         let actual = observed.expect("registered admission waited for registry writer");
         assert!(std::ptr::eq(actual, expected));
         assert_eq!(actual.capacity, 2);
+    }
+
+    #[test]
+    fn consecutive_pool_requests_skip_the_shared_snapshot() {
+        let first = admission_for("test-warm-first");
+        let before = SNAPSHOT_VISITS.get();
+        let same = admission_for("test-warm-first");
+        assert!(std::ptr::eq(first, same));
+        assert_eq!(SNAPSHOT_VISITS.get(), before);
+        let other = admission_for("test-warm-second");
+        assert!(!std::ptr::eq(first, other));
+        assert!(std::ptr::eq(first, admission_for("test-warm-first")));
+        let remote = std::thread::spawn(|| {
+            let registered = admission_for("test-warm-first");
+            let before = SNAPSHOT_VISITS.get();
+            assert!(std::ptr::eq(registered, admission_for("test-warm-first")));
+            assert_eq!(SNAPSHOT_VISITS.get(), before);
+            registered
+        });
+        assert!(std::ptr::eq(first, remote.join().unwrap()));
     }
 
     #[test]
