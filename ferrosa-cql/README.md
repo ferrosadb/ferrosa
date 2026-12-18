@@ -35,6 +35,15 @@ to select one partition. Without that restriction, the query can require a scan.
 The [paging state](src/paging.rs) tells the next request where to resume.
 That request can use a different stream identifier.
 
+## Ranking vectors within a partition
+
+For `ORDER BY embedding ANN OF ... LIMIT k`, the limit applies after ranking.
+On a simple partition-key lookup with clustering rows, the router reads
+successive pages and retains the best k rows across page boundaries. Tied
+scores preserve clustering order. The read still covers the whole partition.
+Other query shapes use the general ranking path without a clustering-prefix
+limit.
+
 ## Three requests that look like updates
 
 A text query, a prepared execution and a conditional mutation can all change
