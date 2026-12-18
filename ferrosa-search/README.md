@@ -103,9 +103,12 @@ hundred matching documents.
 
 ## First request
 
-Enable search on each HTTP endpoint and restart the server.
+Enable search and require authentication on each node, then restart the server.
 
 ```toml
+[cql]
+auth_enabled = true
+
 [graph]
 enabled = true
 bind = "127.0.0.1:7474"
@@ -114,10 +117,16 @@ bind = "127.0.0.1:7474"
 enabled = true
 ```
 
-The environment equivalents are `FERROSA_GRAPH_ENABLED=true` and
-`FERROSA_SEARCH_ENABLED=true`. TOML takes precedence. Search shares graph
-HTTP authentication, body limits and TLS. With authentication enabled, use
-a superuser whose password is current. Use HTTPS when TLS is configured.
+Search shares the graph HTTP listener and its authentication, body limits
+and TLS settings. The listener uses the CQL authentication policy. You can
+also set `FERROSA_AUTH_ENABLED=true`, `FERROSA_GRAPH_ENABLED=true` and
+`FERROSA_SEARCH_ENABLED=true`. Remove the deprecated `FERROSA_AUTH_DISABLED`
+and `[cql].auth_disabled` overrides. They take precedence over the policy.
+
+With authentication enabled, search requires HTTP Basic credentials for
+a superuser whose password is current. Missing credentials return HTTP 401.
+Use HTTPS outside loopback. With authentication disabled, anyone who can
+reach the listener can read and write search data.
 
 ```sh
 base=http://127.0.0.1:7474
