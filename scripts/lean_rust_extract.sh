@@ -22,7 +22,7 @@ export PATH="$HOME/.local/aeneas:$PATH"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.local/share/cargo-target}"
 
 cd "$(dirname "$0")/.."
-OUT=specs/lean4/rust-extract
+OUT=verification/lean4/rust-extract
 mkdir -p "$OUT"
 
 echo "charon: $CRATE from $START (address space capped at $MEM)"
@@ -34,4 +34,4 @@ echo "aeneas: $LLBC"
 ( cd "$OUT" && aeneas -backend lean "../../../$(basename "$LLBC")" ) 2>&1 | tail -3
 
 python3 scripts/rust_spans.py "$OUT"/*.lean
-echo "spans: specs/lean4/docs/rust_spans.json"
+echo "spans: verification/lean4/docs/rust_spans.json"

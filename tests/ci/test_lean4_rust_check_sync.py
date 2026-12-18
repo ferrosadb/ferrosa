@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "specs" / "lean4-rust" / "check-sync.sh"
+SCRIPT = ROOT / "verification" / "lean4-rust" / "check-sync.sh"
 CHARON = "7b462d9159db2ed3015162352183906a30bfafc6"
 
 
@@ -35,7 +35,7 @@ class CheckSync(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.repo = self.tmp / "repo"
-        spec = self.repo / "specs" / "lean4-rust"
+        spec = self.repo / "verification" / "lean4-rust"
         (spec / "FerrosaRust").mkdir(parents=True)
         shutil.copy(SCRIPT, spec / "check-sync.sh")
         (spec / "FerrosaRust" / "Demo.lean").write_text("-- extracted\n")
@@ -59,11 +59,11 @@ class CheckSync(unittest.TestCase):
         crate = self.repo / "demo-crate"
         line = (f"Demo demo-crate {source_hash(crate, 'src/lib.rs')} src/lib.rs demo::* "
                 f"aeneas {aeneas_rev} charon {CHARON} ok\n")
-        (self.repo / "specs" / "lean4-rust" / "sync.lock").write_text(line)
+        (self.repo / "verification" / "lean4-rust" / "sync.lock").write_text(line)
 
     def run_check(self, aeneas_dir):
         env = dict(os.environ, HOME=str(self.tmp / "home"), AENEAS_DIR=str(aeneas_dir))
-        return subprocess.run(["bash", str(self.repo / "specs/lean4-rust/check-sync.sh")],
+        return subprocess.run(["bash", str(self.repo / "verification/lean4-rust/check-sync.sh")],
                               env=env, capture_output=True, text=True)
 
     def test_without_an_aeneas_checkout_the_translator_is_reported_not_compared(self):

@@ -31,7 +31,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-SCRIPT = REPO / "specs" / "lean4-rust" / "scope-check.py"
+SCRIPT = REPO / "verification" / "lean4-rust" / "scope-check.py"
 
 
 def load_checker():
@@ -139,7 +139,7 @@ class Fixture:
 
     def __init__(self, tmp: Path):
         self.root = tmp
-        (self.root / "specs" / "lean4-rust" / "FerrosaRust").mkdir(parents=True)
+        (self.root / "verification" / "lean4-rust" / "FerrosaRust").mkdir(parents=True)
         for crate in ("demo-crate", "other-crate"):
             (self.root / crate / "src").mkdir(parents=True)
             (self.root / crate / "src" / "lib.rs").write_text("pub fn f() {}\n")
@@ -147,20 +147,20 @@ class Fixture:
                 f'[package]\nname = "{crate}"\nversion = "0.1.0"\n')
         (self.root / "Cargo.toml").write_text(CARGO)
         (self.root / "Cargo.lock").write_text(CARGO_LOCK)
-        spec = self.root / "specs" / "lean4-rust"
+        spec = self.root / "verification" / "lean4-rust"
         (spec / "scope.toml").write_text(SCOPE)
         (spec / "modules.txt").write_text(MODULES)
         (spec / "scope.lock").write_text(LEDGER)
         (spec / "FerrosaRust" / "Demo.lean").write_text(LEAN)
 
     def scope(self):
-        return self.root / "specs" / "lean4-rust" / "scope.toml"
+        return self.root / "verification" / "lean4-rust" / "scope.toml"
 
     def ledger(self):
-        return self.root / "specs" / "lean4-rust" / "scope.lock"
+        return self.root / "verification" / "lean4-rust" / "scope.lock"
 
     def lean(self, module="Demo"):
-        return self.root / "specs" / "lean4-rust" / "FerrosaRust" / f"{module}.lean"
+        return self.root / "verification" / "lean4-rust" / "FerrosaRust" / f"{module}.lean"
 
     def run(self, *args):
         return subprocess.run([sys.executable, str(SCRIPT), *args, "--root", str(self.root)],
@@ -273,7 +273,7 @@ reason = "serde's derived visitor walks 12 fallible field steps: 2^12 paths, and
     def test_a_module_for_a_crate_that_is_not_in_scope_fails(self):
         # modules.txt is the other way into the extraction: a row there extracts a crate even if
         # the scope file never mentions it, and nothing else would notice a crate drifting in.
-        (self.fx.root / "specs/lean4-rust/modules.txt").write_text(
+        (self.fx.root / "verification/lean4-rust/modules.txt").write_text(
             MODULES + "Stray stray-crate src/lib.rs stray_crate::*\n")
         self.fx.lean("Stray").write_text("-- nothing generated\n")
         self.assertFails("UNSCOPED-CRATE")
@@ -459,7 +459,7 @@ class CommittedScope(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
     def test_every_workspace_crate_is_named(self):
-        scope = sc.load_scope(REPO / "specs" / "lean4-rust" / "scope.toml")
+        scope = sc.load_scope(REPO / "verification" / "lean4-rust" / "scope.toml")
         named = {c["name"] for c in scope["crates"]}
         members = set(sc.workspace_members(REPO))
         self.assertEqual(members - named, set())

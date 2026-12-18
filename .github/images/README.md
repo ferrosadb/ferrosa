@@ -1,4 +1,34 @@
+---
+title: "Linux glibc builder"
+executive_summary:
+  purpose: >-
+    The Linux build image determines which glibc interfaces the linker can use.
+  critical_items:
+    - >-
+      Verify the finished binary against the target runtime.
+---
+
 # Linux glibc builder
+
+[Ferrosa internals](../../README.md#contents) · [Database documentation](https://www.ferrosa.ai/productdocs/database/getting-started.html)
+
+## Why the builder matters on an older host
+
+A binary can pass every test on the build host and fail before reaching main on
+another machine. A reference to a newer glibc symbol is enough. The
+[Containerfile](glibc.Containerfile) sets the environment that the linker sees,
+so the builder is part of the release compatibility story.
+
+```mermaid
+flowchart LR
+    N0["Pinned image"] --> N1["Linux build"] --> N2["Binary"] --> N3["Runtime check"]
+```
+
+Compare the image digest with the toolchain used by [CI](../workflows/ci.yml). A
+successful compiler smoke test checks the image. Inspecting the resulting
+executable checks the artifact that a user receives.
+
+## Building for glibc 2.35
 
 The release floor is glibc 2.35. Build the Ubuntu 22.04 toolchain image
 from the repository root on a Linux builder with Podman and Skopeo.
@@ -24,3 +54,9 @@ repeat the smoke test, and verify the release binary's glibc floor. Then
 replace the CI base and remove the package bootstrap together. The current
 CI job uses the upstream base through a mirror until that verification passes.
 The amd64 image cannot replace the arm64 release builder.
+
+---
+
+Previous · [Which tests ran in CI](../../scripts/README.md)
+
+Next · [Where the expected reply comes from](../../bench/nmbrs/README.md)

@@ -26,9 +26,7 @@
 //! replicas. So this test guards completeness/wiring/dedup, doc-size
 //! independence, the per-key backstop, and early-drop teardown; the sharp
 //! walk-level bound lives in
-//! `ferrosa-storage/tests/fulltext_streaming_each_memory_bound.rs`, and the
-//! multi-node validation is the live fly.io reproduction (t_4ae47a9f
-//! verification gate).
+//! `ferrosa-storage/tests/fulltext_streaming_each_memory_bound.rs`.
 //!
 //! Modeled on `range_scan_streaming_memory_bound.rs` (same single-node
 //! cluster WritePath harness — RF=1 exercises the full

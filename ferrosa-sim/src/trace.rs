@@ -7,14 +7,14 @@
 //!
 //! The trace is intentionally pure: each entry is `(tick, action)`
 //! where `action` is a `TlaAction` — the same names appear as
-//! actions in `specs/tla/raft.tla`.
+//! actions in `verification/tla/raft.tla`.
 
 use crate::node::NodeId;
 use serde::{Deserialize, Serialize};
 
 /// One TLA+ action observed during simulation.
 ///
-/// Names match `specs/tla/raft.tla` actions verbatim, so the
+/// Names match `verification/tla/raft.tla` actions verbatim, so the
 /// refinement check (W5.10) can route each step to the matching
 /// transition predicate.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]

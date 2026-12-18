@@ -3,7 +3,7 @@
 //! Sprint 5 (ADR-017).  This crate provides a single-threaded
 //! discrete-event simulator for the Ferrosa Raft layer plus a small
 //! interpreter that checks observed simulator transitions against the
-//! TLA+ spec at `specs/tla/raft.tla`.
+//! TLA+ spec at `verification/tla/raft.tla`.
 //!
 //! See `specs/in-process/sprint-05-sim-tla.md` for the work-item plan
 //! and `specs/in-process/sprint-05-progress.md` for the rationale

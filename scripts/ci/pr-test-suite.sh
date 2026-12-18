@@ -148,7 +148,6 @@ SKIPS=(
   --skip read_merge_is_lww_no_data_loss
   --skip digest_walk_is_deterministic
   --skip differential_oracle
-  --skip fly_multi_node_streaming_scan
   --skip replicated_jsonb_index_builds_on_every_node
   # Live-infra: needs the 0.38.10 binary (FERROSA_TEST_UPGRADE_FROM_BIN);
   # ferrosa/tests/upgrade_from_0_38_10_process.rs and

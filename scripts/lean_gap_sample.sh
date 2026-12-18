@@ -65,7 +65,7 @@ PY
     row=$(python3 - "$c" <<'PY'
 import json, sys
 try:
-    d = json.load(open(f"specs/lean/gaps/{sys.argv[1]}.json"))
+    d = json.load(open(f"verification/lean/gaps/{sys.argv[1]}.json"))
 except Exception:
     print("nojson - - -"); raise SystemExit
 print(d.get("stage","?"), d.get("translation_errors","-"), d.get("lean_errors","-"),

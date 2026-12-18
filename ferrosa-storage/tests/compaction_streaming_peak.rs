@@ -3,11 +3,11 @@
 //! Last revised: 2026-10-23
 //! Last changed: Wired the public-executor allocation REDs into the default suite.
 //!
-//! The same harness drives the Fly before/after probe. One test owns this process's
+//! One test owns this process’s
 //! counting allocator, including compaction worker threads. Fixtures and readback
 //! assertions stay outside the measured submission/completion window.
 
-#[path = "../examples/compaction_allocation_probe.rs"]
+#[path = "support/compaction_allocation.rs"]
 mod probe;
 
 /// These budgets come from public-API REDs, not missing new cursor symbols:

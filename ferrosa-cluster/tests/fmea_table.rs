@@ -1,4 +1,4 @@
-//! Guards on `specs/fmea.md`, the crate's record of what has gone wrong in this
+//! Guards on `verification/fmea.md`, the crate's record of what has gone wrong in this
 //! cluster and what was done about it.
 //!
 //! They exist because of a measured failure, not a hypothetical one. `CL-73`
@@ -14,7 +14,7 @@
 //! 1. An id names exactly ONE defect. A second row under an id that already has
 //!    one is how a collision arrives; the known pre-existing collisions are
 //!    listed in [`KNOWN_COLLISIONS`] and a NEW one is a failure.
-//! 2. The id -> defect mapping in `specs/fmea-ids.txt` still holds: every id it
+//! 2. The id -> defect mapping in `verification/fmea-ids.txt` still holds: every id it
 //!    registers is still in the table naming the same defect, and every row in the
 //!    table is registered. Renumbering a row, replacing one, or adding one is
 //!    allowed - it just cannot be silent. Regenerate in the same commit:
@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 /// short enough that a different defect cannot match.
 const SUBJECT_CHARS: usize = 120;
 
-/// Ids that already name more than one defect in `specs/fmea.md`, with where they
+/// Ids that already name more than one defect in `verification/fmea.md`, with where they
 /// are. They are debt, not licence: they predate this guard and are NOT fixed here
 /// because resolving each one means deciding which row is canonical, which is a
 /// judgement about the incidents themselves. A NEW collision fails, and an id here
@@ -108,11 +108,11 @@ fn crate_dir() -> PathBuf {
 }
 
 fn fmea_path() -> PathBuf {
-    crate_dir().join("specs/fmea.md")
+    crate_dir().join("verification/fmea.md")
 }
 
 fn baseline_path() -> PathBuf {
-    crate_dir().join("specs/fmea-ids.txt")
+    crate_dir().join("verification/fmea-ids.txt")
 }
 
 struct Row {
@@ -129,7 +129,7 @@ fn is_fmea_id(candidate: &str) -> bool {
 
 /// Every row of the table, wherever it sits in the file. Deliberately agnostic
 /// about sections: the collision this guards against was two branches editing the
-/// same table, and `specs/fmea.md` has grown a second block of rows further down.
+/// same table, and `verification/fmea.md` has grown a second block of rows further down.
 fn parse_rows(text: &str) -> Vec<Row> {
     let mut rows = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -222,7 +222,9 @@ fn read_baseline(text: &str) -> BTreeMap<String, (String, String)> {
         }
         let mut fields = line.splitn(3, ' ');
         let (Some(id), Some(fp)) = (fields.next(), fields.next()) else {
-            panic!("specs/fmea-ids.txt line is not `<id> <fingerprint> <subject>`: {line:?}");
+            panic!(
+                "verification/fmea-ids.txt line is not `<id> <fingerprint> <subject>`: {line:?}"
+            );
         };
         entries.insert(
             id.to_string(),
@@ -231,7 +233,7 @@ fn read_baseline(text: &str) -> BTreeMap<String, (String, String)> {
     }
     assert!(
         entries.len() >= 70,
-        "specs/fmea-ids.txt registers only {} ids: an emptier baseline checks less, so this is a \
+        "verification/fmea-ids.txt registers only {} ids: an emptier baseline checks less, so this is a \
          failure and not a pass; regenerate it deliberately",
         entries.len()
     );
@@ -276,7 +278,7 @@ fn maybe_write_baseline(rows: &[Row]) {
 }
 
 fn table_rows() -> (String, Vec<Row>) {
-    let text = std::fs::read_to_string(fmea_path()).expect("read specs/fmea.md");
+    let text = std::fs::read_to_string(fmea_path()).expect("read verification/fmea.md");
     let rows = parse_rows(&text);
     (text, rows)
 }
@@ -313,7 +315,7 @@ fn every_fmea_id_names_exactly_one_defect() {
     }
     assert!(
         new_collisions.is_empty(),
-        "specs/fmea.md now gives one id to more than one defect. Two branches that each pick the \
+        "verification/fmea.md now gives one id to more than one defect. Two branches that each pick the \
          same next id produce exactly this, and whichever row a later merge keeps, the other \
          defect's record is gone - that is how CL-73 lost the DDL-proposal bound. Give one of \
          them a free id instead:\n{}",
@@ -339,8 +341,9 @@ fn every_fmea_id_names_exactly_one_defect() {
 fn fmea_rows_keep_the_defect_their_id_recorded() {
     let (_, rows) = table_rows();
     maybe_write_baseline(&rows);
-    let registered =
-        read_baseline(&std::fs::read_to_string(baseline_path()).expect("read specs/fmea-ids.txt"));
+    let registered = read_baseline(
+        &std::fs::read_to_string(baseline_path()).expect("read verification/fmea-ids.txt"),
+    );
     let current = subjects_by_id(&rows);
     let previews: BTreeMap<&str, &str> = rows
         .iter()
@@ -374,7 +377,7 @@ fn fmea_rows_keep_the_defect_their_id_recorded() {
     }
     assert!(
         problems.is_empty(),
-        "the FMEA table and specs/fmea-ids.txt disagree. This is the guard that would have caught \
+        "the FMEA table and verification/fmea-ids.txt disagree. This is the guard that would have caught \
          a merge replacing the CL-73 row:\n{}",
         problems.join("\n")
     );
@@ -387,9 +390,9 @@ fn fmea_references_resolve_to_a_row() {
     let known: BTreeSet<&str> = rows.iter().map(|row| row.id.as_str()).collect();
 
     let mut docs = vec![crate_dir().join("README.md")];
-    let specs = crate_dir().join("specs");
-    for entry in std::fs::read_dir(&specs).expect("list specs/") {
-        let path = entry.expect("specs/ entry").path();
+    let specs = crate_dir().join("verification");
+    for entry in std::fs::read_dir(&specs).expect("list verification/") {
+        let path = entry.expect("verification/ entry").path();
         if path.extension().is_some_and(|ext| ext == "md") {
             docs.push(path);
         }
@@ -408,7 +411,7 @@ fn fmea_references_resolve_to_a_row() {
                 citations += 1;
                 if !known.contains(token) {
                     dangling.push(format!(
-                        "  {}:{} cites {token}, which is not a row of specs/fmea.md",
+                        "  {}:{} cites {token}, which is not a row of verification/fmea.md",
                         path.strip_prefix(crate_dir())
                             .unwrap_or(Path::new("?"))
                             .display(),

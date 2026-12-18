@@ -1,4 +1,37 @@
+---
+title: "Protocol checks with nmbrs"
+executive_summary:
+  purpose: >-
+    The nmbrs checks compare server replies with recorded protocol cases.
+  critical_items:
+    - >-
+      Missing cycles invalidate a comparison.
+---
+
 # Protocol checks with nmbrs
+
+[Ferrosa internals](../../README.md#contents) · [Database documentation](https://www.ferrosa.ai/productdocs/database/getting-started.html)
+
+## Where the expected reply comes from
+
+A protocol comparison is only useful if every expected operation ran. If a
+client silently skips one cycle, all the remaining replies can match. The
+[gate](gate.py) checks coverage as well as values.
+
+```mermaid
+flowchart LR
+    N0["Fixture"] --> N1["Isolated node"] --> N2["Observed reply"]
+    N3["Expected reply"] --> N4["Comparison"]
+    N2 --> N4
+```
+
+Trace one case from [fixtures](fixtures.json) to [expected
+output](expected.json) and check the revision of the server under test. For a
+mismatch, keep the request, expected value and observed value together. That
+gives the [protocol handler](../../ferrosa-cql/README.md) maintainer something
+reproducible.
+
+## Protocol checks in CI
 
 The public [CI workflow](../../.github/workflows/ci.yml) runs **nmbrs protocol conformance** for pull requests, merge groups and pushes to main. It checks that the Linux release binary and the fixtures have the same Ferrosa revision, builds the pinned [nmbrs fork](https://github.com/ferrosadb/nmbrs), then starts one isolated node. Each operation and cycle must be present exactly once and match the reference. The job needs no cloud credentials or live reference databases.
 
@@ -207,3 +240,9 @@ include background activity and can reflect buffered writes charged before
 writeback. Use device statistics separately for physical IOPS. Missing or
 decreasing counters are unavailable. Process and perf windows each have
 their own 5% duration check. Raw host samples record both durations.
+
+---
+
+Previous · [Why the builder matters on an older host](../../.github/images/README.md)
+
+Next · [Reading an upstream example as a test](../../cassandra/README.md)

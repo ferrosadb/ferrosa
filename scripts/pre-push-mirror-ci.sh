@@ -92,7 +92,6 @@ SKIPS=(
   --skip read_merge_is_lww_no_data_loss
   --skip digest_walk_is_deterministic
   --skip differential_oracle
-  --skip fly_multi_node_streaming_scan
   --skip real_typed_edges_paged_scan_delivers_every_distinct_row
   --skip count_range_metadata_merger_dedups_real_typed_edges_sstables
   --skip promote_dir_fsync_lazyfs_crash_loses_neither_copy

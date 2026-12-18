@@ -1,4 +1,33 @@
-# Scripts
+---
+title: "Test and development scripts"
+executive_summary:
+  purpose: >-
+    These scripts prepare test environments and check CI assumptions.
+  critical_items:
+    - >-
+      Use isolated test data and ports.
+---
+
+# Test and development scripts
+
+[Ferrosa internals](../README.md#contents) · [Database documentation](https://www.ferrosa.ai/productdocs/database/getting-started.html)
+
+## Which tests ran in CI
+
+Before reproducing a cluster failure, check which tests the command selected and
+which services it started. A test can compile with a feature enabled and still
+skip its live assertions when the required environment is missing.
+
+```mermaid
+flowchart LR
+    N0["Test selection"] --> N1["Environment"] --> N2["Cluster startup"] --> N3["Assertions"] --> N4["Cleanup"]
+```
+
+Read [the cluster wrapper](test-with-cluster.sh) alongside
+[startup](test-cluster-up.sh) and [teardown](test-cluster-down.sh). Check ports
+and data directories before starting anything. For an inexpensive first pass at
+a suspected protocol difference, see the [fixture
+checks](../bench/nmbrs/README.md).
 
 ## CI lane guards (`scripts/ci/`)
 
@@ -45,7 +74,7 @@ from the script's own marking.
 | `rf_evidence.py` | Test harness; starts throwaway nodes in a scratch `--data-root` it owns. |
 | `recover-evicted-sstables.py` | UNSUPPORTED reference. Use `ferrosa-ctl sstable mark-evicted`. |
 
-# Test Cluster Scripts
+## Local cluster scripts
 
 Scripts for bringing up a 3-node Ferrosa test cluster and running cluster-dependent tests.
 
@@ -183,3 +212,9 @@ scripts/test-cluster-down.sh
 | `tests/docker-compose.cluster.yml` | Base cluster definition (trio/quint profiles) |
 | `tests/docker-compose.cluster.podman.yml` | Port overrides for local Podman (30000–30099) |
 | `tests/cluster/docker-compose.cql-integration.yml` | CQL integration tests |
+
+---
+
+Previous · [Separating fast writes from correct reads](../ferrosa-loadgen/README.md)
+
+Next · [Why the builder matters on an older host](../.github/images/README.md)

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Join the corpus claims to what has actually been extracted from the Rust.
 
-The corpus in `specs/lean4` states its claims about hand-written models, so a green theorem there
-says nothing about the code. `specs/lean4-rust` holds Lean that Charon and Aeneas produced from the
+The corpus in `verification/lean4` states its claims about hand-written models, so a green theorem there
+says nothing about the code. `verification/lean4-rust` holds Lean that Charon and Aeneas produced from the
 source, so a claim whose subject appears there *could* be discharged by a refinement rather than by
 a model.
 
@@ -11,7 +11,7 @@ A broken row names its site in prose (`"commitlog/mutation.rs: a zero mutation_i
 identifiers and file names in the text are looked up in the Rust tree, which yields the file that
 implements the claim, and that file is placed relative to the extraction.
 
-This report answers three questions and writes the answer to `specs/lean/gaps/linkage.md`:
+This report answers three questions and writes the answer to `verification/lean/gaps/linkage.md`:
 
   1. Which claims name a place in the Rust at all, and where does that place sit relative to the
      extraction -- extracted, in a crate that was measured, in a crate that crashed, or nowhere?
@@ -28,9 +28,9 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LEAN4 = ROOT / "specs/lean4"
-EXTRACT = ROOT / "specs/lean4-rust"
-GAPS = ROOT / "specs/lean/gaps"
+LEAN4 = ROOT / "verification/lean4"
+EXTRACT = ROOT / "verification/lean4-rust"
+GAPS = ROOT / "verification/lean/gaps"
 
 STATUS = re.compile(r'⟨\s*"((?:[^"\\]|\\.)*)"\s*,\s*\.(met|failing)\b')
 LEDGER_BLOCK = re.compile(r"def ledger\s*:\s*List SpecItem\s*:=\s*\[(.*?)\n\]", re.S)
@@ -313,7 +313,7 @@ def main() -> int:
         "- `crate-aeneas-crash` / `crate-oom` / `crate-unmeasured`: the file is real and the blocker is",
         "  the translator, not the work of stating a refinement.",
         "- `crate-measured-file-not-extracted`: the crate translates; the file only needs a scope in",
-        "  `specs/lean4-rust/modules.txt`.",
+        "  `verification/lean4-rust/modules.txt`.",
         "- `extracted`: the code is in the extraction today, so a refinement is possible now. These are",
         "  the only rows where the corpus can stop being a statement about a model.",
         "",
@@ -331,7 +331,7 @@ def main() -> int:
     for cls, n in sorted(classes.items(), key=lambda kv: -kv[1]):
         print(f"  {cls}: {n}")
     print(f"overlap (broken anchor ∩ extracted file): {overlap or 'none'}")
-    print("wrote specs/lean/gaps/linkage.md, linkage.json")
+    print("wrote verification/lean/gaps/linkage.md, linkage.json")
     return 0
 
 

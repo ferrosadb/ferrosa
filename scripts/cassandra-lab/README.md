@@ -1,4 +1,35 @@
+---
+title: "Cassandra lab token initialization"
+executive_summary:
+  purpose: >-
+    The lab assigns nonoverlapping tokens to Cassandra nodes before startup.
+  critical_items:
+    - >-
+      Only use this helper for fresh empty clusters.
+---
+
 # Cassandra lab token initialization
+
+[Ferrosa internals](../../README.md#contents) · [Database documentation](https://www.ferrosa.ai/productdocs/database/getting-started.html)
+
+## Giving each lab node its share
+
+A token marks a boundary on the ring. If two lab machines start with the same
+boundary, the test can fail before the first query. Assigning tokens ahead of
+time makes overlap visible in the configuration.
+
+```mermaid
+flowchart LR
+    N0["Aliases"] --> N1["Ordered slots"] --> N2["Signed tokens"] --> N3["Node configuration"]
+```
+
+Try two names and two virtual nodes per name in [the
+helper](cassandra_tokens.py). Check that the four boundaries are distinct and
+that repeating the assignment preserves them. The
+[tests](test_cassandra_tokens.py) check the implementation. The
+[proof](proof/README.md) explains the general case.
+
+## Token assignment for empty clusters
 
 A reusable helper for **fresh empty clusters**. Automatic allocation in the local
 lab produced overlapping tokens; explicit assignments let startup reject a bad
@@ -34,3 +65,9 @@ Lean4 v4.36.0 must be installed via elan. `--output-directory /tmp/token-proof`
 retains generated configuration, checked Lean source and a JSON report with
 hashes and axiom output. Without it, temporary generated files are cleaned up.
 See [proof scope](proof/README.md).
+
+---
+
+Previous · [Reading an upstream example as a test](../../cassandra/README.md)
+
+Next · [Who owns the end of a range?](proof/README.md)

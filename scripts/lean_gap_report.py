@@ -4,7 +4,7 @@
 Closing gaps by hand does not scale past a couple of crates: the interesting numbers --
 translation errors, elaboration errors, and axioms -- are spread across three tools that
 each print them differently, and the counts drift whenever charon or aeneas is bumped.
-This turns that into one record per crate, written to specs/lean/gaps/<crate>.json, plus a
+This turns that into one record per crate, written to verification/lean/gaps/<crate>.json, plus a
 markdown summary that a scheduler can diff to see gaps appearing or closing.
 
 Usage:  scripts/lean_gap_report.py ferrosa-sstable [--prefix ferrosa_sstable::]
@@ -62,9 +62,9 @@ REPO = Path(__file__).resolve().parent.parent
 CHARON = os.environ.get("CHARON", str(Path.home() / "src/aeneas/charon/bin/charon"))
 AENEAS = os.environ.get("AENEAS", str(Path.home() / "src/aeneas/src/_build/default/main.exe"))
 LEAN_PKG = os.environ.get("LEAN_PKG", str(Path.home() / ".local/aeneas/backends/lean"))
-GAPS = REPO / "specs/lean/gaps"
+GAPS = REPO / "verification/lean/gaps"
 # Generated items each crate carries, excluded from extraction (see exclusions()).
-EXCLUDES = Path(os.environ.get("LEAN_GAP_EXCLUDES", str(REPO / "specs/lean/excludes.txt")))
+EXCLUDES = Path(os.environ.get("LEAN_GAP_EXCLUDES", str(REPO / "verification/lean/excludes.txt")))
 
 # "Could not find: type name: X" / "unsupported: ..." -- aeneas prefixes each with [Error]
 RE_TRANSLATION = re.compile(r"^\[Error\].*?:\s*(.*)$", re.MULTILINE)
@@ -432,7 +432,7 @@ def main() -> int:
     ap.add_argument("crate")
     ap.add_argument("--prefix", default=None, help="--start-from pattern; defaults to crate::*")
     ap.add_argument("--out", default=None,
-                    help="record path (default specs/lean/gaps/<crate>.json); a per-module run "
+                    help="record path (default verification/lean/gaps/<crate>.json); a per-module run "
                          "passes its own path so sibling modules do not overwrite each other")
     args = ap.parse_args()
 

@@ -1,5 +1,5 @@
 //! AST-based static audit guarding against read-path materialization / OOM
-//! regressions (P0 OOM Guard, `specs/p0-oom-guard/blueprint.md`).
+//! regressions (P0 OOM Guard, `xtask/README.md`).
 //!
 //! D2 (decision record): this audit is **AST-based** (`syn`). It must never
 //! match source text with `.contains()` — a source-grep test is precisely what
@@ -4368,7 +4368,7 @@ mod tests {
     }
 
     fn shipped_allow() -> Allowlist {
-        let path = repo_root().join("specs/p0-oom-guard/oom-audit-allow.toml");
+        let path = repo_root().join("verification/p0-oom-guard/oom-audit-allow.toml");
         Allowlist::load(&path).expect("the shipped allowlist parses")
     }
 

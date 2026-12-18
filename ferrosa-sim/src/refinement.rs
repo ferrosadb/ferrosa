@@ -2,7 +2,7 @@
 //!
 //! Sprint 5's headline goal: every transition the simulator records
 //! in its [`Trace`] is a valid step of the TLA+ spec at
-//! `specs/tla/raft.tla`.  When Apalache is available, the operator
+//! `verification/tla/raft.tla`.  When Apalache is available, the operator
 //! exports the trace as `apalache.json` and feeds it through
 //! `apalache-mc check --simulate`.  Until then this module
 //! interprets a subset of the spec in Rust.

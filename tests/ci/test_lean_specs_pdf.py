@@ -22,7 +22,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO / ".github" / "workflows" / "lean-specs.yml"
-PRINT_PY = REPO / "specs" / "lean4" / "site" / "print.py"
+PRINT_PY = REPO / "verification" / "lean4" / "site" / "print.py"
 
 
 def load_print_module():
@@ -45,7 +45,7 @@ def page(body: str, *, scripts: bool = True) -> str:
 
 
 def load_postprocess_module():
-    renderer = REPO / "specs" / "lean4" / "site" / "postprocess.py"
+    renderer = REPO / "verification" / "lean4" / "site" / "postprocess.py"
     spec = importlib.util.spec_from_file_location("ferrosa_postprocess", renderer)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -56,7 +56,7 @@ def load_postprocess_module():
 class OpeningEssayUsesTheExistingRenderer(unittest.TestCase):
     def test_projection_essay_renders_without_losing_its_policy_names(self):
         module = load_postprocess_module()
-        source = (REPO / "specs" / "lean4" / "Ferrosa" / "SystemTables" / "Projection.lean").read_text()
+        source = (REPO / "verification" / "lean4" / "Ferrosa" / "SystemTables" / "Projection.lean").read_text()
         header = source.split("/-", 1)[1].split("-/", 1)[0]
         title, body = module.render_essay("Ferrosa.SystemTables.Projection", header)
         self.assertIn("projection layer", title)
@@ -68,7 +68,7 @@ class OpeningEssayUsesTheExistingRenderer(unittest.TestCase):
 
     def test_quarantine_essay_renders_headings_and_wrapped_list(self):
         module = load_postprocess_module()
-        source = (REPO / "specs" / "lean4" / "Ferrosa" / "Raft" / "Quarantine.lean").read_text()
+        source = (REPO / "verification" / "lean4" / "Ferrosa" / "Raft" / "Quarantine.lean").read_text()
         header = source.split("/-", 1)[1].split("-/", 1)[0]
         title, body = module.render_essay("Ferrosa.Raft.Quarantine", header)
         self.assertIn("Quarantine and online repair", title)
@@ -105,7 +105,7 @@ class OpeningEssayUsesTheExistingRenderer(unittest.TestCase):
     def test_current_chapter_headers_use_supported_blocks(self):
         module = load_postprocess_module()
         checked = 0
-        for path in (REPO / "specs" / "lean4" / "Ferrosa").rglob("*.lean"):
+        for path in (REPO / "verification" / "lean4" / "Ferrosa").rglob("*.lean"):
             source = path.read_text()
             if "/-" not in source:
                 continue
@@ -128,7 +128,7 @@ class WorkflowPrintsTheSite(unittest.TestCase):
 
     def test_the_pdf_is_printed_from_the_site(self):
         self.assertIn("make pdf", self.workflow)
-        self.assertIn("working-directory: specs/lean4/site", self.workflow)
+        self.assertIn("working-directory: verification/lean4/site", self.workflow)
 
     def test_the_page_count_check_installs_its_tool(self):
         # `pdfinfo` is poppler-utils and is not on the runner image. Asking for it without
@@ -137,7 +137,7 @@ class WorkflowPrintsTheSite(unittest.TestCase):
             self.assertIn("poppler-utils", self.workflow)
 
     def test_the_artifact_is_the_printed_site(self):
-        self.assertIn("specs/lean4/site/.lake/build/specs.pdf", self.workflow)
+        self.assertIn("verification/lean4/site/.lake/build/specs.pdf", self.workflow)
 
     def test_the_export_target_is_renamed(self):
         # `lake exe docs` went away with the book's LaTeX half; the data target is `export`.

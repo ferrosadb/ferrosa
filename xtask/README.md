@@ -1,11 +1,49 @@
+---
+title: "xtask"
+executive_summary:
+  purpose: >-
+    The workspace audit flags code that may hold too much query data in memory.
+  critical_items:
+    - >-
+      A syntax match needs an explanation of how much input can reach it.
+---
+
 # xtask
 
-Repo automation for the ferrosa workspace. One binary, one subcommand.
+[Ferrosa internals](../README.md#contents) · [Database documentation](https://www.ferrosa.ai/productdocs/database/getting-started.html)
+
+## Spotting a scan that collects everything
+
+A scan that returns one row at a time can still hide a full-table allocation if
+an intermediate step collects the iterator. The [syntax audit](src/oom_audit.rs)
+finds code shapes that deserve a closer look. It cannot infer the cardinality of
+every input.
+
+```mermaid
+flowchart LR
+    N0["Rust source"] --> N1["Syntax tree"] --> N2["Findings"] --> N3["Allowlist check"]
+```
+
+Inspect the caller before accepting a finding. A vector of column names grows
+with schema width. A vector of every selected row grows with the query. The
+[allocator helper](../tools/alloc-count/README.md) can test a concrete case when
+the syntax alone leaves that distinction open.
+
+The [command tests](tests/oom_audit_cli.rs) check how a finding affects the exit
+status. Review the
+[allowlist](../verification/p0-oom-guard/oom-audit-allow.toml) when local and CI
+results disagree.
+
+## Workspace connections
+
+This package stands alone in the workspace.
+
+[Cargo manifest](Cargo.toml) · [Source](src/)
 
 ## `p0-oom-audit`
 
 The static AST audit (Layer 1) of the P0 OOM guard — see
-[`specs/p0-oom-guard/blueprint.md`](../specs/p0-oom-guard/blueprint.md). It parses
+[implementation](src/oom_audit.rs). It parses
 every audited crate's `src/` with `syn` and reports read-path materialization
 shapes (`Vec<Partition>`/`Vec<Row>` returns, `.collect::<Vec<..>>()` over a scan,
 `read_range(None, None, ..)`, row-data clones, hardcoded result caps, …). It is
@@ -57,21 +95,8 @@ shipped entry).
   Pinned by `tests/ci/test_oom_audit_daily_workflow.py`.
 * `.pre-commit-config.yaml` — the `p0-oom-audit-prepush` hook, same command.
 
-## Layout
+---
 
-```
-xtask/
-  Cargo.toml      # publish = false; the only consumer is CI + the hook
-  src/main.rs     # CLI: arg parsing, the verdict, output
-  src/oom_audit.rs# the AST rules, the allowlist, the expiry/warn-ahead logic
-  tests/          # CLI-level acceptance for the process boundary
-```
+Previous · [Tracking unverified claims](../red-ledger/README.md)
 
-## Dependencies and dependents
-
-* **Depends on**: `syn` (parsing + `visit`), `proc-macro2` (`span-locations`, so
-  `Span::start().line` resolves outside a proc-macro build), `quote`, `walkdir`,
-  `toml`, `serde`, `anyhow`. No workspace crate — the audit reads source files,
-  it does not link the product.
-* **Depended on by**: nothing at compile time. `ci.yml`, the daily workflow and
-  the pre-push hook invoke the binary; `specs/p0-oom-guard/` documents it.
+Next · [How many bytes did this call request?](../tools/alloc-count/README.md)

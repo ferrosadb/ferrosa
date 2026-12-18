@@ -18,7 +18,7 @@ import sys
 
 SPAN = re.compile(
     r"/--\s*\[(?P<name>[^\]]+)\]\s*:?\s*\n\s*Source: '(?P<path>[^']+)', lines (?P<a>\d+):\d+-(?P<b>\d+):\d+")
-OUT = pathlib.Path(__file__).resolve().parent.parent / "specs/lean4/docs/rust_spans.json"
+OUT = pathlib.Path(__file__).resolve().parent.parent / "verification/lean4/docs/rust_spans.json"
 
 
 def main(paths):

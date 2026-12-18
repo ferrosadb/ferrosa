@@ -1,4 +1,35 @@
+---
+title: "Cassandra compressed-SSTable fixtures"
+executive_summary:
+  purpose: >-
+    The fixtures test compressed Cassandra files by both scan and lookup.
+  critical_items:
+    - >-
+      A compacted file can end with an empty chunk.
+---
+
 # Cassandra compressed-SSTable fixtures
+
+[Ferrosa internals](../../../../README.md#contents) · [Database documentation](https://www.ferrosa.ai/productdocs/database/getting-started.html)
+
+## Why a file has one more offset than expected
+
+Count the offsets in the compacted file and you will find one more than the
+number of data chunks. Before blaming the decompressor, check how many bytes
+remain at the last offset. Four bytes are enough for a checksum over an empty
+payload.
+
+```mermaid
+flowchart LR
+    N0["Compression metadata"] --> N1["Chunk offset"] --> N2["Compressed bytes"] --> N3["Decoded rows"]
+```
+
+Compare [the compatibility test](../../cassandra_compat.rs) with [chunk
+decoding](../../../src/compression.rs). A full scan checks sequential decoding.
+Looking up a row through its index also checks that the reader translates a
+logical position to the correct compressed chunk.
+
+## Compression settings and chunk offsets
 
 `cassandra_snappy/`, `cassandra_deflate/` and `cassandra_lz4_compacted/` are
 real Cassandra 5.0 BTI SSTables (`da` format), written on 2026-12-15 by the
@@ -43,3 +74,9 @@ Two Cassandra behaviours the fixtures pin:
 Each partition is about 20 KiB, so each carries a `Rows.db` row index in
 Cassandra's layout. The tests read these fixtures by full scan and by point
 reads through that index (forge t_de515fd2).
+
+---
+
+Previous · [Finding a field by position](../cassandra_udt/README.md)
+
+Next · [What happened while a node was unreachable?](../../../../ferrosa-jepsen/README.md)

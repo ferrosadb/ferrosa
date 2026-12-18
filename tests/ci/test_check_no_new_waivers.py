@@ -17,7 +17,7 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "check-no-new-waivers.py"
 TRAILER = "Waiver-Approved-By: Ben Kearns"
-ALLOW = "specs/p0-oom-guard/oom-audit-allow.toml"
+ALLOW = "verification/p0-oom-guard/oom-audit-allow.toml"
 # Waiver dates must stay in the future however long this test lives.
 FUTURE = (datetime.date.today() + datetime.timedelta(days=90)).isoformat()
 PAST = "2020-01-01"

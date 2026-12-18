@@ -69,7 +69,7 @@ class BrokenRowsByName(unittest.TestCase):
                 rep.broken_rows(path)
 
     def test_every_row_of_the_corpus_reads_its_site_from_the_site_field(self):
-        rows = rep.broken_rows(REPO / "specs/lean4/Ferrosa/Broken.lean")
+        rows = rep.broken_rows(REPO / "verification/lean4/Ferrosa/Broken.lean")
         self.assertGreater(len(rows), 0)
         anchored = [r for r in rows if ".rs" in r["site"]]
         self.assertGreater(len(anchored), 0,

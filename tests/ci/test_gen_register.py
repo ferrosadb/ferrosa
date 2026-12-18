@@ -1,4 +1,4 @@
-"""Tests for the theorem register's classification, `specs/lean4/site/gen_register.py`.
+"""Tests for the theorem register's classification, `verification/lean4/site/gen_register.py`.
 
 The register calls a theorem red when it proves a property the product needs does not hold yet. Four
 theorems were marked red only because their docstrings opened with "Red:", and none of them is that:
@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-SCRIPT = REPO / "specs" / "lean4" / "site" / "gen_register.py"
+SCRIPT = REPO / "verification" / "lean4" / "site" / "gen_register.py"
 
 
 def load_generator():

@@ -12,7 +12,7 @@ on:
       - main
     paths-ignore:
       - '**.md'
-      - 'specs/**'
+      - 'verification/**'
       - 'docs/**'
       - '.github/**'
   schedule:

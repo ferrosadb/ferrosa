@@ -12,7 +12,7 @@
 //!    produces zero term advances on the partitioned node.
 //!
 //! Until that runway accumulates in CI, the gate's test fixture loads
-//! a manifest of past runs from `specs/in-process/sprint-04-jepsen-window.json`
+//! a manifest of past runs from `verification/in-process/sprint-04-jepsen-window.json`
 //! when present.  When the file is absent (today's situation) the
 //! test asserts the gate is **not yet satisfied** so that
 //! bolt-on module removal cannot ship by accident.
@@ -29,7 +29,7 @@ use super::phase::{BootstrapError, BootstrapPhase};
 /// Aggregated outcome of the 2-week Jepsen window.
 ///
 /// Loaded from the manifest at
-/// `specs/in-process/sprint-04-jepsen-window.json` when present.
+/// `verification/in-process/sprint-04-jepsen-window.json` when present.
 #[derive(Clone, Debug, Default)]
 pub struct JepsenWindowSummary {
     /// Total Jepsen runs in the window.  Must be > 0 for the gate to
@@ -65,7 +65,7 @@ pub fn manifest_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap_or(Path::new("/"))
-        .join("specs")
+        .join("verification")
         .join("in-process")
         .join("sprint-04-jepsen-window.json")
 }

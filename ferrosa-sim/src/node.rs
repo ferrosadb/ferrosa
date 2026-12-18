@@ -6,7 +6,7 @@
 //! `RoleState`, and a derived `DeploymentMode` mirroring
 //! `ferrosa-cluster::mode::DeploymentMode`.
 //!
-//! Only the fields the spec at `specs/tla/raft.tla` cares about are
+//! Only the fields the spec at `verification/tla/raft.tla` cares about are
 //! modelled.  The full `FerrosRaft` (sled, networking, schema replay)
 //! is *not* run under sim — that job belongs to the in-process test
 //! harness in `ferrosa-cluster/tests/`.

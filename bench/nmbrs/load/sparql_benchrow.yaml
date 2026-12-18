@@ -2,8 +2,7 @@
 #
 # BenchRow over SPARQL 1.1 on ferrosa, through nmbrs's bundled `sparql`
 # driver (drivers/sparql/keyed_records: a SPARQL 1.1 Protocol client on
-# the http adapter). This file sets the records to the BenchRow fixture
-# of deploy/fly-bench/pipeline/validated_multimetric_bench.py:
+# the http adapter). Each record uses the following layout.
 #
 #   graph   <urn:ferrosa:benchmark>
 #   subject <urn:ferrosa:benchmark:row:{pk}> with

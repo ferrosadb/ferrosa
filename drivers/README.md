@@ -1,4 +1,37 @@
-# ferrosa-driver (Python)
+---
+title: "The Ferrosa Python driver"
+executive_summary:
+  purpose: >-
+    The Python driver supports ordinary CQL and live subscriptions.
+  critical_items:
+    - >-
+      A new connection does not recover events missed during a gap.
+---
+
+# The Ferrosa Python driver
+
+[Ferrosa internals](../README.md#contents) · [Database documentation](https://www.ferrosa.ai/productdocs/database/getting-started.html)
+
+## Subscription connections
+
+A normal query has a final response. A subscription can deliver another result
+long after the first call returns. Giving those frames to an ordinary request
+dispatcher would leave it looking for an outstanding query that already
+finished. Compare the two paths in [the Python package](ferrosa_driver/).
+
+```mermaid
+flowchart LR
+    N0["Python client"] --> N1["Ordinary session"] --> N2["Query reply"]
+    N0 --> N3["Subscription"] --> N4["Repeated frames"]
+```
+
+Try the [examples](examples/) with a writer and a separate listener. Record
+which stream you selected and what happens if the listener falls behind.
+Restarting a connection restores transport, while recovering missing
+observations requires application state. The [bus
+chapter](../ferrosa-cdc/README.md) explains that distinction.
+
+## Python driver compatibility
 
 A **drop-in replacement for the DataStax `cassandra-driver`** that adds
 ferrosa's `SUBSCRIBE` — real-time, push-based change streaming over the CQL
@@ -58,20 +91,13 @@ with session.subscribe("SUBSCRIBE SELECT * FROM demo.t ON LOCAL") as stream:
 Each item is a `namedtuple` keyed by the result columns — the same shape the
 `cassandra-driver` yields for a `SELECT` row.
 
-## Verified live
+## How the server produces updates
 
-Against a running ferrosa server (CQL on 127.0.0.1:19142): a standard-driver
-`INSERT` and `subscribe(...)` over the same wire — each change arrived as a
-decoded `Row` namedtuple with **0.3–1.2 ms** write→deliver latency (sub-poll by
-orders of magnitude). Standard ops use the real `cassandra-driver`; only the
-SUBSCRIBE stream uses the dedicated raw connection.
-
-## Real-time, not polling
-
-Delivery is **event-driven push**: the iterator blocks on the socket and is
-woken the instant the server pushes a change frame — there is no polling
-interval. Latency is the commit cost plus the wire hop, with no poll-interval
-floor.
+The examples here request `ON LOCAL` or `ON COMMITTED`. Both read from the
+[change bus](../ferrosa-cdc/README.md). The client waits for a frame on a
+dedicated connection. Ordinary SELECT subscriptions can instead re-run a
+query periodically on the server. See [the subscription tasks](../ferrosa-cql/src/subscribe.rs)
+when diagnosing a delay.
 
 ## Two-process demo
 
@@ -102,3 +128,9 @@ the query's stream id over time. This package speaks CQL native protocol v4
 directly for that path (STARTUP → optional PLAIN auth → `QUERY(SUBSCRIBE)` →
 loop-read `RESULT` frames), decoding the common scalar/temporal types. All other
 functionality is delegated to `cassandra-driver`.
+
+---
+
+Previous · [Which event did the subscriber see?](../ferrosa-cdc/README.md)
+
+Next · [Portals and transaction snapshots](../ferrosa-postgres/README.md)

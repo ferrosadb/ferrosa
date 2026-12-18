@@ -1,4 +1,37 @@
+---
+title: "Ferrosa Scalar UDF Guest Crate"
+executive_summary:
+  purpose: >-
+    The guest implements scalar functions that Ferrosa can invoke from a query.
+  critical_items:
+    - >-
+      A missing argument differs from a numeric zero.
+---
+
 # Ferrosa Scalar UDF Guest Crate
+
+[Ferrosa internals](../../../README.md#contents) · [Database documentation](https://www.ferrosa.ai/productdocs/database/getting-started.html)
+
+## Two calls through one export
+
+Feed the guest 32 degrees Fahrenheit. The expected result is zero Celsius. Now
+pass a missing integer and a present zero to `coalesce`. That zero is a real
+result too. Encoding absence as the number zero would make the two cases
+impossible to distinguish.
+
+```mermaid
+flowchart LR
+    N0["Function name"] --> N1["Invoke"] --> N2["Temperature conversion"]
+    N1 --> N3["First present integer"]
+```
+
+Compare the [interface definition](wit/) with the dispatch in [the
+guest](src/lib.rs). The name chooses the function and the argument
+representation carries type and presence across the component boundary. The
+[host](../../../ferrosa-udf/README.md) controls how much work the call can
+perform.
+
+## Scalar function signatures
 
 Standalone Rust crate that compiles to a WebAssembly Component Model module
 implementing two scalar UDFs for Ferrosa:
@@ -15,7 +48,7 @@ implementation; to deploy it, create a second crate that delegates its
 
 ## Prerequisites
 
-```
+```bash
 rustup target add wasm32-wasip2
 cargo install cargo-component
 ```
@@ -35,7 +68,7 @@ cargo build --target wasm32-wasip2 --release
 
 The output is written to:
 
-```
+```text
 target/wasm32-wasip2/release/ferrosa_udf_guest.wasm
 ```
 
@@ -90,3 +123,9 @@ The exported function name must match the UDF name. Supported argument/return
 types: numeric (`int`, `bigint`, `float`, `double`, `smallint`, `tinyint`),
 `text`/`ascii` (AS `string`), and `blob` (AS `Uint8Array`). Collection and
 temporal types still require the precompiled `LANGUAGE wasm` form above.
+
+---
+
+Previous · [Sandbox limits on guest code](../../../ferrosa-udf/README.md)
+
+Next · [An aggregate with no row buffer](../../timeseries-rrd/wasm-rust/README.md)

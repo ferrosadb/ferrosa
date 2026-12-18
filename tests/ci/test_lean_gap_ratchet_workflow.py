@@ -21,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/lean-specs.yml"
-BASELINE = ROOT / "specs/lean/gaps/baseline.json"
+BASELINE = ROOT / "verification/lean/gaps/baseline.json"
 
 
 def load_yaml(path: Path) -> dict:
@@ -71,7 +71,7 @@ class RatchetWorkflowTest(unittest.TestCase):
         self.assertFalse(any("gaps" in p or "lean_gap" in p for p in push_paths))
         self.assertNotIn("push", self.job.get("if", ""))
         pr_paths = self.triggers["pull_request"]["paths"]
-        self.assertIn("specs/lean/**", pr_paths)
+        self.assertIn("verification/lean/**", pr_paths)
         self.assertIn("scripts/lean_gap_*.py", pr_paths)
 
     def test_the_corpus_and_book_jobs_skip_the_nightly_run(self):

@@ -47,7 +47,7 @@ from pathlib import Path
 from lean_gap_inventory import tool_identity
 
 REPO = Path(os.environ.get("REPO") or Path(__file__).resolve().parent.parent)
-GAPS = REPO / "specs/lean/gaps"
+GAPS = REPO / "verification/lean/gaps"
 BASELINE = GAPS / "baseline.json"
 STATE = GAPS / "state.json"
 SCOPE = GAPS / "ratchet-scope.txt"

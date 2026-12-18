@@ -27,7 +27,7 @@ boundedness, which is arguable, rather than semantics, which is not.
 
 ## What is already done
 
-`specs/lean4/Ferrosa/Unsafe/Invariants.lean` — 10 theorems, all machine-checked, one per invariant
+`verification/lean4/Ferrosa/Unsafe/Invariants.lean` — 10 theorems, all machine-checked, one per invariant
 cluster. Each states the property the `unsafe` site asserts and the consequence for the wrapper:
 
 | Cluster | Theorem | What it settles |

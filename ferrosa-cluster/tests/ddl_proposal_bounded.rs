@@ -498,8 +498,7 @@ async fn a_lost_voter_delays_no_ddl() {
 /// committing steadily never refuses a DDL that is merely queued.
 ///
 /// The old 5 s budget, measured from the proposal, refused DDL queued behind
-/// its siblings on a healthy leader: memory's CI cluster (repro:
-/// scripts/repro/memory-ci-ddl, 96 concurrent DDL clients) failed 722 of 2400
+/// its siblings on a healthy leader: a test with 96 concurrent DDL clients failed 722 of 2400
 /// DDL with "DDL proposal not agreed ... alive=1" while the leader applied ~13
 /// DDL/s. There is no budget now; this keeps the burst as a guard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

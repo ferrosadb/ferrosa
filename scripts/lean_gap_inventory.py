@@ -31,9 +31,9 @@ Usage:
   lean_gap_inventory.py --rekey         # keep cached rows when a toolchain field became resolvable
 
 Artifacts (all committed):
-  specs/lean/gaps/state.json      per-crate fingerprint + last measurement
-  specs/lean/gaps/dag.json        crate DAG in topological order
-  specs/lean/gaps/dag.md          mermaid graph + checklist
+  verification/lean/gaps/state.json      per-crate fingerprint + last measurement
+  verification/lean/gaps/dag.json        crate DAG in topological order
+  verification/lean/gaps/dag.md          mermaid graph + checklist
 """
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ except ModuleNotFoundError:               # pragma: no cover - CI and the dev bo
     tomllib = None                        # type: ignore[assignment]
 
 REPO = Path(os.environ.get("REPO", Path.home() / "src/ferrosa-suite/ferrosa"))
-GAPS = REPO / "specs/lean/gaps"
+GAPS = REPO / "verification/lean/gaps"
 STATE = GAPS / "state.json"
 DAG_JSON = GAPS / "dag.json"
 DAG_MD = GAPS / "dag.md"

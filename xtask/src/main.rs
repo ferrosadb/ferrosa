@@ -1,5 +1,5 @@
 //! `xtask` — repo automation. Currently hosts the `p0-oom-audit` static AST
-//! audit (see `specs/p0-oom-guard/blueprint.md`, Layer 1).
+//! audit (see `xtask/README.md`, Layer 1).
 //!
 //! Usage:
 //!   cargo run -p xtask -- p0-oom-audit [--enforce] [--today YYYY-MM-DD]
@@ -28,7 +28,7 @@ use oom_audit::{
     ExpiringAllowWarning, Finding, AUDIT_CRATES, DEFAULT_TODAY, DEFAULT_WARN_WITHIN_DAYS,
 };
 
-const ALLOW_FILE: &str = "specs/p0-oom-guard/oom-audit-allow.toml";
+const ALLOW_FILE: &str = "verification/p0-oom-guard/oom-audit-allow.toml";
 
 fn main() -> ExitCode {
     match run() {
