@@ -49,7 +49,15 @@ def check(condition, details):
         raise AssertionError(details)
 
 
-def multi_dc(ports):
+def placement(port, index, expected):
+    status, result = call(port, f"/{index}/_search_shards", "POST", {})
+    check(status == 200, result)
+    copies = result["shards"][0]
+    check({row["node"] for row in copies} == set(expected), result)
+    check(sum(row["primary"] for row in copies) == 1, result)
+
+
+def multi_dc(ports, hosts):
     east, west = ports[0]["graph"], ports[3]["graph"]
     deadline = time.monotonic() + 90
     for p in ports:
@@ -66,6 +74,7 @@ def multi_dc(ports):
         )
     result = call(east, "/books", "PUT", {})
     check(result[0] == 200, result)
+    placement(west, "books", hosts)
     doc = "/books/_doc/one"
     result = call(east, doc, "PUT", {"edition": 1})
     check(result[0] == 201, result)
@@ -154,6 +163,11 @@ def run(args, root, servers):
             result = call(a, "/upgrade/_doc/one", "PUT", {"v": 2})
             check(result[0] == 200, result)
             check(call(b, "/upgrade/_doc/one")[1]["_source"] == {"v": 2}, "pair read")
+            placement(b, "upgrade", hosts[:2])
+            check(
+                call(b, "/_cat/master?format=json")[1][0]["id"] == hosts[0],
+                "pair primary",
+            )
             print("Standalone to pair passed", flush=True)
             if args.promotion:
                 servers[0].stop()
@@ -184,7 +198,7 @@ def run(args, root, servers):
                 print("Manual pair promotion passed", flush=True)
                 return
     if args.multi_dc:
-        return multi_dc(ports)
+        return multi_dc(ports, hosts)
     a, b, c = [p["graph"] for p in ports]
     deadline = time.monotonic() + 100
     while True:
@@ -196,6 +210,19 @@ def run(args, root, servers):
         check(time.monotonic() < deadline, health)
         time.sleep(0.3)
     check(call(c, "/upgrade/_doc/one")[1]["_source"] == {"v": 2}, "pair to cluster")
+    placement(c, "upgrade", hosts)
+    check(
+        {r["id"] for r in call(a, "/_cat/nodes?format=json")[1]} == set(hosts),
+        "membership",
+    )
+    status, opened = call(a, "/upgrade/_pit?keep_alive=1m", "POST")
+    check(status == 200, opened)
+    request = {"pit": {"id": opened["id"]}}
+    check(call(b, "/_search", "POST", request)[0] == 404, "foreign view")
+    check(
+        call(a, "/_search", "POST", request)[1]["hits"]["total"]["value"] == 1,
+        "owner view",
+    )
     print("Three search endpoints ready", flush=True)
     code, data = call(
         b, "/places", "PUT", {"mappings": {"properties": {"city": {"type": "text"}}}}
@@ -255,6 +282,7 @@ def run(args, root, servers):
     leader = stats["raft"]["leader"]
     ring = call(ports[0]["web"], "/api/cluster/ring")[1]
     old = next(n["host_id"] for n in ring["nodes"] if n["node_id"] == leader)
+    check(call(a, "/_cat/master?format=json")[1][0]["id"] == old, "leader identity")
     servers[hosts.index(old)].stop()
     remaining = [p["graph"] for h, p in zip(hosts, ports) if h != old]
     deadline = time.monotonic() + 60
@@ -269,6 +297,11 @@ def run(args, root, servers):
                 break
         check(time.monotonic() < deadline, (code, data))
         time.sleep(0.3)
+    check(
+        call(remaining[0], "/_cat/master?format=json")[1][0]["id"] != old,
+        "stale leader",
+    )
+    check(call(remaining[0], "/_search", "POST", request)[0] == 404, "stale lease")
     result = call(remaining[0], "/places/_doc/two", "PUT", {"city": "Paris"})
     check(result[0] == 201, result)
     result = call(remaining[1], "/places/_doc/two")

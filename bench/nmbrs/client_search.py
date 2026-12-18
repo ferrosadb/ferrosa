@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 
+
 async def probe(mode, url, auth, stock):
     from elasticsearch import (
         Elasticsearch,
@@ -85,6 +86,88 @@ async def probe(mode, url, auth, stock):
             except NotFoundError as e:
                 trace.append(("get", e.status_code, e.body))
             check_trace(trace, idx, "42", doc)
+            master = await call(client.cat.master, format="json")
+            nodes = await call(client.cat.nodes, format="json")
+            placement = await call(client.search_shards, index=idx)
+            identity = nodes[0]["id"]
+            if (
+                len(nodes) != 1
+                or master[0]["id"] != identity
+                or placement["shards"][0][0]["node"] != identity
+            ):
+                raise AssertionError("standalone topology mismatch")
+            for n in range(41):
+                await call(client.index, index=idx, id=f"{n:02}", document=doc)
+            opened = await call(client.open_point_in_time, index=idx, keep_alive="1m")
+            token = opened["id"]
+            ids = []
+            cursor = None
+            for page in range(7):
+                data = await call(
+                    client.search,
+                    pit={"id": token, "keep_alive": "1m"},
+                    size=7,
+                    sort=["_shard_doc"],
+                    search_after=cursor,
+                )
+                token = data["pit_id"]
+                hits = data["hits"]["hits"]
+                if not hits:
+                    break
+                cursor = hits[-1]["sort"]
+                ids.extend(h["_id"] for h in hits)
+                if page == 0:
+                    await call(client.delete, index=idx, id="20")
+                    await call(client.index, index=idx, id="99", document=doc)
+            if ids != [f"{n:02}" for n in range(41)]:
+                raise AssertionError("pagination changed membership")
+            for expected in (1, 0):
+                result = await call(client.close_point_in_time, id=token)
+                if result["num_freed"] != expected:
+                    raise AssertionError("close did not release exactly once")
+            try:
+                await call(client.search, pit={"id": token})
+            except NotFoundError:
+                pass
+            else:
+                raise AssertionError("closed view still live")
+            print(
+                mode,
+                "discovery, 41 stable hits, concurrent changes, renewal and close passed",
+            )
+            if mode == "sync":
+                from elasticsearch import ApiError
+
+                for limit in (1, 16, 32):
+                    handles = []
+                    try:
+                        for _ in range(limit):
+                            view = await call(
+                                client.open_point_in_time, index=idx, keep_alive="1m"
+                            )
+                            handles.append(view["id"])
+                        if limit == 32:
+                            try:
+                                await call(
+                                    client.open_point_in_time,
+                                    index=idx,
+                                    keep_alive="1m",
+                                )
+                            except ApiError as exc:
+                                if exc.status_code != 429:
+                                    raise
+                            else:
+                                raise AssertionError("33rd view exceeded capacity")
+                        for handle in handles:
+                            page = await call(client.search, pit={"id": handle}, size=1)
+                            if page["hits"]["total"]["value"] != 41:
+                                raise AssertionError("incorrect view membership")
+                    finally:
+                        for handle in handles:
+                            closed = await call(client.close_point_in_time, id=handle)
+                            if closed["num_freed"] != 1:
+                                raise AssertionError("slot leaked")
+                print("1, 16, 32 open views, overload and cleanup passed")
             await call(client.indices.delete, index=idx)
             print(
                 mode, "fork: 401, info, create, index, search, delete, 404, drop passed"
@@ -93,7 +176,7 @@ async def probe(mode, url, auth, stock):
             await call(client.close)
 
 
-def run(root, client):
+def run(root, client, fork):
     sys.path.insert(0, str(root / "bench/nmbrs"))
     import node
 
@@ -101,7 +184,6 @@ def run(root, client):
         node.PORTS[key] += 6800
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        fork = Path(sys.argv[3])
         password = secrets.token_hex(18)
         server = node.Node(
             root / "target/debug/ferrosa",
@@ -142,6 +224,6 @@ if __name__ == "__main__":
                 probe(mode, f"http://127.0.0.1:{port}", (user, password), stock)
             )
     else:
-        run(Path(sys.argv[1]), Path(sys.argv[2]))
+        run(*(Path(arg).resolve() for arg in sys.argv[1:]))
 
 # (C) 2026, Ferrosa, Inc.

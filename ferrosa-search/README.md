@@ -81,6 +81,56 @@ marks matching documents as deleted. An update writes new versions without
 running scripts. Reindexing copies live documents and mappings to a new
 index. It leaves aliases on the source.
 
+## Request admission
+
+The listener authenticates each request. Search checks superuser status and
+password expiry before reading the catalog. A refresh must name one index
+or alias. Flush and force merge are unsupported. Neither operation can
+trigger storage maintenance through this listener.
+
+## Find the owner of a document
+
+`GET /_cat/master?format=json` returns the local node, the pair primary
+or the elected Raft leader. A missing live leader returns 503.
+`GET /_cat/nodes?format=json` lists local membership. A node can remain
+a member while unreachable. Neither response exposes internode addresses.
+
+`POST /books/_search_shards` resolves an alias before hashing the document
+partition key. The [coordinator](src/cluster.rs) asks the write path for
+the replicas responsible for that token. The [response](src/discovery.rs)
+describes one logical shard. Its first copy carries the primary label.
+In a Raft deployment that label does not confer write authority.
+
+## Page through a stable index
+
+Open a point in time on one index or alias. Send every page and the close
+request to the same coordinator with the same credentials.
+
+```http
+POST /books/_pit?keep_alive=1m
+
+POST /_search
+Content-Type: application/json
+
+{"pit":{"id":"OPEN_RESPONSE_ID","keep_alive":"1m"},"size":7,"sort":["_shard_doc"]}
+```
+
+Use the returned `pit_id` on the next request. Copy the last hit’s entire
+`sort` array into `search_after`. A snapshot ordinal breaks ties when two
+documents have the same sort value. Inserts and deletes after open do
+not change the snapshot. Close it with `DELETE /_pit` and a JSON body
+containing the ID, for example `{"id":"OPEN_RESPONSE_ID"}`.
+
+The [registry](src/pit.rs) holds up to 32 views and 64 MiB of encoded
+index data per listener. Decoding and query execution require additional
+memory. Each renewal stops at five minutes from open. Closing a view
+removes its handle immediately. In-flight readers retain the bytes until
+the last reader finishes. Open and lookup reclaim expired slots.
+
+A restart, different owner, changed admission epoch or Raft term invalidates
+the handle. After a 404, open a fresh view and restart pagination. A 429
+means the listener has reached its slot or byte limit.
+
 ## Replication
 
 The [HTTP handler](src/cluster.rs) reads the current deployment from
@@ -220,10 +270,3 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-
-## Request admission
-
-The listener authenticates each request. Search checks superuser status and
-password expiry before reading the catalog. A refresh must name one index
-or alias. Flush and force merge are unsupported. Neither operation can
-trigger storage maintenance through this listener.

@@ -360,6 +360,7 @@ impl Index {
 }
 
 struct Hit<'a> {
+    ordinal: usize,
     id: &'a str,
     source: &'a V,
     score: f64,
@@ -458,8 +459,19 @@ fn page(v: &V, key: &str, p: &Params, default: usize) -> Result<usize> {
 
 impl Index {
     pub fn search(&self, name: &str, mut body: V, p: &Params, count: bool) -> Reply {
+        self.search_view(name, &mut body, p, count, false)
+    }
+
+    pub(super) fn search_view(
+        &self,
+        name: &str,
+        body: &mut V,
+        p: &Params,
+        count: bool,
+        pinned: bool,
+    ) -> Reply {
         let start = Instant::now();
-        for option in object(&body)?.keys() {
+        for option in object(body)?.keys() {
             if !matches!(
                 option.as_str(),
                 "query"
@@ -484,10 +496,15 @@ impl Index {
         let mut compiler = Compiler::new(self);
         let predicate = compiler.compile(body.get("query").unwrap_or(&json!({"match_all":{}})))?;
         let mut hits = Vec::new();
-        for (id, doc) in &self.docs {
+        for (ordinal, (id, doc)) in self.docs.iter().enumerate() {
             let Some(source) = &doc.source else { continue };
             if let Some(score) = predicate(id, source) {
-                hits.push(Hit { id, source, score })
+                hits.push(Hit {
+                    ordinal,
+                    id,
+                    source,
+                    score,
+                })
             }
         }
         let total = hits.len();
@@ -500,26 +517,56 @@ impl Index {
         if let Some(spec) = body.get("aggs").or_else(|| body.get("aggregations")) {
             result["aggregations"] = aggregate(spec, &hits)?
         }
-        let sort = sort_field(&body["sort"])?;
-        let from = page(&body, "from", p, 0)?;
-        let size = page(&body, "size", p, 10)?;
+        let mut sort = sort_field(&body["sort"])?;
+        let by_doc = pinned
+            && sort
+                .as_ref()
+                .is_some_and(|(field, _)| field == "_shard_doc");
+        if by_doc && sort.take().is_some_and(|(_, desc)| desc) {
+            hits.reverse();
+        }
+        let from = page(body, "from", p, 0)?;
+        let size = page(body, "size", p, 10)?;
         if from.saturating_add(size) > 10000 {
             return Err(bad("result window exceeds 10000"));
         }
         if let Some((field, desc)) = &sort {
             let compare = |a: &V, b: &V| if *desc { cmp(b, a) } else { cmp(a, b) };
             hits.sort_by(|a, b| compare(&a.source[field], &b.source[field]).then(a.id.cmp(b.id)));
-            if let Some(after) = body.get("search_after") {
+            if let Some(after) = body.get("search_after").filter(|_| !pinned) {
                 if array(after)?.len() != 1 || from != 0 {
                     return Err(bad("expected one search_after value and no offset"));
                 }
                 hits.retain(|h| compare(&h.source[field], &after[0]).is_gt());
             }
-        } else {
-            if body.get("search_after").is_some() {
+        } else if !by_doc {
+            if !pinned && body.get("search_after").is_some() {
                 return Err(bad("search_after requires a sort field"));
             }
             hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(b.id)));
+        }
+        // The BTreeMap ordinal is stable only inside this immutable snapshot.
+        // It disambiguates equal sort keys without copying document IDs.
+        let mut skip = from;
+        if let Some(after) = body.get("search_after").filter(|_| pinned) {
+            let values = array(after)?;
+            if from != 0 || values.len() != 1 + usize::from(sort.is_some()) {
+                return Err(bad("invalid point-in-time cursor"));
+            }
+            let ordinal = values
+                .last()
+                .and_then(V::as_u64)
+                .ok_or_else(|| bad("missing shard document"))?;
+            skip = hits
+                .iter()
+                .position(|h| {
+                    h.ordinal as u64 == ordinal
+                        && sort
+                            .as_ref()
+                            .is_none_or(|(field, _)| h.source[field] == values[0])
+                })
+                .ok_or_else(|| bad("cursor outside this result"))?
+                + 1;
         }
         let max = if sort.is_some() || size == 0 {
             V::Null
@@ -543,12 +590,19 @@ impl Index {
         }
         let mut items = Vec::new();
         let mut budget = REPLY_LIMIT;
-        for hit in hits.into_iter().skip(from).take(size) {
+        for hit in hits.into_iter().skip(skip).take(size) {
             let mut item = json!({"_index":name,"_id":hit.id,"_score":null});
             if let Some((field, _)) = &sort {
                 item["sort"] = json!([hit.source[field]])
             } else {
                 item["_score"] = json!(hit.score)
+            }
+            if pinned {
+                if let Some(values) = item["sort"].as_array_mut() {
+                    values.push(json!(hit.ordinal));
+                } else {
+                    item["sort"] = json!([hit.ordinal]);
+                }
             }
             if body["_source"] != false {
                 item["_source"] = documents::project(hit.source, &body["_source"])?

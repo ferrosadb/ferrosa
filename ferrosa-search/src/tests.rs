@@ -684,3 +684,50 @@ fn preflight_denies_before_storage() {
     assert!(preflight(&auth, "/books/_refresh").is_ok());
     assert!(preflight(&auth, "/books/_doc/_flush").is_ok());
 }
+
+#[test]
+fn pit_ties_keep_a_stable_cursor() {
+    let mut index = Index::default();
+    for seq in 0..41 {
+        index.docs.insert(
+            format!("{seq:02}"),
+            Doc {
+                source: Some(json!({"price":9})),
+                version: 1,
+                seq,
+            },
+        );
+    }
+    let snapshot = serde_json::to_vec(&index).unwrap();
+    index.docs.remove("10");
+    for sort in [json!(["price"]), json!(["_shard_doc"]), V::Null] {
+        let view: Index = serde_json::from_slice(&snapshot).unwrap();
+        let mut body = json!({"size":7,"sort":sort});
+        let mut ids = Vec::new();
+        for _ in 0..7 {
+            let (_, mut result) = view
+                .search_view("books", &mut body, &Params::new(), false, true)
+                .unwrap();
+            let hits = result["hits"]["hits"].as_array_mut().unwrap();
+            assert_eq!(hits.len(), 7.min(41 - ids.len()));
+            let Some(last) = hits.last_mut() else { break };
+            body["search_after"] = last["sort"].take();
+            ids.extend(hits.iter_mut().map(|hit| hit["_id"].take()));
+        }
+        assert_eq!(
+            ids,
+            (0..41)
+                .map(|i| json!(format!("{i:02}")))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn pit_expiry_is_bounded() {
+    for invalid in ["-1", "0s", "301s", "1h", "9999999999999999999m", "1", ""] {
+        assert!(cluster::lifetime(invalid).is_err());
+    }
+    assert_eq!(cluster::lifetime("5m").unwrap().as_secs(), 300);
+    assert_eq!(cluster::lifetime("100ms").unwrap().as_millis(), 100);
+}

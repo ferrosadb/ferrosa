@@ -1,7 +1,5 @@
 cat-component-templates
 cat-fielddata
-cat-master
-cat-nodes
 cat-pending-tasks
 cat-plugins
 cat-recovery
@@ -53,11 +51,9 @@ nodes-get-repositories-metering-info
 nodes-hot-threads
 nodes-reload-secure-settings
 nodes-usage
-open-point-in-time
 rollup-get-jobs
 rollup-get-rollup-caps
 rollup-get-rollup-index-caps
-search-shards
 searchable-snapshots-cache-stats
 shutdown-get-node
 slm-get-stats

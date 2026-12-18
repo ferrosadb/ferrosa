@@ -236,6 +236,100 @@ async fn local_snapshot_guard(
     }
 }
 
+pub(super) fn lifetime(raw: &str) -> Result<std::time::Duration> {
+    let invalid = || bad("keep_alive must be between 1ms and 5m");
+    let split = raw
+        .find(|c: char| !c.is_ascii_digit())
+        .ok_or_else(invalid)?;
+    let (value, unit) = raw.split_at(split);
+    let factor = match unit {
+        "ms" => 1,
+        "s" => 1000,
+        "m" => 60000,
+        _ => return Err(invalid()),
+    };
+    value
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(factor))
+        .filter(|n| (1..=300000).contains(n))
+        .map(std::time::Duration::from_millis)
+        .ok_or_else(invalid)
+}
+
+// Build the response from serving identities. Never publish internode addresses.
+async fn membership(
+    core: &SessionCore,
+    path: &WritePath,
+    ring: Option<&ferrosa_cluster::ring::TokenRing>,
+) -> Result<(Vec<discovery::Member>, Option<uuid::Uuid>)> {
+    use discovery::Member;
+    let local = core.node_config.host_id;
+    let live = async |id| {
+        if id == local {
+            return true;
+        }
+        match &core.peer_manager {
+            Some(pm) => pm.is_reachable(id).await,
+            None => false,
+        }
+    };
+    let me = Member {
+        id: local,
+        live: true,
+    };
+    match path {
+        WritePath::Direct(_) => Ok((vec![me], Some(local))),
+        WritePath::Pair(pair) => {
+            let id = pair.peer_host_id();
+            let primary = if pair.role() == PairRole::Primary {
+                local
+            } else {
+                id
+            };
+            Ok((
+                vec![
+                    me,
+                    Member {
+                        id,
+                        live: live(id).await,
+                    },
+                ],
+                Some(primary),
+            ))
+        }
+        WritePath::Cluster(_) => {
+            let ring = ring.ok_or_else(|| unavailable("missing membership"))?;
+            let mut members = Vec::with_capacity(ring.node_count());
+            for id in ring.node_ids() {
+                let node = ring
+                    .get_node(id)
+                    .ok_or_else(|| unavailable("missing member"))?;
+                if matches!(
+                    node.state,
+                    ferrosa_cluster::raft::NodeState::Normal
+                        | ferrosa_cluster::raft::NodeState::Learner { owns_tokens: true }
+                ) {
+                    members.push(Member {
+                        id: node.host_id,
+                        live: live(node.host_id).await,
+                    });
+                }
+            }
+            let controller = &core.mode_controller;
+            let leader = controller.raft().and_then(|r| {
+                if controller.raft_leader_liveness(&r).reason().is_some() {
+                    return None;
+                }
+                let leader = r.metrics().borrow().current_leader?;
+                ring.get_node(leader).map(|n| n.host_id)
+            });
+            Ok((members, leader))
+        }
+        _ => Err(unavailable("incomplete membership")),
+    }
+}
+
 pub async fn execute(
     service: &Service,
     method: Method,
@@ -243,11 +337,13 @@ pub async fn execute(
     params: Params,
     body: Bytes,
     pair_one: bool,
+    role: &str,
 ) -> Reply {
     let core = &service.core;
     let controller = &core.mode_controller;
     let mode = controller.mode();
-    let _guard = local_snapshot_guard(&service.serial, mode).await;
+    // Discovery and lease reads never touch mutable local catalog state.
+    // Take the existing standalone/pair guard only on the catalog path below.
     let path = core.write_path.load_full();
     let admission = controller.recovery_admission();
     let epoch = admission.epoch();
@@ -295,6 +391,90 @@ pub async fn execute(
         }
         _ => return Err(unavailable("waiting for deployment coordinator")),
     };
+    let route = uri.path().trim_matches('/');
+    let term = || {
+        controller
+            .raft()
+            .map_or(0, |r| r.metrics().borrow().current_term)
+    };
+    let scope = pit::Scope {
+        role,
+        epoch,
+        term: term(),
+    };
+    let initial_term = scope.term;
+    let stable = || ready() && term() == initial_term;
+    if method == Method::GET && matches!(route, "_cat/master" | "_cat/nodes") {
+        if !body.is_empty() || params.iter().any(|(k, v)| k != "format" || v != "json") {
+            return Err(bad("expected JSON CAT request"));
+        }
+        let ring = controller.token_ring();
+        let (members, leader) = membership(core, &path, ring.as_deref()).await?;
+        if !stable() {
+            return Err(unavailable("membership changed"));
+        }
+        return if route == "_cat/master" {
+            discovery::master(&members, leader)
+        } else {
+            discovery::nodes(&members, leader)
+        };
+    }
+    if (route == "_search" && matches!(method, Method::POST | Method::GET) && !body.is_empty())
+        || (route == "_pit" && method == Method::DELETE && !body.is_empty())
+    {
+        let mut input = decode(&body)?;
+        if route == "_pit" {
+            if !params.is_empty() || single(&input)?.0 != "id" {
+                return Err(bad("expected a point-in-time id"));
+            }
+            let id = required(&input["id"])?
+                .parse()
+                .map_err(|_| bad("invalid point-in-time id"))?;
+            let freed = service.leases.close(id, scope);
+            return ok(json!({"succeeded":true,"num_freed":usize::from(freed)}));
+        }
+        if let Some(spec) = object(&input)?.get("pit") {
+            if object(spec)?
+                .keys()
+                .any(|k| !matches!(k.as_str(), "id" | "keep_alive"))
+                || params
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "size" | "sort" | "q" | "from"))
+            {
+                return Err(bad("unsupported point-in-time option"));
+            }
+            let id = required(&spec["id"])?
+                .parse()
+                .map_err(|_| bad("invalid point-in-time id"))?;
+            let ttl = spec
+                .get("keep_alive")
+                .map(|v| lifetime(required(v)?))
+                .transpose()?;
+            let view = service.leases.get(id, scope, ttl)?;
+            if let V::Object(fields) = &mut input {
+                fields.remove("pit");
+            }
+            let result = tokio::task::spawn_blocking(move || {
+                let index: Index = serde_json::from_slice(&view.data).map_err(internal)?;
+                let (_, mut result) =
+                    index.search_view(&view.name, &mut input, &params, false, true)?;
+                result["pit_id"] = json!(id);
+                ok(result)
+            })
+            .await
+            .map_err(internal)?;
+            if !stable() {
+                return Err(unavailable("lease owner changed"));
+            }
+            return result;
+        }
+    }
+    let _guard = local_snapshot_guard(&service.serial, mode).await;
+    if !ready()
+        || matches!(&*path, WritePath::Pair(pair) if writable != (pair.role()==PairRole::Primary))
+    {
+        return Err(unavailable("deployment changed during admission"));
+    }
     let strategy = schema(core, writable).await?;
     let mut view = controller.token_ring();
     let (path, committer, nodes) = if matches!(&*path, WritePath::Cluster(_)) {
@@ -328,6 +508,38 @@ pub async fn execute(
             ferrosa_storage::accord::conflict_index::POSTGRES_TRANSACTION_BARRIER_KEY,
         )?;
     }
+    let special = match route.split_once('/') {
+        Some((index, op))
+            if (method == Method::POST && op == "_pit")
+                || (matches!(method, Method::GET | Method::POST) && op == "_search_shards") =>
+        {
+            let index = percent_encoding::percent_decode_str(index)
+                .decode_utf8()
+                .map_err(|_| bad("invalid index"))?;
+            valid_name(&index)?;
+            let ttl = if op == "_pit" {
+                if params.len() != 1 {
+                    return Err(bad("keep_alive required"));
+                }
+                Some(lifetime(
+                    params
+                        .get("keep_alive")
+                        .ok_or_else(|| bad("keep_alive required"))?,
+                )?)
+            } else {
+                if !params.is_empty() {
+                    return Err(bad("unsupported routing option"));
+                }
+                None
+            };
+            if !body.is_empty() && !object(&decode(&body)?)?.is_empty() {
+                return Err(bad("unexpected request body"));
+            }
+            // Keep the decoded target across clean Accord retries.
+            Some((index.into_owned(), ttl))
+        }
+        _ => None,
+    };
     // Two coordinators can both invalidate their snapshots and immediately
     // collide again. Jitter only clean aborts. An uncertain result must not
     // replay an update or a bulk request.
@@ -349,6 +561,57 @@ pub async fn execute(
         };
         let mut reads = Vec::new();
         let mut catalog = store::Store::load(read(&path, &strategy, &mut reads, None).await?)?;
+        if let Some((target, ttl)) = &special {
+            let name = catalog.resolve(target)?;
+            let mut index = catalog
+                .indexes
+                .remove(&name)
+                .ok_or_else(|| internal("index vanished"))?;
+            if ttl.is_some() {
+                if let Some(part) = read(&path, &strategy, &mut reads, Some(&name)).await? {
+                    catalog.store.include_documents(&name, &mut index, part)?;
+                }
+            }
+            if let (Some(tx), Some(ts)) = (&committer, snapshot) {
+                let (outcome, _) = tx
+                    .commit_with_reads(Vec::new(), reads, Some(ts))
+                    .await
+                    .map_err(unavailable)?;
+                if matches!(outcome, CommitOutcome::Aborted { .. }) {
+                    continue;
+                }
+            }
+            if let Some(ttl) = ttl {
+                // A compact immutable image gives the registry an exact payload charge.
+                let data = tokio::task::spawn_blocking(move || {
+                    serde_json::to_vec(&index).map(Vec::into_boxed_slice)
+                })
+                .await
+                .map_err(internal)?
+                .map_err(internal)?;
+                if !stable() {
+                    return Err(unavailable("snapshot changed"));
+                }
+                let id = service.leases.open(scope, name, data, *ttl)?;
+                return ok(json!({"id":id,"_shards":shards()}));
+            }
+            let (members, leader) = membership(core, &path, view.as_deref()).await?;
+            let key = routing_key(Some(&name));
+            let copies = if let Some(ids) =
+                path.replicas_for_key(ferrosa_common::Token::from_key(&key).0, &strategy)
+            {
+                validate_placement(&strategy, &ids)?;
+                ids
+            } else {
+                let mut ids: Vec<_> = members.iter().map(|m| m.id).collect();
+                ids.sort_by_key(|id| Some(*id) != leader);
+                ids
+            };
+            if !stable() {
+                return Err(unavailable("placement changed"));
+            }
+            return discovery::shards(&members, &name, &copies);
+        }
         // A bulk item can override the URL index. Include every partition in
         // the bounded catalog so the size limit covers the whole request.
         for (name, index) in &mut catalog.indexes {

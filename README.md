@@ -57,7 +57,7 @@ to enable the interfaces you need.
 Enable `[graph].enabled` and `[search].enabled`.
 Search shares the graph HTTP listener on port `7474`. Use `PUT /books/_doc/42`
 to store a document in an existing index and `POST /books/_search` to rank
-matches, filter by price or aggregate by category.
+matches, filter by price or aggregate by category. [Page through a stable index](ferrosa-search/README.md#page-through-a-stable-index) while other clients write.
 
 Start with one node. In a pair, write to the primary and read from either
 node. In a Raft cluster, send a request to any coordinator. [Accord](ferrosa-search/README.md#replication)

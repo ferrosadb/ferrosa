@@ -121,7 +121,7 @@ struct Doc<T = V> {
     version: u64,
     seq: u64,
 }
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Index {
     meta: Meta,
     docs: BTreeMap<String, Doc>,
@@ -133,6 +133,8 @@ struct Catalog {
 }
 #[derive(Clone)]
 struct Service {
+    // All requests on this listener share one bounded lease budget.
+    leases: Arc<pit::Registry>,
     core: Arc<SessionCore>,
     serial: Arc<tokio::sync::Mutex<()>>,
 }
@@ -142,6 +144,7 @@ pub fn router(core: Arc<SessionCore>) -> Router {
     Router::new().fallback(handle).with_state(Service {
         core,
         serial: Default::default(),
+        leases: Default::default(),
     })
 }
 
@@ -209,7 +212,7 @@ async fn handle(
             return reply;
         }
     }
-    response(cluster::execute(&state, method, uri, params, body, pair_one).await)
+    response(cluster::execute(&state, method, uri, params, body, pair_one, &auth.role).await)
 }
 
 fn valid_name(name: &str) -> Result<()> {
