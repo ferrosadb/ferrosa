@@ -175,7 +175,8 @@ owner. Accord reserves at most one prefetch chunk, sized to the write count.
   `23505` (`duplicate key value violates unique constraint "<table>_pkey"`, detail
   `Key (a, b)=(1, 2) already exists.`, constraint, schema and table fields), and the
   statement writes nothing. The existing row is read with `read_current_row_for_update`,
-  as `ON CONFLICT` reads it. COPY FROM is checked the same way. A PK-less table's
+  as `ON CONFLICT` reads it. COPY FROM uses the same checks. The statement holds
+  single-column keys inline and reuses their SQL values for overlay lookups. A PK-less table's
   synthetic key is fresh per row, so it keeps duplicates. Test:
   `tests/pg_ddl_create_table.rs::inserting_an_existing_primary_key_is_a_unique_violation`.
   Not checked: a key added later with `ALTER TABLE ADD PRIMARY KEY` that is not the

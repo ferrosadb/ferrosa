@@ -349,7 +349,8 @@ new file's bytes go through:
 |---|---|---|---|
 | `Plain` (default) | tools, tests | through it | nothing admitted |
 | `WriteThrough` | flush (inbound client data) | through it | every data chunk admitted as the writer produces it |
-| `Bypass` | compaction (cleanup) | around it (`O_DIRECT` / `F_NOCACHE`) | nothing admitted |
+| `Bypass` | direct output without admission | around it (`O_DIRECT` / `F_NOCACHE`) | nothing admitted |
+| `DirectWriteThrough` | compaction | around it (`O_DIRECT` / `F_NOCACHE`) | spare capacity only |
 
 Write-through admits each chunk's decoded bytes from the writer's own buffers:
 the compressor's input for a compressed file, a one-chunk staging buffer cut
@@ -368,7 +369,10 @@ them, which evicts them. `fnf` files are not written through. Counters:
 loaded from `Data.db` rather than had written through. Tests:
 `write_through_admits_every_{compressed,crc_checked}_chunk`.
 
-Compaction output starts cold in both caches: reads load the chunks they need.
+Compaction uses `DirectWriteThrough` to write around the OS page cache. It
+admits decoded chunks only when it can reserve both metadata and buffer space
+without evicting another entry. The final reader adopts the handle after
+verification. Refusals leave the normal file read path available.
 Compaction itself still reuses chunks its inputs have resident
 (`peek_for_compaction`, no promotion) and reads the rest around the page cache.
 

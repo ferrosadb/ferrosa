@@ -1091,6 +1091,30 @@ pub fn ttl_local_deletion_time(ttl_secs: i32) -> i32 {
     i32::try_from(now_secs.saturating_add(ttl_secs as u64)).unwrap_or(i32::MAX)
 }
 
+fn encode_cell_reusing(
+    val: &CqlValue,
+    previous: Option<&ferrosa_common::cell_bytes::CellBytes>,
+) -> ferrosa_common::cell_bytes::CellBytes {
+    if let CqlValue::Blob(bytes) = val {
+        return bytes.clone();
+    }
+    if let Some((buf, len)) = fixed_width_encoding(val) {
+        if let Some(hit) = previous.filter(|old| old.as_slice() == &buf[..len]) {
+            return hit.clone();
+        }
+        let mut bytes = ferrosa_common::cell_bytes::CellBytesMut::default();
+        bytes.resize(len, 0);
+        bytes.as_mut().copy_from_slice(&buf[..len]);
+        return bytes.freeze();
+    }
+    if let CqlValue::Ascii(text) | CqlValue::Text(text) = val {
+        if let Some(hit) = previous.filter(|old| old.as_slice() == text.as_bytes()) {
+            return hit.clone();
+        }
+    }
+    encode_value(val).into()
+}
+
 /// Build a storage [`Row`] from non-key column values and its key.
 ///
 /// - `column_values`: `(storage_column_index, value)` for non-key columns.
@@ -1106,10 +1130,24 @@ pub fn build_row(
     timestamp: i64,
     ttl: Option<i32>,
 ) -> Row {
+    build_row_reusing(column_values, key, timestamp, ttl, None)
+}
+
+/// Borrow the prior row in a batch to share identical immutable payloads.
+/// Compare the actual encoded bytes at the same column only. Always rebuild
+/// liveness and tombstones, even when the bytes are shared.
+pub fn build_row_reusing(
+    column_values: &[(u16, CqlValue)],
+    key: RowKey,
+    timestamp: i64,
+    ttl: Option<i32>,
+    prior: Option<&Row>,
+) -> Row {
     let clustering = key.into_clustering();
     let mut cells: Vec<(u16, CellValue)> = column_values
         .iter()
-        .map(|(idx, val)| {
+        .enumerate()
+        .map(|(pos, (idx, val))| {
             if matches!(val, CqlValue::Null) {
                 let now_secs = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1118,18 +1156,27 @@ pub fn build_row(
                 let local_deletion_time = i32::try_from(now_secs).unwrap_or(i32::MAX);
                 return (*idx, CellValue::tombstone(timestamp, local_deletion_time));
             }
-            // Retain immutable blobs, and encode small scalars directly in
-            // their final inline owner without an intermediate heap Vec.
-            let encoded = if let CqlValue::Blob(bytes) = val {
-                bytes.clone()
-            } else if let Some((buf, len)) = fixed_width_encoding(val) {
-                let mut bytes = ferrosa_common::cell_bytes::CellBytesMut::default();
-                bytes.resize(len, 0);
-                bytes.as_mut().copy_from_slice(&buf[..len]);
-                bytes.freeze()
-            } else {
-                encode_value(val).into()
-            };
+            let previous = prior
+                .and_then(|r| {
+                    // The caller's column order may differ from storage order.
+                    // Most rows are dense, so try the ordinal before searching.
+                    r.cells
+                        .get(pos)
+                        .filter(|(column, _)| column == idx)
+                        .or_else(|| {
+                            r.cells
+                                .get(usize::from(*idx))
+                                .filter(|(column, _)| column == idx)
+                        })
+                        .or_else(|| {
+                            r.cells
+                                .binary_search_by_key(idx, |(column, _)| *column)
+                                .ok()
+                                .map(|i| &r.cells[i])
+                        })
+                })
+                .and_then(|(_, cell)| cell.value.as_ref());
+            let encoded = encode_cell_reusing(val, previous);
             let cell = match ttl {
                 Some(ttl_secs) => CellValue::expiring_bytes(
                     encoded,

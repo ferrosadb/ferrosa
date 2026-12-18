@@ -359,7 +359,7 @@ impl CacheHandle {
     pub(crate) fn scratch(&self, len: usize) -> std::io::Result<Option<WriteBuffer>> {
         self.cache.pool.take(len)
     }
-    fn reserve_entry(&self, chunk: usize) -> Option<Reservation> {
+    fn reserve_entry(&self, chunk: usize, allow_eviction: bool) -> Option<Reservation> {
         // Entry, Arc headers and conservative per-entry cold BTreeMap overhead.
         let bytes = (std::mem::size_of::<Entry>() + 256) as u64;
         let mut policy = self
@@ -373,7 +373,7 @@ impl CacheHandle {
                     return Some(charge);
                 }
             }
-            if !self.cache.evict_one(&mut policy) {
+            if !allow_eviction || !self.cache.evict_one(&mut policy) {
                 break;
             }
             self.cache.pool.trim_idle();
@@ -753,15 +753,20 @@ impl CacheHandle {
     /// evicting as any admission does, never reading the file, and published
     /// speculative so `unused_dropped_bytes` shows what no read ever took.
     /// `false` when the cache refused it (counted).
-    pub(crate) fn admit_written(&self, chunk: usize, bytes: &[u8]) -> bool {
+    pub(crate) fn admit_written(&self, chunk: usize, bytes: &[u8], allow_eviction: bool) -> bool {
         if self.cache.capacity == 0 || bytes.is_empty() {
             return false;
         }
-        let Some(charge) = self.reserve_entry(chunk) else {
+        let Some(charge) = self.reserve_entry(chunk, allow_eviction) else {
             self.cache.counters.refusals.fetch_add(1, Ordering::Relaxed);
             return false;
         };
-        let mut buffer = match self.cache.allocate(bytes.len()) {
+        let available = if allow_eviction {
+            self.cache.allocate(bytes.len())
+        } else {
+            self.cache.pool.take(bytes.len())
+        };
+        let mut buffer = match available {
             Ok(Some(buffer)) => buffer,
             Ok(None) => {
                 self.cache.counters.refusals.fetch_add(1, Ordering::Relaxed);
@@ -791,7 +796,7 @@ impl CacheHandle {
         demand: bool,
         fill: impl FnOnce(&mut [u8]) -> Result<usize>,
     ) -> Result<Option<ReadBuffer>> {
-        let Some(charge) = self.reserve_entry(chunk) else {
+        let Some(charge) = self.reserve_entry(chunk, true) else {
             self.cache.counters.refusals.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
@@ -961,6 +966,21 @@ mod coalesce_tests;
 mod tests {
     use super::*;
 
+    #[test]
+    fn compaction_preserves_hot_entries_at_capacity() {
+        let cache = ResidentCache::new(2 * 1024 * 1024).unwrap();
+        let hot = cache.handle();
+        let bytes = vec![42; 16384];
+        assert!(hot.admit_written(0, &bytes, true));
+        let output = cache.handle();
+        assert!(output.admit_written(0, &bytes, false));
+        for i in 1..512 {
+            output.admit_written(i, &bytes, false);
+        }
+        assert_eq!(cache.stats().evictions, 0);
+        assert!(hot.get(0).is_some());
+    }
+
     /// Write-through assumes nothing fits: a writer producing far more chunks
     /// than the cache holds evicts by LRU as it goes, stays within the budget,
     /// and leaves the newest chunks resident.
@@ -976,7 +996,7 @@ mod tests {
         let writer = cache.handle();
         let bytes = |c: usize| vec![(c % 251) as u8; CHUNK];
         for c in 0..CHUNKS {
-            writer.admit_written(c, &bytes(c));
+            writer.admit_written(c, &bytes(c), true);
             let stats = cache.stats();
             assert!(
                 stats.used_bytes <= stats.capacity_bytes,

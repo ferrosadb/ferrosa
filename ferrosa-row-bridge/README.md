@@ -5,6 +5,11 @@
 
 ## What this crate is
 
+`row::build_row_reusing` lets batched SQL inserts borrow the preceding
+storage row. Matching fixed-width and text cells share immutable bytes only
+after comparing the column index and encoded bytes. Each new row gets its own
+timestamps, TTLs and tombstones. A miss uses the regular encoder.
+
 A small, dependency-light crate that owns the **storage-row encode/decode** and
 the **`Partition` → result-row decomposition** that the CQL and Postgres
 front-ends *must* agree on exactly. The logic originally lived inside

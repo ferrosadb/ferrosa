@@ -71,6 +71,16 @@ Notes:
 
 ## INSERT (write path)
 
+COPY and INSERT share duplicate checks. The statement keeps the first key
+component inline. Composite keys spill into a vector and retain component
+order. A duplicate check borrows the converted SQL key for the overlay
+lookup and still checks committed storage on a miss.
+
+During commit, the overlay tracks every visited key, including deletions.
+Only rows that existed before the first mutation need a separate before-image
+entry. The prefetch cache still distinguishes a known absence from a key
+that has yet to be read.
+
 A single-row `INSERT INTO t (cols...) VALUES (literals...)`. Values are resolved
 to `CqlValue` by the target column's CQL type, then encoded with the SAME
 `ferrosa-row-bridge` builders the engine and CQL decode.

@@ -1340,7 +1340,7 @@ pub(crate) fn staged_overlay(
 /// than being rebuilt here, so a caller that visits many mutations of one table
 /// pays for them once.
 ///
-/// `before_images`, when supplied, records the **storage** before-image of every
+/// `before_images`, when supplied, records the **storage** before-image of every existing
 /// key this call had to read (i.e. every key the transaction's overlay did not
 /// already hold). A streaming caller can then attach the correct before-image to
 /// each partition's row-version metadata without a second storage read — the
@@ -1359,10 +1359,10 @@ fn commit_profile_enabled() -> bool {
 pub(crate) struct ApplyOutputs<'a> {
     /// Per-key partition bytes, when the caller needs them for the commit payload.
     pub partition_keys: Option<&'a mut std::collections::HashMap<Vec<Value>, Vec<u8>>>,
-    /// Before-image of every key this call had to read from storage, so a streaming
-    /// caller can attach it to that partition's row-version metadata instead of
-    /// reading the row a second time.
-    pub before_images: Option<&'a mut std::collections::HashMap<Vec<Value>, Option<Row>>>,
+    /// Only existing rows need a before-image. The overlay records every visited
+    /// key, including deletes, so missing rows never need a second key allocation.
+    /// The prefetch cache below still has to distinguish absent from unprobed.
+    pub before_images: Option<&'a mut std::collections::HashMap<Vec<Value>, Row>>,
     /// Batch-prefetched storage before-images, keyed by SQL key, produced by
     /// [`prefetch_before_images`] against ONE store-view snapshot.
     ///
@@ -1444,8 +1444,8 @@ where
                 // read below would return, but resolved once per key across a whole
                 // window of mutations against one store view (see
                 // `prefetch_before_images`).
-                if let Some(before) = before_images.as_deref_mut() {
-                    before.insert(key.clone(), cached.clone());
+                if let (Some(before), Some(row)) = (before_images.as_deref_mut(), cached.as_ref()) {
+                    before.insert(key.clone(), row.clone());
                 }
                 cached.clone()
             } else {
@@ -1457,8 +1457,8 @@ where
                     READ_IMAGE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     READ_IMAGE_NS.fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
                 }
-                if let Some(before) = before_images.as_deref_mut() {
-                    before.insert(key.clone(), image.clone());
+                if let (Some(before), Some(row)) = (before_images.as_deref_mut(), image.as_ref()) {
+                    before.insert(key.clone(), row.clone());
                 }
                 image
             };

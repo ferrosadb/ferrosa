@@ -1,7 +1,7 @@
 // Which caches a new SSTable goes through. Data arriving from clients (a
 // flush) is written through the OS page cache and the resident chunk cache,
 // so reads of what was just written, and the upload that follows the flush,
-// are served from memory. Compaction output goes into neither, so cleanup
+// are served from memory. Compaction output uses only spare resident capacity, so cleanup
 // cannot push hot data out.
 //
 // Included into `engine::tests`, so the engine test helpers (`test_schema`,
@@ -107,14 +107,8 @@ fn a_flushed_sstable_is_in_the_page_cache() {
     engine.shutdown().unwrap();
 }
 
-/// Mirror of the tests above: compaction is cleanup, not serving, so its output
-/// goes into no cache. It bypasses the page cache and loads none of its chunks
-/// into the chunk cache, so a compaction never pushes data reads are using out
-/// of memory. Write-through is on, as in production. The output starts cold;
-/// reads load the chunks they need.
-///
-/// RED before this change: the pre-publication warm loaded every chunk of the
-/// output into the chunk cache (`resident == total`).
+/// Compaction bypasses the OS cache while admitting decoded chunks into
+/// spare resident capacity. The published reader must not reload the file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_compaction_output_is_not_in_the_page_cache() {
     let dir = tempfile::tempdir().unwrap();
@@ -156,11 +150,9 @@ async fn a_compaction_output_is_not_in_the_page_cache() {
             .expect("the output is in the view");
         assert!(total > 1, "{} needs several chunks, has {total}", location.gen);
         assert_eq!(
-            resident, 0,
-            "a compaction output must load nothing into the chunk cache; {resident} of {total} \
-             chunks of {} are in it",
-            location.gen
+            resident, total, "missing write-through chunks in {}", location.gen
         );
+        assert_eq!(engine.with_table_store(&table_id(), |s| s.data_chunks_loaded_from_file_of(&location.gen)).flatten(), Some(0));
     }
     engine.shutdown().unwrap();
 }

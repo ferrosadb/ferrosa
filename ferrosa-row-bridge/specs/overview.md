@@ -34,6 +34,11 @@ pulling in the large `ferrosa-cql` crate.
 
 ## Data flow
 
+`row::build_row_reusing` lets batched SQL inserts borrow the preceding
+storage row. Matching fixed-width and text cells share immutable bytes only
+after comparing the column index and encoded bytes. Each new row gets its own
+timestamps, TTLs and tombstones. A miss uses the regular encoder.
+
 **Write path** (front-end → storage): a parsed value → `encode_value` → cell
 bytes; partition-key values → `build_decorated_key` (single bare; composite
 length-prefixed `[2-byte len][bytes][0x00]`); regular cells + clustering →

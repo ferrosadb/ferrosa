@@ -203,12 +203,13 @@ skips the opt-in) keeps working.
    overflow reads uncached and is counted. Leaders recheck gathered and
    speculative chunks after claiming them, then read only contiguous
    missing ranges, including when the leader itself hit the cache.
-8. **A flush writes through; compaction writes cold (ST-28).**
+8. **Flush and compaction admission (ST-28).**
    `WriteOptions::output_cache`: `WriteThrough` admits each data chunk to the
    resident cache from the writer's bytes as it is produced (speculative,
    evicting by LRU, never reading the file); the published reader adopts them
    (`SSTableReader::adopt_written_chunks`). `Bypass` writes around the page
-   cache and admits nothing. The pre-publication warm that read each new file
+   cache and admits nothing. Compaction uses `DirectWriteThrough` for direct
+   writes with opportunistic admission that cannot evict serving entries. The pre-publication warm that read each new file
    back whole is removed.
 
 ## Compression into caller-owned buffers (T-036)

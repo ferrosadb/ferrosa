@@ -536,11 +536,12 @@ mod tests {
         let mem = SkipListMemtable::new();
         let schema = test_schema();
         let key = make_key("pk1");
-        mem.put(&key, Arc::new(make_row(0, b"hello", 1000)), &schema)
-            .unwrap();
+        let row = Arc::new(make_row(0, b"hello", 1000));
+        mem.put(&key, Arc::clone(&row), &schema).unwrap();
         let result = mem.get(&key).unwrap();
         assert!(result.is_some());
         let partition = result.unwrap();
+        assert!(Arc::ptr_eq(&partition.rows[0], &row));
         assert_eq!(
             partition.rows[0].cells[0].1.value.as_deref(),
             Some(b"hello".as_slice())

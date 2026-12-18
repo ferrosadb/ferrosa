@@ -860,6 +860,89 @@ mod tests {
     }
 
     #[test]
+    fn copy_cost_repeated_cells_only_allocate_the_row_vector() {
+        use ferrosa_common::CqlValue;
+        use ferrosa_row_bridge::RowKey;
+        let values = [
+            (0, CqlValue::Int(7)),
+            (1, CqlValue::Text("repeated".into())),
+        ];
+        let first = ferrosa_row_bridge::build_row(&values, RowKey::partition(), 41, None);
+        let mut result = None;
+        let calls = crate::mvcc::tests::allocation_probe::count(|| {
+            result = Some(ferrosa_row_bridge::row::build_row_reusing(
+                &values,
+                RowKey::partition(),
+                42,
+                None,
+                Some(&first),
+            ));
+        });
+        let row = result.unwrap();
+        assert_eq!(calls, 1);
+        for (new, old) in row.cells.iter().zip(&first.cells) {
+            assert_eq!(new.1.timestamp, 42);
+            assert_eq!(
+                new.1.value.as_ref().unwrap().as_ptr(),
+                old.1.value.as_ref().unwrap().as_ptr()
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_cells_follow_storage_order_when_input_columns_are_reversed() {
+        use ferrosa_common::CqlValue;
+        use ferrosa_row_bridge::{row::build_row_reusing, RowKey};
+        let input = [(1, CqlValue::Int(7)), (0, CqlValue::Int(0))];
+        let a = ferrosa_row_bridge::build_row(&input, RowKey::partition(), 10, None);
+        let b = build_row_reusing(&input, RowKey::partition(), 11, None, Some(&a));
+        for (old, new) in a.cells.iter().zip(&b.cells) {
+            assert_eq!(old.0, new.0);
+            assert_eq!(
+                old.1.value.as_ref().unwrap().as_ptr(),
+                new.1.value.as_ref().unwrap().as_ptr()
+            );
+        }
+    }
+
+    #[test]
+    fn row_sharing_does_not_reuse_metadata_or_stale_values() {
+        use ferrosa_common::CqlValue;
+        use ferrosa_row_bridge::{row::build_row_reusing, RowKey};
+        let prior = ferrosa_row_bridge::build_row(
+            &[
+                (0, CqlValue::Int(1)),
+                (1, CqlValue::Text("before".into())),
+                (2, CqlValue::Int(9)),
+            ],
+            RowKey::partition(),
+            41,
+            Some(30),
+        );
+        let changed = build_row_reusing(
+            &[
+                (0, CqlValue::Int(1)),
+                (1, CqlValue::Text("after".into())),
+                (2, CqlValue::Null),
+            ],
+            RowKey::partition(),
+            42,
+            None,
+            Some(&prior),
+        );
+        assert_eq!(changed.cells[0].1.ttl, 0);
+        assert_eq!(
+            changed.cells[1].1.value.as_deref(),
+            Some(b"after".as_slice())
+        );
+        assert!(changed.cells[2].1.value.is_none());
+        assert_eq!(
+            prior.cells[1].1.value.as_deref(),
+            Some(b"before".as_slice())
+        );
+    }
+
+    #[test]
     fn copy_cost_allocation_profile() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -903,6 +986,11 @@ mod tests {
             copy_counts(&crate::storage_provider::PARTITION_COPIES).await,
             [0, 0, 0]
         );
+    }
+
+    #[tokio::test]
+    async fn copy_cost_fresh_keys_need_no_before_entries() {
+        assert_eq!(copy_counts(&crate::query::BEFORE_ENTRIES).await, [0, 0, 0]);
     }
 
     async fn copy_counts(

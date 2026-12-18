@@ -14320,7 +14320,12 @@ impl StorageEngine {
             let open_gen = output.id.clone();
             let open_dir = output.path.clone();
             let reader = match Self::offload_blocking(move || {
-                Self::open_sstable_from_dir(&open_dir, &open_gen).map(Arc::new)
+                Self::open_sstable_from_dir(&open_dir, &open_gen).map(|mut reader| {
+                    if let Some(written) = result.written {
+                        reader.adopt_written_chunks(written);
+                    }
+                    Arc::new(reader)
+                })
             })
             .await
             {
@@ -44962,10 +44967,27 @@ mod tests {
         );
 
         // Reads must still return both rows after the swap.
+        let gen = &engine.table_live_sstables(&tid)[0].gen;
+        let residency = engine
+            .with_table_store(&tid, |s| s.resident_data_chunks_of(gen))
+            .flatten()
+            .unwrap();
+        assert!(residency.1 > 0);
+        assert_eq!(
+            residency.0, residency.1,
+            "the promoted reader must inherit the writer's chunks"
+        );
         let r1 = engine.read(&tid, &make_key("k1")).unwrap();
         assert!(r1.is_some(), "k1 must be readable after swap");
         let r2 = engine.read(&tid, &make_key("k2")).unwrap();
         assert!(r2.is_some(), "k2 must be readable after swap");
+        assert_eq!(
+            engine
+                .with_table_store(&tid, |s| s.data_chunks_loaded_from_file_of(gen))
+                .flatten(),
+            Some(0),
+            "the first two point reads must not reload compacted data"
+        );
     }
 
     #[tokio::test]
