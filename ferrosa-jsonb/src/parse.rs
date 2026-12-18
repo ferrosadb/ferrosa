@@ -1,3 +1,17 @@
+// Copyright (C) 2026, Ferrosa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Module: streaming RFC 8259 JSON text parser feeding `JsonbBuilder` (T-103,
 //! D2, D6b, D14, FM-01, FM-03, FM-04, FM-16, JB-D5, JB-T7).
 //! Correctness: correct when the order is input size, then a bracket-depth

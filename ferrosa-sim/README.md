@@ -45,3 +45,15 @@ model](../verification/tla/raft.tla).
 Previous · [Finding a cycle in observed transactions](../ferrosa-jepsen/elle-checker/README.md)
 
 Next · [Matching proof assumptions to code](../verification/lean4/README.md)
+
+---
+
+Copyright (C) 2026, Ferrosa, Inc.
+
+Licensed under the [Apache License, Version 2.0](../LICENSE). See [NOTICE](../NOTICE).
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.

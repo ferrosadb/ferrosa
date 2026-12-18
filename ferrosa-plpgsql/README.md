@@ -47,3 +47,15 @@ into the sandbox.
 Previous · [Portals and transaction snapshots](../ferrosa-postgres/README.md)
 
 Next · [When counting can skip row construction](../ferrosa-sql/README.md)
+
+---
+
+Copyright (C) 2026, Ferrosa, Inc.
+
+Licensed under the [Apache License, Version 2.0](../LICENSE). See [NOTICE](../NOTICE).
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.

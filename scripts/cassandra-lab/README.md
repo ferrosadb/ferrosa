@@ -71,3 +71,15 @@ See [proof scope](proof/README.md).
 Previous · [Reading an upstream example as a test](../../cassandra/README.md)
 
 Next · [Who owns the end of a range?](proof/README.md)
+
+---
+
+Copyright (C) 2026, Ferrosa, Inc.
+
+Licensed under the [Apache License, Version 2.0](../../LICENSE). See [NOTICE](../../NOTICE).
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.

@@ -1,4 +1,18 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # Run `USING DEADLINE` against a real three-node cluster through the Rust driver.
 #
 #   scripts/lwt-deadline-cluster.sh <ferrosa binary> <lwt_deadline_probe binary>
@@ -17,7 +31,7 @@
 # published on the host: the probe runs inside the cluster's network.
 set -euo pipefail
 
-[ $# -eq 2 ] || { sed -n '2,18p' "$0"; exit 2; }
+[ $# -eq 2 ] || { sed -n '16,32p' "$0"; exit 2; }
 FERROSA="$(realpath "$1")"
 PROBE="$(realpath "$2")"
 PROJECT="${PROJECT:-ferrosa-smoke-deadline}"
