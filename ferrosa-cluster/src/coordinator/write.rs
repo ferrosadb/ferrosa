@@ -375,6 +375,7 @@ impl ReplicaOutcome for (ReplicaResult, String) {
 /// What the replica writes still pending after the coordinator stops waiting
 /// need in order to be hinted, and the drainer that will poll them.
 struct StragglerHint {
+    incarnation: Option<uuid::Uuid>,
     drainer: Arc<PostQuorumDrainer>,
     hint_store: Option<Arc<crate::hints::HintStore>>,
     table_id: TableId,
@@ -394,7 +395,7 @@ fn should_refresh_peer_pool(err: &str) -> bool {
 impl ClusterCoordinator {
     fn store_hints_with_store(
         hint_store: Option<&Arc<crate::hints::HintStore>>,
-        table_id: &TableId,
+        (table_id, incarnation): (&TableId, Option<uuid::Uuid>),
         key: &DecoratedKey,
         body: &[u8],
         timestamp: i64,
@@ -422,7 +423,7 @@ impl ClusterCoordinator {
         };
 
         let hint_key = key.key.as_bytes().to_vec();
-        let hint_row = body.to_vec();
+        let hint_row = crate::hints::bind_hint(incarnation, body);
         for peer_id in &peers {
             if let Err(e) = hint_store.store(
                 *peer_id,
@@ -448,7 +449,7 @@ impl ClusterCoordinator {
 
     fn store_hints_for_replicas(
         &self,
-        table_id: &TableId,
+        (table_id, incarnation): (&TableId, Option<uuid::Uuid>),
         key: &DecoratedKey,
         body: &[u8],
         timestamp: i64,
@@ -457,7 +458,7 @@ impl ClusterCoordinator {
     ) -> crate::error::Result<()> {
         Self::store_hints_with_store(
             self.hint_store.as_ref(),
-            table_id,
+            (table_id, incarnation),
             key,
             body,
             timestamp,
@@ -491,13 +492,14 @@ impl ClusterCoordinator {
     /// The hint context for a write with remote replicas.
     fn straggler_hint(
         &self,
-        table_id: &TableId,
+        (table_id, incarnation): (&TableId, Option<uuid::Uuid>),
         key: &DecoratedKey,
         body: &Bytes,
         timestamp: i64,
         reason: &'static str,
     ) -> StragglerHint {
         StragglerHint {
+            incarnation,
             drainer: Arc::clone(&self.post_quorum_drainer),
             hint_store: self.hint_store.clone(),
             table_id: table_id.clone(),
@@ -697,6 +699,10 @@ impl ClusterCoordinator {
         let has_remote = replica_targets
             .iter()
             .any(|(replica_id, _)| *replica_id != self.local_node_id);
+        let incarnation = row
+            .columns
+            .table_uuid
+            .or_else(|| self.storage.column_layout(table_id).ok()?.table_uuid);
         let body = if has_remote {
             // The row is only borrowed: it is moved into the local replica write
             // below, so encoding must not take ownership of it either.
@@ -820,7 +826,7 @@ impl ClusterCoordinator {
             .collect();
         if let Some(body) = &body {
             fan_out.hint_if_abandoned(self.straggler_hint(
-                table_id,
+                (table_id, incarnation),
                 key,
                 body,
                 timestamp,
@@ -851,7 +857,7 @@ impl ClusterCoordinator {
                 if !failed_replicas.is_empty() {
                     if let Some(ref body) = body {
                         self.store_hints_for_replicas(
-                            table_id,
+                            (table_id, incarnation),
                             key,
                             body,
                             timestamp,
@@ -884,7 +890,7 @@ impl ClusterCoordinator {
         if !failed_replicas.is_empty() {
             if let Some(ref body) = body {
                 self.store_hints_for_replicas(
-                    table_id,
+                    (table_id, incarnation),
                     key,
                     body,
                     timestamp,
@@ -1182,6 +1188,10 @@ impl ClusterCoordinator {
         // Build the mutation payload. Encoded from borrowed parts: the row is
         // needed owned by the local replica write below, so it is not cloned
         // into a throwaway Mutation just to be serialized.
+        let incarnation = row
+            .columns
+            .table_uuid
+            .or_else(|| self.storage.column_layout(table_id).ok()?.table_uuid);
         let body = encode_single_row(table_id, key, &row, timestamp);
 
         let replica_targets: Vec<ReplicaWriteTarget> = replicas
@@ -1309,7 +1319,7 @@ impl ClusterCoordinator {
                 })
                 .collect();
         fan_out.hint_if_abandoned(self.straggler_hint(
-            table_id,
+            (table_id, incarnation),
             key,
             &body,
             timestamp,
@@ -1341,7 +1351,7 @@ impl ClusterCoordinator {
             if satisfied {
                 if !failed_replicas.is_empty() {
                     self.store_hints_for_replicas(
-                        table_id,
+                        (table_id, incarnation),
                         key,
                         &body,
                         timestamp,
@@ -1363,7 +1373,7 @@ impl ClusterCoordinator {
         // so replay can fix divergence when nodes recover.
         if !failed_replicas.is_empty() {
             self.store_hints_for_replicas(
-                table_id,
+                (table_id, incarnation),
                 key,
                 &body,
                 timestamp,
@@ -1412,7 +1422,7 @@ async fn drain_post_quorum<T: ReplicaOutcome>(
         let failed_count = failed_replicas.len();
         if let Err(e) = ClusterCoordinator::store_hints_with_store(
             hint.hint_store.as_ref(),
-            &hint.table_id,
+            (&hint.table_id, hint.incarnation),
             &hint.key,
             &hint.body,
             hint.timestamp,

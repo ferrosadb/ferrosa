@@ -448,6 +448,19 @@ impl Iterator for HintDrain {
 // Tests
 // ---------------------------------------------------------------------------
 
+// A mutation starts with a nonempty keyspace. Reserve zero length for
+// this on-disk-only envelope so legacy readers fail closed.
+const BOUND_HINT: &[u8] = b"\0\0H1";
+
+pub(crate) fn bind_hint(id: Option<Uuid>, body: &[u8]) -> Vec<u8> {
+    let Some(id) = id else { return body.to_vec() };
+    let mut stored = Vec::with_capacity(BOUND_HINT.len() + 16 + body.len());
+    stored.extend_from_slice(BOUND_HINT);
+    stored.extend_from_slice(id.as_bytes());
+    stored.extend_from_slice(body);
+    stored
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

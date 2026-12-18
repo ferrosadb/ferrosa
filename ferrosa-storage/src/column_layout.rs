@@ -81,6 +81,9 @@ struct LayoutColumn {
 /// A table's columns in flat-ordinal order.
 #[derive(Debug, Clone)]
 pub struct ColumnLayout {
+    /// Local planning metadata for hints. Excluded from column equivalence
+    /// and the network layout trailer. A decoded trailer has no trusted id.
+    pub table_uuid: Option<uuid::Uuid>,
     columns: Box<[LayoutColumn]>,
     static_count: usize,
     encoded: Bytes,
@@ -147,7 +150,12 @@ pub enum UnknownColumn {
 
 impl ColumnLayout {
     pub fn from_schema(schema: &TableSchema) -> Result<Self, LayoutError> {
-        Self::from_columns(&schema.static_columns, &schema.regular_columns)
+        let mut layout = Self::from_columns(&schema.static_columns, &schema.regular_columns)?;
+        layout.table_uuid = schema
+            .extensions
+            .get(ferrosa_schema::TABLE_ID_EXTENSION)
+            .and_then(|value| value.parse().ok());
+        Ok(layout)
     }
 
     /// The columns a statement planned from `table` numbers its cells by. Take
@@ -157,7 +165,10 @@ impl ColumnLayout {
     ) -> ferrosa_common::Result<Arc<Self>> {
         let (statics, regulars) = table.storage_columns();
         Self::from_columns(&statics, &regulars)
-            .map(Arc::new)
+            .map(|mut layout| {
+                layout.table_uuid = Some(table.id);
+                Arc::new(layout)
+            })
             .map_err(|e| {
                 ferrosa_common::Error::InvalidData(format!(
                     "{}.{}: {e}",
@@ -193,6 +204,7 @@ impl ColumnLayout {
         let columns: Box<[LayoutColumn]> = statics.iter().chain(regulars).map(column).collect();
         let encoded = encode(&columns, statics.len())?;
         Ok(Self {
+            table_uuid: None,
             columns,
             static_count: statics.len(),
             encoded,
@@ -492,6 +504,7 @@ fn decode(bytes: &[u8]) -> Result<ColumnLayout, LayoutError> {
         return Err(LayoutError::Malformed("bytes after the last column"));
     }
     Ok(ColumnLayout {
+        table_uuid: None,
         columns: columns.into_boxed_slice(),
         static_count,
         encoded: Bytes::copy_from_slice(bytes),

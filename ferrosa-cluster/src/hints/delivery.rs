@@ -131,6 +131,40 @@ impl<'a> DroppedTables<'a> {
 /// Stateless namespace for the hint delivery background loop.
 pub struct HintDeliveryTask;
 
+/// Compare the original identity before rebasing column ordinals. Never
+/// infer an incarnation from a client-supplied mutation timestamp.
+fn hint_frame(
+    storage: &StorageEngine,
+    table: &TableId,
+    row: Vec<u8>,
+) -> Result<Option<Bytes>, String> {
+    if let Some(rest) = row.strip_prefix(super::BOUND_HINT) {
+        let id = Uuid::from_slice(rest.get(..16).ok_or("short hint identity")?)
+            .map_err(|e| e.to_string())?;
+        let current = storage
+            .column_layout(table)
+            .map_err(|e| e.to_string())?
+            .table_uuid
+            .ok_or("missing local table identity")?;
+        if current != id {
+            return Ok(None);
+        }
+        return Ok(Some(Bytes::from(row).slice(super::BOUND_HINT.len() + 16..)));
+    }
+    // A pre-upgrade hint is ambiguous after a name has been reused.
+    // Keep it on disk for repair instead of risking resurrection.
+    use ferrosa_storage::table_drops::{ledger_key, load};
+    if load(storage.data_dir())
+        .map_err(|e| e.to_string())?
+        .contains_key(&ledger_key(table.keyspace(), table.table()))
+    {
+        return Err(format!(
+            "legacy hint for reused table {table} requires repair"
+        ));
+    }
+    Ok(Some(Bytes::from(row)))
+}
+
 impl HintDeliveryTask {
     /// Replay all stored hints for `peer_id` and clean up on success.
     ///
@@ -176,15 +210,27 @@ impl HintDeliveryTask {
             }
 
             // Send each hint in the batch.
-            for hint in &batch {
-                if dropped_tables.discard(peer_id, hint) {
+            for hint in batch {
+                if dropped_tables.discard(peer_id, &hint) {
                     continue;
                 }
                 // The `row` field stores the encoded mutation the coordinator
                 // forwarded, with the column layout it had then. A column
                 // dropped since is taken out here: the peer would refuse it
                 // for good and block every later hint.
-                let body = match rebase_stored(&storage, &Bytes::from(hint.row.clone())) {
+                let table = TableId::new(&hint.keyspace, &hint.table);
+                let frame = match hint_frame(&storage, &table, hint.row) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => {
+                        crate::coordinator::metrics::inc_hint_discarded_dropped_table();
+                        continue;
+                    }
+                    Err(reason) => {
+                        tracing::error!(%peer_id, %table, %reason, "retaining unresolved hint");
+                        return;
+                    }
+                };
+                let body = match rebase_stored(&storage, &frame) {
                     Ok(body) => body,
                     Err(reason) => {
                         tracing::error!(
@@ -558,6 +604,62 @@ mod tests {
             found.is_none(),
             "a row of the dropped table came back in the new table of the same name: {found:?}"
         );
+        server.shutdown(Duration::from_millis(50)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hints_keep_only_the_matching_incarnation() {
+        let (local_dir, peer_dir, hints_dir) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let local = engine_with_tables(local_dir.path(), &["t"]);
+        let remote = engine_with_tables(peer_dir.path(), &["t"]);
+        let (peer, peers, server) = peer_serving(&remote).await;
+        let store = make_store(&hints_dir);
+        let table = TableId::new("ks", "t");
+        let old = local.column_layout(&table).unwrap().table_uuid.unwrap();
+        let new = Uuid::new_v4();
+        for engine in [&local, &remote] {
+            let mut schema = engine.table_schema(&table).unwrap();
+            engine.unregister_table(&table).unwrap();
+            schema
+                .extensions
+                .insert(ferrosa_schema::TABLE_ID_EXTENSION.into(), new.to_string());
+            engine.register_table(schema).unwrap();
+        }
+        let body = crate::pair::coordinator::encode_mutation(&one_row_mutation("t"));
+        assert!(
+            hint_frame(&local, &table, crate::hints::bind_hint(Some(old), &body))
+                .unwrap()
+                .is_none()
+        );
+        for id in [old, new] {
+            store
+                .store(
+                    peer,
+                    "ks",
+                    "t",
+                    vec![1, 2, 3],
+                    crate::hints::bind_hint(Some(id), &body),
+                    1000,
+                )
+                .unwrap();
+        }
+        HintDeliveryTask::run(
+            peer,
+            store.clone(),
+            peers,
+            local.clone(),
+            &HintConfig::default(),
+        )
+        .await;
+        assert!(remote
+            .read(&table, &one_row_mutation("t").key)
+            .unwrap()
+            .is_some());
+        assert_eq!(store.pending_count(peer), 0);
         server.shutdown(Duration::from_millis(50)).await;
     }
 
