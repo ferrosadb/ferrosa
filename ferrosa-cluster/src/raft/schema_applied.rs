@@ -86,7 +86,10 @@ fn decode_request(body: &[u8]) -> Result<(u64, Duration), String> {
         .map_err(|_| format!("a schema-applied request has 16 bytes, got {}", body.len()))?;
     let (index, round) = words.split_at(8);
     let word = |b: &[u8]| b.iter().fold(0u64, |n, byte| (n << 8) | u64::from(*byte));
-    Ok((word(index), Duration::from_millis(word(round)).min(MAX_ROUND)))
+    Ok((
+        word(index),
+        Duration::from_millis(word(round)).min(MAX_ROUND),
+    ))
 }
 
 fn decode_response(message: Message) -> Result<u64, String> {
@@ -108,7 +111,9 @@ fn decode_response(message: Message) -> Result<u64, String> {
 pub enum Round {
     Applied,
     /// Not yet, at the end of the round: ask again.
-    NotYet { applied: u64 },
+    NotYet {
+        applied: u64,
+    },
     /// An older build, which cannot be asked.
     Older,
     /// The request failed. Asked again at the next liveness event.
@@ -166,6 +171,56 @@ pub(crate) struct PeerVoters<'a> {
 }
 
 impl PeerVoters<'_> {
+    /// Catch up to a point the current leader has applied before reopening
+    /// a recovered node. A log tail may contain uncommitted entries, so use
+    /// the leader's applied index instead of waiting for the local log end.
+    pub(crate) async fn await_rejoin(&self, raft: &FerrosRaft) -> bool {
+        let mut changes = raft.metrics();
+        loop {
+            let (leader, term, own) = {
+                let m = changes.borrow_and_update();
+                (m.current_leader, m.current_term, m.id)
+            };
+            if let Some(leader) = leader {
+                if leader == own {
+                    return true;
+                }
+                if let Some(host) = self.host(leader) {
+                    if let Some(caps) = self.peers.peer_capabilities(host).await {
+                        if caps & ferrosa_net::handshake::CAP_SCHEMA_APPLIED == 0 {
+                            tracing::warn!(
+                                leader,
+                                "older leader cannot report the applied schema index"
+                            );
+                            return true;
+                        }
+                        let request = Message::SchemaAppliedRequest(encode_request(0, ROUND));
+                        if let Ok(message) = self.peers.send(host, request, Lane::Data).await {
+                            if let Ok(index) = decode_response(message) {
+                                if raft
+                                    .wait(Some(MAX_ROUND))
+                                    .applied_index_at_least(Some(index), "rejoin schema")
+                                    .await
+                                    .is_ok()
+                                {
+                                    let m = changes.borrow();
+                                    if m.current_term == term && m.current_leader == Some(leader) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // A peer may reconnect without a change of leader.
+            tokio::select! {
+                result=changes.changed()=>if result.is_err(){return false;},
+                ()=tokio::time::sleep(ROUND)=>{}
+            }
+        }
+    }
+
     fn host(&self, node_id: u64) -> Option<Uuid> {
         self.node_map
             .read()
@@ -249,7 +304,9 @@ pub(crate) async fn majority_lost(voters: &dyn DdlVoters, raft: &FerrosRaft) -> 
     loop {
         let mut events = voters.subscribe();
         if let Some((required, reachable)) = majority_unreachable(voters, raft).await {
-            return format!("only {reachable} of the {required} voters a commit needs are reachable");
+            return format!(
+                "only {reachable} of the {required} voters a commit needs are reachable"
+            );
         }
         if !events.liveness_changed().await {
             return "this node is shutting down".to_string();
@@ -326,8 +383,7 @@ pub async fn confirm_applied(voters: &dyn DdlVoters, raft: &FerrosRaft, index: u
         }
     }
     let outcomes =
-        futures::future::join_all(others.iter().map(|id| wait_for_voter(voters, *id, index)))
-            .await;
+        futures::future::join_all(others.iter().map(|id| wait_for_voter(voters, *id, index))).await;
     for (node_id, outcome) in others.iter().zip(outcomes) {
         match outcome {
             VoterOutcome::Applied => {}

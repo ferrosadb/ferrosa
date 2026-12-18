@@ -1240,8 +1240,11 @@ impl TestCluster {
     /// reachable unless [`Self::set_lost`] lost it, and is asked directly
     /// whether its state machine has applied an index.
     pub fn voters_for(&self, node_id: u64) -> HarnessVoters {
-        let mut rafts: Vec<(u64, Arc<FerrosRaft>)> =
-            self.nodes.iter().map(|n| (n.node_id, n.raft.clone())).collect();
+        let mut rafts: Vec<(u64, Arc<FerrosRaft>)> = self
+            .nodes
+            .iter()
+            .map(|n| (n.node_id, n.raft.clone()))
+            .collect();
         rafts.extend(
             self.extra_nodes
                 .lock()

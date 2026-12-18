@@ -211,9 +211,12 @@ async fn a_refused_drop_keyspace_surfaces_and_leaves_the_core_serving() {
     {
         let _restore = make_undeletable(&table_dir);
 
-        let drop =
-            execute_via_raft(&leader_raft, &DdlOperation::DropKeyspace(KS.to_string()), &voters)
-                .await;
+        let drop = execute_via_raft(
+            &leader_raft,
+            &DdlOperation::DropKeyspace(KS.to_string()),
+            &voters,
+        )
+        .await;
         let refusal = drop.expect_err(
             "a DROP KEYSPACE whose table unregistration was refused must fail loud \
              to the client, but the cluster route reported success",

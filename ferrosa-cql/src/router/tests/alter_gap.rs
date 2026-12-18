@@ -111,6 +111,7 @@ impl Fixture {
         let row = read_lwt_row(
             &self.state,
             &LwtRow {
+                deadline: None,
                 ks: "ks",
                 table_meta: table,
                 table_id: &table_id(),

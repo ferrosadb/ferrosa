@@ -299,8 +299,14 @@ impl DdlPath {
                     peers: peer_manager,
                     node_map,
                 };
-                let committed = match route_ddl(raft, &op, resolve, &voters, AfterCommit::WaitForVoters)
-                    .await
+                let committed = match route_ddl(
+                    raft,
+                    &op,
+                    resolve,
+                    &voters,
+                    AfterCommit::WaitForVoters,
+                )
+                .await
                 {
                     // This node led: it has applied the DDL (client_write awaits
                     // that), and every other voter has applied it or was lost.
@@ -1446,8 +1452,7 @@ impl ferrosa_net::rpc::handler::RpcHandler for ClusterDdlForwardHandler {
                     Some(uuid) => {
                         // A relay: the original forwarder waits for itself and
                         // for the voters once it has the committed index.
-                        match forward_ddl_to_leader(None, &self.peer_manager, uuid, &op).await
-                        {
+                        match forward_ddl_to_leader(None, &self.peer_manager, uuid, &op).await {
                             // Relay the leader's committed index back to the
                             // original forwarder so it can wait for its own apply.
                             Ok(committed) => HandlerOutcome::Reply(Message::PairDdlAck(

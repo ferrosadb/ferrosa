@@ -171,7 +171,9 @@ struct Fixture {
 }
 
 /// Serve a follower's handlers the way its node does.
-fn follower_handlers(raft: Arc<FerrosRaft>) -> (Arc<HandlerRegistry>, Arc<AtomicUsize>, Arc<Notify>) {
+fn follower_handlers(
+    raft: Arc<FerrosRaft>,
+) -> (Arc<HandlerRegistry>, Arc<AtomicUsize>, Arc<Notify>) {
     let (tx, lazy) = LazyRaft::channel();
     tx.send(Some(raft)).expect("the handler holds the receiver");
     let asked = Arc::new(AtomicUsize::new(0));
@@ -250,7 +252,9 @@ async fn fixture_advertising(capabilities: u32) -> Fixture {
         cluster,
         path,
         leader,
-        followers: followers.try_into().unwrap_or_else(|_| panic!("two followers")),
+        followers: followers
+            .try_into()
+            .unwrap_or_else(|_| panic!("two followers")),
         heartbeat,
     }
 }
@@ -294,7 +298,11 @@ async fn a_ddl_is_not_done_until_a_lagging_follower_has_applied_it() {
     let path = Arc::clone(&fx.path);
     let ddl = tokio::spawn(async move { path.execute(create_keyspace()).await });
     // Asked, answered "not yet" at the end of its round, asked again.
-    within("the lagging follower being asked twice", lagging.asked_at_least(2)).await;
+    within(
+        "the lagging follower being asked twice",
+        lagging.asked_at_least(2),
+    )
+    .await;
     assert!(
         fx.has_keyspace(fx.followers[0].node_id).await,
         "precondition: the DDL committed and the other follower applied it"
@@ -346,9 +354,12 @@ async fn a_lost_follower_does_not_delay_a_ddl() {
     })
     .await;
 
-    within("a DDL with one follower lost", fx.path.execute(create_keyspace()))
-        .await
-        .expect("a DDL commits with two of three voters");
+    within(
+        "a DDL with one follower lost",
+        fx.path.execute(create_keyspace()),
+    )
+    .await
+    .expect("a DDL commits with two of three voters");
     // Read through the guard: the held state machine's lock is the guard.
     assert!(
         !held.state().keyspaces.contains_key(KS),
@@ -400,9 +411,12 @@ async fn an_older_voter_is_not_asked_and_does_not_delay_a_ddl() {
     let older = &fx.followers[1];
     let held = fx.machine(older.node_id).hold_apply().await;
 
-    within("a DDL with an older voter held", fx.path.execute(create_keyspace()))
-        .await
-        .expect("the DDL committed");
+    within(
+        "a DDL with an older voter held",
+        fx.path.execute(create_keyspace()),
+    )
+    .await
+    .expect("the DDL committed");
     assert_eq!(
         older.asked.load(Ordering::SeqCst),
         0,

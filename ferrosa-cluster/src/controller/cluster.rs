@@ -3675,6 +3675,12 @@ impl ModeController {
                     // replaced the pair handler at the start of this transition
                     // (`LazyClusterDdlForwardHandler`), so a forward that raced
                     // this point was proposed through Raft, not applied locally.
+                    if has_recovered_topology_state {
+                        let voters=crate::raft::schema_applied::PeerVoters {
+                            peers:&peer_manager_for_ddl, node_map:&node_map_for_ddl,
+                        };
+                        if !voters.await_rejoin(&raft_arc).await { return; }
+                    }
                     let peers_for_drain = Arc::clone(&peer_manager_for_ddl);
                     let node_map_for_drain = Arc::clone(&node_map_for_ddl);
                     ddl_path.store(Arc::new(DdlPath::Cluster {

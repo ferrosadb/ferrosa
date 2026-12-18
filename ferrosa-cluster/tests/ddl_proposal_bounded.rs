@@ -166,8 +166,7 @@ async fn a_leader_without_a_reachable_majority_refuses_before_proposing() {
 /// RED before t_3c5eef9f's rework: `DdlProposalNotAgreed` ("not committed")
 /// after the 5 s budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn losing_the_majority_after_proposing_gives_outcome_unknown_and_the_change_commits_later(
-) {
+async fn losing_the_majority_after_proposing_gives_outcome_unknown_and_the_change_commits_later() {
     let p = pinned().await;
     for follower in p.followers {
         p.cluster.isolate_by_node_id(follower);
@@ -264,7 +263,11 @@ async fn a_ddl_waits_for_a_stuck_connected_voter_and_not_for_a_lost_one() {
     );
     // The stuck voter answered "not yet" and was asked again: the DDL did not
     // take the first answer as final.
-    within("the stuck voter being asked twice", voters.wait_for_asks(stuck, 2)).await;
+    within(
+        "the stuck voter being asked twice",
+        voters.wait_for_asks(stuck, 2),
+    )
+    .await;
     assert!(
         !ddl.is_finished(),
         "the DDL answered while a connected voter had not applied it"
@@ -313,10 +316,13 @@ async fn a_waiting_ddl_does_not_hold_up_the_next_one() {
     )
     .await;
 
-    let second = within("the second DDL, while the first waits", spawn("second_waiting_ks"))
-        .await
-        .expect("no panic")
-        .expect("second committed");
+    let second = within(
+        "the second DDL, while the first waits",
+        spawn("second_waiting_ks"),
+    )
+    .await
+    .expect("no panic")
+    .expect("second committed");
     assert!(second > first_index, "the second DDL is the later entry");
     assert!(
         !first.is_finished(),
@@ -368,7 +374,10 @@ async fn a_dropped_ddl_ends_its_wait_and_leaves_nothing_behind() {
 
     ddl.abort();
     let ended = ddl.await;
-    assert!(ended.is_err_and(|e| e.is_cancelled()), "the wait was cancelled");
+    assert!(
+        ended.is_err_and(|e| e.is_cancelled()),
+        "the wait was cancelled"
+    );
     assert_eq!(
         Arc::strong_count(&voters),
         1,
@@ -404,10 +413,9 @@ async fn a_proposal_truncated_by_a_new_leader_is_answered_as_not_committed() {
     let old = p.leader;
     let new_leader = within(
         "the followers electing a new leader",
-        follower_raft.wait(None).metrics(
-            |m| m.current_leader.is_some_and(|l| l != old),
-            "new leader",
-        ),
+        follower_raft
+            .wait(None)
+            .metrics(|m| m.current_leader.is_some_and(|l| l != old), "new leader"),
     )
     .await
     .expect("metrics channel open")
@@ -424,7 +432,11 @@ async fn a_proposal_truncated_by_a_new_leader_is_answered_as_not_committed() {
         "a truncated proposal is answered ForwardToLeader (never committed): {err:?}"
     );
     let new_raft = p.cluster.raft_for_node_id(new_leader).expect("raft");
-    let new_index = new_raft.metrics().borrow().last_applied.map_or(0, |l| l.index);
+    let new_index = new_raft
+        .metrics()
+        .borrow()
+        .last_applied
+        .map_or(0, |l| l.index);
     for node in p.cluster.node_ids() {
         let raft = p.cluster.raft_for_node_id(node).expect("raft");
         within(
