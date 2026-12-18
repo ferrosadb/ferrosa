@@ -392,31 +392,6 @@ pub async fn run_auth_set_password(
 /// Error type returned by HTTP-based cluster commands.
 pub type WebError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Pre-approve a node for cluster join.
-///
-/// Issues `POST /api/cluster/add-node` with a JSON body `{"host_id": …}`.
-pub async fn add_node(
-    host: &str,
-    web_port: u16,
-    host_id: &str,
-    credentials: Option<&crate::credentials::Credentials>,
-) -> Result<(), WebError> {
-    let url = format!("http://{}:{}/api/cluster/add-node", host, web_port);
-    let client = reqwest::Client::new();
-    let resp = crate::credentials::authorize(client.post(&url), credentials)
-        .json(&serde_json::json!({ "host_id": host_id }))
-        .send()
-        .await?;
-
-    let mut resp = resp;
-    if resp.status().is_success() {
-        let verdict = format!("Node {host_id} approved for cluster join.");
-        body::print_with_body(&mut resp, &verdict).await
-    } else {
-        Err(body::error_from_body(resp, "add-node failed").await)
-    }
-}
-
 /// Transfer Raft leadership to a target node (Ongaro §3.10, ADR-012 W3.13).
 ///
 /// Issues `POST /api/cluster/raft/transfer-leader` with `{"to": "<host_id>"}`.

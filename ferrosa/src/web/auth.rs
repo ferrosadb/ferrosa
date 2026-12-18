@@ -45,7 +45,7 @@ struct ErrorBody {
 ///
 /// Designed for use with `axum::middleware::from_fn_with_state`.
 ///
-/// - If `state.auth_disabled` is true, the request passes through.
+/// - Development mode passes requests through unless the client requires authentication.
 /// - Extracts and decodes the `Authorization: Basic` header.
 /// - Authenticates via `Schema::authenticate`.
 /// - Superusers pass immediately.
@@ -59,6 +59,15 @@ pub async fn auth_middleware(
 ) -> Response {
     // Bypass auth when disabled (e.g. development mode).
     if state.auth_disabled {
+        if req.headers().contains_key("x-ferrosa-require-auth") {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorBody {
+                    error: "admin authentication is disabled on this node".into(),
+                }),
+            )
+                .into_response();
+        }
         return next.run(req).await;
     }
 

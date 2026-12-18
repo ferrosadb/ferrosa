@@ -42,6 +42,10 @@ stops making progress.
 
 [Cargo manifest](Cargo.toml) · [Source](src/)
 
+[Authenticated cluster control](../ferrosa-ctl/README.md#add-a-replica-to-an-existing-node)
+uses the web admin listener. The server allocates the first replica’s UUID
+above the existing host ID so the existing node remains primary.
+
 ## Listeners & ports
 
 Ports are resolved as **TOML (`/etc/ferrosa/ferrosa.toml`) → env var → built-in

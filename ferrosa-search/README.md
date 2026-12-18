@@ -54,8 +54,9 @@ and partition keys stay the same when nodes join.
 | Raft cluster | Quorum of each partition’s replicas | One Accord transaction per request, including successful bulk items |
 
 On first pair formation the [pair controller](../ferrosa-cluster/src/controller/pair.rs)
-selects the lower host UUID as primary. Give the existing node the lower UUID
-when adding a replica. The primary sends schema and catch-up data to the follower.
+selects the lower host UUID as primary. Run [authenticated
+`ferrosa-ctl add-node`](../ferrosa-ctl/README.md#add-a-replica-to-an-existing-node)
+on the existing node to allocate a higher UUID for a fresh replica. The primary sends schema and catch-up data to the follower.
 A missed heartbeat never promotes the follower. Fence the former primary before
 using the existing operator promotion procedure. The controller refuses
 promotion while it still considers the other member connected. The

@@ -863,7 +863,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
           test "$(cat node-bin/source-revision.txt)" = "$SOURCE_REVISION"
-          chmod +x node-bin/ferrosa
+          chmod +x node-bin/ferrosa node-bin/ferrosa-ctl
           echo "Ferrosa $SOURCE_REVISION"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -904,6 +904,11 @@ jobs:
         run: |
           "$RUNNER_TEMP/nmbrs-venv/bin/python" bench/nmbrs/live_search.py \
             --ferrosa-bin node-bin/ferrosa --nmbrs-bin nmbrs-source/target/debug/nmbrs
+
+      - name: Verify authenticated node admission and pair control
+        run: |
+          "$RUNNER_TEMP/nmbrs-venv/bin/python" bench/nmbrs/ctl_pair.py \
+            --ferrosa-bin node-bin/ferrosa --ctl-bin node-bin/ferrosa-ctl
 
       - name: Exercise search upgrades, promotion, elections and cross-DC writes
         run: |

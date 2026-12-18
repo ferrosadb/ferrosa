@@ -132,6 +132,16 @@ It allows timing, generated IDs, sequence numbers, numeric relevance scores
 and error wording to vary. It checks that the server reports a version
 without requiring a particular product identity.
 
+The [authenticated CLI test](ctl_pair.py) starts a populated node with a
+high UUID, allocates the replica ID through the admin API and checks that
+the original node remains primary. It verifies an authenticated handoff
+and manual recovery. Missing credentials, a wrong password and an open
+development endpoint must all fail.
+
+```sh
+python bench/nmbrs/ctl_pair.py --ferrosa-bin target/debug/ferrosa --ctl-bin target/debug/ferrosa-ctl
+```
+
 The [upgrade test](cluster_search.py) starts with one document on a single
 node. It adds a read replica, checks primary-only writes, then adds a third
 node. Two coordinators race to replace the same version. Exactly one must
