@@ -5115,17 +5115,16 @@ fn transactional_write_error(
     };
     // An unresolvable keyspace is reported by the statement's own route.
     let keyspace = resolve_keyspace(keyspace, ctx.current_keyspace).ok()?;
-    transactional_table_write_error(state, keyspace, table, ctx.consistency)
+    transactional_table_write_error(&state.schema.snapshot(), keyspace, table, ctx.consistency)
 }
 
 /// [`transactional_write_error`] for one target table.
 fn transactional_table_write_error(
-    state: &SharedState,
+    snap: &ferrosa_schema::SchemaSnapshot,
     keyspace: &str,
     table: &str,
     consistency: ConsistencyLevel,
 ) -> Option<CqlError> {
-    let snap = state.schema.snapshot();
     let table_meta = snap
         .tables
         .get(&(keyspace.to_string(), table.to_string()))?;
@@ -10937,11 +10936,20 @@ pub async fn route_prepared_insert_fast_taking(
     }
     // CL-90: the prepared fast path bypasses `route()`, so it checks the
     // advisory itself. An unresolvable keyspace falls back to the generic path.
-    if let Ok(keyspace) = resolve_keyspace(&s.keyspace, ctx.current_keyspace) {
-        if let Some(error) =
-            transactional_table_write_error(state, keyspace, &s.table, ctx.consistency)
-        {
-            return Some(Err(error));
+    // A layout is valid only for the exact snapshot, keyspace and table. The
+    // consistency decision still depends on this request, even on a cache hit.
+    let snap = state.schema.snapshot();
+    let cached = prepared_id.and_then(|id| {
+        let ks = resolve_keyspace(&s.keyspace, ctx.current_keyspace).ok()?;
+        state.prepared_cache.insert_layout(id, &snap, ks, &s.table)
+    });
+    if cached.as_ref().is_none_or(|layout| layout.transactional) {
+        if let Ok(keyspace) = resolve_keyspace(&s.keyspace, ctx.current_keyspace) {
+            if let Some(error) =
+                transactional_table_write_error(&snap, keyspace, &s.table, ctx.consistency)
+            {
+                return Some(Err(error));
+            }
         }
     }
     if s.values
@@ -10980,16 +10988,9 @@ pub async fn route_prepared_insert_fast_taking(
             BorrowedResource::Table(ks, &s.table),
         )?;
 
-        let snap = state.schema.snapshot();
-        let table_meta = snap
-            .tables
-            .get(&(ks.to_string(), s.table.clone()))
-            .ok_or_else(|| CqlError::Invalid(format!("table {}.{} not found", ks, s.table)))?;
-        refuse_insert_into_counter_table(table_meta)?;
-
-        let mut pk_vals: Vec<(i32, CqlValue)> = Vec::new();
+        let mut pk_vals = smallvec::SmallVec::<[(i32, CqlValue); 1]>::new();
         let mut ck_vals: Vec<(i32, CqlValue)> = Vec::new();
-        let mut regular_cells: Vec<(u16, CqlValue)> = Vec::new();
+        let mut regular_cells = smallvec::SmallVec::<[(u16, CqlValue); 1]>::new();
         // Whole-value collection literals are held here and expanded once the
         // timestamp and TTL binds are known (they are consumed after the column
         // binds, so the paths cannot be minted inside this loop). D-15.
@@ -10998,11 +10999,17 @@ pub async fn route_prepared_insert_fast_taking(
 
         // Kinds, positions, storage indices and types come from the layout,
         // resolved once per prepared statement and schema version.
-        let layout = match prepared_id
-            .and_then(|id| state.prepared_cache.insert_layout(id, &snap, ks, &s.table))
-        {
+        let layout = match cached {
             Some(layout) => layout,
             None => {
+                let table_meta = snap
+                    .tables
+                    .get(&(ks.to_string(), s.table.clone()))
+                    .ok_or_else(|| {
+                        CqlError::Invalid(format!("table {}.{} not found", ks, s.table))
+                    })?;
+                refuse_insert_into_counter_table(table_meta)?;
+
                 let layout = Arc::new(build_insert_layout(
                     &snap,
                     table_meta,
@@ -11090,23 +11097,31 @@ pub async fn route_prepared_insert_fast_taking(
 
         pk_vals.sort_by_key(|(pos, _)| *pos);
         ck_vals.sort_by_key(|(pos, _)| *pos);
-        let pk_values: Vec<CqlValue> = pk_vals.into_iter().map(|(_, v)| v).collect();
+
         let ck_values: Vec<CqlValue> = ck_vals.into_iter().map(|(_, v)| v).collect();
 
-        let decorated_key = bridge::build_decorated_key_owned(pk_values, &layout.pk_types)?;
+        let decorated_key = match pk_vals.as_slice() {
+            [(_, value)] if !matches!(value, CqlValue::Blob(_)) => {
+                bridge::build_decorated_key(std::slice::from_ref(value), &layout.pk_types)?
+            }
+            _ => bridge::build_decorated_key_owned(
+                pk_vals.into_iter().map(|(_, v)| v).collect(),
+                &layout.pk_types,
+            )?,
+        };
         let mut row = bridge::build_row(&regular_cells, &ck_values, timestamp, ttl);
         if !collection_cells.is_empty() {
             row.cells.extend(collection_cells);
             row.cells.sort_by_key(|(idx, _)| *idx);
         }
-        let table_id = TableId::new(ks, &s.table);
+
         let strategy = keyspace_strategy(&state.schema, ks);
 
         state
             .write_path
             .load()
             .write(
-                &table_id,
+                &layout.table_id,
                 &decorated_key,
                 Arc::new(row),
                 timestamp,
@@ -11115,7 +11130,9 @@ pub async fn route_prepared_insert_fast_taking(
             )
             .await?;
 
-        state.table_access_tracker.record_write(ks, &s.table);
+        state
+            .table_access_tracker
+            .record_prepared_write(&layout.key);
         Ok(RouteResult::Result(result::encode_void()))
     }
     .await;
@@ -21216,6 +21233,58 @@ mod tests {
             opts,
         );
         assert_eq!(keyspace_rf(&state.schema, "test_multi_dc"), 5);
+    }
+
+    #[tokio::test]
+    async fn prepared_write_layout_rechecks_permissions_and_schema() {
+        let (state, _dir) = lwt_authz_fixture().await;
+        let no_ks = None;
+        let writer = role_auth("rw_user");
+        let ctx = test_ctx(&writer, &no_ks);
+        let query = "INSERT INTO lwtz.t (k, v) VALUES (?, ?)";
+        let Statement::Insert(insert) = crate::parser::parse(query).unwrap() else {
+            panic!("INSERT")
+        };
+        let id = PreparedCache::compute_id(query);
+        let terms = || [Term::IntegerLiteral(9), Term::StringLiteral("v".into())];
+        route_prepared_insert_fast_taking(&state, &ctx, &insert, &mut terms(), Some(&id))
+            .await
+            .unwrap()
+            .unwrap();
+        let snap = state.schema.snapshot();
+        assert!(state
+            .prepared_cache
+            .insert_layout(&id, &snap, "lwtz", "t")
+            .is_some());
+        assert!(state
+            .prepared_cache
+            .insert_layout(&id, &snap, "other", "t")
+            .is_none());
+        let denied = role_auth("no_grants");
+        let denied_ctx = test_ctx(&denied, &no_ks);
+        assert!(matches!(
+            route_prepared_insert_fast_taking(
+                &state,
+                &denied_ctx,
+                &insert,
+                &mut terms(),
+                Some(&id)
+            )
+            .await,
+            Some(Err(error)) if matches!(error.kind(), crate::error::CqlErrorKind::Unauthorized(_))
+        ));
+        let admin = dev_auth();
+        route(
+            &state,
+            &test_ctx(&admin, &no_ks),
+            crate::parser::parse("ALTER TABLE lwtz.t ADD extra int").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(state
+            .prepared_cache
+            .insert_layout(&id, &state.schema.snapshot(), "lwtz", "t")
+            .is_none());
     }
 
     #[tokio::test]

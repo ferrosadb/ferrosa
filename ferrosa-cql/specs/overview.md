@@ -498,3 +498,18 @@ of a whole column and its fields are rejected before the write.
 UDTs are schema types. The WASM function runtime does not participate.
 Legacy whole-value columns without the field layout require migration
 before partial updates. No automatic migration runs at startup.
+
+### Prepared INSERT ownership
+
+The connection shares its authenticated role through an Arc. Each request
+still checks permissions and consistency. The prepared layout keeps the
+storage table ID, the access-counter key and the transaction advisory flag.
+Reuse requires the same live schema snapshot, resolved keyspace and table.
+A miss rebuilds column types and checks counter-table restrictions. Counter
+updates borrow the cached key after successful writes.
+
+Two bind terms, one partition component and one regular cell fit inline.
+Wider shapes spill to vectors. Blob binds move directly into a literal and
+then into shared cell storage. The response writer moves its frozen buffer
+into the outgoing frame. A new partition additionally retains a skiplist
+entry, a synchronized slot, a shared partition and its row list.

@@ -124,8 +124,9 @@ pub(crate) struct InsertColumn {
 #[derive(Debug)]
 pub(crate) struct InsertLayout {
     snapshot: Weak<SchemaSnapshot>,
-    keyspace: String,
-    table: String,
+    pub(crate) key: (String, String),
+    pub(crate) table_id: ferrosa_storage::TableId,
+    pub(crate) transactional: bool,
     /// The statement's columns, in statement order.
     pub(crate) columns: Vec<InsertColumn>,
     /// The partition key's types, in key order.
@@ -141,8 +142,9 @@ impl InsertLayout {
     ) -> Self {
         Self {
             snapshot: Arc::downgrade(snapshot),
-            keyspace: table.keyspace.clone(),
-            table: table.name.clone(),
+            key: (table.keyspace.clone(), table.name.clone()),
+            table_id: ferrosa_storage::TableId::new(&table.keyspace, &table.name),
+            transactional: ferrosa_common::schema::has_transaction_advisory(&table.extensions),
             columns,
             pk_types,
         }
@@ -150,8 +152,10 @@ impl InsertLayout {
 
     fn weight(&self) -> u32 {
         let bytes = std::mem::size_of::<Self>()
-            + self.keyspace.capacity()
-            + self.table.capacity()
+            + self.key.0.capacity()
+            + self.table_id.keyspace.capacity()
+            + self.key.1.capacity()
+            + self.table_id.table.capacity()
             + self.columns.capacity() * std::mem::size_of::<InsertColumn>()
             + self.pk_types.capacity() * std::mem::size_of::<CqlType>();
         u32::try_from(bytes).unwrap_or(u32::MAX)
@@ -286,8 +290,8 @@ impl PreparedCache {
             PlanLayout::Insert(layout)
                 if layout_matches(
                     &layout.snapshot,
-                    &layout.keyspace,
-                    &layout.table,
+                    &layout.key.0,
+                    &layout.key.1,
                     snapshot,
                     keyspace,
                     table,

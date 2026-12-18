@@ -486,7 +486,7 @@ pub(crate) async fn handle_connection<S>(
     // response batch below, or by `Framed` itself at this size.
     framed.set_backpressure_boundary(crate::tunables::cql_tunables().write_batch_max_bytes);
     let mut phase = ConnectionPhase::AwaitingStartup;
-    let mut auth_context: Option<AuthContext> = None;
+    let mut auth_context: Option<Arc<AuthContext>> = None;
     let mut current_keyspace: Option<String> = None;
     let mut subscription_state = SubscriptionState::new(8);
     // Per-connection BEGIN/COMMIT transaction buffer (shared across this
@@ -1003,7 +1003,7 @@ pub(crate) async fn handle_connection<S>(
                         }
 
                         // Build owned auth context for the subscription task.
-                        let auth = auth_context.clone().unwrap_or(AuthContext {
+                        let auth = auth_context.as_deref().cloned().unwrap_or(AuthContext {
                             role: "cassandra".to_string(),
                             is_superuser: true,
                             must_change_password: false,
@@ -1127,7 +1127,7 @@ async fn apply_handle_result<S>(
     framed: &mut Framed<S, CqlCodec>,
     state: &Arc<SharedState>,
     peer: SocketAddr,
-    auth_context: &Option<AuthContext>,
+    auth_context: &Option<Arc<AuthContext>>,
     current_keyspace: &Option<String>,
     sub_tx: &tokio::sync::mpsc::Sender<crate::subscribe::SubscriptionPush>,
     subscription_state: &mut SubscriptionState,
@@ -1149,7 +1149,7 @@ where
                     opcode,
                     length: 0,
                 },
-                body: body.clone(),
+                body,
             };
             // Buffered, not flushed: the caller flushes once for the whole
             // batch of ready responses.
@@ -1226,7 +1226,7 @@ where
             if framed.send(frame).await.is_err() {
                 return false;
             }
-            let auth = auth_context.clone().unwrap_or(AuthContext {
+            let auth = auth_context.as_deref().cloned().unwrap_or(AuthContext {
                 role: "cassandra".to_string(),
                 is_superuser: true,
                 must_change_password: false,
@@ -1344,7 +1344,7 @@ pub(crate) struct ConcurrentRequest {
     state: Arc<SharedState>,
     resp_tx: tokio::sync::mpsc::Sender<SpawnedResponse>,
     keyspace: Option<String>,
-    auth_context: Option<AuthContext>,
+    auth_context: Option<Arc<AuthContext>>,
     peer: SocketAddr,
     conn_txn: Arc<ConnTxnShim>,
     permit: tokio::sync::OwnedSemaphorePermit,
@@ -1491,7 +1491,7 @@ fn request_outcome(result: &HandleResult) -> request_metrics::Outcome {
 #[allow(clippy::too_many_arguments)]
 async fn handle_frame(
     phase: &mut ConnectionPhase,
-    auth_context: &mut Option<AuthContext>,
+    auth_context: &mut Option<Arc<AuthContext>>,
     current_keyspace: &mut Option<String>,
     state: &SharedState,
     auth_disabled: bool,
@@ -1760,7 +1760,7 @@ fn handle_options() -> HandleResult {
 
 async fn handle_auth_response(
     phase: &mut ConnectionPhase,
-    auth_context: &mut Option<AuthContext>,
+    auth_context: &mut Option<Arc<AuthContext>>,
     state: &SharedState,
     body: &Bytes,
     task_pool: TaskPool,
@@ -1799,7 +1799,7 @@ async fn handle_auth_response(
 
     match result {
         Ok(ctx) => {
-            *auth_context = Some(ctx);
+            *auth_context = Some(Arc::new(ctx));
             *phase = ConnectionPhase::Ready;
             let body = BytesMut::from(&encode_auth_success()[..]);
             HandleResult::Reply(Opcode::AuthSuccess, body)
@@ -1964,7 +1964,7 @@ fn is_txn_control_stmt(stmt: &Statement) -> bool {
 }
 
 async fn handle_query(
-    auth_context: &mut Option<AuthContext>,
+    auth_context: &mut Option<Arc<AuthContext>>,
     current_keyspace: &mut Option<String>,
     state: &SharedState,
     body: &Bytes,
@@ -2175,7 +2175,7 @@ const PREPARE_SCHEMA_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::fr
 const PREPARE_SCHEMA_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
 pub(crate) async fn handle_prepare(
-    _auth_context: &mut Option<AuthContext>,
+    _auth_context: &mut Option<Arc<AuthContext>>,
     current_keyspace: &mut Option<String>,
     state: &SharedState,
     body: &Bytes,
@@ -2340,7 +2340,7 @@ fn encode_prepared_plan(plan: &PreparedPlan, protocol_version: u8) -> BytesMut {
 // ── EXECUTE ──────────────────────────────────────────────────────────────
 
 async fn handle_execute(
-    auth_context: &mut Option<AuthContext>,
+    auth_context: &mut Option<Arc<AuthContext>>,
     current_keyspace: &mut Option<String>,
     state: &SharedState,
     body: &Bytes,
@@ -2531,7 +2531,7 @@ async fn handle_execute(
 // ── BATCH ────────────────────────────────────────────────────────────────
 
 async fn handle_batch(
-    auth_context: &mut Option<AuthContext>,
+    auth_context: &mut Option<Arc<AuthContext>>,
     current_keyspace: &mut Option<String>,
     state: &SharedState,
     body: &Bytes,
@@ -2739,7 +2739,7 @@ fn handle_register() -> HandleResult {
 
 /// Build a `RequestContext` from the current auth context and keyspace.
 fn build_request_context<'a>(
-    auth_context: &'a mut Option<AuthContext>,
+    auth_context: &'a mut Option<Arc<AuthContext>>,
     current_keyspace: &'a Option<String>,
     consistency: ferrosa_cluster::consistency::ConsistencyLevel,
     peer: std::net::SocketAddr,
@@ -2748,14 +2748,18 @@ fn build_request_context<'a>(
 ) -> RequestContext<'a> {
     // If auth was disabled, we need a default auth context.
     if auth_context.is_none() {
-        *auth_context = Some(AuthContext {
+        *auth_context = Some(Arc::new(AuthContext {
             role: "cassandra".to_string(),
             is_superuser: true,
             must_change_password: false,
-        });
+        }));
     }
+    // Reserve the whole socket address up front, including a possible IPv6 scope.
+    let mut client_address = String::with_capacity(if peer.is_ipv4() { 21 } else { 64 });
+    use std::fmt::Write as _;
+    write!(client_address, "{peer}").expect("formatting into a String is infallible");
     RequestContext {
-        auth: auth_context.as_ref().unwrap(),
+        auth: auth_context.as_deref().unwrap(),
         current_keyspace,
         consistency,
         // A CQL client requests a linearizable operation by issuing it at a regular
@@ -2766,7 +2770,7 @@ fn build_request_context<'a>(
         // than an already-committed Accord write (the read-visibility bug).
         serial_consistency: crate::accord_router::effective_serial_consistency(consistency, None),
         paging,
-        client_address: peer.to_string(),
+        client_address,
         protocol_version,
     }
 }
@@ -3509,7 +3513,8 @@ fn cql_value_to_term(v: &CqlValue) -> Term {
 fn raw_bytes_to_term(cql_type: &CqlType, bytes: &[u8]) -> Term {
     match cql_type {
         // Collection types: pass bytes through unchanged for storage fidelity.
-        CqlType::Map(_, _)
+        CqlType::Blob
+        | CqlType::Map(_, _)
         | CqlType::List(_)
         | CqlType::Set(_)
         | CqlType::Vector(_, _)
@@ -3517,7 +3522,6 @@ fn raw_bytes_to_term(cql_type: &CqlType, bytes: &[u8]) -> Term {
         // All other types: decode to a typed CqlValue, then convert to Term.
         CqlType::Ascii
         | CqlType::Bigint
-        | CqlType::Blob
         | CqlType::Boolean
         | CqlType::Counter
         | CqlType::Decimal
@@ -3637,7 +3641,7 @@ fn decode_bound_values(
     plan: &PreparedPlan,
     mut cursor: &[u8],
     protocol_version: u8,
-) -> Result<Option<Vec<Term>>, CqlError> {
+) -> Result<Option<BoundValues>, CqlError> {
     // Query/EXECUTE parameter flags. CQL native protocol v5 (§4.1.4) widened
     // this field from a 1-byte `[byte]` to a 4-byte `[int]`. Reading the wrong
     // width misaligns the values section, so bind markers never get
@@ -3691,7 +3695,7 @@ pub(crate) fn decode_query_params(
     plan: &PreparedPlan,
     cursor: &[u8],
     protocol_version: u8,
-) -> Result<(Option<Vec<Term>>, crate::paging::PagingParams), CqlError> {
+) -> Result<(Option<BoundValues>, crate::paging::PagingParams), CqlError> {
     let mut c = cursor;
 
     // <flags>: [int] in v5+, [byte] in v3/v4.
@@ -3801,18 +3805,21 @@ pub(crate) fn decode_query_paging(
     Ok(paging)
 }
 
+// Keep two scalar binds inline and spill wider statements without a limit.
+type BoundValues = smallvec::SmallVec<[Term; 2]>;
+
 /// Decode the `<values>` sub-section (`[short n]([int len][bytes])*`) starting
 /// at `cursor` (which is positioned right after the flags/VALUES bit). Advances
 /// `cursor` past the consumed bytes so the caller can read the fields that
 /// follow (page_size, paging_state, ...). Shared by the value-binding tests and
 /// [`decode_query_params`].
-fn decode_values_section(plan: &PreparedPlan, cursor: &mut &[u8]) -> Result<Vec<Term>, CqlError> {
+fn decode_values_section(plan: &PreparedPlan, cursor: &mut &[u8]) -> Result<BoundValues, CqlError> {
     if cursor.remaining() < 2 {
         return Err(CqlError::Protocol("EXECUTE: truncated values count".into()));
     }
     let n_values = cursor.get_u16() as usize;
 
-    let mut bound_terms: Vec<Term> = Vec::with_capacity(n_values);
+    let mut bound_terms = BoundValues::with_capacity(n_values);
     for i in 0..n_values {
         if cursor.remaining() < 4 {
             return Err(CqlError::Protocol("EXECUTE: truncated value length".into()));

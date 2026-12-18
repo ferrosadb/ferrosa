@@ -22,7 +22,7 @@ fn measured_sizes() -> Vec<(&'static str, usize)> {
     let state = crate::test_util::standalone_for_test(dir.path());
     let conn_txn = Arc::new(ConnTxnShim::from_env());
     let body = Bytes::new();
-    let mut auth: Option<AuthContext> = None;
+    let mut auth: Option<Arc<AuthContext>> = None;
     let mut keyspace: Option<String> = None;
 
     let query = size_of_val(&handle_query(

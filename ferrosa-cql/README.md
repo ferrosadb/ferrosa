@@ -606,7 +606,7 @@ pair whose peer is gone. Test: `router::tests::forming_ddl_tests`.
 ### Per-request task size and allocation bench (t_7cba4b23)
 
 `spawned_request_task_stays_small` (`request_task_size_tests.rs`) bounds the
-future spawned per request at 6144 B (13984 B before, 5320 B now). Schema,
+future spawned per request at 6144 B (13984 B before boxing cold paths). Schema,
 role and function statements route through `route_schema_statement`, boxed;
 serial reads, LWTs, `route_transactional`, QUERY, BATCH and EXECUTE's
 general-router fallback are boxed too, so the prepared fast paths size the
@@ -619,6 +619,14 @@ allocator, plus criterion times:
 ```bash
 cargo bench -p ferrosa-cql --bench request_path_alloc
 ```
+
+The allocation probe measures overwrites and new partitions separately, with
+2,000 successful prepared writes each after warmup. It counts client polls
+separately on the same thread. The remainder includes runtime and transport
+work. The two-call goal is aspirational. The regression ceilings of 10 and 14
+calls per write apply to this standalone bigint/blob fixture only. Counts
+exclude tasks on other threads, replication, flush and compaction. Use
+`cargo test -p ferrosa-cql --bench request_path_alloc` for the debug smoke run.
 
 A request's partition key is decoded from the frame once and never copied
 after that (t_7a1e2cc3). EXECUTE hands the prepared fast paths its bind values
