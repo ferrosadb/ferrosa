@@ -513,3 +513,15 @@ Wider shapes spill to vectors. Blob binds move directly into a literal and
 then into shared cell storage. The response writer moves its frozen buffer
 into the outgoing frame. A new partition additionally retains a skiplist
 entry, a synchronized slot, a shared partition and its row list.
+
+### Per-connection worker reuse
+
+Concurrent dispatch takes a permit before selecting an idle worker or starting
+a new one. The response carries both the permit and the only idle worker
+handle. A dispatch fills that worker's single slot and drops the handle to
+notify it. Dropping an unused handle wakes the worker with an empty slot and
+retires it. A request already accepted still runs to completion after a
+disconnect. Each iteration receives a fresh keyspace and authentication
+snapshot, stream ID, tracing span and timer. The negotiated metadata scope
+belongs to the connection. Memory for idle workers follows the connection's
+peak admitted concurrency until the connection closes.

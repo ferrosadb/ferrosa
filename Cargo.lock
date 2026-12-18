@@ -2405,6 +2405,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "criterion",
+ "crossbeam-queue",
  "dashmap",
  "ferrosa-cdc",
  "ferrosa-cluster",

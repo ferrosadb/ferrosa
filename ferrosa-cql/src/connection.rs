@@ -512,6 +512,9 @@ pub(crate) async fn handle_connection<S>(
     // into a strictly-serial one-at-a-time channel and capping throughput
     // at `1 / per_request_latency` per connection regardless of how many
     // in-flight permits we advertised.
+    // Allocate only on observed concurrency. Each idle worker was returned by
+    // a response under an admission permit, so the pool cannot exceed the cap.
+    let mut idle_workers = Vec::new();
     let (resp_tx, mut resp_rx) =
         tokio::sync::mpsc::channel::<SpawnedResponse>(max_in_flight.max(64));
 
@@ -611,6 +614,7 @@ pub(crate) async fn handle_connection<S>(
                 let mut next = Some(first);
                 loop {
                     while let Some(resp) = next.take() {
+                        idle_workers.push(resp.worker);
                         // Apply any keyspace mutation that the spawned handler
                         // observed (e.g. a `USE` statement). Mutations land here in
                         // spawn-completion order, not request-arrival order — same
@@ -784,7 +788,7 @@ pub(crate) async fn handle_connection<S>(
                 // multiplexed one (matching CQL native protocol semantics).
                 if was_ready && dispatches_concurrently(maybe_frame.header.opcode) {
                     let permit = acquired_permit.expect("permit acquired above for request opcode");
-                    let request = concurrent_request(ConcurrentRequest {
+                    let request = ConcurrentRequest {
                         opcode: maybe_frame.header.opcode,
                         stream_id,
                         proto_version: client_protocol_version,
@@ -798,7 +802,12 @@ pub(crate) async fn handle_connection<S>(
                         peer,
                         conn_txn: conn_txn.clone(),
                         permit,
-                    });
+                    };
+                    if let Some(worker) = idle_workers.pop() {
+                        worker.dispatch(request);
+                        continue;
+                    }
+                    let request = concurrent_request(request);
                     if negotiated.native_vector_metadata {
                         task_pool.spawn(NATIVE_VECTOR_METADATA.scope(true, request));
                     } else {
@@ -1311,6 +1320,7 @@ enum FrameOrPush {
 /// main loop everything it needs to (1) update connection-local state and
 /// (2) write the response frame.
 pub(crate) struct SpawnedResponse {
+    worker: IdleWorker,
     /// Stream id of the original request frame — echoed in the response
     /// so the client can correlate.
     stream_id: i16,
@@ -1350,9 +1360,50 @@ pub(crate) struct ConcurrentRequest {
     permit: tokio::sync::OwnedSemaphorePermit,
 }
 
-/// The task spawned for one concurrently dispatched request: run its handler,
-/// record its metrics, and hand the response back to the connection loop.
-pub(crate) async fn concurrent_request(req: ConcurrentRequest) {
+/// The only sender is carried back in the response. The connection can
+/// therefore never enqueue a second request behind a slow one.
+struct Mailbox {
+    slot: crossbeam_queue::ArrayQueue<ConcurrentRequest>,
+    ready: tokio::sync::Notify,
+}
+
+struct IdleWorker(Arc<Mailbox>);
+
+impl IdleWorker {
+    fn dispatch(self, request: ConcurrentRequest) {
+        // Consuming the sole ticket wakes the worker through Drop. No other
+        // sender exists until this request produces its own response.
+        assert!(
+            self.0.slot.push(request).is_ok(),
+            "busy CQL worker returned twice"
+        );
+    }
+}
+
+impl Drop for IdleWorker {
+    fn drop(&mut self) {
+        // notify_one stores a permit even when the worker has not parked yet.
+        // An empty slot means the response or idle connection was dropped.
+        self.0.ready.notify_one();
+    }
+}
+
+/// Each worker belongs to one connection and its negotiated protocol scope.
+/// Keep request data, tracing and admission strictly inside one iteration.
+pub(crate) async fn concurrent_request(mut request: ConcurrentRequest) {
+    let inbox = Arc::new(Mailbox {
+        slot: crossbeam_queue::ArrayQueue::new(1),
+        ready: tokio::sync::Notify::new(),
+    });
+    loop {
+        run_request(request, IdleWorker(Arc::clone(&inbox))).await;
+        inbox.ready.notified().await;
+        let Some(next) = inbox.slot.pop() else { return };
+        request = next;
+    }
+}
+
+async fn run_request(req: ConcurrentRequest, worker: IdleWorker) {
     let ConcurrentRequest {
         opcode,
         stream_id,
@@ -1433,6 +1484,7 @@ pub(crate) async fn concurrent_request(req: ConcurrentRequest) {
     }
     let delivered = resp_tx
         .send(SpawnedResponse {
+            worker,
             result,
             stream_id,
             response_version,

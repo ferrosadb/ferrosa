@@ -239,7 +239,7 @@ fn report_allocations(fx: &mut Fixture) {
     let overwrite = measured_write(fx, 0);
     let insert = measured_write(fx, 10_000);
     assert!(
-        overwrite <= 10 * MEASURED_OPS && insert <= 14 * MEASURED_OPS,
+        overwrite <= 8 * MEASURED_OPS && insert <= 12 * MEASURED_OPS,
         "prepared write allocation regression"
     );
     for (name, write) in [("write", true), ("read", false)] {

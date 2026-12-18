@@ -163,3 +163,91 @@ async fn spawned_request_task_stays_small() {
          (max {SPAWNED_REQUEST_TASK_MAX_BYTES}); box the cold path that sized it: {sizes:?}"
     );
 }
+
+/// Even an invalid frame must return its permit. A disconnected client must
+/// release both the in-flight permit and the parked worker.
+#[tokio::test]
+async fn reused_worker_returns_permits_and_exits_on_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = crate::test_util::standalone_for_test(dir.path());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let limit = Arc::new(tokio::sync::Semaphore::new(1));
+    let request = |stream_id| ConcurrentRequest {
+        opcode: Opcode::Execute,
+        stream_id,
+        proto_version: 5,
+        response_version: 0x85,
+        body: Bytes::new(),
+        state: state.clone(),
+        resp_tx: tx.clone(),
+        keyspace: None,
+        auth_context: None,
+        peer: peer(),
+        conn_txn: Arc::new(ConnTxnShim::from_env()),
+        permit: limit.clone().try_acquire_owned().unwrap(),
+    };
+    let worker = tokio::spawn(concurrent_request(request(1)));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for id in 1..=3 {
+            let response = rx.recv().await.unwrap();
+            assert_eq!(response.stream_id, id);
+            assert_eq!(limit.available_permits(), 0);
+            assert!(matches!(
+                response.result,
+                HandleResult::Reply(Opcode::Error, _)
+            ));
+            drop(response._permit);
+            if id == 2 {
+                tokio::task::yield_now().await;
+            }
+            if id == 3 {
+                rx.close();
+            }
+            response.worker.dispatch(request(id + 1));
+        }
+        worker.await.unwrap();
+    })
+    .await
+    .expect("worker leaked after disconnect");
+    assert_eq!(limit.available_permits(), 1);
+}
+
+/// A second request may complete while the first response still owns its
+/// permit. Closing a connection drops both idle tickets without a stop frame.
+#[tokio::test]
+async fn independent_workers_exit_when_idle_responses_are_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = crate::test_util::standalone_for_test(dir.path());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let limit = Arc::new(tokio::sync::Semaphore::new(2));
+    let spawn = |stream_id| {
+        tokio::spawn(concurrent_request(ConcurrentRequest {
+            opcode: Opcode::Execute,
+            stream_id,
+            proto_version: 5,
+            response_version: 0x85,
+            body: Bytes::new(),
+            state: state.clone(),
+            resp_tx: tx.clone(),
+            keyspace: None,
+            auth_context: None,
+            peer: peer(),
+            conn_txn: Arc::new(ConnTxnShim::from_env()),
+            permit: limit.clone().try_acquire_owned().unwrap(),
+        }))
+    };
+    let a = spawn(1);
+    let b = spawn(2);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let first = rx.recv().await.unwrap();
+        let second = rx.recv().await.unwrap();
+        assert_ne!(first.stream_id, second.stream_id);
+        assert_eq!(limit.available_permits(), 0);
+        drop((first, second));
+        a.await.unwrap();
+        b.await.unwrap();
+    })
+    .await
+    .expect("workers must retire with the connection");
+    assert_eq!(limit.available_permits(), 2);
+}

@@ -606,7 +606,7 @@ pair whose peer is gone. Test: `router::tests::forming_ddl_tests`.
 ### Per-request task size and allocation bench (t_7cba4b23)
 
 `spawned_request_task_stays_small` (`request_task_size_tests.rs`) bounds the
-future spawned per request at 6144 B (13984 B before boxing cold paths). Schema,
+reusable request worker future at 6144 B (13984 B before boxing cold paths). Schema,
 role and function statements route through `route_schema_statement`, boxed;
 serial reads, LWTs, `route_transactional`, QUERY, BATCH and EXECUTE's
 general-router fallback are boxed too, so the prepared fast paths size the
@@ -620,10 +620,16 @@ allocator, plus criterion times:
 cargo bench -p ferrosa-cql --bench request_path_alloc
 ```
 
+Ready connections reuse Tokio workers. Each completed response returns one
+idle worker to the connection. Workers start lazily and remain available up to
+the peak admitted concurrency until disconnect. Each worker owns a single-slot
+crossbeam queue and a Tokio notification. A slow handler cannot accept another
+request while it is busy.
+
 The allocation probe measures overwrites and new partitions separately, with
 2,000 successful prepared writes each after warmup. It counts client polls
 separately on the same thread. The remainder includes runtime and transport
-work. The two-call goal is aspirational. The regression ceilings of 10 and 14
+work. The two-call goal is aspirational. The regression ceilings of 8 and 12
 calls per write apply to this standalone bigint/blob fixture only. Counts
 exclude tasks on other threads, replication, flush and compaction. Use
 `cargo test -p ferrosa-cql --bench request_path_alloc` for the debug smoke run.
