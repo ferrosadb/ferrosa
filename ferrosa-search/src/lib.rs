@@ -21,6 +21,7 @@ mod multidc;
 mod pit;
 mod query;
 mod store;
+mod usage;
 mod validation;
 
 use axum::{
@@ -133,6 +134,8 @@ struct Catalog {
 }
 #[derive(Clone)]
 struct Service {
+    // One counter set per listener, shared by every handler.
+    usage: Arc<usage::Usage>,
     // All requests on this listener share one bounded lease budget.
     leases: Arc<pit::Registry>,
     core: Arc<SessionCore>,
@@ -145,6 +148,7 @@ pub fn router(core: Arc<SessionCore>) -> Router {
         core,
         serial: Default::default(),
         leases: Default::default(),
+        usage: Default::default(),
     })
 }
 
@@ -196,6 +200,7 @@ async fn handle(
         tracing::warn!(status = denied.0, "search request denied before storage");
         return response(Err(denied));
     }
+    state.usage.record(&method, uri.path());
     let pair_one = match headers.get("x-ferrosa-consistency") {
         None => false,
         Some(value) if value.as_bytes().eq_ignore_ascii_case(b"one") => true,
@@ -208,6 +213,12 @@ async fn handle(
             .iter()
             .all(|(key, value)| key == "format" && value == "json")
     {
+        if let Some(reply) = state
+            .usage
+            .local(&state.core.node_config, uri.path().trim_matches('/'))
+        {
+            return response(reply);
+        }
         if let Some(reply) = api::local(&state.core.node_config, uri.path().trim_matches('/')) {
             return reply;
         }

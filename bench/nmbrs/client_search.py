@@ -86,6 +86,25 @@ async def probe(mode, url, auth, stock):
             except NotFoundError as e:
                 trace.append(("get", e.status_code, e.body))
             check_trace(trace, idx, "42", doc)
+            before = await call(
+                client.nodes.usage, node_id="_local", metric="rest_actions"
+            )
+            pools = await call(client.cat.thread_pool, format="json")
+            missing = await call(
+                client.cat.thread_pool,
+                format="json",
+                thread_pool_patterns="nmbrs-missing",
+            )
+            if not pools.body or missing.body != []:
+                raise AssertionError("pool selection mismatch")
+            after = await call(client.nodes.usage, node_id="_local", metric="_all")
+
+            def calls(response):
+                local = next(iter(response["nodes"].values()))
+                return local["rest_actions"].get("cat_thread_pool_action", 0)
+
+            if calls(after) - calls(before) != 2:
+                raise AssertionError("pool calls not accounted")
             master = await call(client.cat.master, format="json")
             nodes = await call(client.cat.nodes, format="json")
             placement = await call(client.search_shards, index=idx)

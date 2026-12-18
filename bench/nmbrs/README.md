@@ -96,7 +96,7 @@ with a concrete request. Its reference came from a single Elasticsearch
 
 | Reference result | Requests | Ferrosa matches |
 | --- | ---: | ---: |
-| Success | 134 | 65 |
+| Success | 134 | 67 |
 | Validation, missing resources and disabled features | 369 | 369 |
 | Deliberately invalid parameters on disruptive operations | 37 | 37 |
 
@@ -116,7 +116,7 @@ python bench/nmbrs/elastic_api.py --ferrosa-bin target/debug/ferrosa \
 The [runner](elastic_api.py) starts a fresh loopback node and writes the
 operation IDs and mismatch reasons to the report. CI publishes it as
 `elastic-api`. The job fails on transport failures, server errors, missing
-cycles or a change to the [69 known gaps](elastic_gaps.txt). Use `--strict`
+cycles or a change to the [67 known gaps](elastic_gaps.txt). Use `--strict`
 to fail on every mismatch. After fixing a route, remove its ID from the gap
 list and rerun the workload. The separate 78-case suite below must stay green.
 
@@ -134,7 +134,7 @@ python3 -B bench/nmbrs/client_search.py "$PWD" "$STOCK" "$FORK"
 
 Both stock clients must reject the server identity after authentication.
 The fork must preserve the anonymous 401 and pass the [document checks](search_contract.py).
-Both sync and async clients also check discovery and traverse 41 documents
+Both sync and async clients also compare request counter deltas, verify real and missing pool names, check discovery and traverse 41 documents
 in pages of seven while the current index changes. The synchronous check
 holds 1, 16 and 32 simultaneous views and verifies that the next open
 returns 429 at capacity.

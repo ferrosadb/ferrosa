@@ -101,6 +101,22 @@ the replicas responsible for that token. The [response](src/discovery.rs)
 describes one logical shard. Its first copy carries the primary label.
 In a Raft deployment that label does not confer write authority.
 
+## Inspect work on one node
+
+`GET /_cat/thread_pool/*?format=json` lists registered blocking pools on
+the receiving node. Select pools by name or comma-separated patterns with
+`*`. The [pool counters](../ferrosa-common/README.md#blocking-pool-counters)
+report admission capacity as `size`, permits held as `active` and callers
+waiting for a permit as `queue`. A permit holder may still be waiting
+for a runtime thread. The response omits unavailable rejection counts.
+
+`GET /_nodes/_local/usage/rest_actions` counts authorized attempts since
+the listener started. The [action table](src/usage.rs) covers document
+operations, bulk, count, search, point-in-time open and close, and both
+local diagnostics. The counters include failed attempts and omit raw paths,
+document IDs and query strings. A request to `/_nodes/_local/usage/_all`
+returns the same supported counters.
+
 ## Page through a stable index
 
 Open a point in time on one index or alias. Send every page and the close

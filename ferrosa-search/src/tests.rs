@@ -731,3 +731,65 @@ fn pit_expiry_is_bounded() {
     assert_eq!(cluster::lifetime("5m").unwrap().as_secs(), 300);
     assert_eq!(cluster::lifetime("100ms").unwrap().as_millis(), 100);
 }
+
+#[test]
+fn pool_projection_filters_real_names_and_never_reports_waits_as_rejections() {
+    use ferrosa_common::task_pool::configure_blocking_capacity;
+    let node = ferrosa_schema::NodeConfig::default();
+    configure_blocking_capacity("search-probe", 3.try_into().unwrap()).unwrap();
+    for name in ["search-probe", "missing,search-pro*", "search-prob%2A"] {
+        let (_, v) = usage::pools(&node, name).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(v[0]["name"], "search-probe");
+        assert_eq!(v[0]["size"], "3");
+        assert_eq!(v[0]["queue"], "0");
+        assert!(v[0].get("rejected").is_none());
+    }
+    assert_eq!(usage::pools(&node, "absent-pool").unwrap().1, json!([]));
+    assert!(usage::pools(&node, "a,,b").is_err());
+}
+
+#[test]
+fn local_usage_never_retains_a_document_or_index_label() {
+    let node = ferrosa_schema::NodeConfig::default();
+    let stats = usage::Usage::default();
+    stats.record(&Method::POST, "/secret-books/_search");
+    stats.record(&Method::GET, "/other/_search");
+    stats.record(&Method::GET, "/secret-books/_doc/private-id");
+    let (_, v) = stats.report(&node, "_all").unwrap();
+    let counts = &v["nodes"][node.host_id.to_string()]["rest_actions"];
+    assert_eq!(counts["search_action"], 2);
+    assert_eq!(counts["get_action"], 1);
+    assert!(!v.to_string().contains("secret-books"));
+    assert!(!v.to_string().contains("private-id"));
+    assert!(stats.report(&node, "bogus").is_err());
+}
+
+#[tokio::test]
+async fn pool_waiter_is_visible_and_cancellation_clears_queue() {
+    use ferrosa_common::task_pool::{configure_blocking_capacity, TaskPool};
+    const NAME: &str = "test-search-pressure";
+    configure_blocking_capacity(NAME, 1.try_into().unwrap()).unwrap();
+    let node = ferrosa_schema::NodeConfig::default();
+    let pool = TaskPool::current(NAME);
+    let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+    let job = pool.spawn_blocking(move || blocked.blocking_recv()).await;
+    {
+        let mut waiting = std::pin::pin!(pool.spawn_blocking(|| {}));
+        std::future::poll_fn(|cx| {
+            use std::future::Future;
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let (_, rows) = usage::pools(&node, NAME).unwrap();
+        assert_eq!(rows[0]["queue"], pool.blocking_stats().waiting.to_string());
+        assert_eq!(rows[0]["queue"], "1");
+        assert_eq!(rows[0]["active"], "1");
+    }
+    release.send(()).unwrap();
+    job.await.unwrap().unwrap();
+    let (_, rows) = usage::pools(&node, NAME).unwrap();
+    assert_eq!(rows[0]["queue"], "0");
+    assert_eq!(rows[0]["active"], "0");
+}
