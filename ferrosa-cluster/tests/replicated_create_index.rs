@@ -223,8 +223,7 @@ async fn wait_all_applied(cluster: &TestCluster, index: u64) {
         .collect();
     for (node_id, raft) in rafts {
         assert!(
-            ferrosa_cluster::ddl_path::wait_for_local_apply(&raft, index, Duration::from_secs(10))
-                .await,
+            ferrosa_cluster::raft::schema_applied::wait_for_own_apply(&raft, index).await,
             "node {node_id} did not apply log index {index} in time"
         );
     }

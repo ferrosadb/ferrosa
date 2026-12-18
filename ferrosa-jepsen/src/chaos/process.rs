@@ -2,7 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use rand::seq::IndexedRandom;
 
-use super::{NemesisAction, NemesisContext};
+use super::{docker, NemesisAction, NemesisContext};
 
 /// Kill ferrosa process on minority nodes, restart after heal.
 pub struct KillMinority;
@@ -14,17 +14,31 @@ impl NemesisAction for KillMinority {
     }
 
     async fn inject(&self, ctx: &NemesisContext) -> Result<()> {
+        if let Some(containers) = ctx.minority_containers() {
+            for container in containers {
+                docker(&["kill", "--signal", "KILL", container]).await?;
+            }
+            tracing::info!(?containers, "Killed minority containers");
+            return Ok(());
+        }
         let minority = ctx.minority_ips();
         for ip in &minority {
             let ssh = ctx.ssh_to(ip).await?;
             // SIGKILL the ferrosa process.
-            ssh.exec("pkill -9 -f ferrosa || true").await?;
+            ssh.exec_required("pkill -9 -f ferrosa || true").await?;
         }
         tracing::info!(nodes = ?minority, "Killed ferrosa on minority nodes");
         Ok(())
     }
 
     async fn heal(&self, ctx: &NemesisContext) -> Result<()> {
+        if let Some(containers) = ctx.minority_containers() {
+            for container in containers {
+                docker(&["start", container]).await?;
+            }
+            tracing::info!(?containers, "Restarted minority containers");
+            return Ok(());
+        }
         let minority = ctx.minority_ips();
         let seeds = ctx.majority_ips();
         let seed_arg = seeds.join(",");
@@ -32,7 +46,7 @@ impl NemesisAction for KillMinority {
         for ip in &minority {
             let ssh = ctx.ssh_to(ip).await?;
             // Restart ferrosa with seed nodes.
-            ssh.exec(&format!(
+            ssh.exec_required(&format!(
                 "nohup ferrosa --seeds {seed_arg} --listen {ip} > /var/log/ferrosa.log 2>&1 &"
             ))
             .await?;
@@ -55,7 +69,7 @@ impl NemesisAction for KillMajority {
         let majority = ctx.majority_ips();
         for ip in &majority {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("pkill -9 -f ferrosa || true").await?;
+            ssh.exec_required("pkill -9 -f ferrosa || true").await?;
         }
         tracing::info!(nodes = ?majority, "Killed ferrosa on majority nodes");
         Ok(())
@@ -73,7 +87,7 @@ impl NemesisAction for KillMajority {
 
         for ip in &majority {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec(&format!(
+            ssh.exec_required(&format!(
                 "nohup ferrosa --seeds {seed_arg} --listen {ip} > /var/log/ferrosa.log 2>&1 &"
             ))
             .await?;
@@ -101,7 +115,7 @@ impl NemesisAction for PauseNode {
         let target = target.expect("cluster must have at least one node");
 
         let ssh = ctx.ssh_to(&target).await?;
-        ssh.exec("pkill -STOP -f ferrosa || true").await?;
+        ssh.exec_required("pkill -STOP -f ferrosa || true").await?;
         tracing::info!(node = %target, "Paused ferrosa (SIGSTOP)");
         Ok(())
     }
@@ -110,7 +124,7 @@ impl NemesisAction for PauseNode {
         // Resume ferrosa on all nodes (idempotent: SIGCONT on a running process is a no-op).
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("pkill -CONT -f ferrosa || true").await?;
+            ssh.exec_required("pkill -CONT -f ferrosa || true").await?;
         }
         tracing::info!("Healed pause-node (SIGCONT on all nodes)");
         Ok(())

@@ -83,15 +83,12 @@ async fn wait_for_local_apply_gives_follower_read_your_writes() {
         follower.raft.clone()
     };
 
-    // The invariant under test: after wait_for_local_apply returns true, the
+    // The invariant under test: after wait_for_own_apply returns true, the
     // follower's own state machine has applied up to the committed DDL index —
     // so a read on the follower observes the schema change (read-your-writes).
-    let caught_up = ferrosa_cluster::ddl_path::wait_for_local_apply(
-        &follower_raft,
-        committed,
-        Duration::from_secs(2),
-    )
-    .await;
+    let caught_up =
+        ferrosa_cluster::raft::schema_applied::wait_for_own_apply(&follower_raft, committed)
+            .await;
     assert!(
         caught_up,
         "follower failed to apply committed index {committed} within the deadline"

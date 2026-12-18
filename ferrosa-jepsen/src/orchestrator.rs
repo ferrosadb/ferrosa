@@ -111,17 +111,7 @@ fn nemesis_context_for_cluster(cluster: &ClusterInfo) -> Result<NemesisContext> 
     }
 
     if std::env::var("FERROSA_TEST_CONTAINERS").is_ok() {
-        let container_names: Vec<String> = [
-            "ferrosa-jepsen-t3-dc1-node1",
-            "ferrosa-jepsen-t3-dc1-node2",
-            "ferrosa-jepsen-t3-dc1-node3",
-            "ferrosa-jepsen-t3-dc2-node1",
-            "ferrosa-jepsen-t3-dc2-node2",
-            "ferrosa-jepsen-t3-dc2-node3",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+        let container_names = docker_container_names(cluster.nodes.len())?;
         // The DC-partition nemesis installs iptables DROP rules *inside* the
         // containers, so it must target each node's real cross-DC (WAN) network
         // address. The outer `node_ips` come from the host-mapped CQL contacts
@@ -149,6 +139,28 @@ fn nemesis_context_for_cluster(cluster: &ClusterInfo) -> Result<NemesisContext> 
             .unwrap_or(22),
         executor: crate::chaos::NemesisExecutor::Ssh,
     })
+}
+
+/// The containers the compose file for a `node_count`-node cluster starts, in
+/// the order of its CQL contact points.
+fn docker_container_names(node_count: usize) -> Result<Vec<String>> {
+    let names: &[&str] = match node_count {
+        3 => &[
+            "ferrosa-jepsen-node1",
+            "ferrosa-jepsen-node2",
+            "ferrosa-jepsen-node3",
+        ],
+        6 => &[
+            "ferrosa-jepsen-t3-dc1-node1",
+            "ferrosa-jepsen-t3-dc1-node2",
+            "ferrosa-jepsen-t3-dc1-node3",
+            "ferrosa-jepsen-t3-dc2-node1",
+            "ferrosa-jepsen-t3-dc2-node2",
+            "ferrosa-jepsen-t3-dc2-node3",
+        ],
+        _ => bail!("no Docker compose file starts a {node_count}-node cluster"),
+    };
+    Ok(names.iter().map(|name| name.to_string()).collect())
 }
 
 /// Resolve each container's WAN-network IP (the address cross-DC peers actually
@@ -878,6 +890,30 @@ mod tests {
                  (Sprint 2 W2.2 — see specs/in-process/sprint-02-jepsen-reactivation.md)"
             ),
         }
+    }
+
+    /// Faults must reach the containers the compose file really starts. The
+    /// three-node cluster used to be given the six-node cluster's names.
+    #[test]
+    fn faults_target_the_containers_of_the_compose_file_in_use() {
+        for (nodes, file) in [
+            (3, "tests/docker/jepsen-cluster.yml"),
+            (6, "tests/docker/jepsen-cluster-t3.yml"),
+        ] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+            let compose = std::fs::read_to_string(&path).expect("read compose file");
+            let started: Vec<&str> = compose
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("container_name: "))
+                .filter(|name| name.contains("node"))
+                .collect();
+            assert_eq!(
+                docker_container_names(nodes).expect("names"),
+                started,
+                "{file}"
+            );
+        }
+        assert!(docker_container_names(5).is_err(), "no 5-node compose file");
     }
 
     /// W2.1: when no cluster is provided, the orchestrator falls back to mock.

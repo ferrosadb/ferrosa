@@ -3673,6 +3673,8 @@ impl ModeController {
                     // replaced the pair handler at the start of this transition
                     // (`LazyClusterDdlForwardHandler`), so a forward that raced
                     // this point was proposed through Raft, not applied locally.
+                    let peers_for_drain = Arc::clone(&peer_manager_for_ddl);
+                    let node_map_for_drain = Arc::clone(&node_map_for_ddl);
                     ddl_path.store(Arc::new(DdlPath::Cluster {
                         raft: raft_arc.clone(),
                         peer_manager: peer_manager_for_ddl,
@@ -3689,7 +3691,15 @@ impl ModeController {
                         let raft_for_drain = raft_arc.clone();
                         let replayed = drain_ddl_queue(rx, |op| {
                             let raft = raft_for_drain.clone();
-                            async move { execute_via_raft(&raft, &op).await.map(|_| ()) }
+                            let peers = Arc::clone(&peers_for_drain);
+                            let node_map = Arc::clone(&node_map_for_drain);
+                            async move {
+                                let voters = crate::raft::schema_applied::PeerVoters {
+                                    peers: &peers,
+                                    node_map: &node_map,
+                                };
+                                execute_via_raft(&raft, &op, &voters).await.map(|_| ())
+                            }
                         })
                         .await;
                         if replayed > 0 {

@@ -465,30 +465,40 @@ build; the codec's own cost is its delta against `none`.
   `coordinator::range_read_stream::tests::a_source_starved_before_it_was_polled_is_not_reported_as_wedged`
   (negative control: disabling the admission probe restores the unproductive
   message).
-- **A DDL returns once every live voter has applied it.** After the commit the
-  leader asks each voter (`raft::schema_applied`, behind `CAP_SCHEMA_APPLIED`),
-  and the voter answers when its own state machine has applied the entry, so a
-  client can use the new schema through any node (CL-117). The wait shares the
-  DDL's 5 s budget. A voter that is down, stuck or on an older build is named in
-  the log and does not fail the DDL.
-- **A DDL proposal is bounded, and an unconfirmed one fails loud and
-  retryable.** `ddl_path::execute_via_raft` awaits `raft.client_write` under the
-  same 5 s `DDL_AGREEMENT_TIMEOUT` every other wait on that path uses. openraft
-  has no deadline on `client_write`, and it never notifies a pending proposal
-  when the leader stops leading (`RaftCore::client_resp_channels` is drained
-  only when the entry applies or a conflicting log truncates it), so without a
-  bound a leader that cannot reach a quorum held the await open until the CQL
-  client's own 30 s deadline fired — the unexplained `Request execution
-  exceeded a client timeout of 30000ms` on the Jepsen teardown DROP (t_e8abe81a,
-  CL-74). On expiry it returns
-  `ClusterErrorKind::DdlProposalNotAgreed { operation, required, alive, timeout_ms,
-  elapsed_ms }`, which names the statement (`ddl_op_target`), the quorum it
-  needed and the wait; `ferrosa-cql` maps it to the CQL unavailable class so
-  drivers retry it on another node. The bound is the existing one — the driver's
-  30 s deadline and every detector are untouched — and the expiry is only ever
-  reported, never widened. Regression:
-  `tests/ddl_proposal_bounded.rs::ddl_proposal_on_a_leader_that_cannot_commit_fails_bounded_and_names_the_operation`,
-  which isolates the leader of a real three-voter in-process cluster.
+- **A DDL waits with no time limit, and every wait ends on an event**
+  (t_3c5eef9f, CL-120; `raft::schema_applied`). Before proposing, the leader
+  checks that it reaches a majority of voters (`PeerManager::is_reachable`: not
+  suspected, not awaiting a redial). If it does not, it refuses with
+  `DdlProposalNotAgreed { operation, required, alive }`, "not committed, retry",
+  which is true because nothing entered the log. Once the entry is in the log,
+  `client_write` is raced against the loss of that majority
+  (`PeerManager::liveness_changes`): losing it ends the wait with
+  `DdlOutcomeUnknown { operation, reason }`, "the change may still take effect,
+  so check before you retry"; never "not committed" and never done. A leadership
+  change answers through `client_write` itself: a truncated entry is
+  `ForwardToLeader`, so `NotLeader` (never committed), and an entry the new
+  leader commits is applied and answered. After the commit the leader asks every
+  other voter, in parallel, whether it has applied the entry
+  (`CAP_SCHEMA_APPLIED`, bit 21), and returns once each one has applied it, is
+  lost, or runs an older build. A lost voter delays nobody; an older one is never
+  asked and is logged "ddl: not confirmed", and nothing counts it as applied. A
+  connected voter that has not applied it is asked again each round and waited
+  for: the rule for that case is `CONNECTED_VOTER_POLICY`, one constant (whether
+  to wait indefinitely is an open question with Ben). No lock or queue place is
+  held across the wait, so DDLs wait for a stuck voter but not for each other,
+  and a client that goes away drops its own wait and leaves nothing behind.
+  A forwarding node returns once it has applied the entry itself (or lost its
+  majority, which it logs) and then waits for the voters the same way. DROP and
+  ALTER take the same path as CREATE. Learners are not voters and are not asked.
+  **Residual:** a forwarded DDL's commit phase is still bounded by the internode
+  Data lane's 10 s RPC deadline; a forward that fails after it was sent is
+  reported as `DdlOutcomeUnknown`, except `Reconnecting` and
+  `RemoteHandlerFailed`, which mean it was not delivered. Tests:
+  `tests/ddl_proposal_bounded.rs` and `tests/ddl_applied_on_every_voter.rs`, each
+  with a sabotage control that turns it red. With one voter of three lost,
+  200 DDLs in a row take 56 ms each on the in-process harness; before, every DDL
+  waited out a 5 s budget for the lost voter (1,200 DDLs over 20 connections took
+  301 s).
 - `DdlPath::kind()` / `ModeController::ddl_path_kind()` name the live DDL path
   (`direct`, `pair`, `cluster`, `forming`, `unavailable`). The mode reads
   `cluster` from the start of `transition_to_cluster`, while DDL stays `forming`

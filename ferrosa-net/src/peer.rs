@@ -94,7 +94,20 @@ pub struct PeerManager {
     /// sources (an inbound handshake, an outbound pool install) can be ordered
     /// and the newest wins. See [`Self::peer_capabilities`].
     capability_seq: AtomicU64,
+    /// Bumped whenever any peer becomes reachable or is lost: a pool is
+    /// installed or replaced, a peer is suspected or recovers, a peer is
+    /// removed. A waiter subscribes ([`Self::liveness_changes`]) BEFORE it reads
+    /// [`Self::is_reachable`], so a change between the read and the wait is
+    /// never missed (t_3c5eef9f).
+    liveness: tokio::sync::watch::Sender<u64>,
+    /// Bumped once per heartbeat round. A waiter whose request to a peer
+    /// failed, while the peer was not yet suspected, asks again on the next
+    /// round instead of on a timer of its own.
+    heartbeat_rounds: tokio::sync::watch::Sender<u64>,
 }
+
+/// Missed heartbeats after which a peer is suspected, and so lost.
+const SUSPECT_AFTER_MISSED: u32 = 3;
 
 struct PeerState {
     pool: Option<Arc<PriorityPool>>, // None for unit-test entries (add_peer_entry)
@@ -202,9 +215,18 @@ impl PeerState {
         }
     }
 
-    fn record_activity(&self, now_ms: u64) {
+    /// Record traffic from the peer. Returns `true` when this ends a
+    /// suspicion, which the caller announces.
+    #[must_use]
+    fn record_activity(&self, now_ms: u64) -> bool {
         self.last_activity_ms.store(now_ms, Ordering::Relaxed);
-        self.missed_heartbeats.store(0, Ordering::Relaxed);
+        self.missed_heartbeats.swap(0, Ordering::Relaxed) >= SUSPECT_AFTER_MISSED
+    }
+
+    /// Reachable: not suspected, and not a placeholder waiting to be re-dialed.
+    fn is_reachable(&self) -> bool {
+        self.redial.is_none()
+            && self.missed_heartbeats.load(Ordering::Relaxed) < SUSPECT_AFTER_MISSED
     }
 
     fn activity_elapsed(&self, now_ms: u64) -> Duration {
@@ -262,6 +284,40 @@ impl PeerManager {
             started_at: tokio::time::Instant::now(),
             replace_lock: tokio::sync::Mutex::new(()),
             capability_seq: AtomicU64::new(0),
+            liveness: tokio::sync::watch::channel(0).0,
+            heartbeat_rounds: tokio::sync::watch::channel(0).0,
+        }
+    }
+
+    /// Changes whenever a peer becomes reachable or is lost. Subscribe first,
+    /// then read [`Self::is_reachable`], then wait on the receiver.
+    pub fn liveness_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.liveness.subscribe()
+    }
+
+    /// Whether `host_id` is registered, connected and not suspected. A peer
+    /// this manager does not know is not reachable.
+    pub async fn is_reachable(&self, host_id: uuid::Uuid) -> bool {
+        self.peers
+            .read()
+            .await
+            .get(&host_id)
+            .is_some_and(|state| state.is_reachable())
+    }
+
+    /// Changes once per heartbeat round (see `heartbeat_rounds`).
+    pub fn heartbeat_rounds(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.heartbeat_rounds.subscribe()
+    }
+
+    fn announce_liveness_change(&self) {
+        self.liveness.send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    fn credit_activity(&self, state: &PeerState) {
+        if state.record_activity(self.now_ms()) {
+            tracing::info!(peer = %state.peer_id.0, "peer answered again; no longer suspected");
+            self.announce_liveness_change();
         }
     }
 
@@ -369,7 +425,7 @@ impl PeerManager {
             }
             other => other?,
         };
-        state.record_activity(self.now_ms());
+        self.credit_activity(&state);
         Ok(out)
     }
 
@@ -407,6 +463,7 @@ impl PeerManager {
             .write()
             .await
             .insert(host_id, Arc::clone(&placeholder));
+        self.announce_liveness_change();
         dead.shutdown().await;
         // Install only over our own placeholder, as the heartbeat re-dial
         // does: a `remove_peer` that lands while this dial is in flight must
@@ -542,6 +599,7 @@ impl PeerManager {
             )
             .await;
         }
+        self.announce_liveness_change();
         if let Some(l) = self.listener.get("connected") {
             l.on_peer_connected(peer_id);
         }
@@ -771,6 +829,7 @@ impl PeerManager {
         }
         let state = Arc::new(PeerState::new(peer_id, None, self.now_ms()));
         self.peers.write().await.insert(host_id, state);
+        self.announce_liveness_change();
         if let Some(l) = self.listener.get("connected") {
             l.on_peer_connected(peer_id);
         }
@@ -860,6 +919,7 @@ impl PeerManager {
             let mut to_ping: Vec<(uuid::Uuid, Arc<PriorityPool>)> = Vec::new();
             let mut suspected: Vec<(PeerId, Option<Arc<PriorityPool>>)> = Vec::new();
             let mut to_redial: Vec<(uuid::Uuid, Arc<PeerState>)> = Vec::new();
+            let mut liveness_changed = false;
             {
                 let peers = self.peers.read().await;
                 let now_ms = self.now_ms();
@@ -868,7 +928,7 @@ impl PeerManager {
                     if elapsed >= self.config.heartbeat_timeout {
                         let missed_heartbeats =
                             state.missed_heartbeats.fetch_add(1, Ordering::Relaxed) + 1;
-                        if missed_heartbeats == 3 {
+                        if missed_heartbeats == SUSPECT_AFTER_MISSED {
                             // Only push on the first detection (== 3) to avoid
                             // spawning a new monitor task on every subsequent tick.
                             tracing::warn!(
@@ -878,9 +938,13 @@ impl PeerManager {
                             );
                             let pool_arc = state.pool.as_ref().map(Arc::clone);
                             suspected.push((state.peer_id, pool_arc));
+                            liveness_changed = true;
                         }
-                    } else {
-                        state.missed_heartbeats.store(0, Ordering::Relaxed);
+                    } else if state.missed_heartbeats.swap(0, Ordering::Relaxed)
+                        >= SUSPECT_AFTER_MISSED
+                    {
+                        tracing::info!(%host_id, "peer answered again; no longer suspected");
+                        liveness_changed = true;
                     }
 
                     if let Some(pool) = &state.pool {
@@ -894,6 +958,11 @@ impl PeerManager {
                     }
                 }
             } // read lock released
+            if liveness_changed {
+                self.announce_liveness_change();
+            }
+            self.heartbeat_rounds
+                .send_modify(|round| *round = round.wrapping_add(1));
 
             // Re-dial peers whose pool could not be replaced. Each runs in its
             // own task (a dial can take a while) and `claim_if_due` admits at
@@ -1083,7 +1152,7 @@ impl PeerManager {
     pub async fn record_activity(&self, host_id: uuid::Uuid) {
         let peers = self.peers.read().await;
         if let Some(state) = peers.get(&host_id) {
-            state.record_activity(self.now_ms());
+            self.credit_activity(state);
         }
     }
 
@@ -1099,6 +1168,7 @@ impl PeerManager {
         self.peer_data_centers.write().await.remove(&host_id);
         self.peer_racks.write().await.remove(&host_id);
         if let Some(state) = removed {
+            self.announce_liveness_change();
             // Retire the pool's lane actors; dropping the map entry alone
             // leaves their tasks and reconnect watchers running forever
             // (t_b4d09b65).
@@ -1413,6 +1483,59 @@ mod tests {
         }
 
         assert!(listener.suspected_count.load(Ordering::Relaxed) >= 1);
+    }
+
+    /// t_3c5eef9f: a DDL waits for its voters until each has applied the change
+    /// or is LOST. "Lost" is this signal: a subscriber is told when a peer is
+    /// suspected, when it answers again, and when it is removed, and
+    /// `is_reachable` reads the same state.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscriber_is_told_when_a_peer_is_lost_and_when_it_answers_again() {
+        let config = Arc::new(NetConfig {
+            heartbeat_interval: Duration::from_millis(100),
+            heartbeat_timeout: Duration::from_millis(300),
+            ..NetConfig::default()
+        });
+        let pm = Arc::new(PeerManager::new(
+            config,
+            uuid::Uuid::new_v4(),
+            Arc::new(TestListener::new()),
+        ));
+        let host_id = uuid::Uuid::new_v4();
+        let mut changes = pm.liveness_changes();
+        assert!(!pm.is_reachable(host_id).await, "an unknown peer is not reachable");
+
+        pm.add_peer_entry((host_id, "127.0.0.1:7000".parse().unwrap()))
+            .await;
+        assert!(changes.has_changed().unwrap(), "a new peer is announced");
+        changes.borrow_and_update();
+        assert!(pm.is_reachable(host_id).await);
+
+        let pm_clone = pm.clone();
+        let heartbeat = tokio::spawn(async move { pm_clone.run_heartbeat_loop().await });
+        for _ in 0..6 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            changes.has_changed().unwrap(),
+            "a suspected peer is announced"
+        );
+        changes.borrow_and_update();
+        assert!(!pm.is_reachable(host_id).await, "a suspected peer is lost");
+
+        pm.record_heartbeat(host_id).await;
+        assert!(
+            changes.has_changed().unwrap(),
+            "a peer that answers again is announced"
+        );
+        changes.borrow_and_update();
+        assert!(pm.is_reachable(host_id).await);
+
+        pm.remove_peer(host_id).await;
+        assert!(changes.has_changed().unwrap(), "a removed peer is announced");
+        assert!(!pm.is_reachable(host_id).await);
+        heartbeat.abort();
     }
 
     #[tokio::test(start_paused = true)]

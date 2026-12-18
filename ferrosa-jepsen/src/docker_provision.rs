@@ -273,6 +273,17 @@ fn compose_file_path() -> Result<PathBuf> {
     )
 }
 
+/// `compose up` for a jepsen cluster. With `FERROSA_NIGHTLY_IMAGE` set the nodes
+/// run that image as it is; without it compose builds one from the checkout.
+pub fn compose_up_args() -> [&'static str; 4] {
+    up_args(std::env::var_os("FERROSA_NIGHTLY_IMAGE").is_some())
+}
+
+fn up_args(image_given: bool) -> [&'static str; 4] {
+    let build = if image_given { "--no-build" } else { "--build" };
+    ["up", "-d", build, "--remove-orphans"]
+}
+
 /// Provision a Docker cluster for the given topology.
 ///
 /// Only `Topology::T1` (3-node) is supported via Docker; larger topologies
@@ -312,15 +323,8 @@ pub async fn provision_docker_cluster(topology: Topology) -> Result<ClusterInfo>
 
     // Start the compose stack in detached mode.
     let status = std::process::Command::new(rt)
-        .args([
-            "compose",
-            "-f",
-            compose_file.to_str().unwrap(),
-            "up",
-            "-d",
-            "--build",
-            "--remove-orphans",
-        ])
+        .args(["compose", "-f", compose_file.to_str().unwrap()])
+        .args(compose_up_args())
         .status()
         .context("failed to run compose up")?;
 
@@ -593,6 +597,13 @@ services:
         let runtime = select_container_runtime(None, |candidate| candidate == "podman");
 
         assert_eq!(runtime, Some("podman"));
+    }
+
+    #[test]
+    fn a_given_node_image_is_used_not_rebuilt() {
+        assert!(up_args(true).contains(&"--no-build"));
+        assert!(!up_args(true).contains(&"--build"));
+        assert!(up_args(false).contains(&"--build"));
     }
 
     /// Provision a 3-node Docker cluster and verify all CQL ports are reachable.

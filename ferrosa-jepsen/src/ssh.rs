@@ -16,6 +16,20 @@ pub struct CommandOutput {
     pub exit_code: i32,
 }
 
+impl CommandOutput {
+    /// This output, or an error naming `command` if it exited non-zero.
+    pub fn required(self, command: &str) -> Result<Self> {
+        if self.exit_code != 0 {
+            bail!(
+                "`{command}` failed with {}: {}",
+                self.exit_code,
+                self.stderr.trim()
+            );
+        }
+        Ok(self)
+    }
+}
+
 /// Minimal russh client handler that accepts all server keys.
 ///
 /// In a Jepsen harness the VMs are ephemeral and we control the rootfs,
@@ -123,6 +137,12 @@ impl SshClient {
             stderr: String::from_utf8_lossy(&stderr).to_string(),
             exit_code: code,
         })
+    }
+
+    /// [`Self::exec`], failing when the command exits non-zero. Faults use
+    /// this: one that was not applied must not be reported as applied.
+    pub async fn exec_required(&self, command: &str) -> Result<CommandOutput> {
+        self.exec(command).await?.required(command)
     }
 
     /// Upload a local file to a remote path using a shell-based approach.
