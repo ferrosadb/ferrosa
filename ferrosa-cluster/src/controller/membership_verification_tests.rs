@@ -291,7 +291,14 @@ async fn a_returning_node_accepts_no_clients_until_it_has_applied_the_ddl_it_mis
         .position(|n| uuid_to_node_id(n.id) != leader)
         .expect("a follower");
     let away_id = nodes[away].id;
-    let dir = nodes.remove(away).stop().await;
+    let departed = nodes.remove(away);
+    let dir = departed.stop().await;
+    // Stopping the listener leaves accepted connections alive in this shared
+    // runtime. Close those lanes as a real process exit would. Keep the Raft
+    // voter and its node-map entry until dial_all reconnects the same host.
+    for node in &nodes {
+        node.pm.remove_peer(away_id).await;
+    }
 
     let leading = nodes
         .iter()
