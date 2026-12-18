@@ -1,7 +1,21 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # Sweep the Lean gap report across every lib crate of the ferrosa workspace.
 #
-# One JSON per crate in specs/lean/gaps/ plus a roll-up line in $OUT. Each run is bounded so a
+# One JSON per crate in verification/lean/gaps/ plus a roll-up line in $OUT. Each run is bounded so a
 # crate that OOMs in charon or hangs in elaboration cannot stall the sweep.
 #
 # Crates are swept one at a time, and lean_gap_report.py holds a machine-wide flock while it
@@ -54,11 +68,11 @@ for c in $crates; do
     stage=timeout; te=-; le=-; so=-
   elif grep -q "gave up waiting for the extraction lock" "$log"; then
     stage=locked; te=-; le=-; so=-
-  elif [ -f "specs/lean/gaps/$c.json" ]; then
+  elif [ -f "verification/lean/gaps/$c.json" ]; then
     read -r stage te le so <<<"$(python3 - "$c" <<'PY'
 import json, sys
 try:
-    d = json.load(open(f"specs/lean/gaps/{sys.argv[1]}.json"))
+    d = json.load(open(f"verification/lean/gaps/{sys.argv[1]}.json"))
 except Exception:
     print("nojson - - -"); raise SystemExit
 def g(k, default="-"):

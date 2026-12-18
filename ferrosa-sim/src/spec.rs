@@ -1,4 +1,18 @@
-//! Pointer to the TLA+ spec at `specs/tla/raft.tla` plus a tiny
+// Copyright (C) 2026, Ferrosa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Pointer to the TLA+ spec at `verification/tla/raft.tla` plus a tiny
 //! Rust-side interpreter for the safety invariants the spec
 //! defines.
 //!
@@ -13,9 +27,9 @@
 //! ones.  When Apalache is available, the operator runs:
 //!
 //! ```sh
-//! apalache-mc check --config=specs/tla/raft.cfg \
+//! apalache-mc check --config=verification/tla/raft.cfg \
 //!                   --inv=ElectionSafety \
-//!                   specs/tla/raft.tla
+//!                   verification/tla/raft.tla
 //! ```
 //!
 //! and the result must agree with the Rust invariants below.
@@ -198,7 +212,7 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
-            .join("specs/tla/raft.tla");
+            .join("verification/tla/raft.tla");
         assert!(path.exists(), "missing TLA+ spec at {}", path.display());
         let body = std::fs::read_to_string(&path).unwrap();
         // Headline invariants must appear by name.

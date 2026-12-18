@@ -190,7 +190,7 @@ bandwidth-rich, CPU-poor host should not.
 
 | Setting | What it changes | Default and accepted range |
 |---|---|---|
-| `FERROSA_SSTABLE_COMPRESSION` | Default codec for tables whose schema selects none. Set-but-empty is treated as unset, so `fly machine update --env KEY=` clears it | `lz4`; one of `lz4`, `zstd`, `none` |
+| `FERROSA_SSTABLE_COMPRESSION` | Default codec for tables whose schema selects none. An empty value selects the default | `lz4`; one of `lz4`, `zstd`, `none` |
 | `FERROSA_SSTABLE_ZSTD_LEVEL` | Zstd level for that codec and for the zstd schema fallback | `3`; `-7`–`22` |
 | `FERROSA_SSTABLE_FORMAT` (TOML `[storage] sstable_format`) | Data file format for tables whose schema names none. `fnf` is a preview (ADR-022). In a cluster it takes effect only while every other node advertises that it reads `fnf`; until then such tables are written as `bti` and the node logs it | `bti`; one of `bti`, `fnf` |
 
@@ -511,8 +511,8 @@ non-heap around it (the spill file's mapped pages, allocator metadata, page
 cache).
 
 What the probe found on a 1.1 M-row transactional `COPY` (see
-`ferrosa-cluster/specs/fmea.md` CL-53/CL-54 and `ferrosa-postgres/specs/fmea.md`
-PG-ACC-03): the dominant APPLY term is the DECODED APPLY path — ~2.4 KB per
+[cluster findings CL-53 and CL-54](ferrosa-cluster/verification/fmea.md)
+and [PostgreSQL write staging](ferrosa-postgres/src/txn_write_set.rs)): the dominant APPLY term is the DECODED APPLY path — ~2.4 KB per
 decoded op, a ratio stable across an 11x range — NOT the MVCC version store,
 which the same log reports at ~157 MB (`history_kib`/`dist_kib` 160766 each).
 `EngineStorageApplier::apply_writeset` now consumes its input write-set as it

@@ -1,12 +1,7 @@
 # deploy/lab-nb/workloads/bolt/bench/benchrow_graph.yaml
 #
-# BenchRow over Bolt (Cypher). The records are the BenchRow fixture of
-# deploy/fly-bench/pipeline/validated_multimetric_bench.py: a node
-# (:BenchRow {pk, bucket = pk % 64, payload}) with a 96-character
-# alphabetic payload, one of 512 indexed by pk % 512. The payload
-# characters come from a seeded generator here, not the Python
-# fixture's RNG, so the strings differ while sizes and distinctness
-# match.
+# Each BenchRow node has a primary key, bucket (pk % 64), and a
+# 96-character payload chosen from 512 values by pk % 512.
 #
 # On ferrosa a Bolt database is a CQL keyspace and must exist first.
 # Adapter connection settings (host, port) apply to the whole run, so

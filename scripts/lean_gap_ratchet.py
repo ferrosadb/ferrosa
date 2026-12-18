@@ -1,4 +1,18 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Ratchet the Lean gap inventory: reds may shrink, never grow.
 
 `lean_gap_inventory.py` measures. Nothing measured it *against* anything, so a charon or
@@ -47,7 +61,7 @@ from pathlib import Path
 from lean_gap_inventory import tool_identity
 
 REPO = Path(os.environ.get("REPO") or Path(__file__).resolve().parent.parent)
-GAPS = REPO / "specs/lean/gaps"
+GAPS = REPO / "verification/lean/gaps"
 BASELINE = GAPS / "baseline.json"
 STATE = GAPS / "state.json"
 SCOPE = GAPS / "ratchet-scope.txt"

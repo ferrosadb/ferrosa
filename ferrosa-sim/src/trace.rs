@@ -1,3 +1,17 @@
+// Copyright (C) 2026, Ferrosa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Trace events emitted by the simulator.
 //!
 //! Sprint 5 W5.4 introduces these so the W5.4 test can compare two
@@ -7,14 +21,14 @@
 //!
 //! The trace is intentionally pure: each entry is `(tick, action)`
 //! where `action` is a `TlaAction` — the same names appear as
-//! actions in `specs/tla/raft.tla`.
+//! actions in `verification/tla/raft.tla`.
 
 use crate::node::NodeId;
 use serde::{Deserialize, Serialize};
 
 /// One TLA+ action observed during simulation.
 ///
-/// Names match `specs/tla/raft.tla` actions verbatim, so the
+/// Names match `verification/tla/raft.tla` actions verbatim, so the
 /// refinement check (W5.10) can route each step to the matching
 /// transition predicate.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]

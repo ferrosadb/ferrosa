@@ -1,4 +1,18 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Inventory the Lean gap for every lib crate, in dependency order, incrementally.
 
 Why this exists rather than a shell loop: the suite is 27 crates with a real dependency DAG, and
@@ -31,9 +45,9 @@ Usage:
   lean_gap_inventory.py --rekey         # keep cached rows when a toolchain field became resolvable
 
 Artifacts (all committed):
-  specs/lean/gaps/state.json      per-crate fingerprint + last measurement
-  specs/lean/gaps/dag.json        crate DAG in topological order
-  specs/lean/gaps/dag.md          mermaid graph + checklist
+  verification/lean/gaps/state.json      per-crate fingerprint + last measurement
+  verification/lean/gaps/dag.json        crate DAG in topological order
+  verification/lean/gaps/dag.md          mermaid graph + checklist
 """
 from __future__ import annotations
 
@@ -58,7 +72,7 @@ except ModuleNotFoundError:               # pragma: no cover - CI and the dev bo
     tomllib = None                        # type: ignore[assignment]
 
 REPO = Path(os.environ.get("REPO", Path.home() / "src/ferrosa-suite/ferrosa"))
-GAPS = REPO / "specs/lean/gaps"
+GAPS = REPO / "verification/lean/gaps"
 STATE = GAPS / "state.json"
 DAG_JSON = GAPS / "dag.json"
 DAG_MD = GAPS / "dag.md"

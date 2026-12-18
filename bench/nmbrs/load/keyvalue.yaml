@@ -16,7 +16,7 @@
 # Smoke (functional check, concurrency 1, ~5k ops; not a throughput
 # run) against a local node:
 #   nmbrs run workload=keyvalue.yaml scenario=smoke host=127.0.0.1 port=19142
-# Fly runs (3 nodes, RF 3):
+# Multi-node runs (3 nodes, RF 3):
 #   nmbrs run workload=keyvalue.yaml host=<node> rf=3 concurrency=256 main_ms=600000
 
 description: |

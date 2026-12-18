@@ -1,3 +1,17 @@
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Tests for reading `Ferrosa/Broken.lean` rows by field name in the linkage report.
 
 A Lean row is positional: `⟨a, b, c⟩` fills the structure's fields in declaration order. The report
@@ -69,7 +83,7 @@ class BrokenRowsByName(unittest.TestCase):
                 rep.broken_rows(path)
 
     def test_every_row_of_the_corpus_reads_its_site_from_the_site_field(self):
-        rows = rep.broken_rows(REPO / "specs/lean4/Ferrosa/Broken.lean")
+        rows = rep.broken_rows(REPO / "verification/lean4/Ferrosa/Broken.lean")
         self.assertGreater(len(rows), 0)
         anchored = [r for r in rows if ".rs" in r["site"]]
         self.assertGreater(len(anchored), 0,

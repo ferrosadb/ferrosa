@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 #
 # Per-crate docs reminder (pre-commit).
 #
-# The per-crate-docs rule (CLAUDE.md / AGENTS.md): changing a crate's behavior,
-# public API, dependency set, or known-issue/roadmap status is NOT done until
-# that crate's README.md + specs/ are updated to match. This hook looks at what
-# is staged and INDICATES which workspace crates have staged code changes
-# (`<crate>/src/**.rs`) without any staged doc change (`<crate>/README.md` or
-# `<crate>/specs/*.md`), so the docs don't silently drift from the code.
-#
+# Check for a README update alongside staged crate source changes.
 # Default: WARN (non-blocking) — it is a reminder, since some changes (test-only,
 # trivial internal refactors) genuinely need no doc update.
 # Strict:  set FERROSA_CRATE_DOCS_STRICT=1 to make it BLOCK the commit.
@@ -33,7 +41,7 @@ while IFS= read -r crate; do
   # Only consider real workspace crates (a Cargo.toml at the crate root).
   [ -f "$crate/Cargo.toml" ] || continue
   # Did any doc for this crate get staged in the same commit?
-  if ! printf '%s\n' "$staged" | grep -qE "^${crate}/(README\.md|specs/.*\.md)$"; then
+  if ! printf '%s\n' "$staged" | grep -qE "^${crate}/README\.md$"; then
     missing="${missing}${crate}
 "
   fi
@@ -46,12 +54,11 @@ EOF
 printf '\n\033[1;33m⚠  per-crate docs reminder\033[0m — staged code changes with no staged doc update:\n\n'
 printf '%s' "$missing" | while IFS= read -r crate; do
   [ -n "$crate" ] || continue
-  printf '   • \033[1m%s\033[0m — update %s/README.md and/or %s/specs/{overview,fmea,roadmap}.md\n' \
-    "$crate" "$crate" "$crate"
+  printf '   • \033[1m%s\033[0m — update %s/README.md\n' \
+    "$crate" "$crate"
 done
-printf '\nPer-crate-docs rule (CLAUDE.md): a crate change is not done until its README +\n'
-printf 'specs reflect the new status, public API, dependency set, and roadmap/FMEA.\n'
-printf 'Test-only or trivial internal changes can ignore this — it is a reminder.\n'
+printf '\nKeep each README current with the public API, dependencies and known limitations.\n'
+printf 'Test-only or trivial internal changes can ignore this reminder.\n'
 
 if [ "${FERROSA_CRATE_DOCS_STRICT:-0}" = "1" ]; then
   printf '\n\033[1;31mFERROSA_CRATE_DOCS_STRICT=1 → blocking.\033[0m Update the docs or `git commit --no-verify`.\n'

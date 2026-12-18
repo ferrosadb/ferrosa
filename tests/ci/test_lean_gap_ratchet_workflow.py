@@ -1,3 +1,17 @@
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """The Lean gap ratchet job is a control, so its shape is pinned.
 
 What has to stay true: the pin in the workflow equals the pin in the baseline (a job that
@@ -21,7 +35,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/lean-specs.yml"
-BASELINE = ROOT / "specs/lean/gaps/baseline.json"
+BASELINE = ROOT / "verification/lean/gaps/baseline.json"
 
 
 def load_yaml(path: Path) -> dict:
@@ -71,7 +85,7 @@ class RatchetWorkflowTest(unittest.TestCase):
         self.assertFalse(any("gaps" in p or "lean_gap" in p for p in push_paths))
         self.assertNotIn("push", self.job.get("if", ""))
         pr_paths = self.triggers["pull_request"]["paths"]
-        self.assertIn("specs/lean/**", pr_paths)
+        self.assertIn("verification/lean/**", pr_paths)
         self.assertIn("scripts/lean_gap_*.py", pr_paths)
 
     def test_the_corpus_and_book_jobs_skip_the_nightly_run(self):
