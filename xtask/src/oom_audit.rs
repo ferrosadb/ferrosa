@@ -67,6 +67,9 @@ pub const AUDIT_CRATES: &[&str] = &[
     // The PL/pgSQL interpreter runs `FOR rec IN <query>` loops and `PERFORM`/`SELECT INTO`
     // against the session through its `Host` cursor, so a result set flows through it.
     "ferrosa-plpgsql",
+    // The document search HTTP API scans a catalog and materializes the matches for
+    // `GET /_search` and its aggregation buckets, so result-sized data flows through it.
+    "ferrosa-search",
     // A generated table of the Lean corpus's reds. It owns no serving path, but scanning it is
     // free and keeps a later addition from entering the workspace unaudited.
     "red-ledger",

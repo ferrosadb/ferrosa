@@ -2731,7 +2731,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-search"
-version = "0.43.1"
+version = "0.43.2"
 dependencies = [
  "arc-swap",
  "axum 0.8.9",

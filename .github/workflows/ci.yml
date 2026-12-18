@@ -913,7 +913,7 @@ jobs:
       - name: Exercise search upgrades, promotion, elections and cross-DC writes
         run: |
           source "$RUNNER_TEMP/nmbrs-venv/bin/activate"
-          python -m pip install cassandra-driver==3.29.9
+          python -m pip install cassandra-driver==3.30.1
           search_test=(python bench/nmbrs/cluster_search.py
             --ferrosa-bin node-bin/ferrosa --nmbrs-bin nmbrs-source/target/debug/nmbrs)
           "${search_test[@]}"
