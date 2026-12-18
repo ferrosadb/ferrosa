@@ -18,9 +18,10 @@
 //!
 //! Scope: only a statement that is its own implicit transaction (a one-statement simple
 //! `Query`, or an extended `Execute` immediately followed by `Sync`), and only for the
-//! two commit failures that mean "nothing applied, a fresh snapshot may succeed":
-//! `SERIALIZATION_FAILURE` and `SNAPSHOT_EXPIRED`. An explicit `BEGIN` block always
-//! sees its 40001: only the client can replay a block.
+//! three commit failures that mean "nothing applied, a fresh snapshot may succeed":
+//! `SERIALIZATION_FAILURE`, `SNAPSHOT_EXPIRED`, and an abandoned transaction (the
+//! dependency-wait bound expired before anything was applied). An explicit `BEGIN` block
+//! always sees its 40001: only the client can replay a block.
 //!
 //! Bounds: `MAX_ATTEMPTS` executions with full-jitter exponential backoff between
 //! them. Every re-execution is counted (`ferrosa_pg_autocommit_retries_total`); an
@@ -37,6 +38,11 @@ use crate::messages::BackendMessage;
 pub(crate) const SERIALIZATION_FAILURE: &str = "could not serialize PostgreSQL transaction";
 /// The message of the 40001 a commit answers when its snapshot expired.
 pub(crate) const SNAPSHOT_EXPIRED: &str = "PostgreSQL transaction snapshot expired";
+/// The prefix of the 40001 a commit answers when the dependency-wait bound expired and
+/// Accord abandoned the transaction unapplied (safe to retry). The cluster layer marks it
+/// with an `abandoned:` prefix; the PostgreSQL front end reports it to the client with
+/// this prefix in front of that message.
+pub(crate) const ABANDONED: &str = "transaction was abandoned and NOT committed";
 
 /// Executions of one autocommit statement, the first included, before any contender has
 /// been observed: the floor. A statement alone on its key needs one.
@@ -73,8 +79,8 @@ static RECOVERED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static EXHAUSTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a failed attempt's reply is a race the statement may be re-executed after:
-/// a 40001 whose message is one of the two "nothing applied, a fresh snapshot may
-/// succeed" failures. A read that found its snapshot gone mid-statement reports the same
+/// a 40001 whose message is one of the "nothing applied, a fresh snapshot may succeed"
+/// failures. A read that found its snapshot gone mid-statement reports the same
 /// failure with a suffix (`… (query aborted; result discarded)`), so a prefix matches.
 pub(crate) fn is_retryable(messages: &[BackendMessage]) -> bool {
     messages.iter().any(|message| match message {
@@ -89,6 +95,7 @@ pub(crate) fn is_retryable(messages: &[BackendMessage]) -> bool {
                 && field(b'M').is_some_and(|message| {
                     message.starts_with(SERIALIZATION_FAILURE)
                         || message.starts_with(SNAPSHOT_EXPIRED)
+                        || message.starts_with(ABANDONED)
                 })
         }
         _ => false,
@@ -356,6 +363,23 @@ mod tests {
             EXHAUSTED_TOTAL.load(Ordering::Relaxed) > before,
             "exhaustion is counted"
         );
+    }
+
+    /// A 40001 that reports the transaction was abandoned unapplied — Accord's
+    /// `TxnAbandoned` when the dependency-wait bound expired — is the third
+    /// "nothing applied, a fresh snapshot may succeed" failure, and the cluster layer
+    /// already marks it retryable by its `abandoned:` prefix. An autocommit statement
+    /// must re-execute it, not surface it: CI run 50218498138 answered 2 of 200 hot-key
+    /// upserts with exactly this message.
+    #[test]
+    fn an_abandoned_transaction_is_reexecuted_not_surfaced() {
+        let abandoned = [error_response(
+            "40001",
+            "transaction was abandoned and NOT committed: invalid data: abandoned: \
+             transaction exceeded the 10s dependency-wait bound and was rolled back \
+             (NOT committed); safe to retry",
+        )];
+        assert!(is_retryable(&abandoned));
     }
 
     #[test]
