@@ -190,7 +190,7 @@ bandwidth-rich, CPU-poor host should not.
 
 | Setting | What it changes | Default and accepted range |
 |---|---|---|
-| `FERROSA_SSTABLE_COMPRESSION` | Default codec for tables whose schema selects none. Set-but-empty is treated as unset, so `fly machine update --env KEY=` clears it | `lz4`; one of `lz4`, `zstd`, `none` |
+| `FERROSA_SSTABLE_COMPRESSION` | Default codec for tables whose schema selects none. An empty value selects the default | `lz4`; one of `lz4`, `zstd`, `none` |
 | `FERROSA_SSTABLE_ZSTD_LEVEL` | Zstd level for that codec and for the zstd schema fallback | `3`; `-7`–`22` |
 | `FERROSA_SSTABLE_FORMAT` (TOML `[storage] sstable_format`) | Data file format for tables whose schema names none. `fnf` is a preview (ADR-022). In a cluster it takes effect only while every other node advertises that it reads `fnf`; until then such tables are written as `bti` and the node logs it | `bti`; one of `bti`, `fnf` |
 
