@@ -25,7 +25,9 @@
 //!
 //! The coordinator checks its own clock before each step and once more after
 //! the commit quorum, so one replica with a slow clock cannot complete, after
-//! the deadline, a quorum that others joined in time.
+//! the deadline, a quorum that others joined in time. For the same reason it
+//! stops waiting for Accept and Commit votes at the deadline: nothing that
+//! arrives later can change the result, and the key is free at once.
 //!
 //! # Clock assumption
 //!
@@ -86,8 +88,23 @@ impl DeadlineClock {
 
     /// Whether true time may already have reached `deadline`.
     pub fn reached(&self, deadline: WriteDeadline) -> bool {
+        self.left(deadline).is_zero()
+    }
+
+    /// Time until [`Self::reached`].
+    fn left(&self, deadline: WriteDeadline) -> Duration {
         let uncertainty = u64::try_from(self.uncertainty.as_nanos()).unwrap_or(u64::MAX);
-        (self.now_ns)().saturating_add(uncertainty) >= deadline.epoch_ns()
+        let latest = (self.now_ns)().saturating_add(uncertainty);
+        Duration::from_nanos(deadline.epoch_ns().saturating_sub(latest))
+    }
+
+    /// Return once [`Self::reached`] holds.
+    pub(crate) async fn wait_until_reached(&self, deadline: WriteDeadline) {
+        // The wall clock can be set back during the sleep, so it decides.
+        while !self.reached(deadline) {
+            let left = self.left(deadline);
+            tokio::time::sleep(left.max(Duration::from_millis(1))).await;
+        }
     }
 
     /// Whether a write executing at `t` may still be voted for.
