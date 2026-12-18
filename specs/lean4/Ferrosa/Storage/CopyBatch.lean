@@ -24,6 +24,7 @@ Keys represent (name, incarnation), so recreating a table yields a new key. -/
 def publish (commit : Nat) (old : Nat → Nat) (keys : List Nat) (q : Nat) : Nat :=
   keys.foldl (fun e k => if k = q then commit else e) (old q)
 
+/-- Publication updates precisely the keys present in the batch. -/
 theorem epoch_at (commit : Nat) (old : Nat → Nat) (keys : List Nat) (q : Nat) :
     publish commit old keys q = if q ∈ keys then commit else old q := by
   unfold publish
@@ -34,6 +35,7 @@ theorem epoch_at (commit : Nat) (old : Nat → Nat) (keys : List Nat) (q : Nat) 
     rw [List.foldl_cons, ih]
     by_cases h : q ∈ ks <;> simp [h, eq_comm]
 
+/-- Reordering or deduplicating keys preserves every published epoch. -/
 theorem same_epochs (commit : Nat) (old : Nat → Nat) (xs ys : List Nat)
     (same : ∀ k, k ∈ xs ↔ k ∈ ys) :
     publish commit old xs = publish commit old ys := by
@@ -59,10 +61,12 @@ def effects (accepted durable : Bool) (xs : List α) : List Event :=
     (if durable then xs.map (fun _ => .apply) ++ xs.map (fun _ => .notify) else [])
   else []
 
+/-- A failed durability barrier prevents both row application and observer notification. -/
 theorem failed_sync_no_visibility (xs : List α) :
     Event.apply ∉ effects true false xs ∧ Event.notify ∉ effects true false xs := by
   simp [effects]
 
+/-- Combining the admission and validity passes preserves the batch event sequence. -/
 theorem same_effects (admit valid : α → Bool) (xs : List α) (durable : Bool) :
     effects (xs.all (fun x => admit x && valid x)) durable xs =
     effects (xs.all admit && xs.all valid) durable xs := by
@@ -72,11 +76,13 @@ theorem same_effects (admit valid : α → Bool) (xs : List α) (durable : Bool)
 already observed keys, the union must preserve all earlier observations. -/
 def register (seen written : α → Prop) : α → Prop := fun k => seen k ∨ written k
 
+/-- With no prior observations the registered set equals the write set. -/
 theorem share_fresh_root (written : α → Prop) :
     register (fun _ => False) written = written := by
   funext k
   simp [register]
 
+/-- Registering writes preserves each key already observed by the snapshot. -/
 theorem retain_observations (seen written : α → Prop) (k : α) (h : seen k) :
     register seen written k := Or.inl h
 
@@ -98,6 +104,7 @@ def reuseTable (cached : Option (String × String)) (ks name : String) :=
   | some (a, b) => if a = ks ∧ b = name then (a,b) else (ks,name)
   | none => (ks,name)
 
+/-- Reusing a cached table identity always returns the requested keyspace and table. -/
 theorem reuse_exact (cached : Option (String × String)) (ks name : String) :
     reuseTable cached ks name = (ks,name) := by
   rcases cached with _ | ⟨a,b⟩
