@@ -88,7 +88,7 @@ jobs:
             echo "Fix one of:"
             echo
             echo "1. **Land the fix** the exemption was waiting on, then delete the"
-            echo "   \`[[allow]]\` entry from \`specs/p0-oom-guard/oom-audit-allow.toml\`."
+            echo "   \`[[allow]]\` entry from \`verification/p0-oom-guard/oom-audit-allow.toml\`."
             echo "2. **Renew the exemption** — a new, later \`expires\` and an updated"
             echo "   \`reason\` that says what is still owed and by which task — if the"
             echo "   materialization is genuinely still accepted."

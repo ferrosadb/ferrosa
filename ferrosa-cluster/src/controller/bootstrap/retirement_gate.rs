@@ -1,3 +1,17 @@
+// Copyright (C) 2026, Ferrosa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Bolt-on retirement gate.
 //!
 //! Per ADR-012, the bolt-on subsystems
@@ -12,7 +26,7 @@
 //!    produces zero term advances on the partitioned node.
 //!
 //! Until that runway accumulates in CI, the gate's test fixture loads
-//! a manifest of past runs from `specs/in-process/sprint-04-jepsen-window.json`
+//! a manifest of past runs from `verification/in-process/sprint-04-jepsen-window.json`
 //! when present.  When the file is absent (today's situation) the
 //! test asserts the gate is **not yet satisfied** so that
 //! bolt-on module removal cannot ship by accident.
@@ -29,7 +43,7 @@ use super::phase::{BootstrapError, BootstrapPhase};
 /// Aggregated outcome of the 2-week Jepsen window.
 ///
 /// Loaded from the manifest at
-/// `specs/in-process/sprint-04-jepsen-window.json` when present.
+/// `verification/in-process/sprint-04-jepsen-window.json` when present.
 #[derive(Clone, Debug, Default)]
 pub struct JepsenWindowSummary {
     /// Total Jepsen runs in the window.  Must be > 0 for the gate to
@@ -65,7 +79,7 @@ pub fn manifest_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap_or(Path::new("/"))
-        .join("specs")
+        .join("verification")
         .join("in-process")
         .join("sprint-04-jepsen-window.json")
 }

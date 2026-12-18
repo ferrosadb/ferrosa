@@ -1,4 +1,18 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # End-to-end Docker smoke test for two-node pair mode with full failover lifecycle,
 # 3-node Raft cluster (C1-C10), 5-node production scenarios (F1-F6),
 # node lifecycle tests (L1-L7), and FMEA failure scenarios.
@@ -105,7 +119,7 @@ for arg in "$@"; do
         --fmea)          RUN_PAIR=false; RUN_FMEA=true ;;
         --all)           RUN_TRIO=true; RUN_QUINT=true; RUN_LIFECYCLE=true; RUN_FMEA=true ;;
         --help)
-            sed -n '2,/^set -uo pipefail/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'
+            sed -n '16,/^set -uo pipefail/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'
             exit 0
             ;;
     esac

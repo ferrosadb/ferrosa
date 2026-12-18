@@ -1,5 +1,19 @@
+// Copyright (C) 2026, Ferrosa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! AST-based static audit guarding against read-path materialization / OOM
-//! regressions (P0 OOM Guard, `specs/p0-oom-guard/blueprint.md`).
+//! regressions (P0 OOM Guard, `xtask/README.md`).
 //!
 //! D2 (decision record): this audit is **AST-based** (`syn`). It must never
 //! match source text with `.contains()` — a source-grep test is precisely what
@@ -4368,7 +4382,7 @@ mod tests {
     }
 
     fn shipped_allow() -> Allowlist {
-        let path = repo_root().join("specs/p0-oom-guard/oom-audit-allow.toml");
+        let path = repo_root().join("verification/p0-oom-guard/oom-audit-allow.toml");
         Allowlist::load(&path).expect("the shipped allowlist parses")
     }
 

@@ -1,13 +1,27 @@
+// Copyright (C) 2026, Ferrosa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Behavioral guard for the real executor's partition and large-cell residency.
 //! Correctness: exact values, tombstones and BTI lookups plus measured heap bounds.
 //! Last revised: 2026-10-23
 //! Last changed: Wired the public-executor allocation REDs into the default suite.
 //!
-//! The same harness drives the Fly before/after probe. One test owns this process's
+//! One test owns this process’s
 //! counting allocator, including compaction worker threads. Fixtures and readback
 //! assertions stay outside the measured submission/completion window.
 
-#[path = "../examples/compaction_allocation_probe.rs"]
+#[path = "support/compaction_allocation.rs"]
 mod probe;
 
 /// These budgets come from public-API REDs, not missing new cursor symbols:

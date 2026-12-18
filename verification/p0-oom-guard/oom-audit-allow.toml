@@ -1,0 +1,251 @@
+# P0 OOM Guard — static-audit allowlist
+#
+# See xtask/README.md (§2 D3, §3 Layer 1).
+#
+# Each `[[allow]]` suppresses findings whose file path CONTAINS `path`, whose
+# rule equals `rule`, and (optionally) whose fn/method symbol CONTAINS `symbol`.
+# Every entry MUST carry `reason`, `owner`, and an `expires` (YYYY-MM-DD). An
+# entry whose `expires` is in the past is itself reported as a finding
+# (`expired-allow-entry`) so exemptions cannot silently rubber-stamp forever.
+#
+# Policy: the audit runs in WARN mode by default (prints everything, exits 0).
+# `--enforce` exits non-zero on any un-suppressed finding. The entries below are
+# the documented baseline so `--enforce` passes on the current tree while the
+# underlying streaming fixes land. They fall into two groups:
+#
+#  1. The P0 SELECT-arm sites the streaming fix (forge t_15417b35) will remove.
+#     Short expiry (2026-09-30) — these must be re-audited when t_15417b35 lands.
+#  2. Pre-existing materialization across the read/storage stack predating the
+#     guard. Tracked under the materialization epic (forge t_110dd8a5); longer
+#     expiry while each path is migrated to streaming.
+
+# ---------------------------------------------------------------------------
+# Group 1 — P0 SELECT-arm materialization removed by t_15417b35 (expiry 2026-09-30)
+# ---------------------------------------------------------------------------
+
+[[allow]]
+path = "ferrosa-cluster/src/coordinator/range_read_stream.rs"
+rule = "stream-returns-vec"
+symbol = "coordinate_range_read_stream_limited_rows"
+reason = "t_110dd8a5/t_480c91fe: limited-rows coordinator returns a Vec bounded by the caller's own LIMIT; drains the bounded N-way merge stream, folds <= limit partitions. Retire when callers stream page-by-page."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/coordinator/range_read_stream.rs"
+rule = "returns-vec-partition-or-row"
+symbol = "coordinate_range_read_stream_limited_rows"
+reason = "t_110dd8a5/t_480c91fe: limited-rows coordinator Vec<Partition> return, bounded by the caller's own LIMIT (not the table). Retire when callers stream page-by-page."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/coordinator/range_read_stream.rs"
+rule = "stream-push-accumulation"
+symbol = "coordinate_range_read_stream_limited_rows"
+reason = "t_110dd8a5/t_480c91fe: the fold that reconstructs <= limit WHOLE partitions from the bounded merge stream's fragments necessarily pushes into the Vec<Partition> return; accumulation is O(limit result), NOT O(table). Retire when callers stream page-by-page and this Vec-returning fn is deleted."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/coordinator/read.rs"
+rule = "returns-vec-partition-or-row"
+reason = "t_110dd8a5: legacy coordinator range/index read materialization predating the guard."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/coordinator/read.rs"
+rule = "limited-rows-call-site"
+reason = "t_110dd8a5: legacy coordinator limited-rows dispatch predating the guard."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/coordinator/read.rs"
+rule = "stream-push-accumulation"
+reason = "t_110dd8a5: bounded accumulation loops in coordinator read path; migrate with streaming rework."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/coordinator/write.rs"
+rule = "stream-push-accumulation"
+reason = "t_110dd8a5: write-path accumulation loops over bounded batches; not on the broad-scan read path."
+owner = "storage"
+expires = "2026-12-31"
+
+# -- ferrosa-cluster pair / repair --------------------------------------------
+
+[[allow]]
+path = "ferrosa-cluster/src/repair/executor.rs"
+rule = "returns-vec-partition-or-row"
+reason = "t_110dd8a5: repair executor range/snapshot reads; repair operates over bounded token ranges."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/repair/rpc.rs"
+rule = "returns-vec-partition-or-row"
+reason = "t_110dd8a5: repair RPC range read over a bounded token range."
+owner = "storage"
+expires = "2026-12-31"
+
+# -- ferrosa-cluster write_path read wrappers ---------------------------------
+
+[[allow]]
+path = "ferrosa-cluster/src/write_path.rs"
+rule = "returns-vec-partition-or-row"
+reason = "t_110dd8a5: write_path range/index read wrappers predating the guard; migrate with streaming rework."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/write_path.rs"
+rule = "limited-rows-call-site"
+reason = "t_110dd8a5: write_path single-key limited-rows dispatch (not broad-scan); predates the guard."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/write_path.rs"
+rule = "stream-push-accumulation"
+reason = "t_110dd8a5: write_path accumulation over bounded range windows."
+owner = "storage"
+expires = "2026-12-31"
+
+# -- ferrosa-cql router -------------------------------------------------------
+
+[[allow]]
+path = "ferrosa-cql/src/router.rs"
+rule = "stream-push-accumulation"
+reason = "t_110dd8a5: router accumulation loops over bounded result windows."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-storage/src/engine.rs"
+rule = "returns-vec-partition-or-row"
+reason = "t_110dd8a5: storage engine range/index/ann read materialization; migrate with the streaming engine API."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-storage/src/memtable/sharded.rs"
+rule = "returns-vec-partition-or-row"
+reason = "t_110dd8a5: memtable snapshot/merge materializes an in-memory (bounded) partition set."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-storage/src/memtable/skiplist.rs"
+rule = "returns-vec-partition-or-row"
+reason = "t_110dd8a5: memtable skiplist snapshot materializes an in-memory (bounded) partition set."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-storage/src/store.rs"
+rule = "returns-vec-partition-or-row"
+reason = "t_110dd8a5: storage store range/index/ann read materialization; migrate with the streaming engine API."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/coordinator/read.rs"
+rule = "collect-vec-partition-or-row"
+reason = "t_110dd8a5 (collect-vec-partition-or-row): coordinator read collects a bounded window; migrate with streaming rework."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/repair/executor.rs"
+rule = "collect-vec-partition-or-row"
+reason = "t_110dd8a5 (collect-vec-partition-or-row): repair executor collects a bounded token-range batch."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/repair/rpc.rs"
+rule = "collect-vec-partition-or-row"
+reason = "t_110dd8a5 (collect-vec-partition-or-row): repair RPC collects a bounded token-range batch."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-storage/src/store.rs"
+rule = "collect-vec-partition-or-row"
+reason = "t_110dd8a5 (collect-vec-partition-or-row): storage store collects bounded partition/row sets; migrate with the streaming engine API."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cql/src/router.rs"
+rule = "cqlvalue-row-accumulation"
+reason = "t_110dd8a5 (cqlvalue-row-accumulation): CQL result-row encoding materializes the row matrix per query; convert to row streaming with the broader SELECT streaming work."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/coordinator/batch.rs"
+rule = "clone-on-row-data"
+reason = "t_110dd8a5 (clone-on-row-data): pre-existing per-batch row clones predating the move-based guard."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/hints/delivery.rs"
+rule = "clone-on-row-data"
+reason = "t_110dd8a5 (clone-on-row-data): hint delivery row clone over a bounded hint batch."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cluster/src/pair/coordinator.rs"
+rule = "clone-on-row-data"
+reason = "t_110dd8a5 (clone-on-row-data): pair coordinator row clone predating the move-based guard."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-cql/src/router.rs"
+rule = "clone-on-row-data"
+reason = "t_110dd8a5 (clone-on-row-data): router result-encoding row clones; convert with the SELECT streaming work."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-storage/src/engine.rs"
+rule = "clone-on-row-data"
+reason = "t_110dd8a5 (clone-on-row-data): engine row clones predating the move-based guard; migrate with the streaming engine API."
+owner = "storage"
+expires = "2026-12-31"
+
+[[allow]]
+path = "ferrosa-storage/src/store.rs"
+rule = "clone-on-row-data"
+reason = "t_110dd8a5 (clone-on-row-data): storage store row clones predating the move-based guard; migrate with the streaming engine API."
+owner = "storage"
+expires = "2026-12-31"
+
+# ---------------------------------------------------------------------------
+# Group 3 — extended Clone/Copy rules (cloned-stream-elements /
+# clone-in-scan-closure / copies-row-data-arg / broadened clone-on-row-data),
+# 2026-07 sweep. Two sub-groups:
+#   (a) genuine move-opportunities, tracked in forge t_6068a9af / t_87042a74 /
+#       t_27cf714a / t_bc54e3dc (OOM-severity ranked) —
+#       SHORT expiry 2026-10-01: fix or renew, the audit fails loud otherwise.
+#   (b) inherent-by-design copies (retained-source reads, serialization
+#       boundaries, test fixtures) — documented, long expiry.
+# ---------------------------------------------------------------------------
+
+# (a) t_6068a9af — bulk-transfer paths clone every row before wire serialization.
+
+[[allow]]
+path = "ferrosa-postgres/src/storage_provider.rs"
+rule = "clone-on-row-data"
+symbol = "row"
+reason = "t_110dd8a5: sparse historical rows must be owned by each re-scannable provider scan (self-joins open independent scans); bounded by MVCC-changed keys, not table size. Revisit with shared SQL row ownership."
+owner = "storage"
+expires = "2026-12-31"
+

@@ -28,28 +28,16 @@ downloads.ferrosa.ai). List them with `git grep -n 'KNOWN VIOLATION t_03a95aa5'`
 
 ## Per-crate docs are part of the definition of done
 
-Every crate in the workspace carries its own documentation:
+Update a crate’s README when its behavior, public API, dependencies or known
+limitations change. Explain what it does, how to trace an operation and which
+other crates use it. Keep the [reading guide](README.md#contents) in sync.
 
-- **`<crate>/README.md`** — what's implemented, how the crate works, and its
-  dependencies (the crates it calls) and dependents (the crates that call it).
-- **`<crate>/specs/`** — `overview.md` (architecture), `fmea.md` (failure modes /
-  known issues), `roadmap.md` (Now / Next / Later), and `data-flow.md` for the
-  heavier crates.
+Keep design documents in the private coordination repository. Executable
+models and CI fixtures live in [verification](verification/lean4/README.md).
+The cluster failure table and its ID baseline are [test inputs](ferrosa-cluster/verification/).
 
-**Rule:** changing a crate's behavior, public API, dependency set, or
-known-issue/roadmap status is **not finished until that crate's `README.md` +
-`specs/` are updated to match.** A crate's docs must reflect its *current*
-implementation and dependency set. Treat stale crate docs the same as a failing
-test — do not open a PR with code changes whose crate docs are out of date.
-
-The `crate-docs-reminder` pre-commit hook (`.pre-commit-config.yaml` →
-`scripts/crate-docs-reminder.sh`) flags this automatically: on commit it lists
-each crate with a staged `src/**.rs` change but no staged `README.md`/`specs/*.md`
-update. It warns by default; `FERROSA_CRATE_DOCS_STRICT=1` makes it block.
-
-The crate-centric map (all crates + the runtime dependency graph) lives at
-[`specs/crates.md`](specs/crates.md). Cross-cutting topic specs live under
-[`specs/reference/`](specs/reference/).
+The `crate-docs-reminder` hook warns about staged Rust source changes without
+a matching README update. Set `FERROSA_CRATE_DOCS_STRICT=1` to make it block.
 
 ## Other rules agents must follow
 
@@ -68,8 +56,7 @@ The crate-centric map (all crates + the runtime dependency graph) lives at
   (`feat:`/`fix:`/`feat!:`) and the `Semver` CI check refuses a title that is
   not one; the commit-msg hook refuses non-conventional commit headers.
 - **Fail loud, never fake** — prefer a clear error over a silent fallback that
-  returns wrong/empty results. (This is also what the FMEAs in each crate's
-  `specs/` exist to surface.)
+  returns wrong/empty results.
 
 ## Mermaid in docs
 

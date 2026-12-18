@@ -1,16 +1,36 @@
+---
+title: "ferrosa-jsonb-conformance"
+executive_summary:
+  purpose: >-
+    These tests cross-check Ferrosa’s document encoding against an independent
+    implementation.
+  critical_items:
+    - >-
+      Run this suite from its own Cargo manifest.
+---
+
 # ferrosa-jsonb-conformance
 
-Dev-only differential conformance test of [`ferrosa-jsonb`](../ferrosa-jsonb/README.md)
-against arrow-rs [`parquet-variant`](https://crates.io/crates/parquet-variant) `=60.0.0`
-(spec: [VariantEncoding.md](https://github.com/apache/parquet-format/blob/master/VariantEncoding.md)).
-Task `t_0b127826`.
+[Ferrosa internals](../README.md#contents) · [Database documentation](https://www.ferrosa.ai/productdocs/database/getting-started.html)
 
-## Why it exists
+## Testing the metadata offset width
 
-T-104 found that T-102's encoder wrote the metadata header's `offset_size_minus_one`
-at bit 5 instead of bits 7-6, and that T-102's hand-derived byte tests shared the
-misreading, so they passed. A self-consistency test cannot catch a spec misreading;
-an independent implementation can.
+The encoder and its tests placed `offset_size_minus_one` at bit 5.
+The Variant format puts it in bits 7 and 6. The [header test](tests/header_layout.rs)
+checks those bits directly. The [outbound](tests/ours_to_theirs.rs) and
+[inbound](tests/theirs_to_ours.rs) suites each use an independent codec
+on one side of the round trip.
+
+```mermaid
+flowchart LR
+    N0["Ferrosa writer"] --> N1["Independent reader"]
+    N2["Independent writer"] --> N3["Ferrosa reader"]
+```
+
+Check the envelope and
+writer for outbound failures, then compare reader validation with the
+[deliberate refusals](tests/non_canonical.rs) for inbound failures. This suite
+has its own Cargo workspace and must be run separately.
 
 ## Where arrow lives (D5a)
 
@@ -75,4 +95,20 @@ frg run --tee -- cargo test --manifest-path ferrosa-jsonb-conformance/Cargo.toml
 frg run --tee -- cargo clippy --manifest-path ferrosa-jsonb-conformance/Cargo.toml --all-targets -- -D warnings
 ```
 
-Specs: [overview](specs/overview.md) · [fmea](specs/fmea.md) · [roadmap](specs/roadmap.md).
+---
+
+Previous · [Why 1.00 can equal 1](../ferrosa-jsonb/README.md)
+
+Next · [Converting CQL rows to Arrow arrays](../ferrosa-flight/README.md)
+
+---
+
+Copyright (C) 2026, Ferrosa, Inc.
+
+Licensed under the [Apache License, Version 2.0](../LICENSE). See [NOTICE](../NOTICE).
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.

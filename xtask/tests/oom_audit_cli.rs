@@ -1,3 +1,17 @@
+// Copyright (C) 2026, Ferrosa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! End-to-end acceptance for the `p0-oom-audit` CLI contract.
 //!
 //! These run the real binary against a throwaway audit root, because the two
@@ -62,14 +76,15 @@ impl AuditRoot {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("specs/p0-oom-guard")).expect("create fixture root");
+        std::fs::create_dir_all(dir.join("verification/p0-oom-guard"))
+            .expect("create fixture root");
         std::fs::write(
             dir.join("Cargo.toml"),
             "[workspace]\nmembers = [\"xtask\"]\n",
         )
         .expect("write fixture manifest");
         std::fs::write(
-            dir.join("specs/p0-oom-guard/oom-audit-allow.toml"),
+            dir.join("verification/p0-oom-guard/oom-audit-allow.toml"),
             allow_toml(),
         )
         .expect("write fixture allowlist");
@@ -175,7 +190,8 @@ fn expired_entry_still_fails_enforce() {
 fn invariant_warnings_do_not_change_the_exit_code_under_enforce() {
     let root = AuditRoot::new("invariant-exit-code");
     std::fs::write(
-        root.path().join("specs/p0-oom-guard/oom-audit-allow.toml"),
+        root.path()
+            .join("verification/p0-oom-guard/oom-audit-allow.toml"),
         allow_toml_expired_and_expiring(),
     )
     .expect("write the expired+expiring fixture");
@@ -311,7 +327,8 @@ fn warn_ahead_defaults_to_twenty_one_days() {
     // Exactly 21 days out: inside the default window (inclusive bound), so no
     // flag is needed for the entry to be surfaced.
     std::fs::write(
-        root.path().join("specs/p0-oom-guard/oom-audit-allow.toml"),
+        root.path()
+            .join("verification/p0-oom-guard/oom-audit-allow.toml"),
         allow_toml().replace("2026-10-12", "2026-10-21"),
     )
     .expect("rewrite fixture allowlist");
@@ -328,7 +345,8 @@ fn warn_ahead_defaults_to_twenty_one_days() {
 fn a_malformed_expiry_is_reported_as_a_warning_not_a_finding() {
     let root = AuditRoot::new("bad-date");
     std::fs::write(
-        root.path().join("specs/p0-oom-guard/oom-audit-allow.toml"),
+        root.path()
+            .join("verification/p0-oom-guard/oom-audit-allow.toml"),
         allow_toml().replace("2026-10-12", "2026-12-1"),
     )
     .expect("rewrite fixture allowlist");

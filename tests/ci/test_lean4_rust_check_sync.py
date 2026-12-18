@@ -1,3 +1,17 @@
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """check-sync.sh: an extraction is tied to its sources, and to its translator where one exists.
 
 The source-hash comparison needs nothing installed, so it runs everywhere. The translator
@@ -14,7 +28,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "specs" / "lean4-rust" / "check-sync.sh"
+SCRIPT = ROOT / "verification" / "lean4-rust" / "check-sync.sh"
 CHARON = "7b462d9159db2ed3015162352183906a30bfafc6"
 
 
@@ -35,7 +49,7 @@ class CheckSync(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.repo = self.tmp / "repo"
-        spec = self.repo / "specs" / "lean4-rust"
+        spec = self.repo / "verification" / "lean4-rust"
         (spec / "FerrosaRust").mkdir(parents=True)
         shutil.copy(SCRIPT, spec / "check-sync.sh")
         (spec / "FerrosaRust" / "Demo.lean").write_text("-- extracted\n")
@@ -59,11 +73,11 @@ class CheckSync(unittest.TestCase):
         crate = self.repo / "demo-crate"
         line = (f"Demo demo-crate {source_hash(crate, 'src/lib.rs')} src/lib.rs demo::* "
                 f"aeneas {aeneas_rev} charon {CHARON} ok\n")
-        (self.repo / "specs" / "lean4-rust" / "sync.lock").write_text(line)
+        (self.repo / "verification" / "lean4-rust" / "sync.lock").write_text(line)
 
     def run_check(self, aeneas_dir):
         env = dict(os.environ, HOME=str(self.tmp / "home"), AENEAS_DIR=str(aeneas_dir))
-        return subprocess.run(["bash", str(self.repo / "specs/lean4-rust/check-sync.sh")],
+        return subprocess.run(["bash", str(self.repo / "verification/lean4-rust/check-sync.sh")],
                               env=env, capture_output=True, text=True)
 
     def test_without_an_aeneas_checkout_the_translator_is_reported_not_compared(self):

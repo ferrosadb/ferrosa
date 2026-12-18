@@ -1,4 +1,18 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # The PR test suite in one place: what CI compiles, and which of those tests
 # each PR runs. ci.yml's `Tests (shard N/3)` jobs call it, each with its N:
 #
@@ -148,7 +162,6 @@ SKIPS=(
   --skip read_merge_is_lww_no_data_loss
   --skip digest_walk_is_deterministic
   --skip differential_oracle
-  --skip fly_multi_node_streaming_scan
   --skip replicated_jsonb_index_builds_on_every_node
   # Live-infra: needs the 0.38.10 binary (FERROSA_TEST_UPGRADE_FROM_BIN);
   # ferrosa/tests/upgrade_from_0_38_10_process.rs and
@@ -198,7 +211,7 @@ HARNESS_FILTER='package(ferrosa) and (binary(commit_guarantee_replica_process) o
 ORACLE_FILTER='package(ferrosa-postgres) and binary(differential_oracle)'
 
 usage() {
-  sed -n '2,21p' "$0" >&2
+  sed -n '16,35p' "$0" >&2
   exit 2
 }
 

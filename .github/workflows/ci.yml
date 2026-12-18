@@ -109,12 +109,6 @@ jobs:
       # order from the pages Verso built.
       - name: Check the specification PDF is printed from the site
         run: python3 -m unittest -q tests/ci/test_lean_specs_pdf.py
-      - name: Check Bolt benchmarks require indexed schemas
-        run: python3 -m unittest -q tests/ci/test_bolt_benchmark_schema.py
-      - name: Check SPARQL benchmark HTTP contract
-        run: python3 -m unittest -q tests/ci/test_sparql_benchmark_adapter.py
-      - name: Check benchmark workload value and census contracts
-        run: python3 -m unittest discover -s deploy/fly-bench/pipeline -p 'test_*.py'
       - name: Check every ignored and slow test still runs somewhere
         run: python3 -m unittest -q tests/ci/test_ignored_test_partition.py
       - name: Check every slow test is selectable by the slow-module filters
@@ -329,7 +323,7 @@ jobs:
         run: python3 scripts/check-unbounded-reads.py
       - name: P0 OOM guard — AST read-path materialization audit
         # AST-based (syn) audit: bans Vec materialization / capped reads on scan
-        # paths. Passes today via specs/p0-oom-guard/oom-audit-allow.toml; --today
+        # paths. Passes today via verification/p0-oom-guard/oom-audit-allow.toml; --today
         # is the run date so expired allow entries (the t_15417b35 migration
         # deadline) start failing the gate and force the streaming fix.
         run: cargo run --quiet -p xtask --all-features -- p0-oom-audit --enforce --today "$(date -u +%F)"
