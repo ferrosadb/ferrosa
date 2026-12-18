@@ -241,7 +241,7 @@ async fn fixture_advertising(capabilities: u32) -> Fixture {
             notify,
         });
     }
-    let heartbeat = tokio::spawn(Arc::clone(&peers).run_heartbeat_loop());
+    let heartbeat = peers.ensure_heartbeat_loop().expect("fresh peer manager");
     let path = Arc::new(DdlPath::Cluster {
         raft: cluster.raft_for_node_id(leader).expect("leader raft"),
         peer_manager: peers,
