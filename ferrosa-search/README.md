@@ -5,7 +5,7 @@ executive_summary:
     Issue document writes and ranked searches through Ferrosa's HTTP listener.
   critical_items:
     - >-
-      This opt-in preview requires a standalone node. It scans a bounded catalog.
+      Search scans a bounded catalog on standalone nodes, pairs and Raft clusters.
 ---
 
 # ferrosa-search
@@ -22,8 +22,12 @@ drops omitted fields. A partial update keeps them.
 flowchart TD
     H["Graph HTTP listener"] --> A["Authentication and search access check"]
     A --> W["Validate mapping and document version"]
-    W -.-> S["Storage engine · atomic batch"]
-    S -->|accepted| C["In-memory catalog"]
+    W -.-> D["Standalone · local batch"]
+    W -.-> L["Pair · primary"]
+    L -.-> F["Read replica"]
+    W -.-> T["Cluster · Accord"]
+    T -.-> R["Partition replicas"]
+    C["Catalog read for this request"] -.-> W
     A --> Q["Compile query and filters"]
     C -.-> Q
     Q --> R["Score matches and sort hits"]
@@ -33,10 +37,62 @@ flowchart TD
 [Document writes](src/documents.rs) check both `if_seq_no` and
 `if_primary_term` when supplied. The [storage adapter](src/store.rs)
 stores each document and mapping in a separate row in
-`system_ferrosa_search.records_v1`. A mapping inferred from a new field
-and the document that introduced it share one atomic batch. The in-memory
-catalog changes only after the storage engine accepts the batch. Restart
-rebuilds the catalog from the table after commit-log replay.
+`ferrosa_search.records_v1`. One partition holds mappings and aliases.
+Each index has a separate document partition. A new field and the document
+that introduced it commit together.
+
+## Replication
+
+The [HTTP handler](src/cluster.rs) reads the current deployment from
+[SessionCore](../ferrosa-session/README.md) on every request. The schema
+and partition keys stay the same when nodes join.
+
+| Deployment | Reads | Writes |
+| --- | --- | --- |
+| Standalone | Local storage | Atomic commit-log batch |
+| Pair | Local copy on either node | Primary only. The default `ALL` requires both nodes. |
+| Raft cluster | Quorum of each partition’s replicas | One Accord transaction per request, including successful bulk items |
+
+On first pair formation the [pair controller](../ferrosa-cluster/src/controller/pair.rs)
+selects the lower host UUID as primary. Give the existing node the lower UUID
+when adding a replica. The primary sends schema and catch-up data to the follower.
+A missed heartbeat never promotes the follower. Fence the former primary before
+using the existing operator promotion procedure. The controller refuses
+promotion while it still considers the other member connected. The
+[promotion test](../bench/nmbrs/cluster_search.py) restarts the survivor
+after fencing the primary to clear that connection. Promotion retains RF 2.
+An explicit `X-Ferrosa-Consistency: ONE` on the pair primary allows a write
+without a second acknowledgement. A failure can then lose the unreplicated write.
+
+In a cluster, Raft elects the schema leader. The request coordinator takes
+an Accord snapshot, reads the partitions and stages changes. Accord checks
+the read set at commit. After a confirmed abort the coordinator waits a
+randomized interval and reads fresh versions. It returns HTTP 409 after eight conflicted attempts.
+An uncertain outcome returns HTTP 503 without an automatic retry.
+
+### Two data centers
+
+The default `ferrosa_search` keyspace uses `SimpleStrategy` with RF 3.
+For two sites with three nodes each, configure `NetworkTopologyStrategy`
+with three copies in each site. Each site elects its own Raft leader.
+Two local votes form a Raft majority. A search write uses **one Accord
+transaction** across all six replicas. The slow path needs four votes.
+Three votes from one site alone cannot commit a write. The coordinator
+contacts replicas directly, so one client request can send multiple
+messages across the network between sites.
+
+The [placement code](src/multidc.rs) uses the local token ring and remote
+host IDs from the cluster peer registry. This preview requires full replication
+at each configured site. The replica count must match the number of hosts
+in each site. Finish bootstrap and data movement before serving traffic.
+If the coordinator cannot resolve the full set, it returns HTTP 503.
+A global quorum does not guarantee a majority in every data center.
+
+`GET /_cluster/health` reports Raft voters, majority, leader and term under
+`ferrosa.raft`. `ferrosa.accord` reports read, fast and slow quorum thresholds.
+`ferrosa.reachable_by_dc` counts hosts the coordinator can reach.
+The cross-DC relay counters cover the whole node. They measure relay
+activity independently of the votes for a search write.
 
 For a `match` query on a text field, the [query compiler](src/query.rs)
 counts how many documents contain each term. The [BM25 scorer](../ferrosa-index/src/fulltext/scoring.rs)
@@ -46,7 +102,7 @@ hundred matching documents.
 
 ## First request
 
-Enable search in the standalone server's configuration and restart it.
+Enable search on each HTTP endpoint and restart the server.
 
 ```toml
 [graph]
@@ -75,9 +131,8 @@ The [nmbrs workload](../bench/nmbrs/workloads/search_coverage.yaml) exercises
 a subset of the Elasticsearch 8.17 REST API. Ferrosa reports its own identity.
 Clients requiring Elasticsearch product identification can reject the server.
 
-- Search is disabled by default. A configured seed list prevents startup
-  with search enabled. Leaving standalone mode makes search return HTTP 503.
-- Each request runs under one catalog lock. Searches scan documents in memory.
+- Search is disabled by default. During a topology transition a request can return 503.
+- Requests serialize on each node and read the entire catalog into memory.
   Writes are immediately searchable. Refresh has no additional work to do.
 - The catalog holds at most 10,000 records and 64 MiB of serialized values.
   Mappings and deleted document versions count toward those limits.
@@ -90,7 +145,7 @@ Clients requiring Elasticsearch product identification can reject the server.
 
 ## Workspace connections
 
-- **Direct dependencies** · [ferrosa-common](../ferrosa-common/README.md), [ferrosa-index](../ferrosa-index/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-sstable](../ferrosa-sstable/README.md), [ferrosa-storage](../ferrosa-storage/README.md)
+- **Direct dependencies** · [ferrosa-cluster](../ferrosa-cluster/README.md), [ferrosa-session](../ferrosa-session/README.md), [ferrosa-common](../ferrosa-common/README.md), [ferrosa-index](../ferrosa-index/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-sstable](../ferrosa-sstable/README.md), [ferrosa-storage](../ferrosa-storage/README.md)
 - **Used by** · [ferrosa](../ferrosa/README.md)
 
 Next · [From a triple pattern to bindings](../ferrosa-sparql/README.md)

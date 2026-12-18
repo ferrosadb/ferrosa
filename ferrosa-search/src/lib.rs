@@ -12,27 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Opt-in document HTTP API for a standalone Ferrosa server.
+//! Opt-in document HTTP API on the live Ferrosa deployment.
+mod cluster;
 mod documents;
+mod multidc;
 mod query;
 mod store;
 
 use axum::{
     body::Bytes,
     extract::{Query, State},
-    http::{Method, StatusCode, Uri},
+    http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     Extension, Json, Router,
 };
 use ferrosa_schema::auth::role::AuthContext;
-use ferrosa_storage::StorageEngine;
+use ferrosa_session::SessionCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as V};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-pub use store::register;
 
 type Params = BTreeMap<String, String>;
 type Result<T> = std::result::Result<T, Failure>;
@@ -119,20 +120,16 @@ struct Catalog {
 }
 #[derive(Clone)]
 struct Service {
-    catalog: Arc<tokio::sync::Mutex<Catalog>>,
-    standalone: Arc<dyn Fn() -> bool + Send + Sync>,
+    core: Arc<SessionCore>,
+    serial: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Mount behind the graph listener's credential middleware.
-pub fn router(
-    engine: Arc<StorageEngine>,
-    standalone: impl Fn() -> bool + Send + Sync + 'static,
-) -> Result<Router> {
-    let catalog = store::Store::load(engine)?;
-    Ok(Router::new().fallback(handle).with_state(Service {
-        catalog: Arc::new(tokio::sync::Mutex::new(catalog)),
-        standalone: Arc::new(standalone),
-    }))
+pub fn router(core: Arc<SessionCore>) -> Router {
+    Router::new().fallback(handle).with_state(Service {
+        core,
+        serial: Default::default(),
+    })
 }
 
 async fn handle(
@@ -140,6 +137,7 @@ async fn handle(
     Extension(auth): Extension<AuthContext>,
     method: Method,
     uri: Uri,
+    headers: HeaderMap,
     Query(params): Query<Params>,
     body: Bytes,
 ) -> Response {
@@ -150,19 +148,12 @@ async fn handle(
             "search requires a superuser",
         )));
     }
-    let path = uri.path().to_owned();
-    let mut catalog = state.catalog.lock_owned().await;
-    let task = tokio::task::spawn_blocking(move || {
-        if !(state.standalone)() {
-            return Err(error(
-                503,
-                "unavailable_shards_exception",
-                "search requires standalone mode",
-            ));
-        }
-        catalog.dispatch(method.as_str(), &path, &params, &body)
-    });
-    response(task.await.unwrap_or_else(|e| Err(internal(e))))
+    let pair_one = match headers.get("x-ferrosa-consistency") {
+        None => false,
+        Some(value) if value.as_bytes().eq_ignore_ascii_case(b"one") => true,
+        _ => return response(Err(bad("only ONE is supported as a pair override"))),
+    };
+    response(cluster::execute(&state, method.as_str(), uri.path(), params, body, pair_one).await)
 }
 
 fn valid_name(name: &str) -> Result<()> {

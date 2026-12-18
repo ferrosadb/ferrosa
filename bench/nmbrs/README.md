@@ -132,6 +132,31 @@ It allows timing, generated IDs, sequence numbers, numeric relevance scores
 and error wording to vary. It checks that the server reports a version
 without requiring a particular product identity.
 
+The [upgrade test](cluster_search.py) starts with one document on a single
+node. It adds a read replica, checks primary-only writes, then adds a third
+node. Two coordinators race to replace the same version. Exactly one must
+succeed. The test repeats all 78 operations, changing only the expected node
+count. It then stops the Raft leader, checks a write after the next election
+and verifies that one remaining node cannot commit.
+
+```sh
+python bench/nmbrs/cluster_search.py --ferrosa-bin target/debug/ferrosa --nmbrs-bin target/nmbrs-source/target/debug/nmbrs
+python bench/nmbrs/cluster_search.py --promotion --ferrosa-bin target/debug/ferrosa --nmbrs-bin target/nmbrs-source/target/debug/nmbrs
+```
+
+The second run stops the primary and checks that the follower stays read-only.
+It restarts the survivor to clear the old connection before manual promotion.
+A write with `ALL` must still fail. An explicit `ONE` can succeed.
+
+For the six-node test, install `cassandra-driver` in the test environment.
+The driver creates the search keyspace with three replicas in each data
+center. The test races conditional writes from both sites, checks the
+winner on all six nodes and compares the local and global quorum sizes.
+
+```sh
+python bench/nmbrs/cluster_search.py --multi-dc --ferrosa-bin target/debug/ferrosa --nmbrs-bin target/nmbrs-source/target/debug/nmbrs
+```
+
 The [live test](live_search.py) also checks Basic authentication and the default-off configuration. TLS,
 client product checks, distributed ranking, scrolling, snapshots and
 cluster administration remain outside this suite. Ferrosa's

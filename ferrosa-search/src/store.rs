@@ -12,84 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Native commit-log and SSTable backing for the bounded single-node catalog.
-//! One row per document or mapping. A single-partition batch publishes changes together.
+//! Native commit-log and SSTable backing for the bounded search catalog.
+//! One row per document or mapping. Stage changes until the deployment coordinator accepts the batch.
 
 use super::*;
-use ferrosa_common::{
-    key::{DecoratedKey, PartitionKey},
-    schema::{ColumnDefinition, TableSchema},
-    CellValue,
-};
+use ferrosa_common::CellValue;
 use ferrosa_sstable::types::{DeletionTime, Row};
-use ferrosa_storage::{commitlog::Mutation, TableId};
-
-const KS: &str = "system_ferrosa_search";
-const TABLE: &str = "records_v1";
 const LIMIT: usize = 10000;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
-pub fn register(engine: &StorageEngine) -> ferrosa_common::Result<()> {
-    let bytes = "org.apache.cassandra.db.marshal.BytesType";
-    let col = |name: &str| ColumnDefinition {
-        name: name.into(),
-        type_name: bytes.into(),
-    };
-    engine.register_table(TableSchema {
-        keyspace: KS.into(),
-        table: TABLE.into(),
-        key_type: bytes.into(),
-        clustering_columns: vec![col("key")],
-        regular_columns: vec![col("payload")],
-        static_columns: vec![],
-        extensions: Default::default(),
-    })
-}
+pub type Pending = BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, Arc<Row>>>;
 
-fn partition() -> DecoratedKey {
-    DecoratedKey::new(PartitionKey::new(b"catalog".to_vec()))
-}
-
+#[derive(Default)]
 pub struct Store {
-    engine: Arc<StorageEngine>,
+    pub pending: Pending,
     sizes: BTreeMap<Vec<u8>, usize>,
     bytes: usize,
     last: i64,
 }
 
 impl Store {
-    pub fn load(engine: Arc<StorageEngine>) -> Result<Catalog> {
-        let mut store = Self {
-            engine,
-            sizes: BTreeMap::new(),
-            bytes: 0,
-            last: 0,
-        };
-        let mut indexes = BTreeMap::<String, Index>::new();
-        if let Some(part) = store
-            .engine
-            .read(&TableId::new(KS, TABLE), &partition())
-            .map_err(internal)?
-        {
-            for row in &part.rows {
-                let Some((_, cell)) = row.cells.first() else {
-                    continue;
-                };
-                store.last = store.last.max(cell.timestamp);
-                let Some(bytes) = &cell.value else { continue };
-                let key = &row.clustering;
-                let (name, id): (String, String) = serde_json::from_slice(key).map_err(internal)?;
-                let idx = indexes.entry(name).or_default();
-                if id.is_empty() {
-                    idx.meta = serde_json::from_slice(bytes.as_slice()).map_err(internal)?;
-                } else {
-                    let doc: Doc = serde_json::from_slice(bytes.as_slice()).map_err(internal)?;
-                    idx.next = idx.next.max(doc.seq + 1);
-                    idx.docs.insert(id, doc);
-                }
-                store.bytes += bytes.as_slice().len();
-                store.sizes.insert(key.clone(), bytes.as_slice().len());
-            }
+    pub fn load(part: Option<ferrosa_sstable::types::Partition>) -> Result<Catalog> {
+        let mut store = Self::default();
+        let mut indexes = BTreeMap::new();
+        if let Some(part) = part {
+            store.include(&mut indexes, part, None)?;
         }
         if indexes.values().any(|i| i.meta.mapping.is_null()) {
             return Err(internal("missing index metadata"));
@@ -97,7 +44,38 @@ impl Store {
         Ok(Catalog { indexes, store })
     }
 
-    /// Publish only after the engine accepts the entire change.
+    pub fn include(
+        &mut self,
+        indexes: &mut BTreeMap<String, Index>,
+        part: ferrosa_sstable::types::Partition,
+        expected: Option<&str>,
+    ) -> Result<()> {
+        for row in &part.rows {
+            let Some((_, cell)) = row.cells.first() else {
+                continue;
+            };
+            self.last = self.last.max(cell.timestamp);
+            let Some(bytes) = &cell.value else { continue };
+            let key = &row.clustering;
+            let (name, id): (String, String) = serde_json::from_slice(key).map_err(internal)?;
+            if (!id.is_empty()).then_some(name.as_str()) != expected {
+                return Err(internal("unexpected search record in partition"));
+            }
+            let idx = indexes.entry(name).or_default();
+            if id.is_empty() {
+                idx.meta = serde_json::from_slice(bytes.as_slice()).map_err(internal)?;
+            } else {
+                let doc: Doc = serde_json::from_slice(bytes.as_slice()).map_err(internal)?;
+                idx.next = idx.next.max(doc.seq + 1);
+                idx.docs.insert(id, doc);
+            }
+            self.bytes += bytes.as_slice().len();
+            self.sizes.insert(key.clone(), bytes.as_slice().len());
+        }
+        Ok(())
+    }
+
+    /// Keep the batch private until the coordinator commits it.
     pub fn save(&mut self, name: &str, changes: Vec<(&str, Option<Vec<u8>>)>) -> Result<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -134,12 +112,19 @@ impl Store {
             return Err(error(
                 413,
                 "content_too_long_exception",
-                "single-node search catalog limit exceeded",
+                "search request exceeds the catalog limit",
             ));
         }
         self.last = ts;
-        let m = Mutation::new(KS.into(), TABLE.into(), partition(), rows, ts);
-        self.engine.write_atomic_batch(vec![m]).map_err(internal)?;
+        for row in rows {
+            let (_, id): (String, String) =
+                serde_json::from_slice(&row.clustering).map_err(internal)?;
+            let key = cluster::routing_key((!id.is_empty()).then_some(name));
+            self.pending
+                .entry(key)
+                .or_default()
+                .insert(row.clustering.clone(), row);
+        }
         for (key, size) in delta {
             if let Some(n) = size {
                 self.sizes.insert(key, n);

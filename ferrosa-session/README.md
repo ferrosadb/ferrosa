@@ -42,7 +42,7 @@ in [the core](src/lib.rs) with [CQL routing](../ferrosa-cql/src/router.rs).
 ## Workspace connections
 
 - **Direct dependencies** · [ferrosa-cluster](../ferrosa-cluster/README.md), [ferrosa-common](../ferrosa-common/README.md), [ferrosa-net](../ferrosa-net/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-storage](../ferrosa-storage/README.md), [ferrosa-udf](../ferrosa-udf/README.md)
-- **Used by** · [ferrosa](../ferrosa/README.md), [ferrosa-cql](../ferrosa-cql/README.md)
+- **Used by** · [ferrosa](../ferrosa/README.md), [ferrosa-cql](../ferrosa-cql/README.md), [ferrosa-search](../ferrosa-search/README.md)
 - **Used in tests by** · [ferrosa-ctl](../ferrosa-ctl/README.md)
 
 [Cargo manifest](Cargo.toml) · [Source](src/)

@@ -31,7 +31,7 @@ the same table, without an export job or a second database.
 | [PostgreSQL](ferrosa-postgres/README.md) | Insert rows or load a file with `COPY FROM STDIN` | Join tables and aggregate results with SQL |
 | [CQL](ferrosa-cql/README.md) | Insert and update partitioned rows | Fetch a key range or [subscribe to changes](drivers/README.md) |
 | [Cypher over Bolt or HTTP](ferrosa-graph/README.md) | Create nodes and relationships | Traverse paths with `MATCH` |
-| [Search over HTTP](ferrosa-search/README.md) · standalone preview | Index JSON documents and send bulk writes | Rank text matches, filter and aggregate results |
+| [Search over HTTP](ferrosa-search/README.md) · preview | Index JSON documents and send bulk writes | Rank text matches, filter and aggregate results |
 | [SPARQL over HTTP](ferrosa-sparql/README.md) | Add or remove RDF triples | Match triple patterns and return JSON, XML, CSV or TSV |
 | [Arrow Flight over gRPC](ferrosa-flight/README.md) | Send record batches with `DoPut` | Stream a CQL query as Arrow batches with `DoGet` |
 
@@ -54,10 +54,14 @@ to enable the interfaces you need.
 
 ## Document search over HTTP
 
-On a standalone node, enable `[graph].enabled` and `[search].enabled`.
+Enable `[graph].enabled` and `[search].enabled`.
 Search shares the graph HTTP listener on port `7474`. Use `PUT /books/_doc/42`
 to store a document in an existing index and `POST /books/_search` to rank
 matches, filter by price or aggregate by category.
+
+Start with one node. In a pair, write to the primary and read from either
+node. In a Raft cluster, send a request to any coordinator. [Accord](ferrosa-search/README.md#replication)
+commits the document and any new field mappings together.
 
 The [search preview](ferrosa-search/README.md) implements a subset of the
 Elasticsearch REST API. The [78 conformance cases](bench/nmbrs/README.md#search-http-conformance)
@@ -98,6 +102,7 @@ flowchart TD
     S["SPARQL Update over HTTP"] -.->|RDF triples| W
     P["PostgreSQL"] -.-> T["Accord transaction"]
     Q["CQL transaction"] -.-> T
+    H["Search HTTP"] -.->|mapping and documents| T
     W -.-> R["Replicas for each partition key"]
     T -.-> R
 ```

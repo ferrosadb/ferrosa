@@ -3360,27 +3360,11 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
         );
     }
 
-    // Register the private table before replay so a crash cannot lose search writes.
     let search_enabled =
         config_val_opt("FERROSA_SEARCH_ENABLED", &file_config, "search", "enabled")
             .map(|value| value.parse::<bool>())
             .transpose()?
             .unwrap_or(false);
-    if search_enabled {
-        if !parse_seed_list(&config_val(
-            "FERROSA_SEED",
-            &file_config,
-            "internode",
-            "seed",
-            "",
-        ))
-        .is_empty()
-        {
-            return Err("search requires the graph HTTP listener and a standalone node".into());
-        }
-        ferrosa_search::register(&storage)?;
-    }
-
     // Replay the commit log before reconstructing indexes, types, functions,
     // and roles from their system tables. An acknowledged ALTER ROLE may exist
     // only in the commit log after a crash; loading system_auth first would
@@ -4423,10 +4407,7 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
             auth_disabled,
         };
         let extra = if search_enabled {
-            let controller = mode_controller.clone();
-            ferrosa_search::router(storage.clone(), move || {
-                controller.mode() == ferrosa_cluster::DeploymentMode::Standalone
-            })?
+            ferrosa_search::router(shared_state.core.clone())
         } else {
             axum::Router::new()
         };

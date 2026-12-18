@@ -55,7 +55,7 @@ apply when neither source sets the listener.
 | Postgres wire | `127.0.0.1:5432` | `ferrosa-postgres` | `FERROSA_POSTGRES_BIND` / `[postgres].bind` · [SQL execution](../ferrosa-sql/README.md) |
 | Arrow Flight (gRPC) | `127.0.0.1:8815` | `ferrosa-flight` | **`--features flight`** (in release `full` builds) + `FERROSA_FLIGHT_BIND` / `[flight].bind`; `[flight] enabled` (default on); per-RPC signed bearer tokens; TLS from `[flight] tls_cert/tls_key/require_tls` |
 | Graph HTTP | `127.0.0.1:7474` | `ferrosa-graph` | only if graph enabled; `FERROSA_GRAPH_BIND` / `[graph].bind` |
-| Search HTTP | shares Graph HTTP | [ferrosa-search](../ferrosa-search/README.md) | standalone only, opt in with `FERROSA_SEARCH_ENABLED=true` or `[search].enabled` |
+| Search HTTP | shares Graph HTTP | [ferrosa-search](../ferrosa-search/README.md) | standalone, pair or cluster. Opt in with `FERROSA_SEARCH_ENABLED=true` or `[search].enabled` |
 | Bolt v5 | `127.0.0.1:7687` | `ferrosa-graph` | only if graph enabled; `FERROSA_BOLT_PORT` / `[graph].bolt_port`; uses the host resolved for Graph HTTP |
 | SPARQL HTTP | `127.0.0.1:8080` | `ferrosa-sparql` | enabled by default; `FERROSA_SPARQL_BIND` / `[sparql].bind` |
 | Web console and metrics | `127.0.0.1:9090` | [Web service](src/web/) | `FERROSA_WEB_BIND` / `[web].bind` |

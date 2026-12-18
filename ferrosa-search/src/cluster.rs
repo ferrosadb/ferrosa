@@ -1,0 +1,527 @@
+// Copyright (C) 2026, Ferrosa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Search uses the same schema, placement and transaction coordinators as CQL.
+use super::*;
+use ferrosa_cluster::{
+    pair::ddl::DdlOperation, ring::strategy::ReplicationStrategy, ConsistencyLevel as Cl, DdlPath,
+    DeploymentMode as Mode, PairRole, WritePath,
+};
+use ferrosa_common::key::{DecoratedKey, PartitionKey};
+use ferrosa_schema::metadata::{
+    column::{ClusteringOrder, ColumnKind, ColumnMetadata},
+    keyspace::{KeyspaceMetadata, ReplicationParams},
+    table::{TableFlag, TableMetadata, TableParams},
+};
+use ferrosa_storage::{
+    accord::{CommitOutcome, TransactionRead, TransactionWrite},
+    column_layout::ColumnLayout,
+    commitlog::Mutation,
+    TableId,
+};
+
+const KS: &str = "ferrosa_search";
+const TABLE: &str = "records_v1";
+
+pub fn routing_key(index: Option<&str>) -> Vec<u8> {
+    match index {
+        None => b"ferrosa:search:metadata".to_vec(),
+        Some(name) => format!("ferrosa:search:docs:{name}").into_bytes(),
+    }
+}
+
+pub(super) fn unavailable(reason: impl std::fmt::Display) -> Failure {
+    tracing::warn!(%reason,"search coordinator unavailable");
+    error(
+        503,
+        "unavailable_shards_exception",
+        "search coordinator unavailable",
+    )
+}
+
+fn table() -> TableMetadata {
+    let columns = [
+        ("bucket", ColumnKind::PartitionKey, ClusteringOrder::None),
+        ("key", ColumnKind::Clustering, ClusteringOrder::Asc),
+        ("payload", ColumnKind::Regular, ClusteringOrder::None),
+    ]
+    .into_iter()
+    .map(|(name, kind, clustering_order)| {
+        (
+            name.to_string(),
+            ColumnMetadata {
+                name: name.to_string(),
+                kind,
+                position: 0,
+                column_type: "blob".into(),
+                clustering_order,
+                mask: None,
+                char_width: None,
+            },
+        )
+    })
+    .collect();
+    TableMetadata {
+        keyspace: KS.into(),
+        name: TABLE.into(),
+        id: uuid::Uuid::from_u128(0x8d16a311_72ef_4686_a9f6_24c8f8785331),
+        columns,
+        partition_key: vec!["bucket".into()],
+        clustering_key: vec![("key".into(), ClusteringOrder::Asc)],
+        params: TableParams::default(),
+        flags: [TableFlag::Compound].into_iter().collect(),
+        extensions: Default::default(),
+        is_system: false,
+    }
+}
+
+// Reserve RF3 from the first write. Direct and pair paths use their actual
+// membership. Operators can configure NetworkTopologyStrategy through CQL.
+async fn schema(core: &SessionCore, writable: bool) -> Result<ReplicationStrategy> {
+    let ddl = core.ddl_path.load_full();
+    let id = (KS.to_string(), TABLE.to_string());
+    let expected = table();
+    let mut proposed = [false; 2];
+    for _ in 0..100 {
+        let snap = core.schema.snapshot();
+        let (step, op) = if let Some(ks) = snap.keyspaces.get(KS) {
+            let strategy = ReplicationStrategy::try_from(&ks.replication).map_err(unavailable)?;
+            if !ks.durable_writes || strategy.replication_factor() < 3 {
+                return Err(unavailable("search needs durable RF >= 3"));
+            }
+            if let Some(t) = snap.tables.get(&id) {
+                if t.columns != expected.columns
+                    || t.partition_key != expected.partition_key
+                    || t.clustering_key != expected.clustering_key
+                {
+                    return Err(unavailable("incompatible search schema"));
+                }
+                return Ok(strategy);
+            }
+            (1, DdlOperation::CreateTable(Box::new(expected.clone())))
+        } else {
+            (
+                0,
+                DdlOperation::CreateKeyspace(KeyspaceMetadata {
+                    name: KS.into(),
+                    replication: ReplicationParams {
+                        strategy: "SimpleStrategy".into(),
+                        options: [("replication_factor".into(), "3".into())]
+                            .into_iter()
+                            .collect(),
+                    },
+                    durable_writes: true,
+                }),
+            )
+        };
+        if !writable {
+            return Err(unavailable("waiting for primary schema"));
+        }
+        if !proposed[step] {
+            proposed[step] = true;
+            if let Err(e) = ddl.execute_with_cl(op, Cl::All).await {
+                tracing::warn!(error=%e,"waiting for concurrent search DDL");
+            }
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    }
+    Err(unavailable("schema did not converge"))
+}
+
+// Accord computes quorum from the participants it is given. Never shrink
+// a configured DC's voting set merely because the ring is still forming.
+pub(super) fn validate_placement(
+    strategy: &ReplicationStrategy,
+    replicas: &[uuid::Uuid],
+) -> Result<()> {
+    if replicas.iter().collect::<BTreeSet<_>>().len() != strategy.replication_factor() {
+        return Err(unavailable("incomplete search replica placement"));
+    }
+    Ok(())
+}
+
+fn check_key(path: &WritePath, strategy: &ReplicationStrategy, key: &[u8]) -> Result<()> {
+    if let Some(replicas) = path.replicas_for_key(ferrosa_common::Token::from_key(key).0, strategy)
+    {
+        validate_placement(strategy, &replicas)?;
+    }
+    Ok(())
+}
+
+async fn read(
+    path: &WritePath,
+    strategy: &ReplicationStrategy,
+    reads: &mut Vec<TransactionRead>,
+    index: Option<&str>,
+) -> Result<Option<ferrosa_sstable::types::Partition>> {
+    let key = routing_key(index);
+    check_key(path, strategy, &key)?;
+    reads.push(TransactionRead {
+        keyspace: KS.into(),
+        table: TABLE.into(),
+        key: key.clone(),
+    });
+    path.pk_read(
+        &TableId::new(KS, TABLE),
+        &DecoratedKey::new(PartitionKey::new(key)),
+        Cl::Quorum,
+        strategy,
+    )
+    .await
+    .map_err(unavailable)
+}
+
+fn mutations(pending: store::Pending, layout: Arc<ColumnLayout>) -> Vec<Mutation> {
+    pending
+        .into_iter()
+        .map(|(key, rows)| {
+            let ts = rows
+                .values()
+                .map(|r| r.cells[0].1.timestamp)
+                .max()
+                .unwrap_or_default();
+            let mut m = Mutation::new(
+                KS.into(),
+                TABLE.into(),
+                DecoratedKey::new(PartitionKey::new(key)),
+                rows.into_values().collect(),
+                ts,
+            );
+            m.layout = Some(layout.clone());
+            m
+        })
+        .collect()
+}
+
+fn encode(batch: Vec<Mutation>) -> Result<Vec<TransactionWrite>> {
+    batch
+        .into_iter()
+        .map(|m| {
+            let mut mutation = Vec::new();
+            let layout = m
+                .layout
+                .as_ref()
+                .ok_or_else(|| internal("missing mutation layout"))?;
+            m.serialize_with_layout_into(layout, &mut mutation);
+            Ok(TransactionWrite {
+                keyspace: KS.into(),
+                key: m.key.key.as_bytes().to_vec(),
+                mutation,
+            })
+        })
+        .collect()
+}
+
+pub async fn execute(
+    service: &Service,
+    method: &str,
+    uri: &str,
+    params: Params,
+    body: Bytes,
+    pair_one: bool,
+) -> Reply {
+    let core = &service.core;
+    let controller = &core.mode_controller;
+    let _guard = service.serial.lock().await;
+    let path = core.write_path.load_full();
+    let mode = controller.mode();
+    let admission = controller.recovery_admission();
+    let epoch = admission.epoch();
+    let ready = || {
+        controller.accepts_cql_connections()
+            && controller.consensus_health().is_healthy()
+            && admission.admits_epoch(epoch).is_ok()
+            && controller.mode() == mode
+            && Arc::ptr_eq(&path, &core.write_path.load_full())
+    };
+    if !ready() {
+        return Err(unavailable("topology in transition"));
+    }
+    if pair_one && !matches!(mode, Mode::Pair | Mode::DegradedPair) {
+        return Err(bad("ONE override requires pair mode"));
+    }
+    let (nodes, writable, cl) = match (&*path, mode) {
+        (WritePath::Direct(_), Mode::Standalone) if core.ddl_path.load().kind() == "direct" => {
+            (1, true, Cl::One)
+        }
+        (WritePath::Pair(pair), Mode::Pair)
+            if matches!(&**core.ddl_path.load(), DdlPath::Pair(_)) =>
+        {
+            let connected = match &core.peer_manager {
+                Some(pm) => pm.is_reachable(pair.peer_host_id()).await,
+                None => false,
+            };
+            (
+                1 + usize::from(connected),
+                pair.role() == PairRole::Primary,
+                if pair_one { Cl::One } else { Cl::All },
+            )
+        }
+        (WritePath::DegradedPair(_), Mode::DegradedPair) => (1, false, Cl::All),
+        (WritePath::Cluster(_), Mode::Cluster)
+            if matches!(&**core.ddl_path.load(), DdlPath::Cluster { .. }) =>
+        {
+            (
+                path.all_serving_host_ids()
+                    .ok_or_else(|| unavailable("no ring"))?
+                    .len(),
+                true,
+                Cl::Quorum,
+            )
+        }
+        _ => return Err(unavailable("waiting for deployment coordinator")),
+    };
+    let strategy = schema(core, writable).await?;
+    let mut view = controller.token_ring();
+    let (path, committer, nodes) = if matches!(&*path, WritePath::Cluster(_)) {
+        if strategy.dc_replication_factors().len() > 1 {
+            let placement = multidc::placement(core, &strategy)?;
+            let count = placement.ring.node_count();
+            view = Some(placement.ring);
+            (placement.path, Some(placement.committer), count)
+        } else {
+            if !controller.cross_dc_registry().is_empty() {
+                return Err(unavailable(
+                    "configure NetworkTopologyStrategy for multi-DC search",
+                ));
+            }
+            (
+                path.clone(),
+                Some(
+                    core.accord_transaction_committer()
+                        .ok_or_else(|| unavailable("Accord unavailable"))?,
+                ),
+                nodes,
+            )
+        }
+    } else {
+        (path.clone(), None, nodes)
+    };
+    if committer.is_some() {
+        check_key(
+            &path,
+            &strategy,
+            ferrosa_storage::accord::conflict_index::POSTGRES_TRANSACTION_BARRIER_KEY,
+        )?;
+    }
+    // Two coordinators can both invalidate their snapshots and immediately
+    // collide again. Jitter only clean aborts. An uncertain result must not
+    // replay an update or a bulk request.
+    for attempt in 0..8 {
+        if attempt > 0 {
+            let window = 8_u64 << attempt;
+            let jitter = uuid::Uuid::new_v4().as_u128() as u64 % window;
+            tokio::time::sleep(std::time::Duration::from_millis(jitter)).await;
+        }
+        if !ready() {
+            return Err(unavailable("deployment changed"));
+        }
+        let snapshot = match &committer {
+            Some(tx) => Some(tx.begin_postgres_snapshot(KS).await.map_err(unavailable)?),
+            None => None,
+        };
+        let mut reads = Vec::new();
+        let mut catalog = store::Store::load(read(&path, &strategy, &mut reads, None).await?)?;
+        // A bulk item can override the URL index. Include every partition in
+        // the bounded catalog so the size limit covers the whole request.
+        for name in catalog.indexes.keys().cloned().collect::<Vec<_>>() {
+            if let Some(part) = read(&path, &strategy, &mut reads, Some(&name)).await? {
+                catalog
+                    .store
+                    .include(&mut catalog.indexes, part, Some(&name))?;
+            }
+        }
+        let layout =
+            Arc::new(ColumnLayout::from_schema(&table().to_storage_schema()).map_err(internal)?);
+        let (mut reply, batch) = {
+            let (method, uri, params, body) = (
+                method.to_owned(),
+                uri.to_owned(),
+                params.clone(),
+                body.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                let result = catalog.dispatch(&method, &uri, &params, &body);
+                let batch = if result.is_ok() {
+                    mutations(catalog.store.pending, layout)
+                } else {
+                    vec![]
+                };
+                (result, batch)
+            })
+            .await
+            .map_err(internal)?
+        };
+        if !ready() {
+            return Err(unavailable("deployment changed"));
+        }
+        if let (Some(tx), Some(ts)) = (&committer, snapshot) {
+            for mutation in &batch {
+                check_key(&path, &strategy, mutation.key.key.as_bytes())?;
+            }
+            let (outcome, _) = tx
+                .commit_with_reads(encode(batch)?, reads, Some(ts))
+                .await
+                .map_err(unavailable)?;
+            if matches!(outcome, CommitOutcome::Aborted { .. }) {
+                continue;
+            }
+        } else if !batch.is_empty() {
+            if !writable {
+                return Err(error(
+                    403,
+                    "cluster_block_exception",
+                    "write to the pair primary",
+                ));
+            }
+            path.write_batch(batch, cl, if mode == Mode::Pair { 2 } else { 1 })
+                .await
+                .map_err(unavailable)?;
+        }
+        if uri.trim_matches('/') == "_cluster/health" {
+            if let Ok((200, data)) = &mut reply {
+                health(core, &strategy, nodes, writable, cl, data, view.as_deref()).await;
+            }
+        }
+        return reply;
+    }
+    Err(error(
+        409,
+        "version_conflict_engine_exception",
+        "concurrent changes prevented commit",
+    ))
+}
+
+async fn health(
+    core: &SessionCore,
+    strategy: &ReplicationStrategy,
+    nodes: usize,
+    primary: bool,
+    cl: Cl,
+    data: &mut V,
+    view: Option<&ferrosa_cluster::ring::TokenRing>,
+) {
+    use ferrosa_cluster::accord::{
+        coordinator::{fast_quorum_size, slow_quorum_size},
+        cross_dc_dispatch as relay,
+    };
+    let controller = &core.mode_controller;
+    let mode = controller.mode();
+    let clustered = mode == Mode::Cluster;
+    let rf = match mode {
+        Mode::Standalone => 1,
+        Mode::Pair | Mode::DegradedPair => 2,
+        _ => strategy.replication_factor(),
+    };
+    let raft = controller.raft().map(|r| {
+        let m = r.metrics().borrow().clone();
+        let voters = m.membership_config.membership().voter_ids().count();
+        json!({
+            "voters":voters,"majority":voters/2+1,
+            "term":m.current_term,"leader":m.current_leader,
+            "last_applied":m.last_applied.map(|l|l.index),
+            "leader_live":controller.raft_leader_liveness(&r).reason().is_none(),
+            "stalled_peers":controller.replication_health().stalled_peers().len()
+        })
+    });
+    let accord = clustered.then(|| {
+        json!({
+            "fast_quorum":fast_quorum_size(rf),
+            "slow_quorum":slow_quorum_size(rf),
+            "read_quorum":Cl::Quorum.block_for(rf)
+        })
+    });
+    let mut live = nodes;
+    let mut reachable_by_dc = BTreeMap::<String, usize>::new();
+    if clustered {
+        live = 0;
+        if let (Some(ring), Some(pm)) = (view, &core.peer_manager) {
+            for id in ring.node_ids() {
+                if let Some(node) = ring.get_node(id) {
+                    if node.host_id == core.node_config.host_id
+                        || pm.is_reachable(node.host_id).await
+                    {
+                        live += 1;
+                        *reachable_by_dc.entry(node.data_center.clone()).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+    data["number_of_nodes"] = json!(live);
+    data["number_of_data_nodes"] = json!(live);
+    data["cluster_name"] = json!(core.node_config.cluster_name);
+    data["ferrosa"] = json!({
+        "mode":format!("{mode:?}"), "writable":primary && live>=cl.block_for(rf), "members":if matches!(mode,Mode::Pair|Mode::DegradedPair){2}else{nodes},
+        "role":controller.role().map(|role|format!("{role:?}")),
+        "replication_factor":rf,"required":cl.block_for(rf),"consistency":cl.as_str(),
+        "reachable_by_dc":reachable_by_dc,"local_dc":core.node_config.data_center,"datacenters":strategy.dc_replication_factors(),
+        "raft":raft,"accord":accord,
+        "node_cross_dc_relay":{
+            "deliveries":relay::cross_dc_sends_total(),"retries":relay::cross_dc_retries_total(),
+            "failures":relay::cross_dc_send_failures_total(),"pending_repairs":relay::cross_dc_pending_repairs_total()
+        }
+    });
+    if live < nodes || live < rf || data["ferrosa"]["raft"]["leader_live"] == false {
+        data["status"] = json!("yellow")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrosa_cluster::{
+        raft::{NodeInfo, NodeState},
+        ring::TokenRing,
+    };
+
+    #[test]
+    fn cross_dc_search_requires_the_full_placement_for_each_partition() {
+        let mut ring = TokenRing::new();
+        let strategy = ReplicationStrategy::NetworkTopology {
+            dc_rf: [("east".into(), 3), ("west".into(), 3)]
+                .into_iter()
+                .collect(),
+        };
+        let mut hosts = Vec::new();
+        for i in 1..=6 {
+            let host_id = uuid::Uuid::new_v4();
+            hosts.push(host_id);
+            ring.add_node(
+                i,
+                NodeInfo {
+                    host_id,
+                    addr: format!("127.0.0.1:{}", 7000 + i),
+                    rack: format!("r{i}"),
+                    data_center: if i <= 3 { "east".into() } else { "west".into() },
+                    state: NodeState::Normal,
+                    cql_broadcast: None,
+                },
+            );
+            ring.assign_tokens(i, &[i as i64 * 100]);
+            for key in [routing_key(None), routing_key(Some("books"))] {
+                let actual = ring.replica_host_ids_for_strategy(
+                    ferrosa_common::Token::from_key(&key).0,
+                    &strategy,
+                );
+                let result = validate_placement(&strategy, &actual);
+                assert_eq!(result.is_ok(), i == 6);
+                if i == 6 {
+                    assert!(hosts.iter().all(|h| actual.contains(h)))
+                }
+            }
+        }
+    }
+}

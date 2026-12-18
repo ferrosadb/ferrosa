@@ -2799,10 +2799,13 @@ dependencies = [
 name = "ferrosa-search"
 version = "0.43.1"
 dependencies = [
+ "arc-swap",
  "axum 0.8.9",
+ "ferrosa-cluster",
  "ferrosa-common",
  "ferrosa-index",
  "ferrosa-schema",
+ "ferrosa-session",
  "ferrosa-sstable",
  "ferrosa-storage",
  "percent-encoding",
