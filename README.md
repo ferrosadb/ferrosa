@@ -86,7 +86,7 @@ An ordinary CQL insert uses the client’s consistency level.
 [Arrow Flight](ferrosa-flight/src/service.rs) uses `ONE` for each insert,
 so earlier rows can succeed even if a later row fails.
 [Cypher](ferrosa-graph/README.md) writes graph tables and
-[SPARQL Update](ferrosa-sparql/src/update.rs) writes a separate RDF table.
+[SPARQL Update](ferrosa-sparql/README.md) writes a separate RDF table.
 
 ### A transaction on three nodes
 
