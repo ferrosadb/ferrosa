@@ -27,7 +27,7 @@
 //! retired), so rotation has an overlap window rather than invalidating every
 //! outstanding token at once.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;

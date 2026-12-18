@@ -180,6 +180,18 @@ struct Record {
 const DIRECTORY: &str = "range-deletions-v1";
 const MAX_RECORD_BYTES: u64 = 1024 * 1024;
 
+// Keep the original lowercase SHA-256 names without an intermediate hex String.
+fn digest_name(prefix: &str, digest: sha2::digest::Output<Sha256>, suffix: &str) -> String {
+    use std::fmt::Write;
+    let mut name = String::with_capacity(prefix.len() + 2 * digest.len() + suffix.len());
+    name.push_str(prefix);
+    for byte in digest {
+        write!(name, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    name.push_str(suffix);
+    name
+}
+
 impl Record {
     fn persist(&self, root: &Path) -> Result<()> {
         if root.as_os_str().is_empty() {
@@ -192,7 +204,7 @@ impl Record {
         if bytes.len() as u64 > MAX_RECORD_BYTES {
             return Err(invalid("record exceeds 1 MiB"));
         }
-        let target = dir.join(format!("{:x}.range", Sha256::digest(&bytes)));
+        let target = dir.join(digest_name("", Sha256::digest(&bytes), ".range"));
         let temp = dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
         let mut file = fs::File::create_new(&temp)?;
         file.write_all(&bytes)?;
@@ -228,7 +240,7 @@ pub(crate) fn mirror_path(
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
     }
-    Some(root.join(format!(".ferrosa-ranges-{:x}", hash.finalize())))
+    Some(root.join(digest_name(".ferrosa-ranges-", hash.finalize(), "")))
 }
 
 pub(crate) fn remove_mirror(
@@ -278,7 +290,7 @@ impl Registry {
             }
             let bytes = fs::read(&path)?;
             if entry.file_name()
-                != std::ffi::OsStr::new(&format!("{:x}.range", Sha256::digest(&bytes)))
+                != std::ffi::OsStr::new(&digest_name("", Sha256::digest(&bytes), ".range"))
             {
                 return Err(invalid("record checksum mismatch"));
             }

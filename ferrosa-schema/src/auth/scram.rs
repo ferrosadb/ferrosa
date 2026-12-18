@@ -26,7 +26,7 @@
 //! converts a [`ScramCredential`] into its own `ScramVerifier`. The two share
 //! identical fields so the conversion is a field-for-field copy.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

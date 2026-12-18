@@ -106,6 +106,8 @@ jobs:
             static.rust-lang.org:443
             sh.rustup.rs:443
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2  # Include the PR merge commit’s base parent.
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
       - name: Read cargo-deny version
         id: deny-version
@@ -115,7 +117,9 @@ jobs:
         with:
           tool: cargo-deny@${{ steps.deny-version.outputs.version }}
       - name: Check every tracked Rust lockfile
-        run: python3 scripts/check-dependencies.py
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: python3 scripts/check-dependencies.py ${BASE_SHA:+--base-ref "$BASE_SHA"}
 
   python-advisories:
     name: Python Advisories

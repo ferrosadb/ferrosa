@@ -29509,7 +29509,7 @@ mod tests {
                 use sha2::{Digest, Sha256};
                 let mut hasher = Sha256::new();
                 hasher.update(&data);
-                let actual_sha = format!("{:x}", hasher.finalize());
+                let actual_sha = hex::encode(hasher.finalize());
 
                 assert_eq!(
                     seg.sha256, actual_sha,

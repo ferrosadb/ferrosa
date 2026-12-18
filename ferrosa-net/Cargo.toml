@@ -15,11 +15,11 @@ capnp = "0.25"
 dashmap = "6"
 ferrosa-common = { path = "../ferrosa-common" }
 futures = "0.3"
-hmac = "0.12"
-lz4_flex = "0.11"
+hmac.workspace = true
+lz4_flex.workspace = true
 parking_lot = "0.12"
 rand = "0.10"
-sha2 = "0.10"
+sha2.workspace = true
 snap = "1"
 # `all`: keepalive probe count and TCP_USER_TIMEOUT (rpc::liveness).
 socket2 = { version = "0.6", features = ["all"] }
@@ -44,7 +44,7 @@ capnpc = "0.25"
 [dev-dependencies]
 criterion = "0.5"
 proptest = "1"
-rcgen = "0.13"
+rcgen.workspace = true
 serial_test = "3"
 tracing-subscriber = { version = "0.3", features = ["registry"] }
 tokio = { version = "1", features = ["full", "test-util"] }
