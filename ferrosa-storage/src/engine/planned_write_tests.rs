@@ -191,6 +191,30 @@ fn a_batch_is_renumbered_table_by_table() {
 }
 
 #[test]
+fn mixed_plans_for_one_table_refuse_the_whole_batch_before_append() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = engine(dir.path());
+        let current = layout(&["b", "c"]);
+        let batch = vec![
+            mutation("t", 1, &[(0, "B")], &current),
+            mutation("t", 2, &[(0, "A")], &layout(&["a", "b", "c"])),
+        ];
+        assert!(is_schema_changed(
+            &engine.write_atomic_batch(batch).unwrap_err()
+        ));
+        assert_eq!(stored(&engine, "t", 1), None);
+        engine
+            .write_atomic_batch(vec![mutation("t", 3, &[(0, "B")], &current)])
+            .unwrap();
+    }
+    let engine = open(dir.path());
+    assert_eq!(stored(&engine, "t", 3).unwrap(), ["b=B"]);
+    assert_eq!(stored(&engine, "t", 1), None);
+    assert_eq!(stored(&engine, "t", 2), None);
+}
+
+#[test]
 fn a_batch_with_one_row_that_does_not_fit_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     {

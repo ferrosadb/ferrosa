@@ -11393,10 +11393,12 @@ impl StorageEngine {
         // overload admission, and oversized-entry rejection) is checked up
         // front, so Phase 1 cannot fail *partway* and leave an already-appended
         // (and therefore replay-durable) prefix of the batch on disk.
+        let mut targets = Vec::new();
+        let mut planned: HashMap<TableId, Option<Arc<crate::column_layout::ColumnLayout>>> =
+            HashMap::new();
+        let mut needs_row_check = false;
         {
-            let mut targets = Vec::new();
             let max_entry = self.commit_log.max_entry_size();
-            let mut checked = HashSet::new();
             source.for_each_mutation(&mut |m| {
                 let table_id = batch_table(&mut last_table, m);
                 if watermarks == Watermarks::Enforce {
@@ -11416,8 +11418,14 @@ impl StorageEngine {
                     )));
                 }
 
-                if !checked.contains(table_id) {
-                    checked.insert(table_id.clone());
+                // Keep one layout per distinct target, even for a spilled set.
+                // Unlabelled rows already use the admitted ordinals.
+                if let Some(previous) = planned.get(table_id) {
+                    if m.layout.as_ref() != previous.as_ref() {
+                        needs_row_check = true;
+                    }
+                } else {
+                    planned.insert(table_id.clone(), m.layout.clone());
                     targets.push(table_id.clone());
                 }
                 Ok(())
@@ -11425,47 +11433,47 @@ impl StorageEngine {
             // Check the current registry after acquiring all row guards. Only
             // distinct tables need revisiting, even for a spilled write set.
             self.check_write_admission()?;
-            let tables = self.tables.load();
-            for table_id in targets {
-                let state = tables.get(&table_id).ok_or_else(|| {
-                    ferrosa_common::Error::InvalidFormat(format!(
-                        "table not registered: {table_id}"
-                    ))
-                })?;
-                self.check_memtable_write_admission(&table_id, state)?;
-            }
         }
 
-        // Enter every target's memtable and hold them all until the last row
-        // is in. No ALTER can change a target's columns meanwhile, so the rows
-        // are logged and stored under the same numbers. Every row must fit its
-        // table's columns before the first append, or nothing is written.
+        // Pin each memtable only after acquiring all row guards. Compare the
+        // planned columns to the pinned layout, never an earlier registry view.
         let tables = self.tables.load();
         let mut memtables = HashMap::new();
         let mut columns = HashMap::new();
-        source.for_each_mutation(&mut |m| {
-            let table_id = TableId::new(&m.keyspace, &m.table);
-            if !columns.contains_key(&table_id) {
-                let state = tables.get(&table_id).ok_or_else(|| {
-                    ferrosa_common::Error::InvalidFormat(format!(
-                        "table not registered: {table_id}"
-                    ))
-                })?;
-                let memtable = state.store.admit()?;
-                columns.insert(table_id.clone(), state.store.admitted_layout(&memtable)?);
-                memtables.insert(table_id.clone(), memtable);
+        for table_id in targets {
+            let state = tables.get(&table_id).ok_or_else(|| {
+                ferrosa_common::Error::InvalidFormat(format!("table not registered: {table_id}"))
+            })?;
+            self.check_memtable_write_admission(&table_id, state)?;
+            let memtable = state.store.admit()?;
+            let current = state.store.admitted_layout(&memtable)?;
+            if planned[&table_id]
+                .as_ref()
+                .is_some_and(|layout| layout != &current)
+            {
+                needs_row_check = true;
             }
-            let fitted = write::renumbered(m, &columns[&table_id])?;
-            // The transaction record was encoded from the rows as planned.
-            if record.is_some() && matches!(fitted, std::borrow::Cow::Owned(_)) {
-                return Err(ferrosa_common::ErrorKind::SchemaChanged {
-                    table: format!("{}.{}", m.keyspace, m.table),
-                    detail: "an ALTER renumbered a column of this atomic batch".into(),
+            columns.insert(table_id.clone(), current);
+            memtables.insert(table_id, memtable);
+        }
+        drop(planned);
+        // Mixed or changed layouts require per-row validation before ANY
+        // append. Identical layouts have the identity ordinal mapping.
+        if needs_row_check {
+            source.for_each_mutation(&mut |m| {
+                let table_id = batch_table(&mut last_table, m);
+                let fitted = write::fit_batch_entry(&columns, table_id, m)?;
+                // The transaction record was encoded from the rows as planned.
+                if record.is_some() && matches!(fitted, std::borrow::Cow::Owned(_)) {
+                    return Err(ferrosa_common::ErrorKind::SchemaChanged {
+                        table: format!("{}.{}", m.keyspace, m.table),
+                        detail: "an ALTER renumbered a column of this atomic batch".into(),
+                    }
+                    .into());
                 }
-                .into());
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        }
         // Phase 1: Append all mutations to the commit log, tracking positions.
         // Sync health must not refuse an append partway (that would leave a
         // torn prefix); the force_sync below is this batch's durability.
