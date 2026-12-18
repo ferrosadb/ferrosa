@@ -144,6 +144,7 @@ impl Node {
         let registry = Arc::new(HandlerRegistry::new());
         let storage = test_storage(dir.path());
         use ferrosa_net::codec::MsgType;
+        registry.register(MsgType::Ping, Arc::new(ferrosa_net::rpc::PingHandler));
         registry.register(
             MsgType::MutationForward,
             Arc::new(crate::MutationForwardHandler::new(storage.clone())),
