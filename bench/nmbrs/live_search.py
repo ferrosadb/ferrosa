@@ -1,0 +1,137 @@
+# Copyright (C) 2026, Ferrosa, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run the HTTP search contract, then verify persistence across a server restart."""
+
+import argparse
+import json
+from pathlib import Path
+import tempfile
+import secrets
+import base64
+import urllib.request
+import urllib.error
+import node
+import search
+import gate
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ferrosa-bin", type=Path, required=True)
+    parser.add_argument("--nmbrs-bin", type=Path, required=True)
+    parser.add_argument("--offset", type=int, default=0)
+    args = parser.parse_args()
+    gate.check_fixtures()
+    for name in node.PORTS:
+        node.PORTS[name] += args.offset
+    url = f"http://127.0.0.1:{node.PORTS['graph']}"
+
+    def send(path, method="GET", body=None):
+        req = urllib.request.Request(
+            url + path,
+            method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.load(resp)
+
+    def expect(path, status, method="GET", body=None):
+        try:
+            send(path, method, body)
+        except urllib.error.HTTPError as exc:
+            if exc.code == status:
+                return
+            raise
+        raise AssertionError(f"{path} should have returned {status}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        server = node.Node(
+            args.ferrosa_bin.resolve(),
+            Path(tmp),
+            extra_env={"FERROSA_SEARCH_ENABLED": "true"},
+        )
+        try:
+            server.start()
+            send("/")
+            rows = search.run(args.nmbrs_bin, url, "nmbrs-search-live")
+            failures = search.compare(rows, search.reference())
+            print(f"{len(rows)} operations, {len(failures)} failures")
+            if failures:
+                for error in failures:
+                    print(error[:550])
+                raise SystemExit(1)
+            send(
+                "/restart",
+                "PUT",
+                {"mappings": {"properties": {"name": {"type": "text"}}}},
+            )
+            send("/restart/_doc/123", "PUT", {"name": "river"})
+            server.stop()
+            server.start()
+            restored = send("/restart/_doc/123")
+            if restored["_source"] != {"name": "river"} or restored["_version"] != 1:
+                raise ValueError("lost document on restart")
+            expect("/nmbrs-search-live/_mapping", 404)
+            expect("/restart/_search", 400, "POST", {"query": {"unknown": {}}})
+            expect("/restart/_bulk", 400, "POST", {"create": {"_id": "x"}})
+            send("/restart/_doc/id%20space", "PUT", {"name": "escaped"})
+            if send("/restart/_doc/id%20space")["_id"] != "id space":
+                raise ValueError("document IDs must be URL decoded")
+            send("/restart/_alias/read-only", "PUT", {})
+            expect("/read-only", 400, "DELETE")
+            expect("/restart/_doc/123?version=500", 400, "DELETE")
+            if send("/restart/_doc/123")["_source"] != {"name": "river"}:
+                raise ValueError("unsupported requests changed stored data")
+            print("Restart and write guards verified")
+        finally:
+            server.stop()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        password = secrets.token_hex(16)
+        server = node.Node(
+            args.ferrosa_bin.resolve(),
+            Path(tmp),
+            admin_password=password,
+            extra_env={"FERROSA_SEARCH_ENABLED": "true"},
+        )
+        try:
+            server.start()
+            expect("/private", 401, "PUT", {})
+            token = base64.b64encode(f"{node.ADMIN_USER}:{password}".encode()).decode()
+            req = urllib.request.Request(
+                url + "/", headers={"Authorization": "Basic " + token}
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if not json.load(resp)["version"]["number"]:
+                    raise ValueError("missing authenticated version")
+            send("/graph/health")
+            print("Graph and authenticated search verified")
+        finally:
+            server.stop()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        server = node.Node(args.ferrosa_bin.resolve(), Path(tmp))
+        try:
+            server.start()
+            expect("/", 404)
+            send("/graph/health")
+            print("Default-off listener verified")
+        finally:
+            server.stop()
+
+
+if __name__ == "__main__":
+    main()

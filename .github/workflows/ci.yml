@@ -900,6 +900,11 @@ jobs:
           "$RUNNER_TEMP/nmbrs-venv/bin/python" bench/nmbrs/gate.py \
             --ferrosa-bin node-bin/ferrosa --nmbrs-bin nmbrs-source/target/debug/nmbrs
 
+      - name: Check live search HTTP and restart recovery
+        run: |
+          "$RUNNER_TEMP/nmbrs-venv/bin/python" bench/nmbrs/live_search.py \
+            --ferrosa-bin node-bin/ferrosa --nmbrs-bin nmbrs-source/target/debug/nmbrs
+
   build-node-image:
     name: Build node image
     # Packages the glibc job's binaries; a container job has no docker daemon,

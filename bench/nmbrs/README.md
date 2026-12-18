@@ -107,17 +107,20 @@ the method, path, query string, request body and payload type before returning
 each recorded reply. CI runs this check without a database. A passing replay
 verifies the driver and fixtures. Only a live run tests the server.
 
-Run either command from the repository root after building nmbrs above.
+Run these commands from the repository root after building nmbrs and Ferrosa above.
 
 ```sh
 # Offline replay
 python bench/nmbrs/mock_search.py --nmbrs-bin target/nmbrs-source/target/debug/nmbrs
 
+# Start an isolated Ferrosa node, compare all replies, then test restart and access
+python bench/nmbrs/live_search.py --ferrosa-bin target/debug/ferrosa --nmbrs-bin target/nmbrs-source/target/debug/nmbrs
+
 # Live comparison against a disposable, unauthenticated HTTP node on loopback
 python bench/nmbrs/search.py --nmbrs-bin target/nmbrs-source/target/debug/nmbrs --port 9200
 ```
 
-The live run creates a random index and deletes it at the end. If interrupted,
+The standalone `search.py` run creates a random index and deletes it at the end. If interrupted,
 check the printed index name before cleaning up. To capture a new baseline,
 run the live command against Elasticsearch 8.17.0 with `--record /tmp/search.jsonl`.
 Review the differences before replacing the reference and regenerating
@@ -129,7 +132,7 @@ It allows timing, generated IDs, sequence numbers, numeric relevance scores
 and error wording to vary. It checks that the server reports a version
 without requiring a particular product identity.
 
-The contract covers the listed REST operations. Authentication, TLS,
+The [live test](live_search.py) also checks Basic authentication and the default-off configuration. TLS,
 client product checks, distributed ranking, scrolling, snapshots and
 cluster administration remain outside this suite. Ferrosa's
 [graph HTTP router](../../ferrosa-graph/src/http.rs) shows how the server

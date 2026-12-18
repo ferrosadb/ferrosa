@@ -1,0 +1,23 @@
+[package]
+name = "ferrosa-search"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Document search HTTP API for Ferrosa"
+
+[dependencies]
+axum = "0.8"
+ferrosa-common = { path = "../ferrosa-common" }
+ferrosa-index = { path = "../ferrosa-index" }
+ferrosa-schema = { path = "../ferrosa-schema" }
+ferrosa-sstable = { path = "../ferrosa-sstable" }
+ferrosa-storage = { path = "../ferrosa-storage" }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+percent-encoding = "2"

@@ -58,7 +58,7 @@ files by scan and point lookup.
 
 - **Direct dependencies** · [ferrosa-common](../ferrosa-common/README.md)
 - **Additional test dependencies** · [ferrosa-alloc-count](../tools/alloc-count/README.md)
-- **Used by** · [ferrosa](../ferrosa/README.md), [ferrosa-cdc](../ferrosa-cdc/README.md), [ferrosa-cluster](../ferrosa-cluster/README.md), [ferrosa-cql](../ferrosa-cql/README.md), [ferrosa-ctl](../ferrosa-ctl/README.md), [ferrosa-graph](../ferrosa-graph/README.md), [ferrosa-index-builder](../ferrosa-index-builder/README.md), [ferrosa-loadgen](../ferrosa-loadgen/README.md), [ferrosa-postgres](../ferrosa-postgres/README.md), [ferrosa-row-bridge](../ferrosa-row-bridge/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-sparql](../ferrosa-sparql/README.md), [ferrosa-storage](../ferrosa-storage/README.md), [ferrosa-worker](../ferrosa-worker/README.md)
+- **Used by** · [ferrosa](../ferrosa/README.md), [ferrosa-cdc](../ferrosa-cdc/README.md), [ferrosa-cluster](../ferrosa-cluster/README.md), [ferrosa-cql](../ferrosa-cql/README.md), [ferrosa-ctl](../ferrosa-ctl/README.md), [ferrosa-graph](../ferrosa-graph/README.md), [ferrosa-index-builder](../ferrosa-index-builder/README.md), [ferrosa-loadgen](../ferrosa-loadgen/README.md), [ferrosa-postgres](../ferrosa-postgres/README.md), [ferrosa-row-bridge](../ferrosa-row-bridge/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-sparql](../ferrosa-sparql/README.md), [ferrosa-storage](../ferrosa-storage/README.md), [ferrosa-worker](../ferrosa-worker/README.md), [ferrosa-search](../ferrosa-search/README.md)
 
 [Cargo manifest](Cargo.toml) · [Source](src/)
 

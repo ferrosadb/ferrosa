@@ -27,6 +27,7 @@ members = [
     "ferrosa-worker",
     "ferrosa-jepsen",
     "ferrosa-loadgen",
+    "ferrosa-search",
     "ferrosa-sparql",
     "ferrosa-index-builder",
     "ferrosa-sim",

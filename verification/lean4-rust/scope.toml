@@ -211,6 +211,13 @@ owner = "bkearns"
 date = "2026-11-04"
 
 [[crate]]
+name = "ferrosa-search"
+kind = "own"
+reason = "Document search HTTP front end"
+owner = "bkearns"
+date = "2026-12-18"
+
+[[crate]]
 name = "ferrosa-sparql"
 kind = "own"
 reason = "SPARQL front end"

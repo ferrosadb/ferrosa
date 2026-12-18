@@ -1,5 +1,8 @@
 # Ferrosa Database
 
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Status: Developer Preview](https://img.shields.io/badge/status-developer%20preview-orange)](#project-status)
+
 ```text
 █▀▀ █▀▀ █▀█ █▀█ █▀█ █▀▀ ▄▀▄
 █▀  █▀  █▀▄ █▀▄ █ █ ▀▀█ █▀█
@@ -11,7 +14,8 @@
 
 Ferrosa is a distributed database written in Rust. One storage engine serves
 CQL, PostgreSQL, Cypher over Bolt or HTTP, SPARQL over HTTP, and Apache
-Arrow Flight over gRPC.
+Arrow Flight over gRPC. Standalone nodes can also serve
+[document search over HTTP](ferrosa-search/README.md).
 
 Your application keeps writing sensor readings through its PostgreSQL
 driver. A monitoring service reads the latest values over CQL. A Python
@@ -27,11 +31,13 @@ the same table, without an export job or a second database.
 | [PostgreSQL](ferrosa-postgres/README.md) | Insert rows or load a file with `COPY FROM STDIN` | Join tables and aggregate results with SQL |
 | [CQL](ferrosa-cql/README.md) | Insert and update partitioned rows | Fetch a key range or [subscribe to changes](drivers/README.md) |
 | [Cypher over Bolt or HTTP](ferrosa-graph/README.md) | Create nodes and relationships | Traverse paths with `MATCH` |
+| [Search over HTTP](ferrosa-search/README.md) · standalone preview | Index JSON documents and send bulk writes | Rank text matches, filter and aggregate results |
 | [SPARQL over HTTP](ferrosa-sparql/README.md) | Add or remove RDF triples | Match triple patterns and return JSON, XML, CSV or TSV |
 | [Arrow Flight over gRPC](ferrosa-flight/README.md) | Send record batches with `DoPut` | Stream a CQL query as Arrow batches with `DoGet` |
 
 CQL, PostgreSQL and Flight can access the same table. Cypher uses a property
-graph and SPARQL uses RDF triples. Each requires data in its own model.
+graph and SPARQL uses RDF triples. Search stores JSON documents in its own
+catalog.
 See [listener ports and build options](ferrosa/README.md#listeners--ports)
 to enable the interfaces you need.
 
@@ -42,9 +48,21 @@ to enable the interfaces you need.
 | Start a node | [Install Ferrosa](https://www.ferrosa.ai/productdocs/database/getting-started.html#install) · [Run the server](https://www.ferrosa.ai/productdocs/database/getting-started.html#run) · [Configure a node](https://www.ferrosa.ai/productdocs/database/getting-started.html#config) |
 | Connect a client | [Cassandra drivers](https://www.ferrosa.ai/productdocs/database/getting-started.html#connect) · [PostgreSQL clients](https://www.ferrosa.ai/productdocs/database/postgres.html#protocol) |
 | Query data | [CQL](https://www.ferrosa.ai/productdocs/database/cql-compatibility.html#dml) · [SQL](https://www.ferrosa.ai/productdocs/database/postgres.html#select) · [Cypher](https://www.ferrosa.ai/productdocs/database/cypher.html#match) · [SPARQL](https://www.ferrosa.ai/productdocs/database/sparql.html) |
-| Search and stream | [Build a vector index](https://www.ferrosa.ai/productdocs/database/vector-indexes.html#example) · [Subscribe to changes](https://www.ferrosa.ai/productdocs/database/cql-compatibility.html#subscribe) |
+| Search and stream | [Index and search JSON documents](ferrosa-search/README.md#first-request) · [Build a vector index](https://www.ferrosa.ai/productdocs/database/vector-indexes.html#example) · [Subscribe to changes](https://www.ferrosa.ai/productdocs/database/cql-compatibility.html#subscribe) |
 | Deploy a cluster | [Configure S3](https://www.ferrosa.ai/productdocs/database/migration.html#s3) · [Join three nodes](https://www.ferrosa.ai/productdocs/database/clustering.html#formation) · [Verify membership](https://www.ferrosa.ai/productdocs/database/clustering.html#verify) |
 | Migrate from Cassandra | [Check compatibility](https://www.ferrosa.ai/productdocs/database/migration.html#compatibility) · [Move the data](https://www.ferrosa.ai/productdocs/database/migration.html#steps) · [Compare reads](https://www.ferrosa.ai/productdocs/database/migration.html#dual-read) |
+
+## Document search over HTTP
+
+On a standalone node, enable `[graph].enabled` and `[search].enabled`.
+Search shares the graph HTTP listener on port `7474`. Use `PUT /books/_doc/42`
+to store a document in an existing index and `POST /books/_search` to rank
+matches, filter by price or aggregate by category.
+
+The [search preview](ferrosa-search/README.md) implements a subset of the
+Elasticsearch REST API. The [78 conformance cases](bench/nmbrs/README.md#search-http-conformance)
+compare Ferrosa replies with Elasticsearch 8.17.0. Clients that check for
+Elasticsearch product identity may reject the connection.
 
 ## Report a compatibility bug
 
@@ -56,9 +74,11 @@ Include the Ferrosa version, client and driver versions, the smallest query
 or request that reproduces the problem, and what you expected it to return.
 Remove credentials and private data. [Report security issues privately](SECURITY.md).
 
-> **Developer preview.** Check [SQL support](https://www.ferrosa.ai/productdocs/database/postgres.html#select)
-> and [CQL differences](https://www.ferrosa.ai/productdocs/database/cql-compatibility.html#behavioral-differences)
-> before migrating. On-disk formats can change.
+## Project status
+
+**Developer preview.** Check [SQL support](https://www.ferrosa.ai/productdocs/database/postgres.html#select)
+and [CQL differences](https://www.ferrosa.ai/productdocs/database/cql-compatibility.html#behavioral-differences)
+before migrating. On-disk formats can change.
 
 ## How a write reaches object storage
 
@@ -195,6 +215,7 @@ older version when it rewrites the file.
 - [Testing the metadata offset width](ferrosa-jsonb-conformance/README.md) · `ferrosa-jsonb-conformance`
 - [Converting CQL rows to Arrow arrays](ferrosa-flight/README.md) · `ferrosa-flight`
 - [Finding the next neighbor](ferrosa-graph/README.md) · `ferrosa-graph`
+- [From a document to a ranked hit](ferrosa-search/README.md) · `ferrosa-search`
 - [From a triple pattern to bindings](ferrosa-sparql/README.md) · `ferrosa-sparql`
 - [Sandbox limits on guest code](ferrosa-udf/README.md) · `ferrosa-udf`
 - [Two calls through one export](examples/advanced-aggregation/guest/README.md) · `guest`
