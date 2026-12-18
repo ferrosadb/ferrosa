@@ -17,7 +17,7 @@ impl NemesisAction for DiskSlow {
             let ssh = ctx.ssh_to(ip).await?;
             // Set ferrosa process to idle I/O scheduling class (class 3).
             // This gives it the lowest I/O priority.
-            ssh.exec("pgrep -f ferrosa | xargs -I{} ionice -c3 -p {} || true")
+            ssh.exec_required("pgrep -f ferrosa | xargs -I{} ionice -c3 -p {} || true")
                 .await?;
         }
         tracing::info!("Injected disk-slow (ionice class 3) on all nodes");
@@ -28,7 +28,7 @@ impl NemesisAction for DiskSlow {
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
             // Restore ferrosa to best-effort I/O class 0 (normal priority).
-            ssh.exec("pgrep -f ferrosa | xargs -I{} ionice -c0 -p {} || true")
+            ssh.exec_required("pgrep -f ferrosa | xargs -I{} ionice -c0 -p {} || true")
                 .await?;
         }
         tracing::info!("Healed disk-slow -- restored normal I/O priority");
@@ -55,7 +55,7 @@ impl NemesisAction for DiskFail {
             //
             // Assumes /dev/vda is the data disk and /dev/mapper/flakey is
             // the target name. The guest rootfs setup script configures this.
-            ssh.exec(concat!(
+            ssh.exec_required(concat!(
                 "SECTORS=$(blockdev --getsz /dev/vda) && ",
                 "dmsetup create flakey --table ",
                 "\"0 $SECTORS flakey /dev/vda 0 0 1\" || true"
@@ -70,7 +70,7 @@ impl NemesisAction for DiskFail {
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
             // Remove the dm-flakey mapping to restore normal disk access.
-            ssh.exec("dmsetup remove flakey || true").await?;
+            ssh.exec_required("dmsetup remove flakey || true").await?;
         }
         tracing::info!("Healed disk-fail -- removed dm-flakey mapping");
         Ok(())

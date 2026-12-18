@@ -29,12 +29,12 @@ impl NemesisAction for ClockSkewSmall {
 
             let ssh = ctx.ssh_to(ip).await?;
             // Set FAKETIME environment for ferrosa process.
-            ssh.exec(&format!(
+            ssh.exec_required(&format!(
                 "echo 'FAKETIME=\"{skew_sign}{skew_secs}\"' > /etc/faketime.conf"
             ))
             .await?;
             // Kill the process so heal can restart without faketime.
-            ssh.exec("pkill -f ferrosa || true").await?;
+            ssh.exec_required("pkill -f ferrosa || true").await?;
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         tracing::info!("Injected clock-skew-small on all nodes");
@@ -47,9 +47,9 @@ impl NemesisAction for ClockSkewSmall {
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
             // Remove faketime config.
-            ssh.exec("rm -f /etc/faketime.conf").await?;
+            ssh.exec_required("rm -f /etc/faketime.conf").await?;
             // Restart without faketime.
-            ssh.exec(&format!(
+            ssh.exec_required(&format!(
                 "nohup ferrosa --seeds {seeds} --listen {ip} > /var/log/ferrosa.log 2>&1 &"
             ))
             .await?;
@@ -89,11 +89,11 @@ impl NemesisAction for ClockSkewLarge {
             let skew_sign = if skew_secs >= 0.0 { "+" } else { "" };
 
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec(&format!(
+            ssh.exec_required(&format!(
                 "echo 'FAKETIME=\"{skew_sign}{skew_secs:.1}\"' > /etc/faketime.conf"
             ))
             .await?;
-            ssh.exec("pkill -f ferrosa || true").await?;
+            ssh.exec_required("pkill -f ferrosa || true").await?;
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         tracing::info!("Injected clock-skew-large on all nodes");
@@ -105,8 +105,8 @@ impl NemesisAction for ClockSkewLarge {
 
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("rm -f /etc/faketime.conf").await?;
-            ssh.exec(&format!(
+            ssh.exec_required("rm -f /etc/faketime.conf").await?;
+            ssh.exec_required(&format!(
                 "nohup ferrosa --seeds {seeds} --listen {ip} > /var/log/ferrosa.log 2>&1 &"
             ))
             .await?;
@@ -140,13 +140,13 @@ done"#;
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
             // Write the strobe script.
-            ssh.exec(&format!(
+            ssh.exec_required(&format!(
                 "cat > /tmp/clock_strobe.sh << 'SCRIPT'\n{strobe_script}\nSCRIPT"
             ))
             .await?;
-            ssh.exec("chmod +x /tmp/clock_strobe.sh").await?;
+            ssh.exec_required("chmod +x /tmp/clock_strobe.sh").await?;
             // Launch the strobe in the background.
-            ssh.exec("nohup /tmp/clock_strobe.sh > /dev/null 2>&1 &")
+            ssh.exec_required("nohup /tmp/clock_strobe.sh > /dev/null 2>&1 &")
                 .await?;
         }
         tracing::info!("Injected clock-strobe on all nodes");
@@ -159,12 +159,12 @@ done"#;
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
             // Kill the strobe script.
-            ssh.exec("pkill -f clock_strobe || true").await?;
+            ssh.exec_required("pkill -f clock_strobe || true").await?;
             // Remove faketime config and script.
-            ssh.exec("rm -f /etc/faketime.conf /tmp/clock_strobe.sh")
+            ssh.exec_required("rm -f /etc/faketime.conf /tmp/clock_strobe.sh")
                 .await?;
             // Restart ferrosa clean.
-            ssh.exec(&format!(
+            ssh.exec_required(&format!(
                 "nohup ferrosa --seeds {seeds} --listen {ip} > /var/log/ferrosa.log 2>&1 &"
             ))
             .await?;

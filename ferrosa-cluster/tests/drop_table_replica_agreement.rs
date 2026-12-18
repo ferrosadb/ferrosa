@@ -186,6 +186,7 @@ async fn a_refused_drop_on_the_applying_node_surfaces_and_never_resurrects() {
     // SSTables will fail. The leader is chosen so the refusal lands on the node
     // whose apply determines the client-visible result.
     let leader_raft = cluster.raft_for_node_id(leader_id).expect("leader raft");
+    let voters = cluster.voters_for(leader_id);
     let table_dir = {
         let nodes = cluster.nodes();
         let leader = nodes
@@ -214,6 +215,7 @@ async fn a_refused_drop_on_the_applying_node_surfaces_and_never_resurrects() {
                 keyspace: KS.to_string(),
                 table: TBL.to_string(),
             },
+            &voters,
         )
         .await;
         let refusal = drop.expect_err(

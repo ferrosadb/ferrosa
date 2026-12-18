@@ -28,6 +28,8 @@ const READER_PASSWORD: &str = "upgrade-test-reader";
 
 const CQL_LISTEN_BUDGET: Duration = Duration::from_secs(180);
 const DDL_BUDGET: Duration = Duration::from_secs(120);
+/// For the old build's commit log to reach its file. Normally about 10 ms.
+const COMMIT_LOG_BUDGET: Duration = Duration::from_secs(60);
 const STOP_BUDGET: Duration = Duration::from_secs(90);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -564,6 +566,7 @@ fn schema(rf: usize) -> Vec<String> {
         "CREATE TABLE IF NOT EXISTS upg.cnt (k int PRIMARY KEY, c counter)".into(),
         "CREATE TABLE IF NOT EXISTS upg.stat (p int, c int, s text static, v text, PRIMARY KEY (p, c))".into(),
         "CREATE TABLE IF NOT EXISTS upg.ord (p int, c int, v text, PRIMARY KEY (p, c))".into(),
+        "CREATE TABLE IF NOT EXISTS upg.mark (k int PRIMARY KEY, v text)".into(),
         "CREATE TABLE IF NOT EXISTS upg.mem_like (session_id uuid, tenant_id uuid, fold_id timeuuid, \
          depth int, fold_summary text, emb vector<float, 4>, created_at timestamp, \
          PRIMARY KEY ((session_id, tenant_id), fold_id)) WITH CLUSTERING ORDER BY (fold_id DESC)".into(),
@@ -1179,17 +1182,77 @@ fn assert_has_sstables(node: &Node) {
     );
 }
 
-/// Rows were left only in the commit log.
-fn assert_commit_log_holds_rows(node: &Node) {
-    let segs: Vec<u64> = files_under(&node.data_dir.join("commitlog"))
+/// Every commit-log segment `node` has on disk, one after another.
+fn commit_log_bytes(node: &Node) -> Vec<u8> {
+    files_under(&node.data_dir.join("commitlog"))
         .iter()
         .filter(|p| p.extension().is_some_and(|e| e == "log"))
-        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-        .collect();
+        .flat_map(|p| std::fs::read(p).unwrap_or_else(|e| panic!("read {}: {e}", p.display())))
+        .collect()
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|w| w == needle.as_bytes())
+}
+
+/// The `upg.kv` rows of the phase that starts at `base` whose `extra` value is
+/// in no commit-log segment on disk.
+fn rows_missing_from_commit_log(node: &Node, base: i32) -> Vec<i32> {
+    let log = commit_log_bytes(node);
+    (base..base + 20)
+        .filter(|i| !contains(&log, &format!("x{i}")))
+        .collect()
+}
+
+/// Wait until the phase that starts at `base` is in `node`'s commit log.
+///
+/// 0.38.10 acknowledges a write from memory and writes its log on a timer, so a
+/// KILL right after the last reply loses acknowledged rows (ST-1). The marker is
+/// written last and the log is written in order: once the marker is on disk,
+/// so is every write before it, the deletes included.
+///
+/// So this test checks what the old build promises: every row in its log
+/// survives the upgrade. Whether an acknowledged row may be lost before it
+/// reaches the log is an open decision (t_19e2541a), not checked here.
+///
+/// Another process writes the file and offers no signal, so this reads it
+/// until the marker is there.
+fn wait_for_commit_log(node: &Node, s: &mut TcpStream, base: i32) {
+    let marker = format!("phase-{base}-is-logged");
+    exec(
+        node,
+        s,
+        &format!("INSERT INTO upg.mark (k, v) VALUES ({base}, '{marker}')"),
+    );
+    let deadline = Instant::now() + COMMIT_LOG_BUDGET;
+    while !contains(&commit_log_bytes(node), &marker)
+        || !rows_missing_from_commit_log(node, base).is_empty()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "node {} did not write phase {base} to its commit log within {COMMIT_LOG_BUDGET:?}; \
+             rows missing: {:?}\n{}",
+            node.index,
+            rows_missing_from_commit_log(node, base),
+            tail(&node.log(), 60)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The phase that starts at `base` was left in the commit log, all of it.
+/// Called with the node stopped: a row missing here never reached the old
+/// build's log, so no build could replay it.
+fn assert_commit_log_holds_rows(node: &Node, base: i32) {
+    let missing = rows_missing_from_commit_log(node, base);
     assert!(
-        segs.iter().any(|len| *len > 1024),
-        "precondition: node {} has no commit-log segment holding rows: {segs:?}",
-        node.index
+        missing.is_empty(),
+        "precondition: node {} was killed before the old build had written these \
+         acknowledged upg.kv rows to its commit log: {missing:?}\nlast log lines:\n{}",
+        node.index,
+        tail(&node.log(), 60)
     );
 }
 

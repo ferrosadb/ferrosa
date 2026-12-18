@@ -173,9 +173,10 @@ pub const CAP_ACCORD_DEADLINE: u32 = 1 << 18;
 
 /// The node serves `MsgType::SchemaAppliedRequest`: it answers once it has
 /// applied a committed DDL (`ferrosa_cluster::raft::schema_applied`). A peer
-/// without the bit is never asked, and a DDL does not wait for it. Appended;
-/// never renumber.
-pub const CAP_SCHEMA_APPLIED: u32 = 1 << 19;
+/// without the bit is never asked, a DDL does not wait for it, and the leader
+/// logs that voter as "not confirmed". Bits 18 to 20 are left to other open
+/// branches (t_3c5eef9f); never renumber.
+pub const CAP_SCHEMA_APPLIED: u32 = 1 << 21;
 
 /// Peer metadata learned from a completed handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -502,8 +503,7 @@ mod tests {
     /// and is advertised: a DDL waits only for voters that have it.
     #[test]
     fn the_schema_applied_bit_is_pinned_and_advertised() {
-        assert_eq!(CAP_SCHEMA_APPLIED, 1 << 19);
-        assert_eq!(CAP_SCHEMA_APPLIED & CAP_ACCORD_DEADLINE, 0);
+        assert_eq!(CAP_SCHEMA_APPLIED, 1 << 21);
         let other_bits = (LOCAL_CAPABILITIES & !CAP_SCHEMA_APPLIED) | (1 << 6);
         assert_eq!(other_bits & CAP_SCHEMA_APPLIED, 0);
         assert_ne!(LOCAL_CAPABILITIES & CAP_SCHEMA_APPLIED, 0);

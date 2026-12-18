@@ -2,9 +2,30 @@ use anyhow::Result;
 use async_trait::async_trait;
 use rand::seq::IndexedRandom;
 
-use super::{NemesisAction, NemesisContext};
+use super::{docker, NemesisAction, NemesisContext};
 
-/// Partition the cluster into two halves using iptables.
+/// A `com.docker.compose.*` label of one container.
+async fn compose_label(container: &str, label: &str) -> Result<String> {
+    let format = format!("{{{{index .Config.Labels \"com.docker.compose.{label}\"}}}}");
+    let value = docker(&["inspect", "--format", &format, container]).await?;
+    let value = value.trim();
+    anyhow::ensure!(
+        !value.is_empty(),
+        "{container} has no compose {label} label"
+    );
+    Ok(value.to_string())
+}
+
+/// The default network of the compose project that started `container`.
+async fn compose_network(container: &str) -> Result<String> {
+    Ok(format!(
+        "{}_default",
+        compose_label(container, "project").await?
+    ))
+}
+
+/// Partition the cluster into two halves: iptables over SSH, or the host's
+/// `docker network disconnect` for containers.
 ///
 /// Majority partition keeps communicating; minority is isolated.
 pub struct PartitionHalves;
@@ -16,6 +37,14 @@ impl NemesisAction for PartitionHalves {
     }
 
     async fn inject(&self, ctx: &NemesisContext) -> Result<()> {
+        if let Some(containers) = ctx.minority_containers() {
+            for container in containers {
+                let network = compose_network(container).await?;
+                docker(&["network", "disconnect", &network, container]).await?;
+            }
+            tracing::info!(?containers, "Disconnected minority containers");
+            return Ok(());
+        }
         let majority = ctx.majority_ips();
         let minority = ctx.minority_ips();
 
@@ -24,10 +53,10 @@ impl NemesisAction for PartitionHalves {
             let ssh = ctx.ssh_to(minority_ip).await?;
             for majority_ip in &majority {
                 // Drop incoming from majority.
-                ssh.exec(&format!("iptables -A INPUT -s {majority_ip} -j DROP"))
+                ssh.exec_required(&format!("iptables -A INPUT -s {majority_ip} -j DROP"))
                     .await?;
                 // Drop outgoing to majority.
-                ssh.exec(&format!("iptables -A OUTPUT -d {majority_ip} -j DROP"))
+                ssh.exec_required(&format!("iptables -A OUTPUT -d {majority_ip} -j DROP"))
                     .await?;
             }
         }
@@ -36,9 +65,9 @@ impl NemesisAction for PartitionHalves {
         for majority_ip in &majority {
             let ssh = ctx.ssh_to(majority_ip).await?;
             for minority_ip in &minority {
-                ssh.exec(&format!("iptables -A INPUT -s {minority_ip} -j DROP"))
+                ssh.exec_required(&format!("iptables -A INPUT -s {minority_ip} -j DROP"))
                     .await?;
-                ssh.exec(&format!("iptables -A OUTPUT -d {minority_ip} -j DROP"))
+                ssh.exec_required(&format!("iptables -A OUTPUT -d {minority_ip} -j DROP"))
                     .await?;
             }
         }
@@ -52,11 +81,25 @@ impl NemesisAction for PartitionHalves {
     }
 
     async fn heal(&self, ctx: &NemesisContext) -> Result<()> {
+        if let Some(containers) = ctx.minority_containers() {
+            for container in containers {
+                // Peers find a node by its service name, so the name has to
+                // come back with the connection.
+                let network = compose_network(container).await?;
+                let service = compose_label(container, "service").await?;
+                docker(&[
+                    "network", "connect", "--alias", &service, &network, container,
+                ])
+                .await?;
+            }
+            tracing::info!(?containers, "Reconnected minority containers");
+            return Ok(());
+        }
         // Flush all iptables rules on all nodes.
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("iptables -F INPUT").await?;
-            ssh.exec("iptables -F OUTPUT").await?;
+            ssh.exec_required("iptables -F INPUT").await?;
+            ssh.exec_required("iptables -F OUTPUT").await?;
         }
         tracing::info!("Healed partition-halves");
         Ok(())
@@ -85,9 +128,9 @@ impl NemesisAction for PartitionRing {
 
             for (j, ip) in ips.iter().enumerate() {
                 if j != i && j != prev && j != next {
-                    ssh.exec(&format!("iptables -A INPUT -s {ip} -j DROP"))
+                    ssh.exec_required(&format!("iptables -A INPUT -s {ip} -j DROP"))
                         .await?;
-                    ssh.exec(&format!("iptables -A OUTPUT -d {ip} -j DROP"))
+                    ssh.exec_required(&format!("iptables -A OUTPUT -d {ip} -j DROP"))
                         .await?;
                 }
             }
@@ -100,8 +143,8 @@ impl NemesisAction for PartitionRing {
     async fn heal(&self, ctx: &NemesisContext) -> Result<()> {
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("iptables -F INPUT").await?;
-            ssh.exec("iptables -F OUTPUT").await?;
+            ssh.exec_required("iptables -F INPUT").await?;
+            ssh.exec_required("iptables -F OUTPUT").await?;
         }
         tracing::info!("Healed partition-ring");
         Ok(())
@@ -131,9 +174,9 @@ impl NemesisAction for PartitionOne {
                 continue;
             }
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec(&format!("iptables -A INPUT -s {target} -j DROP"))
+            ssh.exec_required(&format!("iptables -A INPUT -s {target} -j DROP"))
                 .await?;
-            ssh.exec(&format!("iptables -A OUTPUT -d {target} -j DROP"))
+            ssh.exec_required(&format!("iptables -A OUTPUT -d {target} -j DROP"))
                 .await?;
         }
 
@@ -143,9 +186,9 @@ impl NemesisAction for PartitionOne {
             if ip == &target {
                 continue;
             }
-            ssh.exec(&format!("iptables -A INPUT -s {ip} -j DROP"))
+            ssh.exec_required(&format!("iptables -A INPUT -s {ip} -j DROP"))
                 .await?;
-            ssh.exec(&format!("iptables -A OUTPUT -d {ip} -j DROP"))
+            ssh.exec_required(&format!("iptables -A OUTPUT -d {ip} -j DROP"))
                 .await?;
         }
 
@@ -156,8 +199,8 @@ impl NemesisAction for PartitionOne {
     async fn heal(&self, ctx: &NemesisContext) -> Result<()> {
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("iptables -F INPUT").await?;
-            ssh.exec("iptables -F OUTPUT").await?;
+            ssh.exec_required("iptables -F INPUT").await?;
+            ssh.exec_required("iptables -F OUTPUT").await?;
         }
         tracing::info!("Healed partition-one");
         Ok(())
@@ -176,7 +219,7 @@ impl NemesisAction for SlowNetwork {
     async fn inject(&self, ctx: &NemesisContext) -> Result<()> {
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("tc qdisc add dev eth0 root netem delay 100ms")
+            ssh.exec_required("tc qdisc add dev eth0 root netem delay 100ms")
                 .await?;
         }
         tracing::info!("Injected slow-network (100ms delay) on all nodes");
@@ -186,7 +229,7 @@ impl NemesisAction for SlowNetwork {
     async fn heal(&self, ctx: &NemesisContext) -> Result<()> {
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("tc qdisc del dev eth0 root").await?;
+            ssh.exec_required("tc qdisc del dev eth0 root").await?;
         }
         tracing::info!("Healed slow-network");
         Ok(())
@@ -205,7 +248,7 @@ impl NemesisAction for JitterNetwork {
     async fn inject(&self, ctx: &NemesisContext) -> Result<()> {
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("tc qdisc add dev eth0 root netem delay 25ms 25ms")
+            ssh.exec_required("tc qdisc add dev eth0 root netem delay 25ms 25ms")
                 .await?;
         }
         tracing::info!("Injected jitter-network (25ms +/- 25ms) on all nodes");
@@ -215,7 +258,7 @@ impl NemesisAction for JitterNetwork {
     async fn heal(&self, ctx: &NemesisContext) -> Result<()> {
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("tc qdisc del dev eth0 root").await?;
+            ssh.exec_required("tc qdisc del dev eth0 root").await?;
         }
         tracing::info!("Healed jitter-network");
         Ok(())
@@ -234,7 +277,7 @@ impl NemesisAction for PacketLoss {
     async fn inject(&self, ctx: &NemesisContext) -> Result<()> {
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("tc qdisc add dev eth0 root netem loss 10%")
+            ssh.exec_required("tc qdisc add dev eth0 root netem loss 10%")
                 .await?;
         }
         tracing::info!("Injected packet-loss (10%) on all nodes");
@@ -244,7 +287,7 @@ impl NemesisAction for PacketLoss {
     async fn heal(&self, ctx: &NemesisContext) -> Result<()> {
         for ip in &ctx.node_ips {
             let ssh = ctx.ssh_to(ip).await?;
-            ssh.exec("tc qdisc del dev eth0 root").await?;
+            ssh.exec_required("tc qdisc del dev eth0 root").await?;
         }
         tracing::info!("Healed packet-loss");
         Ok(())
