@@ -129,6 +129,36 @@ curl -fsS -u "$FERROSA_USER" -G http://127.0.0.1:8080/sparql \
   --data-urlencode 'query=ASK { ?s ?p ?o }'
 ```
 
+### Write once and read through three clients
+
+On a disposable node, create a new table and insert one row in `cqlsh`.
+
+```cql
+CREATE TABLE public.readme_probe (id int PRIMARY KEY, value text);
+INSERT INTO public.readme_probe (id, value) VALUES (1, 'readme');
+```
+
+Run this query in both `cqlsh` and `psql` against that node. Each should
+return the row `1, readme`.
+
+```sql
+SELECT id, value FROM public.readme_probe WHERE id = 1;
+```
+
+With Flight enabled, send the same query as a UTF-8 `DoGet` ticket. The
+first record batch should contain `id = 1` and `value = 'readme'`. The
+handshake accepts the username and password separated by a zero byte.
+Pass the returned token as `authorization: Bearer <token>` on the request.
+Use a stored table for this check. The CQL virtual table `system.local`
+is unavailable through Flight.
+
+After checking the results, remove the example table in `cqlsh` if you
+created it for this exercise.
+
+```cql
+DROP TABLE public.readme_probe;
+```
+
 ## Architecture
 
 ```mermaid
