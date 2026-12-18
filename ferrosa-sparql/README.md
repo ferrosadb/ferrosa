@@ -90,6 +90,9 @@ The Rust `Binding` API is a typed enum. Use its constructors and `kind()`,
 string value. This replaces direct access to the former scalar struct fields;
 it does not change the persisted scalar RDF v2 identity encoding.
 
+A write that an `ALTER TABLE` overtook is refused with 503 and nothing is
+stored. The request can be retried.
+
 ## HTTP authentication
 
 Queries and updates use the graph HTTP password verifier on the blocking pool.

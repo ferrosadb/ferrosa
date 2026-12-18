@@ -453,7 +453,7 @@ impl TestCluster {
                 txn_id, reference.t, i, state.t
             );
 
-            // HashSet equality is order-independent — compare directly.
+            // Set equality is order-independent — compare directly.
             assert_eq!(
                 reference.deps,
                 state.deps,
@@ -494,7 +494,6 @@ impl TestCluster {
 mod tests {
     use super::*;
     use ferrosa_common::accord::Timestamp;
-    use std::collections::HashSet;
 
     /// Helper: create a simple PreAccept test message.
     fn preaccept_msg(src: u64, dst: u64, t0_micros: u64) -> TestMessage {
@@ -657,7 +656,7 @@ mod tests {
             let mut state = TxnState::new(txn_id, t0);
             state.phase = TxnPhase::Committed;
             state.t = t0;
-            state.deps = HashSet::new();
+            state.deps = Default::default();
             replica.txn_states.insert(txn_id, state);
         }
 

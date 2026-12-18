@@ -36,6 +36,7 @@ use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, Config, NoTls};
 
 mod common;
+use common::ddl::create_confirmed;
 use common::ports::PortAllocator;
 
 /// The jsonb-carrying table. The PG front end's default schema is `public`.
@@ -407,61 +408,41 @@ async fn jsonb_schema_and_data_replicate_across_a_real_cluster() {
     //     through the SAME replicated DDL path CQL uses, via PG. No flag, no
     //     capability input, no operator action.
     let client = pg_connect(nodes[leader].ports.pg).await;
-    {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            match client
-                .batch_execute(&format!(
-                    "CREATE TABLE {TABLE} (id int PRIMARY KEY, doc jsonb)"
-                ))
-                .await
-            {
-                Ok(()) => break,
-                Err(e) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "CREATE TABLE {TABLE} with a jsonb column never succeeded: {}{}",
-                        describe(&e),
-                        dump_logs(&nodes, 40)
-                    );
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            }
-        }
-    }
-    // Raft's cross-node DDL barrier tracks appended entries. A follower can
-    // still be applying the schema when the leader returns success. Establish
-    // the reader's schema precondition before writing, without polling for data.
+    let create = format!("CREATE TABLE {TABLE} (id int PRIMARY KEY, doc jsonb)");
+    create_confirmed(Duration::from_secs(120), || async {
+        client
+            .batch_execute(&create)
+            .await
+            .map_err(|e| describe(&e))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "CREATE TABLE {TABLE} with a jsonb column failed: {e}{}",
+            dump_logs(&nodes, 40)
+        )
+    });
+    // CREATE TABLE returns once every live node has applied it (CL-120), so
+    // another node knows the table on the first try. No retry here: a 42P01 is
+    // the bug.
     let non_coordinator = (0..N_NODES)
         .find(|i| *i != leader)
         .expect("a non-leader node");
     let reader = pg_connect(nodes[non_coordinator].ports.pg).await;
-    let schema_deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        match reader
-            .prepare(&format!("SELECT id, doc FROM {TABLE}"))
-            .await
-        {
-            Ok(statement) => {
-                assert_eq!(
-                    statement.columns()[1].type_(),
-                    &tokio_postgres::types::Type::JSONB
-                );
-                break;
-            }
-            Err(e)
-                if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE)
-                    && Instant::now() < schema_deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            Err(e) => panic!(
-                "follower {non_coordinator} failed to apply schema: {}{}",
+    let statement = reader
+        .prepare(&format!("SELECT id, doc FROM {TABLE}"))
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "node {non_coordinator} does not know a table whose CREATE returned: {}{}",
                 describe(&e),
                 dump_logs(&nodes, 40)
-            ),
-        }
-    }
+            )
+        });
+    assert_eq!(
+        statement.columns()[1].type_(),
+        &tokio_postgres::types::Type::JSONB
+    );
     {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {

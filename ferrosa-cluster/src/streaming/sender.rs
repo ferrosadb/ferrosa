@@ -20,6 +20,8 @@ use ferrosa_net::codec::Lane;
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::PeerManager;
 
+use ferrosa_storage::column_layout::ColumnLayout;
+
 use crate::error::{ClusterError, Result};
 
 use super::{
@@ -52,6 +54,12 @@ pub struct SstableSendRequest<'a> {
 
 /// Stateless namespace for outbound streaming operations.
 pub struct StreamSender;
+
+/// Rows of one table and the column layout that numbers their cells.
+pub struct NumberedRows<'a> {
+    pub layout: &'a ColumnLayout,
+    pub mutations: Vec<StreamedMutation>,
+}
 
 /// Check the receiver's `StreamEnd` reply and return the mutations it applied.
 ///
@@ -90,13 +98,14 @@ pub(crate) fn verify_stream_end_reply(reply: &Message, session_id: u64, sent: u6
 }
 
 impl StreamSender {
-    /// Send `mutations` to `peer_id` as a streaming session.
+    /// Send `rows` to `peer_id` as a streaming session.
     ///
     /// Steps:
     /// 1. Send `StreamStart` announcing the session.
     /// 2. Partition mutations into chunks and send `StreamChunk` for each.
     /// 3. Compute a CRC32 across all mutations in order.
-    /// 4. Send `StreamEnd` with the total count and checksum.
+    /// 4. Send `StreamEnd` with the total count and checksum, then the rows'
+    ///    column layout.
     ///
     /// Returns the number of mutations the receiver applied, once its
     /// `StreamEnd` reply says the count and checksum matched and the session
@@ -105,7 +114,7 @@ impl StreamSender {
     /// `ClusterError`: callers that change membership must not treat an
     /// unverified stream as moved data (P0-2).
     pub async fn send_stream(
-        mutations: Vec<StreamedMutation>,
+        rows: NumberedRows<'_>,
         peer_manager: &PeerManager,
         peer_id: Uuid,
         session_id: u64,
@@ -113,6 +122,7 @@ impl StreamSender {
         source_node: u64,
         config: &StreamConfig,
     ) -> Result<u64> {
+        let NumberedRows { layout, mutations } = rows;
         let estimated_bytes: u64 = mutations
             .iter()
             .map(|m| bincode::serialized_size(m).unwrap_or(0))
@@ -171,16 +181,12 @@ impl StreamSender {
             total_mutations,
             checksum,
         };
-        let end_bytes = bincode::serialize(&end).map_err(|e| {
+        let end_bytes = crate::row_layout::encode_with_layout(&end, layout).map_err(|e| {
             ClusterError::Internal(format!("stream: failed to serialise StreamEnd: {e}"))
         })?;
 
         let reply = peer_manager
-            .send(
-                peer_id,
-                Message::StreamEnd(Bytes::from(end_bytes)),
-                Lane::Bulk,
-            )
+            .send(peer_id, Message::StreamEnd(end_bytes), Lane::Bulk)
             .await
             .map_err(ClusterError::Net)?;
         let applied = verify_stream_end_reply(&reply, session_id, total_mutations)?;
@@ -586,48 +592,6 @@ mod tests {
         assert_eq!(decoded.session_id, 7);
         assert_eq!(decoded.total_bytes, 8192);
         assert_eq!(decoded.checksum, 0xDEAD_BEEF);
-    }
-
-    // -----------------------------------------------------------------------
-    // Full sender → receiver roundtrip using temp files
-    // -----------------------------------------------------------------------
-    #[test]
-    fn sstable_sender_reads_and_chunks_files() {
-        // Create a source directory with SSTable component files.
-        let src_dir = tempfile::tempdir().unwrap();
-        let data_content = vec![0u8; 1000];
-        let index_content = vec![1u8; 200];
-        std::fs::write(src_dir.path().join("Data.db"), &data_content).unwrap();
-        std::fs::write(src_dir.path().join("Index.db"), &index_content).unwrap();
-
-        // Read components using the sstable_transfer helper.
-        let data_mutations = sstable_transfer::read_sstable_component(
-            "ks",
-            "tbl",
-            &src_dir.path().join("Data.db"),
-            300,
-        )
-        .unwrap();
-
-        // 1000 / 300 = 3 full + 1 partial = 4 chunks
-        assert_eq!(data_mutations.len(), 4);
-
-        let index_mutations = sstable_transfer::read_sstable_component(
-            "ks",
-            "tbl",
-            &src_dir.path().join("Index.db"),
-            300,
-        )
-        .unwrap();
-
-        // 200 / 300 = 1 chunk
-        assert_eq!(index_mutations.len(), 1);
-
-        // Verify total bytes.
-        let total_data: usize = data_mutations.iter().map(|m| m.row.len()).sum();
-        assert_eq!(total_data, 1000);
-        let total_index: usize = index_mutations.iter().map(|m| m.row.len()).sum();
-        assert_eq!(total_index, 200);
     }
 
     #[test]

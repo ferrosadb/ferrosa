@@ -48,6 +48,21 @@ impl fmt::Display for GraphError {
 
 impl std::error::Error for GraphError {}
 
+impl GraphError {
+    /// The message for a statement refused because an `ALTER` ran while it
+    /// did. Nothing was stored; the same statement can succeed when retried.
+    pub(crate) fn schema_changed(&self) -> Option<String> {
+        match self {
+            Self::Storage(e)
+                if matches!(e.kind(), ferrosa_common::ErrorKind::SchemaChanged { .. }) =>
+            {
+                Some(e.to_string())
+            }
+            _ => None,
+        }
+    }
+}
+
 impl From<crate::parser::ParseError> for GraphError {
     fn from(e: crate::parser::ParseError) -> Self {
         Self::Parse(e)

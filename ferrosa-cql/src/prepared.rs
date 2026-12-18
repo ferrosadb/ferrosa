@@ -7,6 +7,7 @@
 use crate::ast::Statement;
 use crate::types::CqlType;
 use ferrosa_schema::{ColumnKind, SchemaSnapshot, TableMetadata};
+use ferrosa_storage::column_layout::ColumnLayout;
 use md5::{Digest, Md5};
 use moka::sync::Cache;
 use std::sync::{Arc, Weak};
@@ -124,12 +125,16 @@ pub(crate) struct InsertColumn {
 #[derive(Debug)]
 pub(crate) struct InsertLayout {
     snapshot: Weak<SchemaSnapshot>,
-    keyspace: String,
-    table: String,
+    pub(crate) key: (String, String),
+    pub(crate) table_id: ferrosa_storage::TableId,
+    pub(crate) transactional: bool,
     /// The statement's columns, in statement order.
     pub(crate) columns: Vec<InsertColumn>,
     /// The partition key's types, in key order.
     pub(crate) pk_types: Vec<CqlType>,
+    /// The columns `storage_index` counts, for the write to carry.
+    pub(crate) planned: Arc<ColumnLayout>,
+    pub(crate) clustering_names: Vec<String>,
 }
 
 impl InsertLayout {
@@ -138,22 +143,39 @@ impl InsertLayout {
         table: &TableMetadata,
         columns: Vec<InsertColumn>,
         pk_types: Vec<CqlType>,
+        planned: Arc<ColumnLayout>,
     ) -> Self {
         Self {
             snapshot: Arc::downgrade(snapshot),
-            keyspace: table.keyspace.clone(),
-            table: table.name.clone(),
+            key: (table.keyspace.clone(), table.name.clone()),
+            table_id: ferrosa_storage::TableId::new(&table.keyspace, &table.name),
+            transactional: ferrosa_common::schema::has_transaction_advisory(&table.extensions),
             columns,
             pk_types,
+            clustering_names: table
+                .clustering_key
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect(),
+            planned,
         }
     }
 
     fn weight(&self) -> u32 {
         let bytes = std::mem::size_of::<Self>()
-            + self.keyspace.capacity()
-            + self.table.capacity()
+            + self.key.0.capacity()
+            + self.table_id.keyspace.capacity()
+            + self.key.1.capacity()
+            + self.table_id.table.capacity()
             + self.columns.capacity() * std::mem::size_of::<InsertColumn>()
-            + self.pk_types.capacity() * std::mem::size_of::<CqlType>();
+            + self.pk_types.capacity() * std::mem::size_of::<CqlType>()
+            + self.clustering_names.capacity() * std::mem::size_of::<String>()
+            + self
+                .clustering_names
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
+            + self.planned.encoded().len();
         u32::try_from(bytes).unwrap_or(u32::MAX)
     }
 }
@@ -286,8 +308,8 @@ impl PreparedCache {
             PlanLayout::Insert(layout)
                 if layout_matches(
                     &layout.snapshot,
-                    &layout.keyspace,
-                    &layout.table,
+                    &layout.key.0,
+                    &layout.key.1,
                     snapshot,
                     keyspace,
                     table,

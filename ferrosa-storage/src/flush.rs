@@ -653,7 +653,7 @@ pub trait FlushTarget {
     }
 }
 
-/// In-memory flush target for testing — wraps output as `SSTableComponents<Vec<u8>>`.
+/// In-memory flush target for testing — wraps output as `SSTableComponents<SharedComponent>`.
 ///
 /// No filesystem interaction. The flushed data lives entirely in memory.
 /// Tracks a monotonic generation counter so that each flush produces a
@@ -675,23 +675,51 @@ pub struct InMemoryFlushTarget {
     vector_sidecar_bytes_read: std::sync::atomic::AtomicU64,
 }
 
+/// One in-memory component, shared by the flush target that retains it and
+/// every reader opened on it.
+pub struct SharedComponent(Arc<Vec<u8>>);
+
+impl SharedComponent {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(bytes))
+    }
+
+    /// Another handle on the same bytes.
+    fn share(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl ReadAt for SharedComponent {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
+        self.0.read_at(buf, offset)
+    }
+
+    fn len(&self) -> Result<u64> {
+        ReadAt::len(&*self.0)
+    }
+}
+
 /// Component bytes retained by [`InMemoryFlushTarget`] so a reader can be
 /// re-opened on demand (the in-memory analogue of on-disk component files).
+///
+/// The three components a reader reads in place are shared with every reader
+/// opened on them. The other three are parsed and owned by the reader.
 struct RetainedComponents {
-    data: Vec<u8>,
-    partitions: Vec<u8>,
-    rows: Vec<u8>,
+    data: SharedComponent,
+    partitions: SharedComponent,
+    rows: SharedComponent,
     filter: Vec<u8>,
     compression_info: Option<Vec<u8>>,
     statistics: Vec<u8>,
 }
 
 impl RetainedComponents {
-    fn open(&self) -> Result<SSTableReader<Vec<u8>>> {
+    fn open(&self) -> Result<SSTableReader<SharedComponent>> {
         SSTableReader::open(SSTableComponents {
-            data: self.data.clone(),
-            partitions: self.partitions.clone(),
-            rows: self.rows.clone(),
+            data: self.data.share(),
+            partitions: self.partitions.share(),
+            rows: self.rows.share(),
             filter: self.filter.clone(),
             compression_info: self.compression_info.clone(),
             statistics: self.statistics.clone(),
@@ -729,9 +757,9 @@ impl Default for InMemoryFlushTarget {
 }
 
 impl FlushTarget for InMemoryFlushTarget {
-    type Reader = Vec<u8>;
+    type Reader = SharedComponent;
 
-    fn flush(&self, output: SSTableOutput) -> Result<SSTableReader<Vec<u8>>> {
+    fn flush(&self, output: SSTableOutput) -> Result<SSTableReader<SharedComponent>> {
         // `fetch_add` returns the previous value; the new generation (matching
         // `last_generation()` after this call) is `prev + 1`.
         let gen = self
@@ -739,9 +767,9 @@ impl FlushTarget for InMemoryFlushTarget {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
         let retained = Arc::new(RetainedComponents {
-            data: output.data,
-            partitions: output.partitions,
-            rows: output.rows,
+            data: SharedComponent::new(output.data),
+            partitions: SharedComponent::new(output.partitions),
+            rows: SharedComponent::new(output.rows),
             filter: output.filter,
             compression_info: output.compression_info,
             statistics: output.statistics,
@@ -756,7 +784,7 @@ impl FlushTarget for InMemoryFlushTarget {
         Ok(reader)
     }
 
-    fn open_reader(&self, _dir: &Path, gen: u64) -> Result<SSTableReader<Vec<u8>>> {
+    fn open_reader(&self, _dir: &Path, gen: u64) -> Result<SSTableReader<SharedComponent>> {
         let retained = self
             .components
             .lock()
@@ -774,14 +802,14 @@ impl FlushTarget for InMemoryFlushTarget {
     fn open_ephemeral_reader(
         &self,
         output: SSTableOutput,
-    ) -> Result<(SSTableReader<Vec<u8>>, Option<PathBuf>)> {
+    ) -> Result<(SSTableReader<SharedComponent>, Option<PathBuf>)> {
         // In-memory: open straight from the component buffers. The reader owns
         // its bytes, so there is nothing to clean up and no generation is
         // registered — the run never becomes visible to the store or pool.
         let reader = SSTableReader::open(SSTableComponents {
-            data: output.data,
-            partitions: output.partitions,
-            rows: output.rows,
+            data: SharedComponent::new(output.data),
+            partitions: SharedComponent::new(output.partitions),
+            rows: SharedComponent::new(output.rows),
             filter: output.filter,
             compression_info: output.compression_info,
             statistics: output.statistics,

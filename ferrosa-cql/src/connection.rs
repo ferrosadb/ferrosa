@@ -486,7 +486,7 @@ pub(crate) async fn handle_connection<S>(
     // response batch below, or by `Framed` itself at this size.
     framed.set_backpressure_boundary(crate::tunables::cql_tunables().write_batch_max_bytes);
     let mut phase = ConnectionPhase::AwaitingStartup;
-    let mut auth_context: Option<AuthContext> = None;
+    let mut auth_context: Option<Arc<AuthContext>> = None;
     let mut current_keyspace: Option<String> = None;
     let mut subscription_state = SubscriptionState::new(8);
     // Per-connection BEGIN/COMMIT transaction buffer (shared across this
@@ -512,6 +512,9 @@ pub(crate) async fn handle_connection<S>(
     // into a strictly-serial one-at-a-time channel and capping throughput
     // at `1 / per_request_latency` per connection regardless of how many
     // in-flight permits we advertised.
+    // Allocate only on observed concurrency. Each idle worker was returned by
+    // a response under an admission permit, so the pool cannot exceed the cap.
+    let mut idle_workers = Vec::new();
     let (resp_tx, mut resp_rx) =
         tokio::sync::mpsc::channel::<SpawnedResponse>(max_in_flight.max(64));
 
@@ -611,6 +614,7 @@ pub(crate) async fn handle_connection<S>(
                 let mut next = Some(first);
                 loop {
                     while let Some(resp) = next.take() {
+                        idle_workers.push(resp.worker);
                         // Apply any keyspace mutation that the spawned handler
                         // observed (e.g. a `USE` statement). Mutations land here in
                         // spawn-completion order, not request-arrival order — same
@@ -784,7 +788,7 @@ pub(crate) async fn handle_connection<S>(
                 // multiplexed one (matching CQL native protocol semantics).
                 if was_ready && dispatches_concurrently(maybe_frame.header.opcode) {
                     let permit = acquired_permit.expect("permit acquired above for request opcode");
-                    let request = concurrent_request(ConcurrentRequest {
+                    let request = ConcurrentRequest {
                         opcode: maybe_frame.header.opcode,
                         stream_id,
                         proto_version: client_protocol_version,
@@ -798,7 +802,12 @@ pub(crate) async fn handle_connection<S>(
                         peer,
                         conn_txn: conn_txn.clone(),
                         permit,
-                    });
+                    };
+                    if let Some(worker) = idle_workers.pop() {
+                        worker.dispatch(request);
+                        continue;
+                    }
+                    let request = concurrent_request(request);
                     if negotiated.native_vector_metadata {
                         task_pool.spawn(NATIVE_VECTOR_METADATA.scope(true, request));
                     } else {
@@ -1003,7 +1012,7 @@ pub(crate) async fn handle_connection<S>(
                         }
 
                         // Build owned auth context for the subscription task.
-                        let auth = auth_context.clone().unwrap_or(AuthContext {
+                        let auth = auth_context.as_deref().cloned().unwrap_or(AuthContext {
                             role: "cassandra".to_string(),
                             is_superuser: true,
                             must_change_password: false,
@@ -1127,7 +1136,7 @@ async fn apply_handle_result<S>(
     framed: &mut Framed<S, CqlCodec>,
     state: &Arc<SharedState>,
     peer: SocketAddr,
-    auth_context: &Option<AuthContext>,
+    auth_context: &Option<Arc<AuthContext>>,
     current_keyspace: &Option<String>,
     sub_tx: &tokio::sync::mpsc::Sender<crate::subscribe::SubscriptionPush>,
     subscription_state: &mut SubscriptionState,
@@ -1149,7 +1158,7 @@ where
                     opcode,
                     length: 0,
                 },
-                body: body.clone(),
+                body,
             };
             // Buffered, not flushed: the caller flushes once for the whole
             // batch of ready responses.
@@ -1226,7 +1235,7 @@ where
             if framed.send(frame).await.is_err() {
                 return false;
             }
-            let auth = auth_context.clone().unwrap_or(AuthContext {
+            let auth = auth_context.as_deref().cloned().unwrap_or(AuthContext {
                 role: "cassandra".to_string(),
                 is_superuser: true,
                 must_change_password: false,
@@ -1311,6 +1320,7 @@ enum FrameOrPush {
 /// main loop everything it needs to (1) update connection-local state and
 /// (2) write the response frame.
 pub(crate) struct SpawnedResponse {
+    worker: IdleWorker,
     /// Stream id of the original request frame — echoed in the response
     /// so the client can correlate.
     stream_id: i16,
@@ -1344,15 +1354,63 @@ pub(crate) struct ConcurrentRequest {
     state: Arc<SharedState>,
     resp_tx: tokio::sync::mpsc::Sender<SpawnedResponse>,
     keyspace: Option<String>,
-    auth_context: Option<AuthContext>,
+    auth_context: Option<Arc<AuthContext>>,
     peer: SocketAddr,
     conn_txn: Arc<ConnTxnShim>,
     permit: tokio::sync::OwnedSemaphorePermit,
 }
 
-/// The task spawned for one concurrently dispatched request: run its handler,
-/// record its metrics, and hand the response back to the connection loop.
-pub(crate) async fn concurrent_request(req: ConcurrentRequest) {
+/// The only sender is carried back in the response. The connection can
+/// therefore never enqueue a second request behind a slow one.
+struct Mailbox {
+    slot: crossbeam_queue::ArrayQueue<ConcurrentRequest>,
+    ready: tokio::sync::Notify,
+}
+
+struct IdleWorker(Arc<Mailbox>);
+
+impl IdleWorker {
+    fn dispatch(self, request: ConcurrentRequest) {
+        // Consuming the sole ticket wakes the worker through Drop. No other
+        // sender exists until this request produces its own response.
+        assert!(
+            self.0.slot.push(request).is_ok(),
+            "busy CQL worker returned twice"
+        );
+    }
+}
+
+impl Drop for IdleWorker {
+    fn drop(&mut self) {
+        // notify_one stores a permit even when the worker has not parked yet.
+        // An empty slot means the response or idle connection was dropped.
+        self.0.ready.notify_one();
+    }
+}
+
+/// Each worker belongs to one connection and its negotiated protocol scope.
+/// Keep request data, tracing and admission strictly inside one iteration.
+pub(crate) async fn concurrent_request(mut request: ConcurrentRequest) {
+    let inbox = Arc::new(Mailbox {
+        slot: crossbeam_queue::ArrayQueue::new(1),
+        ready: tokio::sync::Notify::new(),
+    });
+    loop {
+        run_request(request, IdleWorker(Arc::clone(&inbox))).await;
+        inbox.ready.notified().await;
+        let Some(next) = inbox.slot.pop() else { return };
+        request = next;
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Installed only on the dedicated single-threaded coalescing test pool.
+    pub(crate) static RESPONSE_QUEUED: std::cell::OnceCell<std::sync::mpsc::Sender<i16>> =
+        const { std::cell::OnceCell::new() };
+}
+
+async fn run_request(req: ConcurrentRequest, worker: IdleWorker) {
     let ConcurrentRequest {
         opcode,
         stream_id,
@@ -1433,6 +1491,7 @@ pub(crate) async fn concurrent_request(req: ConcurrentRequest) {
     }
     let delivered = resp_tx
         .send(SpawnedResponse {
+            worker,
             result,
             stream_id,
             response_version,
@@ -1445,6 +1504,14 @@ pub(crate) async fn concurrent_request(req: ConcurrentRequest) {
             _permit: permit,
         })
         .await;
+    #[cfg(test)]
+    if delivered.is_ok() {
+        RESPONSE_QUEUED.with(|probe| {
+            if let Some(tx) = probe.get() {
+                let _ = tx.send(stream_id);
+            }
+        });
+    }
     if delivered.is_err() {
         // The connection loop has ended (client gone or a write failed);
         // the request ran, its response has nowhere to go.
@@ -1491,7 +1558,7 @@ fn request_outcome(result: &HandleResult) -> request_metrics::Outcome {
 #[allow(clippy::too_many_arguments)]
 async fn handle_frame(
     phase: &mut ConnectionPhase,
-    auth_context: &mut Option<AuthContext>,
+    auth_context: &mut Option<Arc<AuthContext>>,
     current_keyspace: &mut Option<String>,
     state: &SharedState,
     auth_disabled: bool,
@@ -1760,7 +1827,7 @@ fn handle_options() -> HandleResult {
 
 async fn handle_auth_response(
     phase: &mut ConnectionPhase,
-    auth_context: &mut Option<AuthContext>,
+    auth_context: &mut Option<Arc<AuthContext>>,
     state: &SharedState,
     body: &Bytes,
     task_pool: TaskPool,
@@ -1799,7 +1866,7 @@ async fn handle_auth_response(
 
     match result {
         Ok(ctx) => {
-            *auth_context = Some(ctx);
+            *auth_context = Some(Arc::new(ctx));
             *phase = ConnectionPhase::Ready;
             let body = BytesMut::from(&encode_auth_success()[..]);
             HandleResult::Reply(Opcode::AuthSuccess, body)
@@ -1964,7 +2031,7 @@ fn is_txn_control_stmt(stmt: &Statement) -> bool {
 }
 
 async fn handle_query(
-    auth_context: &mut Option<AuthContext>,
+    auth_context: &mut Option<Arc<AuthContext>>,
     current_keyspace: &mut Option<String>,
     state: &SharedState,
     body: &Bytes,
@@ -2175,7 +2242,7 @@ const PREPARE_SCHEMA_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::fr
 const PREPARE_SCHEMA_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
 pub(crate) async fn handle_prepare(
-    _auth_context: &mut Option<AuthContext>,
+    _auth_context: &mut Option<Arc<AuthContext>>,
     current_keyspace: &mut Option<String>,
     state: &SharedState,
     body: &Bytes,
@@ -2340,7 +2407,7 @@ fn encode_prepared_plan(plan: &PreparedPlan, protocol_version: u8) -> BytesMut {
 // ── EXECUTE ──────────────────────────────────────────────────────────────
 
 async fn handle_execute(
-    auth_context: &mut Option<AuthContext>,
+    auth_context: &mut Option<Arc<AuthContext>>,
     current_keyspace: &mut Option<String>,
     state: &SharedState,
     body: &Bytes,
@@ -2531,7 +2598,7 @@ async fn handle_execute(
 // ── BATCH ────────────────────────────────────────────────────────────────
 
 async fn handle_batch(
-    auth_context: &mut Option<AuthContext>,
+    auth_context: &mut Option<Arc<AuthContext>>,
     current_keyspace: &mut Option<String>,
     state: &SharedState,
     body: &Bytes,
@@ -2695,6 +2762,7 @@ async fn handle_batch(
         batch_type,
         statements,
         using_timestamp: None,
+        using_deadline: None,
     };
     match crate::router::route(state, &ctx, crate::ast::Statement::Batch(batch)).await {
         Ok(RouteResult::SetKeyspace(ks, _)) => {
@@ -2738,7 +2806,7 @@ fn handle_register() -> HandleResult {
 
 /// Build a `RequestContext` from the current auth context and keyspace.
 fn build_request_context<'a>(
-    auth_context: &'a mut Option<AuthContext>,
+    auth_context: &'a mut Option<Arc<AuthContext>>,
     current_keyspace: &'a Option<String>,
     consistency: ferrosa_cluster::consistency::ConsistencyLevel,
     peer: std::net::SocketAddr,
@@ -2747,14 +2815,18 @@ fn build_request_context<'a>(
 ) -> RequestContext<'a> {
     // If auth was disabled, we need a default auth context.
     if auth_context.is_none() {
-        *auth_context = Some(AuthContext {
+        *auth_context = Some(Arc::new(AuthContext {
             role: "cassandra".to_string(),
             is_superuser: true,
             must_change_password: false,
-        });
+        }));
     }
+    // Reserve the whole socket address up front, including a possible IPv6 scope.
+    let mut client_address = String::with_capacity(if peer.is_ipv4() { 21 } else { 64 });
+    use std::fmt::Write as _;
+    write!(client_address, "{peer}").expect("formatting into a String is infallible");
     RequestContext {
-        auth: auth_context.as_ref().unwrap(),
+        auth: auth_context.as_deref().unwrap(),
         current_keyspace,
         consistency,
         // A CQL client requests a linearizable operation by issuing it at a regular
@@ -2765,7 +2837,7 @@ fn build_request_context<'a>(
         // than an already-committed Accord write (the read-visibility bug).
         serial_consistency: crate::accord_router::effective_serial_consistency(consistency, None),
         paging,
-        client_address: peer.to_string(),
+        client_address,
         protocol_version,
     }
 }
@@ -2870,6 +2942,7 @@ pub(crate) fn analyze_prepared_columns(
             if matches!(i.using_ttl, Some(Term::BindMarker(_))) {
                 bound_columns.push(("[ttl]".into(), CqlType::Int));
             }
+            push_deadline_spec(&i.using_deadline, &mut bound_columns);
         }
         Statement::Update(u) => {
             // UPDATE syntactic order: USING TIMESTAMP/TTL, then SET, then WHERE, then IF.
@@ -2879,6 +2952,7 @@ pub(crate) fn analyze_prepared_columns(
             if matches!(u.using_ttl, Some(Term::BindMarker(_))) {
                 bound_columns.push(("[ttl]".into(), CqlType::Int));
             }
+            push_deadline_spec(&u.using_deadline, &mut bound_columns);
             // Bind markers in SET assignments
             for assignment in &u.assignments {
                 match assignment {
@@ -2960,6 +3034,7 @@ pub(crate) fn analyze_prepared_columns(
             if matches!(d.using_timestamp, Some(Term::BindMarker(_))) {
                 bound_columns.push(("[timestamp]".into(), CqlType::Bigint));
             }
+            push_deadline_spec(&d.using_deadline, &mut bound_columns);
             // Bind markers in WHERE clauses
             for wc in &d.where_clauses {
                 if matches!(wc.value, Term::BindMarker(_)) {
@@ -2968,11 +3043,38 @@ pub(crate) fn analyze_prepared_columns(
                     }
                 }
             }
+            // Bind markers in IF conditions (LWT)
+            for cond in &d.if_conditions {
+                if matches!(cond.value, Term::BindMarker(_)) {
+                    if let Some(cql_type) = resolve(&cond.column) {
+                        bound_columns.push((cond.column.clone(), cql_type));
+                    }
+                }
+            }
+        }
+        Statement::Batch(b) => {
+            // The batch's own clause first, then each member in its own order.
+            // Every member is on this one table (see `extract_keyspace_table`).
+            if matches!(b.using_timestamp, Some(Term::BindMarker(_))) {
+                bound_columns.push(("[timestamp]".into(), CqlType::Bigint));
+            }
+            push_deadline_spec(&b.using_deadline, &mut bound_columns);
+            for member in &b.statements {
+                bound_columns
+                    .extend(analyze_prepared_columns(member, table_ks, table_name, state).0);
+            }
         }
         _ => {}
     }
 
     (bound_columns, Vec::new())
+}
+
+/// `USING DEADLINE ?` binds epoch milliseconds under a synthetic name.
+fn push_deadline_spec(deadline: &Option<Term>, bound_columns: &mut ColumnSpec) {
+    if matches!(deadline, Some(Term::BindMarker(_))) {
+        bound_columns.push(("[deadline]".into(), CqlType::Bigint));
+    }
 }
 
 /// Return SELECT column names whose terms are bind markers, in the same order
@@ -3196,6 +3298,7 @@ fn delete_element_bind_spec(column: &str, cql_type: CqlType) -> (String, CqlType
 
 fn count_bind_markers(stmt: &Statement) -> usize {
     let is_bind = |t: &Term| matches!(t, Term::BindMarker(_));
+    let clause = |t: &Option<Term>| usize::from(t.as_ref().is_some_and(is_bind));
     match transaction_scoped_inner(stmt) {
         Statement::Select(s) => {
             let where_count = s
@@ -3228,7 +3331,7 @@ fn count_bind_markers(stmt: &Statement) -> usize {
                 .filter(|t| is_bind(t))
                 .map_or(0, |_| 1);
             let ttl = i.using_ttl.as_ref().filter(|t| is_bind(t)).map_or(0, |_| 1);
-            values + ts + ttl
+            values + ts + ttl + clause(&i.using_deadline)
         }
         Statement::Update(u) => {
             // UPDATE syntactic order: USING TIMESTAMP/TTL, then SET, then WHERE, then IF.
@@ -3256,7 +3359,7 @@ fn count_bind_markers(stmt: &Statement) -> usize {
                 .filter(|wc| is_bind(&wc.value))
                 .count();
             let if_count = u.if_conditions.iter().filter(|c| is_bind(&c.value)).count();
-            ts + ttl + set_count + where_count + if_count
+            ts + ttl + clause(&u.using_deadline) + set_count + where_count + if_count
         }
         Statement::Delete(d) => {
             // DELETE syntactic order: selection (`m[?]`), USING TIMESTAMP,
@@ -3277,7 +3380,11 @@ fn count_bind_markers(stmt: &Statement) -> usize {
                 .filter(|wc| is_bind(&wc.value))
                 .count();
             let if_count = d.if_conditions.iter().filter(|c| is_bind(&c.value)).count();
-            selection + ts + where_count + if_count
+            selection + ts + clause(&d.using_deadline) + where_count + if_count
+        }
+        Statement::Batch(b) => {
+            let members: usize = b.statements.iter().map(count_bind_markers).sum();
+            clause(&b.using_timestamp) + clause(&b.using_deadline) + members
         }
         _ => 0,
     }
@@ -3473,7 +3580,8 @@ fn cql_value_to_term(v: &CqlValue) -> Term {
 fn raw_bytes_to_term(cql_type: &CqlType, bytes: &[u8]) -> Term {
     match cql_type {
         // Collection types: pass bytes through unchanged for storage fidelity.
-        CqlType::Map(_, _)
+        CqlType::Blob
+        | CqlType::Map(_, _)
         | CqlType::List(_)
         | CqlType::Set(_)
         | CqlType::Vector(_, _)
@@ -3481,7 +3589,6 @@ fn raw_bytes_to_term(cql_type: &CqlType, bytes: &[u8]) -> Term {
         // All other types: decode to a typed CqlValue, then convert to Term.
         CqlType::Ascii
         | CqlType::Bigint
-        | CqlType::Blob
         | CqlType::Boolean
         | CqlType::Counter
         | CqlType::Decimal
@@ -3601,7 +3708,7 @@ fn decode_bound_values(
     plan: &PreparedPlan,
     mut cursor: &[u8],
     protocol_version: u8,
-) -> Result<Option<Vec<Term>>, CqlError> {
+) -> Result<Option<BoundValues>, CqlError> {
     // Query/EXECUTE parameter flags. CQL native protocol v5 (§4.1.4) widened
     // this field from a 1-byte `[byte]` to a 4-byte `[int]`. Reading the wrong
     // width misaligns the values section, so bind markers never get
@@ -3655,7 +3762,7 @@ pub(crate) fn decode_query_params(
     plan: &PreparedPlan,
     cursor: &[u8],
     protocol_version: u8,
-) -> Result<(Option<Vec<Term>>, crate::paging::PagingParams), CqlError> {
+) -> Result<(Option<BoundValues>, crate::paging::PagingParams), CqlError> {
     let mut c = cursor;
 
     // <flags>: [int] in v5+, [byte] in v3/v4.
@@ -3765,18 +3872,21 @@ pub(crate) fn decode_query_paging(
     Ok(paging)
 }
 
+// Keep two scalar binds inline and spill wider statements without a limit.
+type BoundValues = smallvec::SmallVec<[Term; 2]>;
+
 /// Decode the `<values>` sub-section (`[short n]([int len][bytes])*`) starting
 /// at `cursor` (which is positioned right after the flags/VALUES bit). Advances
 /// `cursor` past the consumed bytes so the caller can read the fields that
 /// follow (page_size, paging_state, ...). Shared by the value-binding tests and
 /// [`decode_query_params`].
-fn decode_values_section(plan: &PreparedPlan, cursor: &mut &[u8]) -> Result<Vec<Term>, CqlError> {
+fn decode_values_section(plan: &PreparedPlan, cursor: &mut &[u8]) -> Result<BoundValues, CqlError> {
     if cursor.remaining() < 2 {
         return Err(CqlError::Protocol("EXECUTE: truncated values count".into()));
     }
     let n_values = cursor.get_u16() as usize;
 
-    let mut bound_terms: Vec<Term> = Vec::with_capacity(n_values);
+    let mut bound_terms = BoundValues::with_capacity(n_values);
     for i in 0..n_values {
         if cursor.remaining() < 4 {
             return Err(CqlError::Protocol("EXECUTE: truncated value length".into()));
@@ -3868,7 +3978,8 @@ fn absent_value(len: i32, frame: &str) -> Result<Option<Term>, CqlError> {
 ///
 /// An unset INSERT value or SET assignment is not a write: it is dropped, so
 /// the stored cell is left as it was (Cassandra 5.0 behaviour). An unset
-/// `USING TIMESTAMP`/`TTL` means the clause is absent. Anywhere else (a key
+/// `USING TIMESTAMP`/`TTL` means the clause is absent. An unset `USING DEADLINE`
+/// stays in the statement and is refused when it is routed. Anywhere else (a key
 /// or other WHERE restriction, an IF condition, a map key, a SELECT) "not
 /// set" has no meaning and the statement is refused naming the column.
 ///
@@ -3882,6 +3993,14 @@ pub(crate) fn apply_unset_values(statement: Statement) -> Result<Statement, CqlE
             txn_id,
             inner: Box::new(apply_unset_values(*inner)?),
         }),
+        Statement::Batch(mut batch) => {
+            clear_unset_clause(&mut batch.using_timestamp);
+            batch.statements = std::mem::take(&mut batch.statements)
+                .into_iter()
+                .map(apply_unset_values)
+                .collect::<Result<_, _>>()?;
+            Ok(Statement::Batch(batch))
+        }
         other => {
             refuse_unset_in(&other)?;
             Ok(other)
@@ -3992,6 +4111,9 @@ pub(crate) fn substitute_in_statement(
             if let Some(t) = i.using_ttl.as_mut() {
                 substitute_in_term(t, terms, idx);
             }
+            if let Some(t) = i.using_deadline.as_mut() {
+                substitute_in_term(t, terms, idx);
+            }
             Statement::Insert(i)
         }
         Statement::Update(u) => {
@@ -4001,6 +4123,9 @@ pub(crate) fn substitute_in_statement(
                 substitute_in_term(t, terms, idx);
             }
             if let Some(t) = u.using_ttl.as_mut() {
+                substitute_in_term(t, terms, idx);
+            }
+            if let Some(t) = u.using_deadline.as_mut() {
                 substitute_in_term(t, terms, idx);
             }
             for assignment in &mut u.assignments {
@@ -4039,6 +4164,9 @@ pub(crate) fn substitute_in_statement(
             if let Some(t) = d.using_timestamp.as_mut() {
                 substitute_in_term(t, terms, idx);
             }
+            if let Some(t) = d.using_deadline.as_mut() {
+                substitute_in_term(t, terms, idx);
+            }
             for wc in &mut d.where_clauses {
                 substitute_in_term(&mut wc.value, terms, idx);
             }
@@ -4046,6 +4174,27 @@ pub(crate) fn substitute_in_statement(
                 substitute_in_term(&mut cond.value, terms, idx);
             }
             Statement::Delete(d)
+        }
+        // The batch's own clause first, then each member in its own order.
+        Statement::Batch(b) => {
+            let mut using_timestamp = b.using_timestamp.clone();
+            let mut using_deadline = b.using_deadline.clone();
+            for t in [&mut using_timestamp, &mut using_deadline]
+                .into_iter()
+                .flatten()
+            {
+                substitute_in_term(t, terms, idx);
+            }
+            Statement::Batch(crate::ast::BatchStatement {
+                batch_type: b.batch_type,
+                statements: b
+                    .statements
+                    .iter()
+                    .map(|member| substitute_in_statement(member, terms, idx))
+                    .collect(),
+                using_timestamp,
+                using_deadline,
+            })
         }
         // The wrapper carries no markers of its own (the id is a literal), so
         // the values bind into the scoped statement in its own marker order.
@@ -4120,6 +4269,18 @@ fn extract_keyspace_table(
             d.keyspace.clone().unwrap_or_else(|| default_ks.clone()),
             d.table.clone(),
         ),
+        // PREPARE reports one table. A batch over several has none to report,
+        // so its markers stay unresolved and PREPARE refuses it.
+        Statement::Batch(b) => {
+            let mut tables = b
+                .statements
+                .iter()
+                .map(|member| extract_keyspace_table(member, current_keyspace));
+            match tables.next() {
+                Some(first) if tables.all(|other| other == first) => first,
+                _ => (default_ks, String::new()),
+            }
+        }
         _ => (default_ks, String::new()),
     }
 }

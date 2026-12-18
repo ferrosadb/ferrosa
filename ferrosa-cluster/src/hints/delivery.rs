@@ -7,8 +7,10 @@
 //! # Protocol
 //!
 //! Hints were stored by the coordinator as the full encoded mutation bytes
-//! (the same payload sent over the wire by `coordinate_write`), so they can be
-//! forwarded directly without any re-encoding.
+//! (the same payload sent over the wire by `coordinate_write`), with the column
+//! layout it had then. They are forwarded as stored unless the table's columns
+//! have changed here since, which renumbers them (`row_layout`). A hint
+//! stored by a build without layouts is forwarded as it is.
 //!
 //! # Failure handling
 //!
@@ -16,11 +18,16 @@
 //! on disk.  The caller (typically `ModeController::on_peer_recovered`) is
 //! responsible for re-spawning the task on the next recovery event.
 //!
+//! A hint whose table this node has dropped is discarded, not sent: no replica
+//! can apply it, and stopping at it blocked every later hint for that peer.
+//! Each discard is counted, and logged once per table and pass.
+//!
 //! # Cleanup
 //!
 //! After all hints have been successfully replayed `cleanup()` is called to
 //! remove the peer's hint directory.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,8 +37,11 @@ use uuid::Uuid;
 use ferrosa_net::codec::Lane;
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::PeerManager;
+use ferrosa_storage::{StorageEngine, TableId};
 
+use super::segment::HintRecord;
 use super::{HintConfig, HintStore};
+use crate::row_layout::rebase_stored;
 
 // ---------------------------------------------------------------------------
 // HintDeliveryTask
@@ -56,8 +66,104 @@ pub fn peers_due_for_hint_delivery(
         .collect()
 }
 
+/// Hints of one delivery pass whose table this node has dropped, per table.
+///
+/// The answer for a table is read once per pass and stays right for the whole
+/// pass: every hint in the pass was stored before it began, so a table found
+/// dropped was dropped after its hints were written, even if a table of the
+/// same name is created while the pass runs.
+struct DroppedTables<'a> {
+    storage: &'a StorageEngine,
+    /// `None` for a table that exists, otherwise the hints discarded so far.
+    discarded: HashMap<TableId, Option<usize>>,
+}
+
+impl<'a> DroppedTables<'a> {
+    fn new(storage: &'a StorageEngine) -> Self {
+        Self {
+            storage,
+            discarded: HashMap::new(),
+        }
+    }
+
+    /// True if `hint` belongs to a dropped table and was discarded.
+    fn discard(&mut self, peer_id: Uuid, hint: &HintRecord) -> bool {
+        let table_id = TableId::new(&hint.keyspace, &hint.table);
+        let storage = self.storage;
+        let entry = self
+            .discarded
+            .entry(table_id)
+            .or_insert_with_key(|table_id| match storage.table_was_dropped(table_id) {
+                Ok(true) => {
+                    tracing::warn!(
+                        %peer_id,
+                        table = %table_id,
+                        "hint delivery: the table was dropped after these hints were stored; \
+                         discarding them"
+                    );
+                    Some(0)
+                }
+                Ok(false) => None,
+                Err(e) => {
+                    tracing::error!(
+                        %peer_id,
+                        table = %table_id,
+                        %e,
+                        "hint delivery: cannot tell whether the table was dropped; sending its \
+                         hints"
+                    );
+                    None
+                }
+            });
+        let Some(count) = entry else {
+            return false;
+        };
+        *count += 1;
+        crate::coordinator::metrics::inc_hint_discarded_dropped_table();
+        true
+    }
+
+    fn total(&self) -> usize {
+        self.discarded.values().flatten().sum()
+    }
+}
+
 /// Stateless namespace for the hint delivery background loop.
 pub struct HintDeliveryTask;
+
+/// Compare the original identity before rebasing column ordinals. Never
+/// infer an incarnation from a client-supplied mutation timestamp.
+fn hint_frame(
+    storage: &StorageEngine,
+    table: &TableId,
+    row: Vec<u8>,
+) -> Result<Option<Bytes>, String> {
+    if let Some(rest) = row.strip_prefix(super::BOUND_HINT) {
+        let id = Uuid::from_slice(rest.get(..16).ok_or("short hint identity")?)
+            .map_err(|e| e.to_string())?;
+        let current = storage
+            .column_layout(table)
+            .map_err(|e| e.to_string())?
+            .table_uuid
+            .ok_or("missing local table identity")?;
+        if current != id {
+            return Ok(None);
+        }
+        return Ok(Some(Bytes::from(row).slice(super::BOUND_HINT.len() + 16..)));
+    }
+    // A pre-upgrade hint is ambiguous after a name has been reused.
+    // Keep it on disk for repair instead of risking resurrection.
+    use ferrosa_storage::table_drops::{ledger_key, load};
+    if load(storage.data_dir())
+        .map_err(|e| e.to_string())?
+        .contains_key(&ledger_key(table.keyspace(), table.table()))
+    {
+        return Err(format!(
+            "legacy hint for reused table {table} requires repair"
+        ));
+    }
+    Ok(Some(Bytes::from(row)))
+}
 
 impl HintDeliveryTask {
     /// Replay all stored hints for `peer_id` and clean up on success.
@@ -74,6 +180,7 @@ impl HintDeliveryTask {
         peer_id: Uuid,
         hint_store: Arc<HintStore>,
         peer_manager: Arc<PeerManager>,
+        storage: Arc<StorageEngine>,
         config: &HintConfig,
     ) {
         let drain = match hint_store.drain(peer_id) {
@@ -89,6 +196,7 @@ impl HintDeliveryTask {
         // approach is left for a future optimisation (iterator-based chunked send).
         let mut iter = drain.peekable();
         let mut delivered = 0usize;
+        let mut dropped_tables = DroppedTables::new(&storage);
 
         loop {
             // Collect one batch.
@@ -102,12 +210,39 @@ impl HintDeliveryTask {
             }
 
             // Send each hint in the batch.
-            for hint in &batch {
-                // The `row` field stores the full encoded mutation bytes written
-                // by `coordinate_write` via `encode_mutation`.  Send them
-                // verbatim as a `MutationForward` — the receiver already has a
-                // `MutationForwardHandler` that decodes and applies the mutation.
-                let body = Bytes::from(hint.row.clone());
+            for hint in batch {
+                if dropped_tables.discard(peer_id, &hint) {
+                    continue;
+                }
+                // The `row` field stores the encoded mutation the coordinator
+                // forwarded, with the column layout it had then. A column
+                // dropped since is taken out here: the peer would refuse it
+                // for good and block every later hint.
+                let table = TableId::new(&hint.keyspace, &hint.table);
+                let frame = match hint_frame(&storage, &table, hint.row) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => {
+                        crate::coordinator::metrics::inc_hint_discarded_dropped_table();
+                        continue;
+                    }
+                    Err(reason) => {
+                        tracing::error!(%peer_id, %table, %reason, "retaining unresolved hint");
+                        return;
+                    }
+                };
+                let body = match rebase_stored(&storage, &frame) {
+                    Ok(body) => body,
+                    Err(reason) => {
+                        tracing::error!(
+                            %peer_id,
+                            delivered,
+                            %reason,
+                            "hint delivery: a stored hint cannot be matched to its table; \
+                             stopping, the hint stays on disk"
+                        );
+                        return;
+                    }
+                };
                 match peer_manager
                     .send(peer_id, Message::MutationForward(body), Lane::Data)
                     .await
@@ -141,16 +276,18 @@ impl HintDeliveryTask {
 
         // Check if hints were evicted during the downtime — if so, some
         // mutations were permanently lost and anti-entropy repair is required.
+        let discarded = dropped_tables.total();
         if hint_store.needs_repair(peer_id) {
             tracing::error!(
                 %peer_id,
                 delivered,
+                discarded,
                 "hint delivery complete but HINTS WERE EVICTED — some mutations \
                  were permanently lost. Anti-entropy repair is REQUIRED for this \
                  peer to reach consistency."
             );
         } else {
-            tracing::info!(%peer_id, delivered, "hint delivery: all hints replayed");
+            tracing::info!(%peer_id, delivered, discarded, "hint delivery: all hints replayed");
         }
         hint_store.cleanup(peer_id);
     }
@@ -260,6 +397,304 @@ mod tests {
 
         // After cleanup the in-memory record count is reset.
         assert_eq!(store.pending_count(peer), 0);
+    }
+
+    struct NoopListener;
+    impl ferrosa_net::peer::PeerEventListener for NoopListener {
+        fn on_peer_connected(&self, _peer: ferrosa_net::rpc::handler::PeerId) {}
+        fn on_peer_disconnected(&self, _peer: ferrosa_net::rpc::handler::PeerId) {}
+        fn on_peer_suspected(&self, _peer: ferrosa_net::rpc::handler::PeerId) {}
+        fn on_peer_recovered(&self, _peer_id: Uuid) {}
+        fn on_peer_failed(&self, _peer_id: Uuid) {}
+    }
+
+    fn engine_with_tables(dir: &std::path::Path, tables: &[&str]) -> Arc<StorageEngine> {
+        let engine = StorageEngine::new(
+            ferrosa_storage::StorageEngineConfig {
+                commit_log: ferrosa_storage::CommitLogConfig {
+                    log_dir: dir.to_path_buf(),
+                    checkpoint_dir: dir.to_path_buf(),
+                    archive: None,
+                    ..Default::default()
+                },
+                compaction: ferrosa_storage::CompactionConfig::from_env(dir.join("compaction")),
+                object_store: None,
+                local_cache_max_bytes: 1024 * 1024,
+                local_disk_free_reserve_bytes: 0,
+                flush_threshold_bytes: 4096,
+                memtable_backpressure_bytes: u64::MAX,
+                flush_max_age_secs: 5,
+                data_dir: dir.to_path_buf(),
+                index_backend: ferrosa_storage::index::IndexBackendConfig::Local,
+                auth_enabled: false,
+                auth_warn: false,
+                write_verify: false,
+                max_pending_replay_mutations_without_schema: 1024,
+                memtable_num_shards: 64,
+                cache_hot_window_secs: 900,
+            },
+            None,
+        )
+        .unwrap();
+        for table in tables {
+            engine
+                .register_table(ferrosa_common::schema::TableSchema {
+                    keyspace: "ks".into(),
+                    table: (*table).into(),
+                    key_type: "org.apache.cassandra.db.marshal.UTF8Type".into(),
+                    clustering_columns: vec![],
+                    static_columns: vec![],
+                    regular_columns: vec![ferrosa_common::schema::ColumnDefinition {
+                        name: "val".into(),
+                        type_name: "org.apache.cassandra.db.marshal.UTF8Type".into(),
+                    }],
+                    // Every table has an id, as CREATE TABLE gives it.
+                    extensions: std::iter::once((
+                        ferrosa_schema::TABLE_ID_EXTENSION.to_string(),
+                        Uuid::new_v5(&Uuid::NAMESPACE_OID, table.as_bytes()).to_string(),
+                    ))
+                    .collect(),
+                })
+                .unwrap();
+        }
+        Arc::new(engine)
+    }
+
+    fn one_row_mutation(table: &str) -> ferrosa_storage::commitlog::Mutation {
+        use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+        ferrosa_storage::commitlog::Mutation::new(
+            "ks".into(),
+            table.into(),
+            ferrosa_common::key::DecoratedKey {
+                token: ferrosa_common::Token(42),
+                key: ferrosa_common::PartitionKey::new(vec![1, 2, 3]),
+            },
+            vec![Arc::new(Row {
+                clustering: vec![],
+                cells: vec![(0, ferrosa_common::CellValue::live(b"hello".to_vec(), 1000))],
+                deletion: DeletionTime::LIVE,
+                primary_key_liveness: LivenessInfo::with_timestamp(1000),
+            })],
+            1000,
+        )
+    }
+
+    /// A peer that applies forwarded mutations to `remote`, and the local peer
+    /// manager connected to it.
+    async fn peer_serving(
+        remote: &Arc<StorageEngine>,
+    ) -> (
+        Uuid,
+        Arc<PeerManager>,
+        Arc<ferrosa_net::rpc::server::RpcServer>,
+    ) {
+        use ferrosa_net::config::NetConfig;
+        let net = NetConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_lane_timeout: Duration::from_secs(1),
+            ..NetConfig::default()
+        };
+        let peer = Uuid::new_v4();
+        let registry = Arc::new(ferrosa_net::rpc::HandlerRegistry::new());
+        registry.register(
+            ferrosa_net::codec::MsgType::MutationForward,
+            Arc::new(crate::MutationForwardHandler::new(remote.clone())),
+        );
+        let server = Arc::new(ferrosa_net::rpc::server::RpcServer::new(
+            net.clone(),
+            peer,
+            registry,
+        ));
+        let addr = server.start_and_get_addr().await.unwrap();
+        let peers = Arc::new(PeerManager::new(
+            Arc::new(net),
+            Uuid::new_v4(),
+            Arc::new(NoopListener),
+        ));
+        peers.ensure_peer(peer, &addr.to_string()).await.unwrap();
+        (peer, peers, server)
+    }
+
+    /// Store a hint for one row of `ks.table`, as the coordinator does.
+    fn hint_one_row(store: &HintStore, peer: Uuid, table: &str) {
+        let row = crate::pair::coordinator::encode_mutation(&one_row_mutation(table)).to_vec();
+        store
+            .store(peer, "ks", table, vec![1, 2, 3], row, 1000)
+            .unwrap();
+    }
+
+    /// RED for t_20ed2fe1. A hint for a table that was dropped since can never
+    /// be applied: the peer does not acknowledge it, delivery stops there, and
+    /// the next attempt starts with the same hint. Every later hint for that
+    /// peer, for tables that still exist, was never delivered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hint_for_a_dropped_table_does_not_block_the_hints_after_it() {
+        let (local_dir, peer_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let local = engine_with_tables(local_dir.path(), &["gone", "kept"]);
+        let remote = engine_with_tables(peer_dir.path(), &["gone", "kept"]);
+
+        let (peer, peers, server) = peer_serving(&remote).await;
+
+        let hints_dir = TempDir::new().unwrap();
+        let store = make_store(&hints_dir);
+        for table in ["gone", "kept"] {
+            hint_one_row(&store, peer, table);
+        }
+        // The DROP reaches both nodes after the hints were stored.
+        let gone = ferrosa_storage::TableId::new("ks", "gone");
+        local.unregister_table(&gone).unwrap();
+        remote.unregister_table(&gone).unwrap();
+
+        let config = HintConfig {
+            delivery_interval_ms: 0,
+            ..HintConfig::default()
+        };
+        HintDeliveryTask::run(peer, store.clone(), peers, local.clone(), &config).await;
+
+        let kept = ferrosa_storage::TableId::new("ks", "kept");
+        let key = one_row_mutation("kept").key;
+        assert!(
+            remote.read(&kept, &key).unwrap().is_some(),
+            "the hint stored after the dropped table's hint must reach the peer"
+        );
+        assert_eq!(
+            store.pending_count(peer),
+            0,
+            "nothing is left to deliver to the peer"
+        );
+        server.shutdown(Duration::from_millis(50)).await;
+    }
+
+    /// t_8962cef3. A hint names its table by keyspace and name only. When the
+    /// table is dropped and created again before the hint is delivered, the
+    /// dropped table's row must not appear in the new table. The drop deleted
+    /// it, and the client was told so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hint_for_a_dropped_table_is_not_applied_to_its_replacement() {
+        let (local_dir, peer_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let local = engine_with_tables(local_dir.path(), &["t"]);
+        let remote = engine_with_tables(peer_dir.path(), &["t"]);
+        let (peer, peers, server) = peer_serving(&remote).await;
+
+        let hints_dir = TempDir::new().unwrap();
+        let store = make_store(&hints_dir);
+        hint_one_row(&store, peer, "t");
+
+        // The same CREATE TABLE gives the new table the same new id on each node.
+        let new_id = Uuid::new_v4().to_string();
+        let table = TableId::new("ks", "t");
+        for engine in [&local, &remote] {
+            let mut schema = engine.table_schema(&table).unwrap();
+            engine.unregister_table(&table).unwrap();
+            schema
+                .extensions
+                .insert(ferrosa_schema::TABLE_ID_EXTENSION.into(), new_id.clone());
+            engine.register_table(schema).unwrap();
+        }
+
+        let config = HintConfig {
+            delivery_interval_ms: 0,
+            ..HintConfig::default()
+        };
+        HintDeliveryTask::run(peer, store.clone(), peers, local.clone(), &config).await;
+
+        let key = one_row_mutation("t").key;
+        let found = remote.read(&table, &key).unwrap();
+        assert!(
+            found.is_none(),
+            "a row of the dropped table came back in the new table of the same name: {found:?}"
+        );
+        server.shutdown(Duration::from_millis(50)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hints_keep_only_the_matching_incarnation() {
+        let (local_dir, peer_dir, hints_dir) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let local = engine_with_tables(local_dir.path(), &["t"]);
+        let remote = engine_with_tables(peer_dir.path(), &["t"]);
+        let (peer, peers, server) = peer_serving(&remote).await;
+        let store = make_store(&hints_dir);
+        let table = TableId::new("ks", "t");
+        let old = local.column_layout(&table).unwrap().table_uuid.unwrap();
+        let new = Uuid::new_v4();
+        for engine in [&local, &remote] {
+            let mut schema = engine.table_schema(&table).unwrap();
+            engine.unregister_table(&table).unwrap();
+            schema
+                .extensions
+                .insert(ferrosa_schema::TABLE_ID_EXTENSION.into(), new.to_string());
+            engine.register_table(schema).unwrap();
+        }
+        let body = crate::pair::coordinator::encode_mutation(&one_row_mutation("t"));
+        assert!(
+            hint_frame(&local, &table, crate::hints::bind_hint(Some(old), &body))
+                .unwrap()
+                .is_none()
+        );
+        for id in [old, new] {
+            store
+                .store(
+                    peer,
+                    "ks",
+                    "t",
+                    vec![1, 2, 3],
+                    crate::hints::bind_hint(Some(id), &body),
+                    1000,
+                )
+                .unwrap();
+        }
+        HintDeliveryTask::run(
+            peer,
+            store.clone(),
+            peers,
+            local.clone(),
+            &HintConfig::default(),
+        )
+        .await;
+        assert!(remote
+            .read(&table, &one_row_mutation("t").key)
+            .unwrap()
+            .is_some());
+        assert_eq!(store.pending_count(peer), 0);
+        server.shutdown(Duration::from_millis(50)).await;
+    }
+
+    /// Only a recorded drop discards a hint. A table this node does not have
+    /// but never dropped may be one whose schema has not arrived yet, and a
+    /// table that exists again under the same name takes writes.
+    #[test]
+    fn only_a_recorded_drop_discards_a_hint() {
+        let dir = TempDir::new().unwrap();
+        let engine = engine_with_tables(dir.path(), &["gone", "again"]);
+        for table in ["gone", "again"] {
+            engine.unregister_table(&TableId::new("ks", table)).unwrap();
+        }
+        let schema_dir = TempDir::new().unwrap();
+        let again = engine_with_tables(schema_dir.path(), &["again"])
+            .table_schema(&TableId::new("ks", "again"))
+            .unwrap();
+        engine.register_table(again).unwrap();
+
+        let mut dropped = DroppedTables::new(&engine);
+        let mut discarded = |table: &str| {
+            let hint = HintRecord {
+                timestamp: 1000,
+                keyspace: "ks".into(),
+                table: table.into(),
+                key: vec![1],
+                row: vec![],
+            };
+            dropped.discard(Uuid::nil(), &hint)
+        };
+        assert!(discarded("gone"), "dropped and not re-created");
+        assert!(!discarded("again"), "dropped, then created again");
+        assert!(!discarded("unknown"), "never existed here");
+        assert!(discarded("gone"), "the second hint for a dropped table");
+        assert_eq!(dropped.total(), 2);
     }
 
     /// Verifies partial-drain semantics: if we only consume part of the

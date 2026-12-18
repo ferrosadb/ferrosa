@@ -102,6 +102,7 @@ async fn start_engine_test_node(host_id: uuid::Uuid) -> EngineTestNode {
     registry.register(MsgType::AccordCommit, accord_handler.clone());
     registry.register(MsgType::AccordRead, accord_handler.clone());
     registry.register(MsgType::AccordApply, accord_handler.clone());
+    registry.register(MsgType::AccordDeadline, accord_handler.clone());
     registry.register(MsgType::AccordRecover, accord_handler);
 
     let net_cfg = NetConfig {
@@ -201,6 +202,7 @@ async fn start_test_node(host_id: uuid::Uuid) -> TestNode {
     registry.register(MsgType::AccordCommit, accord_handler.clone());
     registry.register(MsgType::AccordRead, accord_handler.clone());
     registry.register(MsgType::AccordApply, accord_handler.clone());
+    registry.register(MsgType::AccordDeadline, accord_handler.clone());
     registry.register(MsgType::AccordRecover, accord_handler);
 
     // RPC server on port 0 (OS assigns a free port).
@@ -541,8 +543,8 @@ async fn gap4_gap5_read_vote_and_apply_round_trip() {
         .await
         .expect_err("Gap 4: a second INSERT IF NOT EXISTS must not apply");
     match err {
-        AccordDriverError::ConditionNotMet { current_row } => assert_eq!(
-            decode_v_from_read_row(&current_row),
+        AccordDriverError::ConditionNotMet { current } => assert_eq!(
+            decode_v_from_read_row(&current.row),
             Some(1),
             "ConditionNotMet must carry the stored row"
         ),
@@ -731,7 +733,7 @@ fn engine_v(engine: Arc<ferrosa_storage::StorageEngine>, key: &[u8]) -> Option<i
 /// row's `v` cell and apply iff it equals `expected`. Mirrors `eval_if_conditions`
 /// for `IF v = expected` without depending on ferrosa-cql.
 fn if_v_eq_gate(expected: i32) -> ferrosa_cluster::accord::ConditionGate {
-    Box::new(move |row: Option<&[u8]>| match row {
+    Box::new(move |row, _| match row {
         Some(bytes) if !bytes.is_empty() => decode_v_from_read_row(bytes) == Some(expected),
         // Row absent at t: `IF v = x` cannot hold (CQL: applied=false).
         _ => false,
@@ -743,7 +745,7 @@ fn if_v_eq_gate(expected: i32) -> ferrosa_cluster::accord::ConditionGate {
 /// predicate, but routed through the generic linearizable read-at-`t` seam so the
 /// "exactly one applies" guarantee is enforced against REAL stored state.
 fn if_not_exists_gate() -> ferrosa_cluster::accord::ConditionGate {
-    Box::new(|row: Option<&[u8]>| match row {
+    Box::new(|row, _| match row {
         // A non-empty agreed row means the partition already exists at `t`:
         // IF NOT EXISTS does not hold (CQL: applied=false).
         Some(bytes) if !bytes.is_empty() => false,
@@ -844,9 +846,9 @@ async fn generic_if_mismatch_does_not_persist_and_match_does() {
         .await
         .expect_err("IF v=999 against stored v=50 must NOT apply");
     match err {
-        AccordDriverError::ConditionNotMet { current_row } => {
+        AccordDriverError::ConditionNotMet { current } => {
             assert_eq!(
-                decode_v_from_read_row(&current_row),
+                decode_v_from_read_row(&current.row),
                 Some(50),
                 "ConditionNotMet must carry the REAL current row (v=50)"
             );
@@ -1034,10 +1036,10 @@ async fn concurrent_insert_if_not_exists_exactly_one_applies_through_engine() {
     let a_applied = res_a.is_ok();
     let b_applied = res_b.is_ok();
     match (&res_a, &res_b) {
-        (Ok(_), Err(AccordDriverError::ConditionNotMet { current_row }))
-        | (Err(AccordDriverError::ConditionNotMet { current_row }), Ok(_)) => {
+        (Ok(_), Err(AccordDriverError::ConditionNotMet { current }))
+        | (Err(AccordDriverError::ConditionNotMet { current }), Ok(_)) => {
             // The loser's ConditionNotMet must carry the winner's real row.
-            let loser_saw = decode_v_from_read_row(current_row);
+            let loser_saw = decode_v_from_read_row(&current.row);
             assert!(
                 loser_saw == Some(11) || loser_saw == Some(22),
                 "loser's ConditionNotMet must carry the winner's real persisted row, got {loser_saw:?}"

@@ -139,7 +139,7 @@ fn decode_jsonb(bytes: &[u8]) -> Result<CqlValue, RowBridgeError> {
 
 /// Decode a [`CqlValue`] from CQL wire-format bytes given its type.
 /// Adopt a uniquely owned scalar payload; shared backing stays immutable.
-pub(crate) fn decode_value_owned(
+pub fn decode_value_owned(
     cql_type: &CqlType,
     bytes: ferrosa_common::cell_bytes::CellBytes,
 ) -> Result<CqlValue, RowBridgeError> {

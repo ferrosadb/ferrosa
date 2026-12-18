@@ -2803,7 +2803,9 @@ fn message_family_for_kind(kind: u16) -> MessageFamily {
             | MsgType::RaftRepairSnapshotRequest
             | MsgType::RaftRepairSnapshotResponse
             | MsgType::SchemaDropRecordRequest
-            | MsgType::SchemaDropRecordResponse,
+            | MsgType::SchemaDropRecordResponse
+            | MsgType::SchemaAppliedRequest
+            | MsgType::SchemaAppliedResponse,
         ) => MessageFamily::Raft,
         Ok(
             MsgType::MutationForward
@@ -2891,7 +2893,8 @@ fn message_family_for_kind(kind: u16) -> MessageFamily {
             | MsgType::AccordPreAcceptV2
             | MsgType::AccordApplyV2
             | MsgType::AccordApplyV2Capnp
-            | MsgType::AccordApplyV2Region,
+            | MsgType::AccordApplyV2Region
+            | MsgType::AccordDeadline,
         ) => MessageFamily::Accord,
         Ok(MsgType::BootstrapComplete | MsgType::BootstrapCompleteAck) => MessageFamily::Bootstrap,
         Ok(MsgType::ClusterMembershipForward | MsgType::ClusterMembershipForwardAck) => {

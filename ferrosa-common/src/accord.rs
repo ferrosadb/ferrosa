@@ -8,10 +8,11 @@
 //! type-safe wrappers that prevent mixing up the two ballot roles in the
 //! Paxos-like accept/promise protocol.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
+
+use crate::accord_deps::DepSet;
 
 // ---------------------------------------------------------------------------
 // Timestamp
@@ -342,6 +343,39 @@ impl Default for BallotGenerator {
 }
 
 // ---------------------------------------------------------------------------
+// WriteDeadline
+// ---------------------------------------------------------------------------
+
+/// The instant before which a conditional write must execute
+/// (`USING DEADLINE <epoch ms>`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct WriteDeadline {
+    epoch_ns: u64,
+}
+
+impl WriteDeadline {
+    /// A deadline from milliseconds since the Unix epoch. `None` when `ms` is
+    /// not positive or is past the year 2554, where nanoseconds overflow.
+    pub fn from_epoch_ms(ms: i64) -> Option<Self> {
+        let ms = u64::try_from(ms).ok().filter(|ms| *ms > 0)?;
+        let epoch_ns = ms.checked_mul(1_000_000)?;
+        Some(Self { epoch_ns })
+    }
+
+    /// Nanoseconds since the Unix epoch, the unit of [`Timestamp::time`].
+    pub fn epoch_ns(self) -> u64 {
+        self.epoch_ns
+    }
+
+    /// Whether a write executing at `t` is before the deadline.
+    pub fn admits(self, t: &Timestamp) -> bool {
+        t.time < self.epoch_ns
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TxnPhase
 // ---------------------------------------------------------------------------
 
@@ -381,7 +415,7 @@ impl TxnPhase {
 /// Using a single variable is the EPaxos correctness bug documented by
 /// Sutra et al. (2019). The invariant `accepted_ballot <= max_ballot_seen`
 /// is checked after every mutation.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone)]
 pub struct TxnState {
     pub txn_id: TxnId,
     /// Coordinator's initial proposed timestamp.
@@ -390,8 +424,9 @@ pub struct TxnState {
     pub t: Timestamp,
     /// Highest `t` witnessed for this txn.
     pub t_max: Timestamp,
-    /// Dependency set.
-    pub deps: HashSet<TxnId>,
+    /// Dependency set. Shares its storage with other transactions' sets; the
+    /// encoding is that of a `HashSet<TxnId>`.
+    pub deps: DepSet,
 
     pub phase: TxnPhase,
 
@@ -402,6 +437,85 @@ pub struct TxnState {
 
     /// Serialized result, needed for recovery.
     pub result: Option<Vec<u8>>,
+
+    /// The instant this write must execute before, so a recovery coordinator
+    /// obeys the same rule as the original one. `None` without a deadline.
+    pub deadline: Option<WriteDeadline>,
+}
+
+// Bincode has no missing-field marker. Appending an Option breaks old
+// replies and lets old readers ignore an actual deadline. Keep the first
+// four phase tags byte-identical to TxnPhase. Old readers reject tag 4.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum RecoveryPhase {
+    PreAccepted,
+    Accepted,
+    Committed,
+    Applied,
+    WithDeadline(TxnPhase, WriteDeadline),
+}
+
+// Borrow the potentially large dependencies and result when encoding.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecoveryState<D, R> {
+    txn_id: TxnId,
+    t0: Timestamp,
+    t: Timestamp,
+    t_max: Timestamp,
+    deps: D,
+    phase: RecoveryPhase,
+    max_ballot_seen: PromisedBallot,
+    accepted_ballot: AcceptedBallot,
+    result: R,
+}
+
+impl serde::Serialize for TxnState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let phase = match (self.deadline, self.phase) {
+            (Some(d), phase) => RecoveryPhase::WithDeadline(phase, d),
+            (None, TxnPhase::PreAccepted) => RecoveryPhase::PreAccepted,
+            (None, TxnPhase::Accepted) => RecoveryPhase::Accepted,
+            (None, TxnPhase::Committed) => RecoveryPhase::Committed,
+            (None, TxnPhase::Applied) => RecoveryPhase::Applied,
+        };
+        RecoveryState {
+            txn_id: self.txn_id,
+            t0: self.t0,
+            t: self.t,
+            t_max: self.t_max,
+            deps: &self.deps,
+            phase,
+            max_ballot_seen: self.max_ballot_seen,
+            accepted_ballot: self.accepted_ballot,
+            result: &self.result,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for TxnState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let state = RecoveryState::deserialize(deserializer)?;
+        let (phase, deadline) = match state.phase {
+            RecoveryPhase::PreAccepted => (TxnPhase::PreAccepted, None),
+            RecoveryPhase::Accepted => (TxnPhase::Accepted, None),
+            RecoveryPhase::Committed => (TxnPhase::Committed, None),
+            RecoveryPhase::Applied => (TxnPhase::Applied, None),
+            RecoveryPhase::WithDeadline(p, d) => (p, Some(d)),
+        };
+        Ok(Self {
+            txn_id: state.txn_id,
+            t0: state.t0,
+            t: state.t,
+            t_max: state.t_max,
+            deps: state.deps,
+            phase,
+            max_ballot_seen: state.max_ballot_seen,
+            accepted_ballot: state.accepted_ballot,
+            result: state.result,
+            deadline,
+        })
+    }
 }
 
 impl TxnState {
@@ -412,11 +526,12 @@ impl TxnState {
             t0,
             t: t0,
             t_max: t0,
-            deps: HashSet::new(),
+            deps: DepSet::new(),
             phase: TxnPhase::PreAccepted,
             max_ballot_seen: PromisedBallot::default(),
             accepted_ballot: AcceptedBallot::default(),
             result: None,
+            deadline: None,
         };
         state.assert_invariant();
         state
@@ -432,7 +547,7 @@ impl TxnState {
     }
 
     /// Accept at a ballot. Updates BOTH `accepted_ballot` and `max_ballot_seen`.
-    pub fn accept(&mut self, ballot: AcceptedBallot, t: Timestamp, deps: HashSet<TxnId>) {
+    pub fn accept(&mut self, ballot: AcceptedBallot, t: Timestamp, deps: impl Into<DepSet>) {
         // Update max_ballot_seen to at least match accepted ballot
         let bn = (ballot.0).0;
         if bn > (self.max_ballot_seen.0).0 {
@@ -443,7 +558,7 @@ impl TxnState {
         if t > self.t_max {
             self.t_max = t;
         }
-        self.deps = deps;
+        self.deps = deps.into();
         if TxnPhase::Accepted.rank() > self.phase.rank() {
             self.phase = TxnPhase::Accepted;
         }
@@ -451,12 +566,12 @@ impl TxnState {
     }
 
     /// Transition to `PreAccepted` phase (only if not already past it).
-    pub fn pre_accept(&mut self, t: Timestamp, deps: HashSet<TxnId>) {
+    pub fn pre_accept(&mut self, t: Timestamp, deps: impl Into<DepSet>) {
         self.t = t;
         if t > self.t_max {
             self.t_max = t;
         }
-        self.deps = deps;
+        self.deps = deps.into();
         // PreAccepted is rank 0 — only set if current phase isn't already beyond it.
         if TxnPhase::PreAccepted.rank() > self.phase.rank() {
             self.phase = TxnPhase::PreAccepted;
@@ -465,12 +580,12 @@ impl TxnState {
     }
 
     /// Transition to `Committed` phase.
-    pub fn commit(&mut self, t: Timestamp, deps: HashSet<TxnId>) {
+    pub fn commit(&mut self, t: Timestamp, deps: impl Into<DepSet>) {
         self.t = t;
         if t > self.t_max {
             self.t_max = t;
         }
-        self.deps = deps;
+        self.deps = deps.into();
         if TxnPhase::Committed.rank() > self.phase.rank() {
             self.phase = TxnPhase::Committed;
         }
@@ -507,6 +622,7 @@ mod tests {
     use super::*;
     use std::any::TypeId;
     use std::collections::hash_map::DefaultHasher;
+    use std::collections::HashSet;
     use std::hash::{Hash, Hasher};
 
     // -----------------------------------------------------------------------

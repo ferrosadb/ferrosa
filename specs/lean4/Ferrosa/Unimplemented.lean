@@ -206,9 +206,9 @@ structure Item where
   item : String
 
 def unimplemented : List Item := [
-  ⟨"CQL BATCH", "Batch CAS: a conditional BATCH applies atomically through Accord and returns [applied]",
+  ⟨"CQL BATCH", "Batch CAS over several partitions or tables applies atomically through Accord",
    "Ferrosa.Cql.Batch",
-   "Batch CAS: a conditional BATCH applies atomically through Accord and returns [applied]"⟩,
+   "Batch CAS over several partitions or tables applies atomically through Accord"⟩,
   ⟨"CQL BATCH", "a conditional statement inside a BEGIN TRANSACTION block aborts the block",
    "Ferrosa.Cql.Batch",
    "a conditional statement inside a BEGIN TRANSACTION block aborts the block"⟩,

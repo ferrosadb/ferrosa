@@ -862,6 +862,20 @@ impl<N: MembershipNetwork> MembershipChanger<N> {
         term: u64,
         within: Duration,
     ) -> Result<(), AttemptError> {
+        // A timer-driven campaign here can beat the chosen voter after
+        // TimeoutNow. Restore the caller's election policy on cancellation
+        // as well as on a normal exit, before reclaim considers a retry.
+        struct ElectionPause<'a>(&'a FerrosRaft);
+        impl Drop for ElectionPause<'_> {
+            fn drop(&mut self) {
+                self.0.runtime_config().elect(true);
+            }
+        }
+        let runtime = self.raft.runtime_config();
+        let _pause = runtime.elect_enabled().then(|| {
+            runtime.elect(false);
+            ElectionPause(&self.raft)
+        });
         let mut rx = self.raft.metrics();
         let resolved = async move {
             loop {

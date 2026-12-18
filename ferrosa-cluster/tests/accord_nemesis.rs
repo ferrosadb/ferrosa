@@ -145,7 +145,7 @@ fn stored_v(engine: &Arc<ferrosa_storage::StorageEngine>, key: &[u8]) -> Option<
 /// The `INSERT ... IF NOT EXISTS` gate the CQL layer supplies: apply iff the
 /// F+1-agreed row at `t` is absent.
 fn if_not_exists_gate() -> ferrosa_cluster::accord::ConditionGate {
-    Box::new(|row: Option<&[u8]>| !matches!(row, Some(bytes) if !bytes.is_empty()))
+    Box::new(|row, _| !matches!(row, Some(bytes) if !bytes.is_empty()))
 }
 
 fn uuid_to_node_id(id: uuid::Uuid) -> u64 {
@@ -188,6 +188,7 @@ async fn start_test_node(host_id: uuid::Uuid) -> TestNode {
     registry.register(MsgType::AccordCommit, accord_handler.clone());
     registry.register(MsgType::AccordRead, accord_handler.clone());
     registry.register(MsgType::AccordApply, accord_handler.clone());
+    registry.register(MsgType::AccordDeadline, accord_handler.clone());
     registry.register(MsgType::AccordRecover, accord_handler);
 
     let net_cfg = NetConfig {
@@ -688,6 +689,10 @@ impl BatchAtomicityResult {
             Err(AccordDriverError::Network(_)) => Self::NetworkError,
             Err(AccordDriverError::Codec(_)) => Self::CodecError,
             Err(AccordDriverError::SnapshotStale) => Self::SnapshotStale,
+            Err(
+                e @ (AccordDriverError::DeadlineExceeded
+                | AccordDriverError::DeadlineUnsupported { .. }),
+            ) => unreachable!("no batch here carries a deadline: {e}"),
         }
     }
 

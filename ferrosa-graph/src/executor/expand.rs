@@ -27,10 +27,13 @@ use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
 use ferrosa_index::IndexType;
 use ferrosa_schema::{Schema, VirtualTableRegistry};
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+use ferrosa_storage::column_layout::{ColumnLayout, PlannedRow};
 use ferrosa_storage::{Mutation, TableId};
 use futures::StreamExt as _;
 
-use crate::adjacency::observer::{derive_adjacency_mutations, derive_adjacency_row_mutations};
+use crate::adjacency::observer::{
+    derive_adjacency_mutations, derive_adjacency_row_mutations, planned_adjacency_row,
+};
 use crate::adjacency::schema::{adjacency_keyspace_name, DIRECTION_IN, DIRECTION_OUT};
 use crate::error::{GraphError, Result};
 use crate::executor::aggregate::{create_accumulator, Accumulator};
@@ -68,6 +71,8 @@ struct MergeWriteShape {
     key: DecoratedKey,
     clustering: Vec<u8>,
     create_cells: Vec<(u16, CellValue)>,
+    /// The columns `create_cells` is numbered by.
+    columns: Arc<ColumnLayout>,
     used_schema_layout: bool,
 }
 
@@ -4221,17 +4226,20 @@ fn expr_to_column_bytes(
 /// A non-literal value (map, list, computed expression) is a typed error, never
 /// an empty cell: silently storing empty bytes is data loss (FM-50). Storing
 /// maps and lists as jsonb is a later packet (D12).
-fn schemaless_cells<'a>(
-    props: impl Iterator<Item = &'a (String, Expr)>,
-    timestamp: i64,
-) -> Result<Vec<(u16, CellValue)>> {
-    props
-        .enumerate()
-        .map(|(idx, (_name, expr))| {
-            let bytes = expr_to_bytes(expr)?;
-            Ok((idx as u16, CellValue::live(bytes, timestamp)))
-        })
-        .collect()
+/// Without a schema there is no column to give a property to, and numbering
+/// the cells by their place in the statement would store them under whichever
+/// columns happen to have those places.
+fn refuse_properties_without_schema<'a>(
+    table: &crate::planner::ResolvedTable,
+    mut props: impl Iterator<Item = &'a (String, Expr)>,
+) -> Result<()> {
+    match props.next() {
+        None => Ok(()),
+        Some((name, _)) => Err(GraphError::Validation(format!(
+            "table {}.{} has no schema here, so property {name:?} has no column to go to",
+            table.keyspace, table.table
+        ))),
+    }
 }
 
 fn create_row_from_schema(
@@ -4242,12 +4250,12 @@ fn create_row_from_schema(
     let Some(meta) = meta else {
         let key_bytes = uuid::Uuid::new_v4().as_bytes().to_vec();
         let hex_key = hex::encode(&key_bytes);
-        let cells = schemaless_cells(op.props.iter(), timestamp)?;
+        refuse_properties_without_schema(&op.table, op.props.iter())?;
         return Ok((
             DecoratedKey::new(PartitionKey::new(key_bytes)),
             Row {
                 clustering: vec![],
-                cells,
+                cells: vec![],
                 deletion: DeletionTime::LIVE,
                 primary_key_liveness: LivenessInfo::with_timestamp(timestamp),
             },
@@ -4313,13 +4321,7 @@ fn create_row_from_schema(
         })?;
         clustering_components.push(expr_to_column_bytes(expr, &column.column_type)?);
     }
-    let clustering = if clustering_components.is_empty() {
-        vec![]
-    } else if clustering_components.len() == 1 {
-        clustering_components.remove(0)
-    } else {
-        encode_components(&clustering_components)
-    };
+    let clustering = row_key(meta, clustering_components)?;
 
     let property_exprs = op
         .props
@@ -4421,13 +4423,18 @@ async fn execute_create(
         let (key, row, hex_key) = create_row_from_schema(op, meta.as_ref(), timestamp)?;
         // Shared with the RETURN projection below, so the row is not copied.
         let row = Arc::new(row);
+        let columns = match meta.as_ref() {
+            Some(meta) => ColumnLayout::for_table(meta)?,
+            None => ColumnLayout::of_no_columns(),
+        };
+        let planned = PlannedRow::new(Arc::clone(&row), columns);
 
-        let adjacency = explicit_adjacency_for(schema, &table_id, &key, &row, timestamp);
+        let adjacency = explicit_adjacency_for(schema, &table_id, &key, &planned, timestamp);
         write_path
             .write(
                 &table_id,
                 &key,
-                Arc::clone(&row),
+                planned,
                 timestamp,
                 graph_write_consistency(),
                 &strategy,
@@ -4787,12 +4794,13 @@ async fn execute_merge(
                 primary_key_liveness: LivenessInfo::with_timestamp(timestamp),
             };
 
+            let row = PlannedRow::new(Arc::new(row), Arc::clone(&shape.columns));
             let adjacency = explicit_adjacency_for(schema, &table_id, &key, &row, timestamp);
             write_path
                 .write(
                     &table_id,
                     &key,
-                    Arc::new(row),
+                    row,
                     timestamp,
                     graph_write_consistency(),
                     &strategy,
@@ -4867,20 +4875,14 @@ async fn execute_merge(
             )));
         };
 
-        let Some(column_idx) = regular_column_index_for_property(
-            schema,
-            table_id.keyspace.as_str(),
-            table_id.table.as_str(),
-            property,
-        ) else {
+        let meta = table_metadata_for(schema, &table_id.keyspace, &table_id.table);
+        let column = meta
+            .as_ref()
+            .and_then(|meta| Some((meta, meta.storage_column_index(property)?)));
+        let Some((meta, column_idx)) = column else {
             if *used_schema_layout
                 && matches!(
-                    column_kind_for_property(
-                        schema,
-                        table_id.keyspace.as_str(),
-                        table_id.table.as_str(),
-                        property,
-                    ),
+                    meta.as_ref().and_then(|meta| column_kind(meta, property)),
                     Some(
                         ferrosa_schema::metadata::column::ColumnKind::PartitionKey
                             | ferrosa_schema::metadata::column::ColumnKind::Clustering
@@ -4894,13 +4896,7 @@ async fn execute_merge(
                 property, table_id.keyspace, table_id.table
             )));
         };
-        let bytes = encode_property_value_for_table(
-            schema,
-            table_id.keyspace.as_str(),
-            table_id.table.as_str(),
-            property,
-            val_expr,
-        )?;
+        let bytes = encode_property_value(meta, property, val_expr)?;
 
         let update_row = Row {
             clustering: clustering.clone(),
@@ -4913,7 +4909,7 @@ async fn execute_merge(
             .write(
                 table_id,
                 key,
-                Arc::new(update_row),
+                PlannedRow::new(Arc::new(update_row), ColumnLayout::for_table(meta)?),
                 timestamp,
                 graph_write_consistency(),
                 &strategy,
@@ -5033,12 +5029,8 @@ fn build_merge_write_shape(
         vec![]
     };
 
-    let create_cells: Vec<(u16, CellValue)> = if let Some(schema) = schema {
-        let snap = schema.snapshot();
-        if let Some(meta) = snap
-            .tables
-            .get(&(op.table.keyspace.clone(), op.table.table.clone()))
-        {
+    let (create_cells, columns) = match &fallback_meta {
+        Some(meta) => {
             let property_exprs: HashMap<String, Expr> = op
                 .match_props
                 .iter()
@@ -5046,24 +5038,25 @@ fn build_merge_write_shape(
                 .chain(set_props.iter())
                 .map(|(name, expr)| (name.clone(), expr.clone()))
                 .collect();
-            encode_storage_ordered_cells(meta, &property_exprs, timestamp)?
-        } else {
-            schemaless_cells(
-                op.match_props.iter().chain(op.create_props.iter()),
-                timestamp,
-            )?
+            (
+                encode_storage_ordered_cells(meta, &property_exprs, timestamp)?,
+                ColumnLayout::for_table(meta)?,
+            )
         }
-    } else {
-        schemaless_cells(
-            op.match_props.iter().chain(op.create_props.iter()),
-            timestamp,
-        )?
+        None => {
+            refuse_properties_without_schema(
+                &op.table,
+                op.match_props.iter().chain(op.create_props.iter()),
+            )?;
+            (vec![], ColumnLayout::of_no_columns())
+        }
     };
 
     Ok(MergeWriteShape {
         key: DecoratedKey::new(PartitionKey::new(key_bytes)),
         clustering,
         create_cells,
+        columns,
         used_schema_layout: false,
     })
 }
@@ -5169,13 +5162,14 @@ fn build_schema_aware_merge_shape(
     }
 
     let partition_key = encode_partition_components(&partition_components);
-    let clustering = encode_clustering_components(&clustering_components);
+    let clustering = row_key(meta, clustering_components)?;
     let create_cells = encode_storage_ordered_cells(meta, &property_exprs, timestamp)?;
 
     Ok(Some(MergeWriteShape {
         key: DecoratedKey::new(PartitionKey::new(partition_key)),
         clustering,
         create_cells,
+        columns: ColumnLayout::for_table(meta)?,
         used_schema_layout: true,
     }))
 }
@@ -5331,6 +5325,7 @@ async fn infer_schema_aware_merge_shape(
                 key: existing.key,
                 clustering: existing.clustering,
                 create_cells: vec![],
+                columns: ColumnLayout::of_no_columns(),
                 used_schema_layout: true,
             }));
         }
@@ -5365,13 +5360,14 @@ async fn infer_schema_aware_merge_shape(
     }
 
     let partition_key = encode_partition_components(&partition_components);
-    let clustering = encode_clustering_components(&clustering_components);
+    let clustering = row_key(&meta, clustering_components)?;
     let create_cells = encode_storage_ordered_cells(&meta, &property_exprs, timestamp)?;
 
     Ok(Some(MergeWriteShape {
         key: DecoratedKey::new(PartitionKey::new(partition_key)),
         clustering,
         create_cells,
+        columns: ColumnLayout::for_table(&meta)?,
         used_schema_layout: true,
     }))
 }
@@ -5621,6 +5617,21 @@ fn encode_partition_components(components: &[Vec<u8>]) -> Vec<u8> {
     buf
 }
 
+/// The clustering bytes of the row whose clustering columns hold `components`.
+/// A key that storage would read as the partition, or that does not fit its
+/// length prefix, is refused naming the column (t_2f8f982c).
+fn row_key(
+    meta: &ferrosa_schema::metadata::table::TableMetadata,
+    components: Vec<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let names = meta.clustering_key.iter().map(|(name, _)| name.as_str());
+    ferrosa_row_bridge::RowKey::from_encoded(names, components)
+        .map(ferrosa_row_bridge::RowKey::into_clustering)
+        .map_err(|error| {
+            GraphError::Validation(format!("{}.{}: {error}", meta.keyspace, meta.name))
+        })
+}
+
 fn encode_clustering_components(components: &[Vec<u8>]) -> Vec<u8> {
     if components.len() == 1 {
         return components[0].clone();
@@ -5634,18 +5645,15 @@ fn encode_clustering_components(components: &[Vec<u8>]) -> Vec<u8> {
     buf
 }
 
-fn encode_property_value_for_table(
-    schema: Option<&Schema>,
-    keyspace: &str,
-    table: &str,
+fn encode_property_value(
+    meta: &ferrosa_schema::metadata::table::TableMetadata,
     property: &str,
     expr: &Expr,
 ) -> Result<Vec<u8>> {
-    if let Some(column_type) = column_type_for_property(schema, keyspace, table, property) {
-        return encode_expr_for_column_type(expr, &column_type);
+    match meta.columns.get(property) {
+        Some(column) => encode_expr_for_column_type(expr, &column.column_type),
+        None => expr_to_bytes(expr),
     }
-
-    expr_to_bytes(expr)
 }
 
 fn try_encode_expr_for_column_type(
@@ -5863,21 +5871,40 @@ struct SetRowOutcome {
     returned: Option<(Vec<serde_json::Value>, HashMap<String, serde_json::Value>)>,
 }
 
+/// Cells and the columns they are numbered by, from one look at the schema.
+struct PlannedCells {
+    cells: Vec<(u16, CellValue)>,
+    columns: Arc<ColumnLayout>,
+}
+
+impl PlannedCells {
+    /// `None` when there is nothing to write.
+    fn new(
+        cells: Vec<(u16, CellValue)>,
+        meta: &ferrosa_schema::metadata::table::TableMetadata,
+    ) -> Result<Option<Self>> {
+        if cells.is_empty() {
+            return Ok(None);
+        }
+        let columns = ColumnLayout::for_table(meta)?;
+        Ok(Some(Self { cells, columns }))
+    }
+}
+
 /// Encode one variable's evaluated assignments as live cells.
 fn set_cells(
     statement: &SetStatement<'_>,
     col_name: &str,
     table_name: &str,
     row_assignments: &[(&str, serde_json::Value)],
-) -> Result<Vec<(u16, CellValue)>> {
-    let (keyspace, schema) = (statement.keyspace, statement.schema);
+) -> Result<Option<PlannedCells>> {
+    let keyspace = statement.keyspace;
+    let meta = required_table_metadata(statement.schema, keyspace, table_name)?;
     let mut cells = Vec::with_capacity(row_assignments.len());
     for (prop, value) in row_assignments {
-        let Some(column_idx) =
-            regular_column_index_for_property(schema, keyspace, table_name, prop)
-        else {
+        let Some(column_idx) = meta.storage_column_index(prop) else {
             if matches!(
-                column_kind_for_property(schema, keyspace, table_name, prop),
+                column_kind(&meta, prop),
                 Some(
                     ferrosa_schema::metadata::column::ColumnKind::PartitionKey
                         | ferrosa_schema::metadata::column::ColumnKind::Clustering
@@ -5896,11 +5923,10 @@ fn set_cells(
                  not a scalar property value"
             )));
         };
-        let bytes =
-            encode_property_value_for_table(schema, keyspace, table_name, prop, &value_expr)?;
+        let bytes = encode_property_value(&meta, prop, &value_expr)?;
         cells.push((column_idx, CellValue::live(bytes, statement.timestamp)));
     }
-    Ok(cells)
+    PlannedCells::new(cells, &meta)
 }
 
 /// Apply the SET to one row of the (already fully read) match set.
@@ -5954,10 +5980,11 @@ async fn set_matched_row(
         else {
             continue;
         };
-        let cells = set_cells(statement, col_name, target.table_name, row_assignments)?;
-        if cells.is_empty() {
+        let Some(PlannedCells { cells, columns }) =
+            set_cells(statement, col_name, target.table_name, row_assignments)?
+        else {
             continue;
-        }
+        };
 
         let update_row = Row {
             clustering: target.clustering,
@@ -5976,7 +6003,7 @@ async fn set_matched_row(
             .write(
                 &target.table_id,
                 &target.key,
-                Arc::new(update_row),
+                PlannedRow::new(Arc::new(update_row), columns),
                 statement.timestamp,
                 graph_write_consistency(),
                 &statement.strategy,
@@ -6158,14 +6185,13 @@ fn remove_cells(
     props: &[&str],
     timestamp: i64,
     local_deletion_time: i32,
-) -> Result<Vec<(u16, CellValue)>> {
+) -> Result<Option<PlannedCells>> {
+    let meta = required_table_metadata(schema, keyspace, table_name)?;
     let mut cells = Vec::with_capacity(props.len());
     for prop in props {
-        let Some(column_idx) =
-            regular_column_index_for_property(schema, keyspace, table_name, prop)
-        else {
+        let Some(column_idx) = meta.storage_column_index(prop) else {
             if matches!(
-                column_kind_for_property(schema, keyspace, table_name, prop),
+                column_kind(&meta, prop),
                 Some(
                     ferrosa_schema::metadata::column::ColumnKind::PartitionKey
                         | ferrosa_schema::metadata::column::ColumnKind::Clustering
@@ -6186,7 +6212,7 @@ fn remove_cells(
             CellValue::tombstone(timestamp, local_deletion_time),
         ));
     }
-    Ok(cells)
+    PlannedCells::new(cells, &meta)
 }
 
 /// Execute a REMOVE plan: read the inner expand's whole match set, then for
@@ -6268,17 +6294,17 @@ async fn execute_remove(
             else {
                 continue;
             };
-            let cells = remove_cells(
+            let Some(PlannedCells { cells, columns }) = remove_cells(
                 keyspace,
                 schema,
                 target.table_name,
                 &matching_props,
                 timestamp,
                 local_deletion_time,
-            )?;
-            if cells.is_empty() {
+            )?
+            else {
                 continue;
-            }
+            };
 
             let update_row = Row {
                 clustering: target.clustering,
@@ -6291,7 +6317,7 @@ async fn execute_remove(
                 .write(
                     &target.table_id,
                     &target.key,
-                    Arc::new(update_row),
+                    PlannedRow::new(Arc::new(update_row), columns),
                     timestamp,
                     graph_write_consistency(),
                     &strategy,
@@ -6350,6 +6376,7 @@ fn tombstone_mutation(
         vec![Arc::new(row)],
         timestamp,
     )
+    .planned_under(&ColumnLayout::of_no_columns())
 }
 
 struct VertexDeleteTarget<'a> {
@@ -6859,6 +6886,19 @@ async fn execute_delete(
                         })?
                         .unwrap_or_default()
                 };
+                // No clustering bytes on a clustered table is the partition, so
+                // the tombstone below would delete every row of it. A vertex
+                // reached through the adjacency index carries only its id.
+                let clustered = table_meta
+                    .as_ref()
+                    .is_some_and(|meta| !meta.clustering_key.is_empty());
+                if clustered && clustering.is_empty() {
+                    return Err(GraphError::Validation(format!(
+                        "DELETE of {col_name} in {keyspace}.{table_name}: the binding does not \
+                         carry its row's clustering key, and deleting without it would delete \
+                         the whole partition. MATCH the vertex by its label first"
+                    )));
+                }
 
                 if detach && !is_edge_table {
                     // DETACH DELETE: every incident edge (both directions)
@@ -6890,18 +6930,18 @@ async fn execute_delete(
                 // by here the write is guaranteed safe.
 
                 // Write a row-level tombstone.
-                let tombstone_row = Row {
+                let tombstone_row = PlannedRow::without_cells(Row {
                     clustering,
                     cells: vec![],
                     deletion: DeletionTime::new(timestamp, local_deletion_time),
                     primary_key_liveness: LivenessInfo::NONE,
-                };
+                });
 
                 write_path
                     .write(
                         &table_id,
                         &key,
-                        Arc::new(tombstone_row.clone()),
+                        tombstone_row.clone(),
                         timestamp,
                         graph_write_consistency(),
                         &strategy,
@@ -6919,7 +6959,7 @@ async fn execute_delete(
                         write_path,
                         &table_id,
                         &key,
-                        &tombstone_row,
+                        &tombstone_row.row,
                         timestamp,
                         schema,
                     )
@@ -7513,49 +7553,21 @@ pub fn column_names_for_table(schema: Option<&Schema>, keyspace: &str, table: &s
         .unwrap_or_default()
 }
 
-fn regular_column_index_for_property(
-    schema: Option<&Schema>,
-    keyspace: &str,
-    table: &str,
-    property: &str,
-) -> Option<u16> {
-    let schema = schema?;
-    let snap = schema.snapshot();
-    let meta = snap
-        .tables
-        .get(&(keyspace.to_string(), table.to_string()))?;
-
-    meta.storage_column_index(property)
-}
-
-fn column_kind_for_property(
-    schema: Option<&Schema>,
-    keyspace: &str,
-    table: &str,
+fn column_kind(
+    meta: &ferrosa_schema::metadata::table::TableMetadata,
     property: &str,
 ) -> Option<ferrosa_schema::metadata::column::ColumnKind> {
-    let schema = schema?;
-    let snap = schema.snapshot();
-    let meta = snap
-        .tables
-        .get(&(keyspace.to_string(), table.to_string()))?;
-    meta.columns.get(property).map(|col| col.kind)
+    meta.columns.get(property).map(|column| column.kind)
 }
 
-fn column_type_for_property(
+fn required_table_metadata(
     schema: Option<&Schema>,
     keyspace: &str,
     table: &str,
-    property: &str,
-) -> Option<String> {
-    let schema = schema?;
-    let snap = schema.snapshot();
-    let meta = snap
-        .tables
-        .get(&(keyspace.to_string(), table.to_string()))?;
-    meta.columns
-        .get(property)
-        .map(|col| col.column_type.clone())
+) -> Result<ferrosa_schema::metadata::table::TableMetadata> {
+    table_metadata_for(schema, keyspace, table).ok_or_else(|| {
+        GraphError::Validation(format!("table '{keyspace}.{table}' is not in the schema"))
+    })
 }
 
 fn adjacency_direction(clustering: &[u8]) -> Option<u8> {
@@ -9178,7 +9190,9 @@ mod tests {
             .expect("the merged edge partition");
         let row = edge.rows.first().expect("the merged edge row");
 
-        let borrowed = explicit_adjacency_for(Some(&schema), &edge_tid, &edge.key, row, 7);
+        let meta = table_metadata_for(Some(&schema), "agent_memory", "typed_edges").unwrap();
+        let planned = PlannedRow::new(row.clone(), ColumnLayout::for_table(&meta).unwrap());
+        let borrowed = explicit_adjacency_for(Some(&schema), &edge_tid, &edge.key, &planned, 7);
         let via_mutation = derive_adjacency_mutations(
             &schema,
             &edge_tid,
@@ -9214,7 +9228,7 @@ mod tests {
             "an edge derives an OUT entry on its source and an IN entry on its target: {keys:?}"
         );
         assert!(
-            explicit_adjacency_for(None, &edge_tid, &edge.key, row, 7).is_empty(),
+            explicit_adjacency_for(None, &edge_tid, &edge.key, &planned, 7).is_empty(),
             "no schema, no adjacency"
         );
     }
@@ -11467,6 +11481,30 @@ mod tests {
         }
     }
 
+    /// A property of a table with no schema has no column, whatever its value.
+    fn assert_no_column_without_schema<T>(what: &str, result: std::result::Result<T, GraphError>) {
+        match result {
+            Err(GraphError::Validation(msg)) => {
+                assert!(msg.contains("has no schema here"), "{what}: {msg}")
+            }
+            Err(other) => panic!("{what}: expected GraphError::Validation, got {other:?}"),
+            Ok(_) => panic!("{what}: the property was numbered without a schema"),
+        }
+    }
+
+    #[test]
+    fn a_literal_property_without_a_schema_is_refused_not_numbered_by_place() {
+        let props = vec![("p".to_string(), Expr::Literal(Literal::Integer(1)))];
+        let create = CreateOp {
+            var: None,
+            table: non_literal_table("vertex"),
+            props: props.clone(),
+        };
+        assert_no_column_without_schema("create", create_row_from_schema(&create, None, 1));
+        let merge = non_literal_merge_op(props.clone(), props);
+        assert_no_column_without_schema("merge", build_merge_write_shape(&merge, &[], None, 1));
+    }
+
     #[test]
     fn graph_non_literal_property_is_typed_error_create_schemaless() {
         for (what, expr) in non_literal_exprs() {
@@ -11475,7 +11513,7 @@ mod tests {
                 table: non_literal_table("vertex"),
                 props: vec![("p".to_string(), expr)],
             };
-            assert_typed_validation_error(what, create_row_from_schema(&op, None, 1));
+            assert_no_column_without_schema(what, create_row_from_schema(&op, None, 1));
         }
     }
 
@@ -11492,7 +11530,7 @@ mod tests {
         for (what, expr) in non_literal_exprs() {
             let ok = vec![("id".to_string(), Expr::Literal(Literal::Integer(1)))];
             let op = non_literal_merge_op(ok, vec![("p".to_string(), expr)]);
-            assert_typed_validation_error(what, build_merge_write_shape(&op, &[], None, 1));
+            assert_no_column_without_schema(what, build_merge_write_shape(&op, &[], None, 1));
         }
     }
 
@@ -11502,7 +11540,7 @@ mod tests {
         for (what, expr) in non_literal_exprs() {
             let ok = vec![("id".to_string(), Expr::Literal(Literal::Integer(1)))];
             let op = non_literal_merge_op(ok, vec![("p".to_string(), expr)]);
-            assert_typed_validation_error(
+            assert_no_column_without_schema(
                 what,
                 build_merge_write_shape(&op, &[], Some(&schema), 1),
             );
@@ -11535,7 +11573,7 @@ mod tests {
             None,
         )
         .await;
-        assert_typed_validation_error("execute_create", result);
+        assert_no_column_without_schema("execute_create", result);
     }
 
     /// A coordinator write timeout now crosses `WritePath` as the typed
@@ -11839,7 +11877,7 @@ mod tests {
             &self,
             _table_id: &TableId,
             _key: &DecoratedKey,
-            _row: Arc<Row>,
+            _row: PlannedRow,
             _timestamp: i64,
             _cl: ConsistencyLevel,
             _strategy: &ReplicationStrategy,

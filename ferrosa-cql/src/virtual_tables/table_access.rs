@@ -85,6 +85,15 @@ impl TableAccessTracker {
         access.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Reuse the prepared layout's key. Only first access needs an owned map entry.
+    pub(crate) fn record_prepared_write(&self, key: &TableKey) {
+        if let Some(counters) = self.counters.get(key) {
+            counters.writes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.record_write(&key.0, &key.1);
+        }
+    }
+
     /// Record a write operation.
     pub fn record_write(&self, keyspace: &str, table: &str) {
         self.get_counters(keyspace, table)

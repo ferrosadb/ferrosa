@@ -250,7 +250,9 @@ fn responses_ready_together(count: i16) -> Observed {
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
         let mut gate = WorkerGate(Some(release_tx));
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (queued_tx, queued_rx) = std::sync::mpsc::channel();
         workers.spawn(async move {
+            crate::connection::RESPONSE_QUEUED.with(|probe| probe.set(queued_tx).unwrap());
             started_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -277,14 +279,20 @@ fn responses_ready_together(count: i16) -> Observed {
         .expect("every request must be dispatched while the worker is held");
 
         gate.release();
-        // Deliberately block this single-threaded runtime (and with it the
-        // connection loop) until the pool has finished every request. Each
-        // response is then in the loop's channel before the loop runs.
+        // Freeze the connection loop until every response is actually queued.
+        // A worker remains alive between requests, so task exit is only a
+        // disconnect check. This dedicated pool has exactly one OS thread.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while workers.metrics().num_alive_tasks() != 0 {
-            assert!(Instant::now() < deadline, "requests did not finish");
-            std::thread::yield_now();
+        let mut queued = Vec::new();
+        for _ in 0..count {
+            queued.push(
+                queued_rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("request did not queue a response"),
+            );
         }
+        queued.sort_unstable();
+        assert_eq!(queued, (1..=count).collect::<Vec<_>>());
 
         let mut streams = Vec::new();
         for _ in 0..count {
@@ -302,6 +310,13 @@ fn responses_ready_together(count: i16) -> Observed {
             .await
             .expect("connection must close after its client")
             .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while workers.metrics().num_alive_tasks() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("idle workers must exit after disconnect");
         observed
     })
 }

@@ -46,6 +46,7 @@ use ferrosa_sql::{
     InsertStmt, MapCatalog, OnConflict, QueryResult, Returning, Row, ScalarExpr, ScalarItem,
     ScalarValue, SelectStmt, SetExpr, Statement, Term, UpdateStmt, Value as SqlValue,
 };
+use ferrosa_storage::column_layout::{ColumnLayout, ReadPartition};
 use ferrosa_storage::{Mutation, StorageEngine};
 
 use crate::messages::{BackendMessage, FieldDescription};
@@ -1977,6 +1978,9 @@ fn encode_scalar_into(
 }
 
 #[cfg(test)]
+thread_local! { pub(crate) static INSERT_SETUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
 mod direct_row_tests {
     use super::*;
 
@@ -2056,8 +2060,24 @@ mod direct_row_tests {
 /// `Error::is_backpressure()` is the shared classifier (it covers
 /// `ferrosa_common::ErrorKind::Overloaded` and the disk-reserve refusal), so this stays in step with
 /// the CQL front end rather than re-deciding what counts as backpressure.
+/// A read that could not say which columns its cells use answers like a write
+/// that met an `ALTER`; any other failure is a storage error.
+fn read_error_response(error: &ferrosa_common::Error) -> BackendMessage {
+    match error.kind() {
+        ferrosa_common::ErrorKind::SchemaChanged { .. } => write_error_response(error),
+        _ => error_response("58000", &error.to_string()),
+    }
+}
+
 pub(crate) fn write_error_response(error: &ferrosa_common::Error) -> BackendMessage {
-    if error.is_backpressure() {
+    if matches!(
+        error.kind(),
+        ferrosa_common::ErrorKind::SchemaChanged { .. }
+    ) {
+        // Nothing was written, and the same statement fits once the ALTER is
+        // done: the class PostgreSQL clients already retry.
+        error_response("40001", &format!("could not serialize access: {error}"))
+    } else if error.is_backpressure() {
         // `is_backpressure()` has two branches: the typed `ferrosa_common::ErrorKind::Overloaded`,
         // and a legacy STRING match on `InvalidData` (`starts_with("overloaded:")`)
         // that exists only because the error type is flattened on some paths.
@@ -2601,7 +2621,8 @@ pub(crate) async fn execute_truncate(
             ferrosa_storage::table_tombstone::table_tombstone_key(),
             vec![Arc::new(marker)],
             marked_for_delete_at,
-        );
+        )
+        .planned_under(&ColumnLayout::of_no_columns());
         if let Err(messages) = apply_or_buffer_silent(
             engine,
             schema,
@@ -2637,26 +2658,27 @@ pub(crate) fn commit_mutations<S: crate::txn_write_set::PgWriteSource>(
     let _lifecycle = schema.lifecycle_read();
     source.validate_incarnations(schema)?;
     mvcc.validate_relations(schema, snapshot)?;
-    let changes = prepare_row_changes_from_source(engine, schema, &source)?;
-    // A write reads the row it writes: record each written key row-granularly, so
-    // two transactions writing the SAME key conflict while two writing DISJOINT
-    // keys of one table do NOT (RT-2). The table-level check is retained only for
-    // SCANS, which cannot enumerate their rows.
-    let mut bound_relations = std::collections::HashSet::new();
-    for change in &changes {
-        if bound_relations.insert((&change.table, change.table_id)) {
-            mvcc.bind_relation(snapshot, &change.table, change.table_id)?;
+    let tables = collect_images(engine, schema, &source, false)?;
+    let mut changes = Vec::new();
+    for ((keyspace, table), mut images) in tables {
+        if images.after.is_empty() {
+            continue;
         }
-        mvcc.record_point_read(
-            snapshot,
-            crate::mvcc::RowKey {
-                table: change.table.clone(),
-                table_id: change.table_id,
-                key: change.key.clone(),
-            },
-        );
+        let name: Arc<str> = format!("{keyspace}.{table}").into();
+        let id = images.codec.table_id;
+        mvcc.bind_relation(snapshot, &name, id)?;
+        changes.reserve(images.after.len());
+        for (key, after) in images.after {
+            changes.push(crate::mvcc::LocalChange {
+                table: name.clone(),
+                table_id: id,
+                before: images.before.remove(&key).flatten(),
+                key,
+                after,
+            });
+        }
     }
-    mvcc.commit(snapshot, read_tables, changes, || {
+    mvcc.commit_local(snapshot, read_tables, changes, || {
         // The durable apply reads the write-set as a STREAM: a staged, spilled
         // write-set is decoded one mutation at a time, so the apply never
         // re-materializes the whole set. The source's residency is its own
@@ -2666,108 +2688,52 @@ pub(crate) fn commit_mutations<S: crate::txn_write_set::PgWriteSource>(
     })
 }
 
-/// Build the MVCC row images for a write-set read from a [`WriteSetSource`].
-///
-/// This build materializes the mutation set for [`prepare_row_changes`], which
-/// resolves before-images for touched rows. The materialized set is dropped
-/// before durable apply streams the source again. Bounding row-image preparation
-/// and total retained MVCC state remains a follow-up for FMEA PG-12/#2.
-pub(crate) fn prepare_row_changes_from_source<S: crate::txn_write_set::PgWriteSource>(
+/// Per-table state for local MVCC. Only the first and final images per key
+/// survive the visit, even when the source replays a spilled transaction.
+struct LocalImages {
+    codec: TableCodec,
+    before: std::collections::HashMap<Vec<SqlValue>, Option<Row>>,
+    after: std::collections::HashMap<Vec<SqlValue>, Option<Row>>,
+    partitions: std::collections::HashMap<Vec<SqlValue>, Vec<u8>>,
+}
+
+/// Fold borrowed mutations in append order. Durable apply replays the source
+/// separately. MVCC still retains images proportional to distinct keys.
+fn collect_images<S: crate::txn_write_set::PgWriteSource>(
     engine: &StorageEngine,
     schema: &Schema,
     source: &S,
-) -> Result<Vec<RowChange>, MvccCommitError> {
+    include_partition_keys: bool,
+) -> Result<std::collections::HashMap<TableKey, LocalImages>, MvccCommitError> {
     let _lifecycle = schema.lifecycle_read();
     source.validate_incarnations(schema)?;
-    let mut mutations: Vec<Mutation> = Vec::with_capacity(source.mutation_count());
+    let mut tables = std::collections::HashMap::new();
+    let mut names = TableKeyCache { current: None };
     source
         .for_each_mutation(&mut |mutation| {
-            mutations.push(mutation.clone());
-            Ok(())
-        })
-        .map_err(MvccCommitError::Storage)?;
-    prepare_row_changes(engine, schema, &mutations)
-}
-
-/// Build MVCC row images before a distributed commit applies the mutations.
-pub(crate) fn prepare_row_changes(
-    engine: &StorageEngine,
-    schema: &Schema,
-    mutations: &[Mutation],
-) -> Result<Vec<RowChange>, MvccCommitError> {
-    if mutations.is_empty() {
-        return Ok(Vec::new());
-    }
-    (|| {
-        let mut table_rows: std::collections::HashMap<
-            (String, String),
-            std::collections::HashMap<Vec<SqlValue>, Option<Row>>,
-        > = std::collections::HashMap::new();
-        let mut before_rows: std::collections::HashMap<
-            (String, String),
-            std::collections::HashMap<Vec<SqlValue>, Option<Row>>,
-        > = std::collections::HashMap::new();
-        let mut partition_keys: std::collections::HashMap<Vec<SqlValue>, Vec<u8>> =
-            std::collections::HashMap::new();
-        let mut touched_tables = std::collections::HashSet::new();
-        // One decode projection per table, not one per row: `read_row_image` used
-        // to rebuild the declared names, parsed types and key indices on every
-        // call, which a 1.1M-row commit paid 1.1M times.
-        let mut codecs: std::collections::HashMap<(String, String), TableCodec> =
-            std::collections::HashMap::new();
-        for mutation in mutations {
-            let table = (mutation.keyspace.clone(), mutation.table.clone());
-            touched_tables.insert(table.clone());
-            if !codecs.contains_key(&table) {
-                codecs.insert(
-                    table.clone(),
-                    TableCodec::build(&mutation.keyspace, &mutation.table, schema)
+            let name = names.key_for(&mutation.keyspace, &mutation.table);
+            let images = match tables.entry(name) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(LocalImages {
+                    codec: TableCodec::build(&mutation.keyspace, &mutation.table, schema)
                         .map_err(ferrosa_common::Error::InvalidData)?,
-                );
-            }
-            let codec = codecs
-                .get(&table)
-                .expect("codec was just inserted for this table");
-            for row in &mutation.rows {
-                let before = crate::storage_provider::read_row_image(
-                    engine,
-                    codec,
-                    mutation,
-                    &row.clustering,
-                )
-                .map_err(|error| {
-                    ferrosa_common::Error::InvalidData(format!("read before image failed: {error}"))
-                })?;
-                if let Some((key, image)) = before {
-                    partition_keys.insert(key.clone(), mutation.key.key.as_bytes().to_vec());
-                    table_rows
-                        .entry(table.clone())
-                        .or_default()
-                        .insert(key.clone(), Some(image.clone()));
-                    before_rows
-                        .entry(table.clone())
-                        .or_default()
-                        .insert(key, Some(image));
-                }
-            }
-        }
-        for (keyspace, table) in touched_tables {
-            let codec = codecs
-                .get(&(keyspace.clone(), table.clone()))
-                .expect("a touched table always has a codec");
-            let overlay = table_rows
-                .entry((keyspace.clone(), table.clone()))
-                .or_default();
+                    before: Default::default(),
+                    after: Default::default(),
+                    partitions: Default::default(),
+                }),
+            };
             crate::storage_provider::apply_pending_writes_with_partition_keys(
                 engine,
-                codec,
-                &keyspace,
-                &table,
-                overlay,
-                mutations.iter(),
+                &images.codec,
+                &mutation.keyspace,
+                &mutation.table,
+                &mut images.after,
+                std::iter::once(mutation),
                 crate::storage_provider::ApplyOutputs {
-                    partition_keys: Some(&mut partition_keys),
-                    before_images: None,
+                    partition_keys: include_partition_keys.then_some(&mut images.partitions),
+                    // The overlay captures absence too, so a repeated key always
+                    // builds on its own last write and preserves its original image.
+                    before_images: Some(&mut images.before),
                     before_cache: None,
                 },
             )
@@ -2775,31 +2741,41 @@ pub(crate) fn prepare_row_changes(
                 ferrosa_common::Error::InvalidData(format!(
                     "build transaction row image failed: {error}"
                 ))
-            })?;
+            })
+        })
+        .map_err(MvccCommitError::Storage)?;
+
+    Ok(tables)
+}
+
+/// Reference encoder for tests comparing local row images with the streaming
+/// Accord wire encoder. Only this comparison needs physical partition keys.
+#[cfg(test)]
+pub(crate) fn prepare_row_changes_from_source<S: crate::txn_write_set::PgWriteSource>(
+    engine: &StorageEngine,
+    schema: &Schema,
+    source: &S,
+) -> Result<Vec<RowChange>, MvccCommitError> {
+    let tables = collect_images(engine, schema, source, true)?;
+    let mut changes = Vec::new();
+    for ((keyspace, table), mut images) in tables {
+        changes.reserve(images.after.len());
+        for (key, after) in images.after {
+            changes.push(RowChange {
+                table: format!("{keyspace}.{table}"),
+                table_id: images.codec.table_id,
+                partition_key: images.partitions.remove(&key).ok_or_else(|| {
+                    MvccCommitError::Storage(ferrosa_common::Error::InvalidData(
+                        "could not map PostgreSQL row version to its partition".to_string(),
+                    ))
+                })?,
+                before: images.before.remove(&key).flatten(),
+                key,
+                after,
+            });
         }
-        let mut changes = Vec::new();
-        for ((keyspace, table), after_rows) in table_rows {
-            let before = before_rows
-                .remove(&(keyspace.clone(), table.clone()))
-                .unwrap_or_default();
-            for (key, after) in after_rows {
-                changes.push(RowChange {
-                    table: format!("{keyspace}.{table}"),
-                    table_id: codecs[&(keyspace.clone(), table.clone())].table_id,
-                    partition_key: partition_keys.get(&key).cloned().ok_or_else(|| {
-                        ferrosa_common::Error::InvalidData(
-                            "could not map PostgreSQL row version to its partition".to_string(),
-                        )
-                    })?,
-                    before: before.get(&key).cloned().unwrap_or(None),
-                    key,
-                    after,
-                });
-            }
-        }
-        Ok(changes)
-    })()
-    .map_err(MvccCommitError::Storage)
+    }
+    Ok(changes)
 }
 
 /// Table identity used to key the per-table codec/overlay caches of
@@ -2842,7 +2818,7 @@ impl TableKeyCache {
 /// copies). The sink is where backpressure lives: an `Err` aborts the build and propagates
 /// unchanged, never a silent drop.
 ///
-/// The former shape called [`prepare_row_changes`], which built whole-table images
+/// The former shape called `prepare_row_changes_from_source`, which built whole-table images
 /// (`table_rows`, a duplicated `before_rows`, a global `partition_keys`) and returned them
 /// as a `Vec<RowChange>` — one entry per row, each carrying its before *and* after image —
 /// which the caller then re-grouped into a `changes_by_partition` map. For the
@@ -2858,7 +2834,7 @@ impl TableKeyCache {
 /// + the overlay), never O(rows x copies).
 ///
 /// The emitted `TransactionWrite` order matches the input mutation order, and the
-/// per-partition metadata is identical to `prepare_row_changes`-then-group for a write-set
+/// per-partition metadata is identical to `prepare_row_changes_from_source`-then-group for a write-set
 /// whose SQL keys are distinct — the transactional `COPY` case, and every case except a
 /// transaction that writes one key twice, where this streams each intermediate row image
 /// rather than only the final one (a duplicate-key write-set is last-write-wins at the MVCC
@@ -2891,8 +2867,11 @@ where
     let _lifecycle = schema.lifecycle_read();
     source.validate_incarnations(schema)?;
     let mut builder = AccordWriteSetBuilder::new(engine, schema, row_keys);
-    let mut pending: Vec<Mutation> =
-        Vec::with_capacity(AccordWriteSetBuilder::BEFORE_IMAGE_PREFETCH_CHUNK);
+    let mut pending: Vec<Mutation> = Vec::with_capacity(
+        source
+            .mutation_count()
+            .min(AccordWriteSetBuilder::BEFORE_IMAGE_PREFETCH_CHUNK),
+    );
     source
         .for_each_owned_mutation(&mut |mutation| {
             pending.push(mutation);
@@ -3040,13 +3019,18 @@ impl<'a> AccordWriteSetBuilder<'a> {
 
         while let Some(mutation) = chunk.pop_front() {
             let table = self.table_keys.key_for(&mutation.keyspace, &mutation.table);
-            // Reuse the ONE buffer: `clear` + `resize` to this mutation's exact
-            // `serialized_size` writes exactly what a fresh zeroed buffer would, so a
+            // Reuse the ONE buffer: it is cleared and resized to this mutation's exact
+            // size, which writes exactly what a fresh zeroed buffer would, so a
             // previous (larger) mutation's tail can never leak into this frame.
-            self.bytes.clear();
-            self.bytes.resize(mutation.serialized_size(), 0);
+            //
+            // The columns travel with the rows: the frame goes to replicas that may
+            // not have applied the same ALTERs.
+            let columns = engine.column_layout(&ferrosa_storage::TableId::new(
+                &mutation.keyspace,
+                &mutation.table,
+            ))?;
             let serialize_started = self.profile.then(std::time::Instant::now);
-            mutation.serialize_into(&mut self.bytes);
+            mutation.serialize_with_layout_into(&columns, &mut self.bytes);
             if let Some(started) = serialize_started {
                 self.serialize_ns +=
                     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -3656,6 +3640,8 @@ pub(crate) async fn execute_insert(
         result_formats,
     } = returning_opts;
 
+    #[cfg(test)]
+    INSERT_SETUPS.set(INSERT_SETUPS.get() + 1);
     let ks = ins.table.schema.as_deref().unwrap_or(default_schema);
     let snap = schema.snapshot();
     let meta = match snap.tables.get(&(ks.to_string(), ins.table.table.clone())) {
@@ -3700,6 +3686,8 @@ pub(crate) async fn execute_insert(
             .partition_key
             .iter()
             .any(|c| is_synthetic_key_column(c));
+    let duplicate_table =
+        refuse_duplicates.then(|| ferrosa_storage::TableId::new(ks, &ins.table.table));
     let mut affected: usize = 0;
     // The statement's own tag: one INSERT of N rows, not N INSERTs of one.
     let mut combined_returning: Option<QueryResult> = None;
@@ -3727,26 +3715,45 @@ pub(crate) async fn execute_insert(
         jsonb_limits,
     };
 
+    let columns_planned = match planned_columns(meta) {
+        Ok(columns) => columns,
+        Err(msg) => return vec![msg],
+    };
     // D13: the column names every trigger image of this statement shares.
     let column_names = crate::procedural::triggers::column_names(meta);
+    // Supplied columns and compiled defaults are fixed for this statement.
+    // Every slot is overwritten on every row, including explicit NULLs.
+    // A trigger may take the SQL image, in which case the next row repopulates it.
+    let mut col_values = HashMap::with_capacity(columns.len());
+    let mut sql_values = HashMap::with_capacity(columns.len());
+    let mut targets = Vec::with_capacity(columns.len());
+    let has_fk = !crate::pg_fk::recorded(meta).is_empty();
+    let mut regular_cells = Vec::with_capacity(columns.len());
+    let mut pk_values = Vec::with_capacity(meta.partition_key.len());
+    let mut ck_values = Vec::with_capacity(meta.clustering_key.len());
+    #[cfg(test)]
+    MAP_ALLOCATIONS.set(
+        MAP_ALLOCATIONS.get()
+            + usize::from(col_values.capacity() != 0)
+            + usize::from(sql_values.capacity() != 0),
+    );
     for row_index in 0..ins.rows.len() {
-        // Resolve THIS row's named columns (per CQL type), substituting bound params;
-        // collect regular/static cells by storage index, the CQL values by name for key
-        // ordering, and the SQL values by name for RETURNING.
-        //
-        // These MUST be built per row. Declaring them outside the loop lets
-        // `regular_cells` accumulate every earlier row's cells, so row 2 carries row
-        // 1's values as well — a row-count assertion does not catch that, which is
-        // exactly how the first attempt shipped a defect.
-        let mut col_values: HashMap<String, CqlValue> = HashMap::new();
-        let mut sql_values: HashMap<String, SqlValue> = HashMap::new();
-        let mut regular_cells: Vec<(u16, CqlValue)> = Vec::new();
+        regular_cells.clear();
+        pk_values.clear();
+        ck_values.clear();
         for (i, col_name) in columns.iter().enumerate() {
-            let (col_meta, sql_value, value) = match resolve_dml_value(
+            // Bind lazily in input order, preserving which error wins on row one.
+            if targets.len() == i {
+                let target = match bind_dml_column(meta, schema, ks, &ins.table.table, col_name) {
+                    Ok(target) => target,
+                    Err(error) => return vec![error],
+                };
+                targets.push((target, meta.storage_column_index(col_name)));
+            }
+            let (target, storage_index) = &targets[i];
+            let (_, sql_value, value) = match resolve_bound_dml_value(
                 meta,
                 schema,
-                ks,
-                &ins.table.table,
                 col_name,
                 &ins.rows[row_index][i],
                 ParamCtx {
@@ -3754,15 +3761,11 @@ pub(crate) async fn execute_insert(
                     params,
                     jsonb_limits,
                 },
+                target,
             ) {
                 Ok(r) => r,
                 Err(msg) => return vec![msg],
             };
-            if matches!(col_meta.kind, ColumnKind::Regular | ColumnKind::Static) {
-                if let Some(idx) = meta.storage_column_index(col_name) {
-                    regular_cells.push((idx, value.clone()));
-                }
-            }
             // RETURNING reports the value as stored (a `timestamp` cell keeps
             // milliseconds), not as supplied; NULL stays NULL.
             let stored = if sql_value.is_null() {
@@ -3773,8 +3776,16 @@ pub(crate) async fn execute_insert(
                     Err(e) => return vec![error_response("XX000", &e)],
                 }
             };
-            col_values.insert(col_name.clone(), value);
-            sql_values.insert(col_name.clone(), stored);
+            if let Some(idx) = storage_index {
+                // Only foreign-key validation also needs regular cells by name.
+                if has_fk {
+                    crate::insert_defaults::set_slot(&mut col_values, col_name, value.clone());
+                }
+                regular_cells.push((*idx, value));
+            } else {
+                crate::insert_defaults::set_slot(&mut col_values, col_name, value);
+            }
+            crate::insert_defaults::set_slot(&mut sql_values, col_name, stored);
         }
         // Fill the omitted columns BEFORE the constraint check judges the row.
         let mut fill = crate::insert_defaults::RowFill {
@@ -3787,17 +3798,9 @@ pub(crate) async fn execute_insert(
         }
         // Every NOT NULL column must have been given a non-NULL value (Lean
         // `Ferrosa.Sql.Constraint.admitted_writes_preserve_constraints`).
-        let typed: Result<HashMap<String, SqlValue>, BackendMessage> = col_values
-            .iter()
-            .map(|(name, value)| {
-                crate::storage_provider::cql_to_value(value)
-                    .map(|v| (name.clone(), v)) // the check row needs its own key
-                    .map_err(|e| error_response("XX000", &e))
-            })
-            .collect();
-        if let Err(violation) =
-            typed.and_then(|row| crate::pg_constraint::check_row(schema, meta, &row))
-        {
+        // Both explicit fields and defaults already hold the storage-normalized
+        // SQL value. Check the same image that RETURNING and triggers observe.
+        if let Err(violation) = crate::pg_constraint::check_row(schema, meta, &sql_values) {
             return vec![violation];
         }
 
@@ -3806,17 +3809,18 @@ pub(crate) async fn execute_insert(
         // the read set a serializable COMMIT validates — a concurrent parent delete bumps the
         // parent's table epoch and fails that commit (`mvcc::validate_snapshot`). A NULL
         // referencing value satisfies MATCH SIMPLE and is skipped, as in PostgreSQL.
-        if let Err((code, message)) =
-            crate::pg_fk::check_child_row(engine, schema, meta, &col_values)
-        {
-            return vec![error_response(&code, &message)];
+        if has_fk {
+            if let Err((code, message)) =
+                crate::pg_fk::check_child_row(engine, schema, meta, &col_values)
+            {
+                return vec![error_response(&code, &message)];
+            }
         }
 
         // Partition-key and clustering values in key order — all required for INSERT.
-        let mut pk_values = Vec::with_capacity(meta.partition_key.len());
         for name in &meta.partition_key {
-            match col_values.get(name) {
-                Some(v) => pk_values.push(v.clone()),
+            match col_values.get_mut(name) {
+                Some(v) => pk_values.push(std::mem::replace(v, CqlValue::Null)),
                 // The synthetic key is ferrosa's own: the client never supplies it, because
                 // it is filtered out of `SELECT *` and of the column list it was given. Mint
                 // one for this row instead of demanding a column the user cannot see.
@@ -3831,10 +3835,9 @@ pub(crate) async fn execute_insert(
                 }
             }
         }
-        let mut ck_values = Vec::new();
         for (name, _order) in &meta.clustering_key {
-            match col_values.get(name) {
-                Some(v) => ck_values.push(v.clone()),
+            match col_values.get_mut(name) {
+                Some(v) => ck_values.push(std::mem::replace(v, CqlValue::Null)),
                 None => {
                     return vec![error_response(
                         "23502",
@@ -3848,7 +3851,7 @@ pub(crate) async fn execute_insert(
             return vec![error];
         }
 
-        if refuse_duplicates {
+        if let Some(table_id) = &duplicate_table {
             let row = ConflictKey {
                 pk: &pk_values,
                 ck: &ck_values,
@@ -3858,7 +3861,7 @@ pub(crate) async fn execute_insert(
                 engine,
                 schema,
                 meta,
-                ks,
+                table_id,
                 &row,
                 &mut claimed,
                 txn.as_deref_mut(),
@@ -3936,7 +3939,11 @@ pub(crate) async fn execute_insert(
             Ok(k) => k,
             Err(e) => return vec![error_response("22000", &e.to_string())],
         };
-        let row = ferrosa_row_bridge::build_row(&regular_cells, &ck_values, timestamp, None);
+        let row_key = match row_key(meta, &ck_values) {
+            Ok(row_key) => row_key,
+            Err(error) => return vec![error],
+        };
+        let row = ferrosa_row_bridge::build_row(&regular_cells, row_key, timestamp, None);
         mutations.push(PgWrite(
             Mutation::new(
                 ks.to_string(),
@@ -3944,7 +3951,8 @@ pub(crate) async fn execute_insert(
                 key,
                 vec![Arc::new(row)],
                 timestamp,
-            ),
+            )
+            .planned_under(&columns_planned),
             meta.id,
         ));
         // D13: a table with triggers queues this row's event for the statement's end.
@@ -3953,7 +3961,10 @@ pub(crate) async fn execute_insert(
                 keyspace: ks.to_string(),
                 table: ins.table.table.clone(), // the event outlives the borrowed statement
                 op: crate::procedural::triggers::RowOp::Insert,
-                new: crate::procedural::triggers::shared_image(&column_names, sql_values)?,
+                new: crate::procedural::triggers::shared_image(
+                    &column_names,
+                    std::mem::take(&mut sql_values),
+                )?,
                 old: None,
             })
         }) {
@@ -4071,7 +4082,7 @@ fn refuse_duplicate_key(
     engine: &StorageEngine,
     schema: &Schema,
     meta: &ferrosa_schema::TableMetadata,
-    ks: &str,
+    table_id: &ferrosa_storage::TableId,
     row: &ConflictKey<'_>,
     claimed: &mut std::collections::HashSet<Vec<SqlValue>>,
     txn: Option<&mut TxnWriteSet>,
@@ -4082,15 +4093,15 @@ fn refuse_duplicate_key(
         .chain(row.ck)
         .map(|v| crate::storage_provider::cql_to_value(v).map_err(|e| error_response("22000", &e)))
         .collect::<Result<Vec<_>, _>>()?;
-    let repeated = !claimed.insert(key.clone());
-    if !repeated {
+    if !claimed.contains(&key) {
         let existing =
-            read_current_row_for_update(engine, schema, ks, &meta.name, row.pk, row.ck, txn, None)?;
+            read_current_row_in_table(engine, schema, table_id, row.pk, row.ck, txn, None)?;
         if existing.is_none() {
+            claimed.insert(key);
             return Ok(());
         }
     }
-    Err(unique_violation(ks, meta, &key))
+    Err(unique_violation(&table_id.keyspace, meta, &key))
 }
 
 /// PostgreSQL's `23505` for a duplicate primary key: the `<table>_pkey` constraint, and
@@ -4758,21 +4769,56 @@ fn resolve_dml_value<'a>(
     sv: &ScalarValue,
     bound: ParamCtx<'_>,
 ) -> Result<(&'a ferrosa_schema::ColumnMetadata, SqlValue, CqlValue), BackendMessage> {
+    let column = bind_dml_column(meta, schema, ks, table, col_name)?;
+    resolve_bound_dml_value(meta, schema, col_name, sv, bound, &column)
+}
+
+struct DmlColumn<'a> {
+    meta: &'a ferrosa_schema::ColumnMetadata,
+    ty: CqlType,
+    is_enum: bool,
+}
+
+fn bind_dml_column<'a>(
+    meta: &'a ferrosa_schema::TableMetadata,
+    schema: &Schema,
+    ks: &str,
+    table: &str,
+    col_name: &str,
+) -> Result<DmlColumn<'a>, BackendMessage> {
     let col_meta = meta.columns.get(col_name).ok_or_else(|| {
         error_response(
             "42703",
             &format!("column \"{col_name}\" of relation \"{table}\" does not exist"),
         )
     })?;
+    #[cfg(test)]
+    COLUMN_RESOLUTIONS.set(COLUMN_RESOLUTIONS.get() + 1);
     let cql_type =
         ferrosa_row_bridge::parse_cql_type_in_keyspace(&col_meta.column_type, ks, schema)
             .map_err(|e| error_response("42704", &e.to_string()))?;
+    Ok(DmlColumn {
+        meta: col_meta,
+        ty: cql_type,
+        is_enum: crate::pg_enum::column_enum(meta, col_name).is_some(),
+    })
+}
+
+fn resolve_bound_dml_value<'a>(
+    meta: &ferrosa_schema::TableMetadata,
+    schema: &Schema,
+    col_name: &str,
+    sv: &ScalarValue,
+    bound: ParamCtx<'_>,
+    column: &DmlColumn<'a>,
+) -> Result<(&'a ferrosa_schema::ColumnMetadata, SqlValue, CqlValue), BackendMessage> {
+    let col_meta = column.meta;
     let sql_value = substitute_param(sv, bound.params, bound.timestamp_micros)?;
     crate::pg_constraint::check_column_value(meta, col_name, &sql_value)?;
-    if crate::pg_enum::column_enum(meta, col_name).is_some() {
+    if column.is_enum {
         crate::pg_enum::check_value(&schema.snapshot(), meta, col_name, &sql_value)?;
     }
-    let value = column_value_to_cql(meta, col_name, &sql_value, &cql_type, bound.jsonb_limits)?;
+    let value = column_value_to_cql(meta, col_name, &sql_value, &column.ty, bound.jsonb_limits)?;
     // `char(n)` is fixed width: pad here, at the ONE point every DML value is
     // resolved, so a written value and a compared literal are the same value and
     // `WHERE c = 'ab'` finds the stored `'ab  '` (t_32ad6b5f). Padding on read only
@@ -4798,6 +4844,9 @@ fn pad_char_value(
             "22001",
             &format!("value too long for type character({width}) in column \"{col_name}\""),
         ));
+    }
+    if len == width as usize {
+        return Ok(value);
     }
     let mut padded = s.to_string();
     padded.extend(std::iter::repeat_n(' ', width as usize - len));
@@ -5180,14 +5229,16 @@ fn build_update_mutation(
     let timestamp = dml_timestamp();
     let key = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
         .map_err(|error| error_response("22000", &error.to_string()))?;
-    let row = ferrosa_row_bridge::build_row(&regular_cells, ck_values, timestamp, None);
+    let row =
+        ferrosa_row_bridge::build_row(&regular_cells, row_key(meta, ck_values)?, timestamp, None);
     let mutation = Mutation::new(
         ctx.ks.to_string(),
         ctx.table.to_string(),
         key,
         vec![Arc::new(row)],
         timestamp,
-    );
+    )
+    .planned_under(&planned_columns(meta)?);
     Ok((mutation, assigned_sql))
 }
 
@@ -5663,10 +5714,21 @@ async fn update_rows_by_predicate(
     complete_tag("UPDATE", written)
 }
 
+/// The storage key of the row with these clustering values.
+pub(crate) fn row_key(
+    meta: &ferrosa_schema::metadata::table::TableMetadata,
+    ck_values: &[CqlValue],
+) -> Result<ferrosa_row_bridge::RowKey, BackendMessage> {
+    let names = meta.clustering_key.iter().map(|(name, _)| name.as_str());
+    ferrosa_row_bridge::RowKey::row(names, ck_values)
+        .map_err(|error| error_response("22000", &error.to_string()))
+}
+
 /// Build the storage mutation a resolved-row `DELETE` writes for ONE row.
 pub(crate) fn build_delete_mutation(
     ks: &str,
     table: &str,
+    meta: &ferrosa_schema::metadata::table::TableMetadata,
     pk_values: &[CqlValue],
     ck_values: &[CqlValue],
 ) -> Result<Mutation, BackendMessage> {
@@ -5674,14 +5736,23 @@ pub(crate) fn build_delete_mutation(
     let key = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
         .map_err(|error| error_response("22000", &error.to_string()))?;
     // Empty delete-columns => row-level tombstone.
-    let row = ferrosa_row_bridge::build_delete_row(&[], ck_values, timestamp);
+    let row = ferrosa_row_bridge::build_delete_row(&[], row_key(meta, ck_values)?, timestamp);
     Ok(Mutation::new(
         ks.to_string(),
         table.to_string(),
         key,
         vec![Arc::new(row)],
         timestamp,
-    ))
+    )
+    .planned_under(&ColumnLayout::of_no_columns()))
+}
+
+/// The columns a statement numbers its cells by, from the metadata it took the
+/// numbers from.
+pub(crate) fn planned_columns(
+    meta: &ferrosa_schema::TableMetadata,
+) -> Result<Arc<ColumnLayout>, BackendMessage> {
+    ColumnLayout::for_table(meta).map_err(|error| write_error_response(&error))
 }
 
 /// Write ONE resolved-row `DELETE`; `Err` carries the error response(s) to send.
@@ -5728,8 +5799,9 @@ async fn apply_delete_row(
     {
         return Err(vec![error_response(&code, &message)]);
     }
-    let mutation = build_delete_mutation(ctx.ks, ctx.table, &row.pk_values, &row.ck_values)
-        .map_err(|message| vec![message])?;
+    let mutation =
+        build_delete_mutation(ctx.ks, ctx.table, ctx.meta, &row.pk_values, &row.ck_values)
+            .map_err(|message| vec![message])?;
     apply_or_buffer_silent(
         ctx.engine,
         ctx.schema,
@@ -6001,6 +6073,7 @@ pub(crate) async fn execute_update(
     // aborts the statement (40001) instead of being overwritten.
     let fetched = match fetch_keyed_row(
         cluster_read.as_ref(),
+        engine,
         schema,
         ks,
         table,
@@ -6013,14 +6086,14 @@ pub(crate) async fn execute_update(
         Err(error) => return vec![error],
     };
     let current = match matching_keyed_row(
-        &KeyedRow {
+        KeyedRow {
             engine,
             schema,
             meta,
             ks,
             table,
             jsonb_limits,
-            fetched: fetched.as_ref().map(Option::as_ref),
+            fetched,
         },
         &pk_values,
         &ck_values,
@@ -6083,7 +6156,7 @@ struct KeyedRow<'a> {
     jsonb_limits: &'a ferrosa_jsonb::Limits,
     /// The committed row as the cluster read returned it ([`fetch_keyed_row`]);
     /// `None` reads this node's storage (standalone).
-    fetched: Option<Option<&'a ferrosa_sstable::types::Partition>>,
+    fetched: Option<Option<ReadPartition>>,
 }
 
 /// The committed row a keyed `UPDATE`/`DELETE` addresses, read through the cluster.
@@ -6101,14 +6174,13 @@ struct KeyedRow<'a> {
 /// local fallback.
 async fn fetch_keyed_row(
     cluster_read: Option<&Arc<dyn crate::RangeRead>>,
+    engine: &StorageEngine,
     schema: &Schema,
     ks: &str,
     table: &str,
     pk_values: &[CqlValue],
     ck_values: &[CqlValue],
-) -> Result<Option<Option<ferrosa_sstable::types::Partition>>, BackendMessage> {
-    use futures::StreamExt;
-
+) -> Result<Option<Option<ReadPartition>>, BackendMessage> {
     let Some(reader) = cluster_read else {
         return Ok(None);
     };
@@ -6132,10 +6204,32 @@ async fn fetch_keyed_row(
         .map_err(|e| error_response("22000", &e.to_string()))?;
     let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
     let table_id = ferrosa_storage::TableId::new(ks, table);
-    let mut stream = reader
-        .stream_key(&table_id, &decorated, cl, &strategy)
+    let (partition, columns) = engine
+        .read_with_layout_async(&table_id, || async {
+            let read =
+                stream_keyed_row(&**reader, &table_id, &decorated, &clustering, cl, &strategy);
+            Ok::<_, ferrosa_common::Error>(read.await)
+        })
         .await
-        .map_err(refused)?;
+        .map_err(|error| read_error_response(&error))?;
+    let partition = partition.map_err(refused)?;
+    Ok(Some(
+        partition.map(|partition| ReadPartition { partition, columns }),
+    ))
+}
+
+/// The partition at `key` narrowed to the row at `clustering`.
+async fn stream_keyed_row(
+    reader: &dyn crate::RangeRead,
+    table_id: &ferrosa_storage::TableId,
+    decorated: &ferrosa_common::DecoratedKey,
+    clustering: &[u8],
+    cl: ferrosa_cluster::consistency::ConsistencyLevel,
+    strategy: &ferrosa_cluster::ring::strategy::ReplicationStrategy,
+) -> Result<Option<ferrosa_sstable::types::Partition>, String> {
+    use futures::StreamExt;
+
+    let mut stream = reader.stream_key(table_id, decorated, cl, strategy).await?;
     let mut found: Option<ferrosa_sstable::types::Partition> = None;
     while let Some(item) = stream.next().await {
         let ferrosa_sstable::types::Partition {
@@ -6143,8 +6237,8 @@ async fn fetch_keyed_row(
             deletion,
             static_row,
             rows,
-        } = item.map_err(refused)?;
-        if key != decorated {
+        } = item?;
+        if key != *decorated {
             continue;
         }
         let rows: Vec<_> = rows
@@ -6163,7 +6257,7 @@ async fn fetch_keyed_row(
             found = Some(narrowed);
         }
     }
-    Ok(Some(found))
+    Ok(found)
 }
 
 /// The row a `WHERE` naming the full storage key addresses, as `name -> value`, if it
@@ -6174,7 +6268,7 @@ async fn fetch_keyed_row(
 /// with the open transaction's own writes overlaid, so a statement sees its
 /// transaction's earlier writes.
 fn matching_keyed_row(
-    target: &KeyedRow<'_>,
+    target: KeyedRow<'_>,
     pk_values: &[CqlValue],
     ck_values: &[CqlValue],
     predicate: &std::collections::HashMap<String, CqlValue>,
@@ -6242,22 +6336,44 @@ pub(crate) fn read_current_row_for_update(
     pk_values: &[CqlValue],
     ck_values: &[CqlValue],
     txn: Option<&mut TxnWriteSet>,
-    fetched: Option<Option<&ferrosa_sstable::types::Partition>>,
+    fetched: Option<Option<ReadPartition>>,
 ) -> Result<Option<Row>, BackendMessage> {
+    read_current_row_in_table(
+        engine,
+        schema,
+        &ferrosa_storage::TableId::new(ks, table),
+        pk_values,
+        ck_values,
+        txn,
+        fetched,
+    )
+}
+
+fn read_current_row_in_table(
+    engine: &StorageEngine,
+    schema: &Schema,
+    table_id: &ferrosa_storage::TableId,
+    pk_values: &[CqlValue],
+    ck_values: &[CqlValue],
+    txn: Option<&mut TxnWriteSet>,
+    fetched: Option<Option<ReadPartition>>,
+) -> Result<Option<Row>, BackendMessage> {
+    let ks = table_id.keyspace();
+    let table = table_id.table();
     use std::collections::HashMap;
 
     // A miss in the private COPY batch rules out pending writes only. Always
     // probe committed storage, even when the client sends a row per frame.
     let decorated = ferrosa_row_bridge::build_decorated_key(pk_values, &[])
         .map_err(|e| error_response("22000", &e.to_string()))?;
-    // The SQL key tuple the write-set overlay is keyed by: pk ++ ck, in key order.
-    let mut key: Vec<SqlValue> = Vec::with_capacity(pk_values.len() + ck_values.len());
-    for v in pk_values.iter().chain(ck_values.iter()) {
+    // Preserve key conversion errors even on a storage miss. A single
+    // component fits inline and can probe the overlay as a borrowed slice.
+    let mut key = smallvec::SmallVec::<[SqlValue; 1]>::new();
+    for v in pk_values.iter().chain(ck_values) {
         key.push(
             crate::storage_provider::cql_to_value(v).map_err(|e| error_response("22000", &e))?,
         );
     }
-
     // Rows this transaction has already written, merged over their committed base —
     // so an earlier `UPDATE` in the same transaction is seen, not the stale base.
     let mut overlay: HashMap<Vec<SqlValue>, Option<Row>> = HashMap::new();
@@ -6284,27 +6400,30 @@ pub(crate) fn read_current_row_for_update(
         })?;
     }
 
-    let row: Option<Row> = if let Some(found) = overlay.get(&key) {
-        found.clone()
-    } else {
+    if let Some(found) = overlay.remove(key.as_slice()) {
+        return Ok(found);
+    }
+    let row = {
         // Not written by this transaction: the committed row. A cluster deployment has
         // already read it through the ring (`fetched`); otherwise this node's storage
         // is the complete answer.
-        let partition = match fetched {
-            Some(found) => found.cloned(),
+        let found = match fetched {
+            Some(found) => found,
             None => {
                 let clustering = ferrosa_row_bridge::encode_clustering(ck_values);
-                let table_id = ferrosa_storage::TableId::new(ks, table);
-                engine
-                    .read_clustering_row(&table_id, &decorated, &clustering)
-                    .map_err(|e| error_response("58000", &e.to_string()))?
+                let (partition, columns) = engine
+                    .read_with_layout(table_id, || {
+                        engine.read_clustering_row(table_id, &decorated, &clustering)
+                    })
+                    .map_err(|e| read_error_response(&e))?;
+                partition.map(|partition| ReadPartition { partition, columns })
             }
         };
-        match partition {
-            Some(partition) => {
+        match found {
+            Some(found) => {
                 let codec = TableCodec::build(ks, table, schema)
                     .map_err(|e| error_response("58000", &e))?;
-                crate::storage_provider::partition_row_image(&codec, ks, table, &partition)
+                crate::storage_provider::partition_row_image(&codec, ks, table, found)
                     .map_err(|e| error_response("58000", &e))?
                     .map(|(_, row)| row)
             }
@@ -6595,6 +6714,7 @@ pub(crate) async fn execute_delete(
     // equalities reject, is `DELETE 0` and writes no tombstone.
     let fetched = match fetch_keyed_row(
         cluster_read.as_ref(),
+        engine,
         schema,
         ks,
         table,
@@ -6607,14 +6727,14 @@ pub(crate) async fn execute_delete(
         Err(error) => return vec![error],
     };
     let row = match matching_keyed_row(
-        &KeyedRow {
+        KeyedRow {
             engine,
             schema,
             meta,
             ks,
             table,
             jsonb_limits,
-            fetched: fetched.as_ref().map(Option::as_ref),
+            fetched,
         },
         &pk_values,
         &ck_values,
@@ -6633,7 +6753,7 @@ pub(crate) async fn execute_delete(
         return vec![error_response(&code, &message)];
     }
 
-    let mutation = match build_delete_mutation(ks, table, &pk_values, &ck_values) {
+    let mutation = match build_delete_mutation(ks, table, meta, &pk_values, &ck_values) {
         Ok(mutation) => mutation,
         Err(msg) => return vec![msg],
     };
@@ -9403,6 +9523,88 @@ mod txn_buffer_tests {
         }
     }
 
+    /// Creates the table, then reports the DDL as unconfirmed: what the cluster
+    /// path does when its limit expires just after the apply.
+    struct AppliedThenUnconfirmed<'a> {
+        schema: &'a Schema,
+        /// The id the table gets, when another client's CREATE is the one applied.
+        others_id: Option<uuid::Uuid>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ddl::DdlExecutor for AppliedThenUnconfirmed<'_> {
+        async fn create_table(&self, mut table: TableMetadata) -> Result<(), String> {
+            if let Some(id) = self.others_id {
+                table.id = id;
+            }
+            self.schema
+                .create_table_internal(table)
+                .map_err(|e| e.to_string())?;
+            Err("DDL proposal not agreed".to_string())
+        }
+        async fn drop_table(&self, _keyspace: &str, _table: &str) -> Result<(), String> {
+            Err("not used".to_string())
+        }
+        async fn alter_table(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+            _updates: ferrosa_schema::TableUpdates,
+        ) -> Result<(), String> {
+            Err("not used".to_string())
+        }
+        async fn create_index(
+            &self,
+            _keyspace: &str,
+            _table: &str,
+            _name: &str,
+            _columns: &[String],
+        ) -> Result<(), String> {
+            Err("not used".to_string())
+        }
+    }
+
+    async fn create_unconfirmed(others_id: Option<uuid::Uuid>) -> Vec<BackendMessage> {
+        let schema = schema_with_kv();
+        let ddl = AppliedThenUnconfirmed {
+            schema: &schema,
+            others_id,
+        };
+        let sql = "CREATE TABLE fresh (id int PRIMARY KEY)";
+        let Ok(Statement::CreateTable(stmt)) = ferrosa_sql::parse_statement(sql) else {
+            panic!("expected CreateTable");
+        };
+        crate::ddl::execute_create_table(
+            crate::ddl::DdlEnv {
+                executor: Some(&ddl),
+                schema: &schema,
+                view: schema.snapshot(),
+                default_schema: "public",
+                probe: None,
+            },
+            &stmt,
+        )
+        .await
+    }
+
+    /// t_3c5eef9f. The client must not be told that the table it has just created
+    /// "already exists": it would take its own table for someone else's.
+    #[tokio::test]
+    async fn a_create_table_that_was_applied_is_not_answered_already_exists() {
+        let msgs = create_unconfirmed(None).await;
+        assert!(
+            matches!(&msgs[..], [BackendMessage::CommandComplete { tag }] if tag == "CREATE TABLE"),
+            "this statement created the table: {msgs:?}"
+        );
+    }
+
+    /// The table in the schema is another client's: that is a name clash.
+    #[tokio::test]
+    async fn a_create_table_that_lost_to_another_client_is_answered_already_exists() {
+        let msgs = format!("{:?}", create_unconfirmed(Some(uuid::Uuid::new_v4())).await);
+        assert!(msgs.contains("42P07"), "{msgs}");
+    }
+
     fn alter(sql: &str) -> ferrosa_sql::AlterTableStmt {
         match ferrosa_sql::parse_statement(sql) {
             Ok(Statement::AlterTable(a)) => *a,
@@ -10141,7 +10343,12 @@ mod txn_buffer_tests {
                 (0u16, CqlValue::Text(k.into())),
                 (1u16, CqlValue::Text(v.into())),
             ];
-            let row = ferrosa_row_bridge::build_row(&cells, &[], 1, None);
+            let row = ferrosa_row_bridge::build_row(
+                &cells,
+                ferrosa_row_bridge::RowKey::partition(),
+                1,
+                None,
+            );
             mutations.push(Mutation::new(
                 "public".into(),
                 "kv".into(),
@@ -10166,6 +10373,117 @@ mod txn_buffer_tests {
     }
 
     #[tokio::test]
+    async fn copy_cost_metadata_lookups_are_allocation_free() {
+        let (_dir, engine, schema) = new_engine_and_schema().await;
+        let mut meta = schema.snapshot().tables[&("public".into(), "kv".into())].clone();
+        let name = "naïve";
+        let (k, v) = crate::pg_constraint::not_null_extension(name);
+        meta.extensions.insert(k, v);
+        meta.extensions.insert(
+            crate::pg_types::column_type_key(name),
+            crate::pg_types::TIMESTAMPTZ_MARKER.into(),
+        );
+        let allocations = crate::mvcc::tests::allocation_probe::count(|| {
+            assert!(crate::pg_constraint::is_not_null(&meta, name));
+            assert!(crate::pg_types::is_timestamptz_column(&meta, name));
+            assert!(crate::pg_enum::column_enum(&meta, name).is_none());
+        });
+        engine.shutdown().unwrap();
+        assert_eq!(allocations, 0);
+    }
+
+    #[test]
+    fn copy_cost_full_width_char_retains_original_owner() {
+        let s: ferrosa_common::SharedText = "éa".into();
+        let owner = s.clone();
+        let CqlValue::Text(value) = pad_char_value(Some(2), CqlValue::Text(s), "v").unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(value.as_ptr(), owner.as_ptr());
+    }
+
+    #[tokio::test]
+    async fn copy_cost_mvcc_text_shares_storage_cell() {
+        let (_dir, engine, schema) = new_engine_and_schema().await;
+        let key =
+            ferrosa_row_bridge::build_decorated_key(&[CqlValue::Text("key".into())], &[]).unwrap();
+        let row = Arc::new(ferrosa_row_bridge::build_row(
+            &[(0, CqlValue::Text("payload".repeat(512).into()))],
+            ferrosa_row_bridge::RowKey::partition(),
+            1,
+            None,
+        ));
+        let owner = row.cells[0].1.value.as_ref().unwrap().clone();
+        let batch = vec![Mutation::new(
+            "public".into(),
+            "kv".into(),
+            key,
+            vec![row],
+            1,
+        )];
+        let changes = prepare_row_changes_from_source(&engine, &schema, &batch).unwrap();
+        let SqlValue::Text(value) = &changes[0].after.as_ref().unwrap().0[1] else {
+            panic!("missing text")
+        };
+        assert_eq!(value.as_bytes(), owner.as_slice());
+        assert_eq!(
+            value.as_ptr(),
+            owner.as_slice().as_ptr(),
+            "MVCC copied stored payload"
+        );
+        engine.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn copy_cost_image_builder_releases_each_source_row_before_the_next() {
+        use ferrosa_common::Result as StorageResult;
+        struct Replay;
+        impl crate::txn_write_set::PgWriteSource for Replay {}
+        impl ferrosa_storage::write_set_stage::WriteSetSource for Replay {
+            fn mutation_count(&self) -> usize {
+                2
+            }
+            fn for_each_mutation(
+                &self,
+                visit: &mut dyn FnMut(&Mutation) -> StorageResult<()>,
+            ) -> StorageResult<()> {
+                for value in ["first", "last"] {
+                    let key = ferrosa_row_bridge::build_decorated_key(
+                        &[CqlValue::Text("same".into())],
+                        &[],
+                    )
+                    .unwrap();
+                    let row = Arc::new(ferrosa_row_bridge::build_row(
+                        &[(0, CqlValue::Text(value.into()))],
+                        ferrosa_row_bridge::RowKey::partition(),
+                        1,
+                        None,
+                    ));
+                    let mutation = Mutation::new("public".into(), "kv".into(), key, vec![row], 1);
+                    visit(&mutation)?;
+                    assert_eq!(
+                        Arc::strong_count(&mutation.rows[0]),
+                        1,
+                        "image builder retained the source row"
+                    );
+                }
+                Ok(())
+            }
+        }
+        let (_dir, engine, schema) = new_engine_and_schema().await;
+        crate::storage_provider::IMAGE_PROBES.set(0);
+        let changes = prepare_row_changes_from_source(&engine, &schema, &Replay).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].before, None);
+        assert_eq!(
+            changes[0].after.as_ref().unwrap().0,
+            vec![SqlValue::Text("same".into()), SqlValue::Text("last".into())]
+        );
+        assert_eq!(crate::storage_provider::IMAGE_PROBES.get(), 1);
+        engine.shutdown().unwrap();
+    }
+
+    #[tokio::test]
     async fn spilled_writes_keep_bound_incarnations_and_reject_the_entire_batch() {
         let (dir, engine, schema) = new_engine_and_schema().await;
         let old = schema.snapshot().tables[&("public".into(), "kv".into())].clone();
@@ -10180,7 +10498,7 @@ mod txn_buffer_tests {
         for meta in [&old, &keep] {
             let row = ferrosa_row_bridge::build_row(
                 &[(0, CqlValue::Text("pending".into()))],
-                &[],
+                ferrosa_row_bridge::RowKey::partition(),
                 1,
                 None,
             );
@@ -10192,7 +10510,8 @@ mod txn_buffer_tests {
                         key.clone(),
                         vec![Arc::new(row)],
                         1,
-                    ),
+                    )
+                    .planned_under(&planned_columns(meta).unwrap()),
                     meta.id,
                 ))
                 .unwrap();
@@ -10239,7 +10558,8 @@ mod txn_buffer_tests {
         let key =
             ferrosa_row_bridge::build_decorated_key(&[CqlValue::Text("x".into())], &[]).unwrap();
         let dummy = PgWrite(
-            Mutation::new("public".into(), "kv".into(), key, vec![], 0),
+            Mutation::new("public".into(), "kv".into(), key, vec![], 0)
+                .planned_under(&ColumnLayout::of_no_columns()),
             schema.snapshot().tables[&("public".into(), "kv".into())].id,
         );
         for _ in 0..OLD_PG_WRITE_CAP {
@@ -10400,7 +10720,8 @@ mod txn_buffer_tests {
         let key =
             ferrosa_row_bridge::build_decorated_key(&[CqlValue::Text("x".into())], &[]).unwrap();
         let dummy = PgWrite(
-            Mutation::new("public".into(), "kv".into(), key, vec![], 0),
+            Mutation::new("public".into(), "kv".into(), key, vec![], 0)
+                .planned_under(&ColumnLayout::of_no_columns()),
             schema.snapshot().tables[&("public".into(), "kv".into())].id,
         );
         let mut buffer = TxnWriteSet::default();
@@ -11593,6 +11914,79 @@ mod txn_buffer_tests {
             Some("11"),
             "c must be old + 1 — neither the old value (a no-op) nor NULL (an unread column): {rows:?}"
         );
+        engine.shutdown().unwrap();
+    }
+
+    /// `ALTER TABLE t ADD a int` with the registry changed and storage not yet.
+    /// `a` sorts first, so every column's position moves by one.
+    fn add_a_to_the_registry_only(schema: &Schema) {
+        let mut a = arith_table_metadata().columns["c"].clone();
+        a.name = "a".into();
+        schema
+            .alter_table_internal(
+                "public",
+                "t",
+                ferrosa_schema::metadata::table::TableUpdates {
+                    params: None,
+                    add_columns: vec![a],
+                    drop_columns: vec![],
+                    extensions: None,
+                },
+            )
+            .unwrap();
+    }
+
+    fn alter_storage_to_match(engine: &StorageEngine, schema: &Schema) {
+        let table = &schema.snapshot().tables[&("public".to_string(), "t".to_string())];
+        let id = ferrosa_storage::TableId::new("public", "t");
+        engine
+            .update_table_schema(&id, table.to_storage_schema())
+            .unwrap();
+    }
+
+    /// Read by position, `c` is `p`'s value: 501 is stored as `c`.
+    #[tokio::test]
+    async fn an_arithmetic_update_during_an_alter_adds_to_its_own_column() {
+        let (_dir, engine, schema) = new_engine_with_arith_table();
+        exec_ok(
+            &engine,
+            &schema,
+            "INSERT INTO t (id, c, p) VALUES (1, 10, 500)",
+        )
+        .await;
+        add_a_to_the_registry_only(&schema);
+        let msgs = run_sql(&engine, &schema, "UPDATE t SET c = c + 1 WHERE id = 1").await;
+        assert_completed(&msgs, "UPDATE 1");
+        alter_storage_to_match(&engine, &schema);
+
+        let rows = read_arith_rows(&engine, &schema).await;
+        assert_eq!(rows[0][1].as_deref(), Some("11"), "c: {rows:?}");
+        assert_eq!(rows[0][2].as_deref(), Some("500"), "p: {rows:?}");
+        engine.shutdown().unwrap();
+    }
+
+    /// A write naming the column storage does not have yet is refused with the
+    /// SQLSTATE clients retry, stores nothing, and fits once the ALTER is done.
+    #[tokio::test]
+    async fn a_write_of_a_column_storage_lacks_is_refused_as_retryable() {
+        let (_dir, engine, schema) = new_engine_with_arith_table();
+        add_a_to_the_registry_only(&schema);
+        let insert = "INSERT INTO t (id, a, c) VALUES (1, 7, 10)";
+        let msgs = run_sql(&engine, &schema, insert).await;
+        let code = msgs.iter().find_map(|m| match m {
+            BackendMessage::ErrorResponse { fields } => fields
+                .iter()
+                .find(|(kind, _)| *kind == b'C')
+                .map(|(_, value)| value.as_str()),
+            _ => None,
+        });
+        assert_eq!(code, Some("40001"), "{msgs:?}");
+
+        alter_storage_to_match(&engine, &schema);
+        assert!(read_arith_rows(&engine, &schema).await.is_empty());
+        exec_ok(&engine, &schema, insert).await;
+        let rows = read_arith_rows(&engine, &schema).await;
+        assert_eq!(rows[0][1].as_deref(), Some("10"), "c: {rows:?}");
         engine.shutdown().unwrap();
     }
 
@@ -12890,3 +13284,9 @@ mod timestamp_regression {
         );
     }
 }
+
+#[cfg(test)]
+thread_local! { pub(crate) static MAP_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+thread_local! {pub(crate) static COLUMN_RESOLUTIONS:std::cell::Cell<usize>=const { std::cell::Cell::new(0) };}

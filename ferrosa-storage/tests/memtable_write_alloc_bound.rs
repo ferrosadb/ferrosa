@@ -54,10 +54,9 @@
 //!    per-write cost that GROWS with the partition, so compare equal-size batches
 //!    at different partition sizes and require the later batch not to cost more.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use ferrosa_alloc_count::thread_allocations;
 use ferrosa_common::cell::CellValue;
 use ferrosa_common::key::{DecoratedKey, PartitionKey};
 use ferrosa_common::schema::{ColumnDefinition, TableSchema};
@@ -65,49 +64,25 @@ use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 use ferrosa_storage::memtable::skiplist::SkipListMemtable;
 use ferrosa_storage::memtable::{Memtable, DEFAULT_SMALL_PARTITION_ROWS};
 
-// --- allocation counter (this integration test is its own binary) ---
+// --- allocation counter ---
 //
-// `alloc`/`dealloc`/`realloc` touch only atomics and `System`, so there is no
-// reentrancy. Counting is gated by `ARMED`. This file's tests run in one
-// process; `--test-threads=1` (set below) keeps a concurrent test from flipping
-// the flag inside another's window. We count CALLS, not bytes: one clone of a
+// Counts the writing thread alone; `put` does all its work there. A
+// process-wide counter also saw libtest's main thread (and any other test), so
+// a busy machine could add allocations `put` never made.
+// We count CALLS, not bytes: one clone of a
 // large partition is one allocation but a large one, and the defect is the
 // NUMBER of allocations on the path (a clone + an Arc + two walks), so calls is
 // the signal that is stable across allocator and platform.
 
-struct CountingAlloc;
-static ARMED: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if ARMED.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
-        System.alloc(layout)
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        System.dealloc(ptr, layout);
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if ARMED.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
-        System.realloc(ptr, layout, new_size)
-    }
-}
-
 #[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc;
+static GLOBAL: ferrosa_alloc_count::CountingAllocator = ferrosa_alloc_count::CountingAllocator;
 
-/// Run `f` with allocation counting armed; return its result and the number of
-/// allocations made during the call.
+/// Run `f`; return its result and the number of allocations this thread made
+/// during the call.
 fn count_allocs<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    ALLOCS.store(0, Ordering::Relaxed);
-    ARMED.store(true, Ordering::Relaxed);
+    let before = thread_allocations();
     let out = f();
-    ARMED.store(false, Ordering::Relaxed);
-    (out, ALLOCS.load(Ordering::Relaxed))
+    (out, thread_allocations() - before)
 }
 
 fn schema() -> TableSchema {
@@ -170,18 +145,10 @@ fn measure(
 
 /// THE RULE, all measured shapes in ONE `#[test]`.
 ///
-/// The allocation counter is process-wide and NOT thread-aware: two `#[test]`
-/// functions running in parallel share `ARMED`/`ALLOCS`, so one test's inserts
-/// land in another's window and the reading is garbage (observed: 2011 allocs
-/// under `cargo test` vs the true 10 when measured alone). Everything measured
-/// therefore lives in this single function, and the negative control runs FIRST
-/// so the control cannot be perturbed by a measurement in flight. Run this file
-/// with `--test-threads=1` for the same reason.
-///
 /// ## Negative control (first)
 ///
 /// A write to a NEW partition IS allowed to allocate (it builds the partition
-/// and its `Arc`). If this stops allocating the counter is not armed — or the
+/// and its `Arc`). If this stops allocating the counter is not working — or the
 /// write path stopped building a partition at all — and the assertions below
 /// would be vacuous: they would pass because nothing was measured.
 ///

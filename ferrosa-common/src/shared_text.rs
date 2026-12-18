@@ -19,6 +19,16 @@ pub struct SharedText {
 }
 
 impl SharedText {
+    /// Borrow a validated UTF-8 field from an immutable protocol frame.
+    /// Charge the backing frame when accounting for the retained slice.
+    pub fn from_frame(field: Bytes, capacity: usize) -> Result<Self, std::str::Utf8Error> {
+        let retained_capacity = capacity.max(field.len());
+        ByteString::try_from(field).map(|value| Self {
+            value,
+            retained_capacity,
+        })
+    }
+
     /// Validate once and retain the original immutable owner, including siblings.
     pub fn from_cell(bytes: CellBytes) -> Result<Self, std::str::Utf8Error> {
         let retained_capacity = bytes.retained_capacity();

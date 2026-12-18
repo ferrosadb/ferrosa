@@ -1,5 +1,5 @@
-//! Conditional UPDATE batches and arithmetic blocks make one validated
-//! decision. Reads enter the transaction's read set before their values
+//! Arithmetic transaction blocks make one validated decision. A conditional
+//! BATCH is decided by `conditional_batch` instead. Reads enter the transaction's read set before their values
 //! influence either a condition or a staged mutation.
 use super::*;
 use crate::txn_registry::CqlTxnId;
@@ -7,13 +7,6 @@ use ferrosa_storage::accord::TransactionRead;
 
 pub(super) fn arithmetic(s: &Statement) -> bool {
     matches!(s, Statement::Update(u) if u.assignments.iter().any(|a| matches!(a, Assignment::Add {column, lhs:Some(lhs), ..} | Assignment::Sub {column, lhs:Some(lhs), ..} if column == lhs)))
-}
-
-fn unsupported() -> CqlError {
-    crate::error::CqlErrorKind::ConditionalUnsupported {
-        scope: "a BATCH statement outside a single partition of UPDATEs",
-    }
-    .into()
 }
 
 fn read_for(u: &UpdateStatement, meta: &TableMetadata) -> Result<SelectStatement, CqlError> {
@@ -73,11 +66,7 @@ pub(super) struct Member<'a> {
     read: TransactionRead,
 }
 
-fn validate_assignments(
-    u: &UpdateStatement,
-    meta: &TableMetadata,
-    batch: bool,
-) -> Result<(), CqlError> {
+fn validate_assignments(u: &UpdateStatement, meta: &TableMetadata) -> Result<(), CqlError> {
     let mut columns = std::collections::HashSet::new();
     for assignment in &u.assignments {
         let name = match assignment {
@@ -91,7 +80,7 @@ fn validate_assignments(
                 column,
                 lhs: Some(lhs),
                 ..
-            } if !batch && column == lhs => column,
+            } if column == lhs => column,
             _ => {
                 return Err(CqlError::Invalid(
                     "expected a scalar assignment or integer self-update".into(),
@@ -113,12 +102,11 @@ fn validate_assignments(
 }
 
 /// Validate the entire statement before allowing a failed condition to return
-/// any row. In particular a false IF cannot hide a cross-partition batch.
+/// any row. In particular a false IF cannot hide an unsupported statement.
 pub(super) fn members<'a>(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     statements: &'a [Statement],
-    batch: bool,
 ) -> Result<Vec<Member<'a>>, CqlError> {
     for stmt in statements {
         authorize_conditional_statement(state, ctx, stmt)?;
@@ -128,14 +116,13 @@ pub(super) fn members<'a>(
     let mut targets = std::collections::HashSet::new();
     for stmt in statements {
         let Statement::Update(u) = stmt else {
-            return Err(if batch {
-                unsupported()
-            } else {
-                CqlError::Invalid("arithmetic blocks require UPDATE statements".into())
-            });
+            return Err(CqlError::Invalid(
+                "arithmetic blocks require UPDATE statements".into(),
+            ));
         };
         let ks = resolve_keyspace(&u.keyspace, ctx.current_keyspace)?;
         check_write_permission(state, ctx, ks, &u.table, true)?;
+        refuse_deadline_in_transaction(stmt)?;
         refuse_client_timestamp_in_transaction(stmt)?;
         let meta = snap
             .tables
@@ -144,9 +131,6 @@ pub(super) fn members<'a>(
         let select = read_for(u, meta)?;
         let read = transaction_read_of(state, ctx, &select)
             .ok_or_else(|| CqlError::Invalid("invalid partition key in atomic UPDATE".into()))?;
-        if batch && members.first().is_some_and(|m| m.read != read) {
-            return Err(unsupported());
-        }
         let ck_names: Vec<_> = meta.clustering_key.iter().map(|(n, _)| n.clone()).collect();
         let ck = statement_clustering_values(
             "UPDATE",
@@ -156,8 +140,8 @@ pub(super) fn members<'a>(
             ks,
             &state.schema,
         )?;
-        validate_assignments(u, meta, batch)?;
-        let row_key = bridge::build_row(&[], &ck, 0, None).clustering;
+        validate_assignments(u, meta)?;
+        let row_key = row_key(meta, &ck)?.into_clustering();
         if !targets.insert((
             read.keyspace.clone(),
             read.table.clone(),
@@ -177,12 +161,14 @@ pub(super) fn members<'a>(
     Ok(members)
 }
 
+/// Read, decide and stage every member. `false` when a condition failed; the
+/// caller then rolls the transaction back.
 pub(super) async fn stage(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     id: CqlTxnId,
     plans: Vec<Member<'_>>,
-) -> Result<Option<BytesMut>, CqlError> {
+) -> Result<bool, CqlError> {
     let owner = ctx.auth.role.as_str();
     let read_ctx = RequestContext {
         auth: ctx.auth,
@@ -235,7 +221,22 @@ pub(super) async fn stage(
         let conditions = crate::lwt_condition::resolve_conditions(&update.if_conditions, |name| {
             condition_column(&state.schema, ks, meta, name)
         })?;
-        let raw = route_select_raw(state, &read_ctx, &select).await?;
+        let table_id = TableId::new(ks, &read.table);
+        let (raw, stored) = state
+            .engine
+            .read_with_layout_async(&table_id, || route_select_raw(state, &read_ctx, &select))
+            .await?;
+        // The SELECT decodes storage by `meta`'s column positions, and the
+        // value it returns is what this block writes back.
+        if stored != ColumnLayout::for_table(meta)? {
+            return Err(
+                ferrosa_common::Error::from(ferrosa_common::ErrorKind::SchemaChanged {
+                    table: table_id.to_string(),
+                    detail: "storage has not taken the last ALTER yet".into(),
+                })
+                .into(),
+            );
+        }
         if raw.rows.len() > 1
             || raw.paging_state.is_some()
             || !raw.column_names.iter().eq(meta.columns.keys())
@@ -253,15 +254,7 @@ pub(super) async fn stage(
             }
         });
         if !crate::accord_router::if_conditions_hold(&conditions, update.if_exists, lookup) {
-            return Ok(Some(encode_lwt_applied(
-                false,
-                ks,
-                &read.table,
-                meta,
-                &state.schema,
-                existing.map(Vec::as_slice),
-                &update.if_conditions,
-            )?));
+            return Ok(false);
         }
         let mut resolved = update.clone();
         resolved.if_conditions.clear();
@@ -278,36 +271,33 @@ pub(super) async fn stage(
         let stmt = resolve_bound_operands(&Statement::Update(resolved), &operands)?;
         stage_dml(state, ctx, owner, std::time::Instant::now(), id, &stmt)?;
     }
-    Ok(None)
+    Ok(true)
 }
 
 pub(super) async fn execute(
     state: &SharedState,
     ctx: &RequestContext<'_>,
     statements: &[Statement],
-    batch: bool,
     timeout: Option<u64>,
     rollback: bool,
 ) -> Result<BytesMut, CqlError> {
-    let plans = members(state, ctx, statements, batch)?;
-    let first = plans
-        .first()
-        .ok_or_else(|| CqlError::Invalid("empty UPDATE block".into()))?;
-    let (ks, table) = (first.read.keyspace.clone(), first.read.table.clone());
+    let plans = members(state, ctx, statements)?;
+    if plans.is_empty() {
+        return Err(CqlError::Invalid("empty UPDATE block".into()));
+    }
     let owner = ctx.auth.role.as_str();
     let mut shim = None;
     begin_transaction(state, owner, &mut shim, std::time::Instant::now(), timeout).await?;
     let id = shim.expect("BEGIN returned its transaction id");
     let decision = stage(state, ctx, id, plans).await;
-    if rollback || !matches!(decision, Ok(None)) {
+    if rollback || !matches!(decision, Ok(true)) {
         rollback_transaction(state, owner, &mut shim, None)?;
-        return match decision? {
-            Some(body) if batch => Ok(body),
-            Some(_) => Err(CqlError::Invalid(
-                "transaction condition failed; nothing applied".into(),
-            )),
-            None => Ok(result::encode_void()),
-        };
+        if decision? {
+            return Ok(result::encode_void());
+        }
+        return Err(CqlError::Invalid(
+            "transaction condition failed; nothing applied".into(),
+        ));
     }
     commit_transaction(
         state,
@@ -318,15 +308,5 @@ pub(super) async fn execute(
         CommitReply::Acknowledgment,
     )
     .await?;
-    if batch {
-        Ok(result::encode_rows(
-            &["[applied]".into()],
-            &[CqlType::Boolean],
-            &ks,
-            &table,
-            &[vec![Some(CqlValue::Boolean(true))]],
-        ))
-    } else {
-        Ok(result::encode_void())
-    }
+    Ok(result::encode_void())
 }

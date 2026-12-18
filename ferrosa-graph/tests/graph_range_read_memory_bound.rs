@@ -41,6 +41,8 @@ use indexmap::IndexMap;
 use tempfile::TempDir;
 use uuid::Uuid;
 
+use ferrosa_cluster::consistency::ConsistencyLevel;
+use ferrosa_cluster::ring::strategy::ReplicationStrategy;
 use ferrosa_cluster::write_path::WritePath;
 use ferrosa_common::cell::CellValue;
 use ferrosa_common::key::{DecoratedKey, PartitionKey};
@@ -55,7 +57,7 @@ use ferrosa_schema::{
     AuthMethod, DeploymentMode, EnvSecretsProvider, PasswordHasher, PasswordPolicy, Permission,
     RateLimitConfig, Resource, Schema, SchemaConfig, TestAuditSink,
 };
-use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Partition, Row};
 use ferrosa_storage::{
     CommitLogConfig, CompactionConfig, StorageEngine, StorageEngineConfig, SyncStrategyConfig,
     TableId,
@@ -486,7 +488,25 @@ fn current_thread_rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// Peak bytes held by the materializing `WritePath::range_read` over `table` —
+/// Collect every partition of `table`: what a scan must not do.
+async fn materialize(wp: &WritePath, table: &TableId) -> Vec<Partition> {
+    use futures::TryStreamExt;
+    wp.range_read_stream_all_with(
+        table,
+        0,
+        ConsistencyLevel::One,
+        &ReplicationStrategy::Simple {
+            replication_factor: 1,
+        },
+    )
+    .await
+    .expect("open the scan")
+    .try_collect()
+    .await
+    .expect("drain the scan")
+}
+
+/// Peak bytes held by collecting every partition of `table` —
 /// the pre-fix behaviour of every site under test, kept as the yardstick that
 /// proves the fixture is large enough for the comparison to mean anything.
 ///
@@ -498,12 +518,10 @@ fn current_thread_rt() -> tokio::runtime::Runtime {
 fn materialize_baseline_peak(fx: &Fixture, rt: &tokio::runtime::Runtime, table: &str) -> i64 {
     let wp = fx.write_path.load_full();
     let tid = fx.table(table);
-    let warm = rt
-        .block_on(wp.range_read(&tid))
-        .expect("warm-up range_read");
+    let warm = rt.block_on(materialize(&wp, &tid));
     assert!(!warm.is_empty(), "warm-up must read the seeded partitions");
     drop(warm);
-    let (partitions, peak) = measure_peak(|| rt.block_on(wp.range_read(&tid)).expect("range_read"));
+    let (partitions, peak) = measure_peak(|| rt.block_on(materialize(&wp, &tid)));
     assert!(
         !partitions.is_empty(),
         "baseline must actually read the seeded partitions"

@@ -236,6 +236,8 @@ pub enum WriteFailureReason {
     TableMissing,
     CommitLogAppend,
     MemtableWrite,
+    /// The write was planned under columns an `ALTER` has since changed.
+    SchemaChanged,
 }
 
 impl WriteFailureReason {
@@ -246,6 +248,7 @@ impl WriteFailureReason {
             Self::TableMissing => "table_missing",
             Self::CommitLogAppend => "commitlog_append",
             Self::MemtableWrite => "memtable_write",
+            Self::SchemaChanged => "schema_changed",
         }
     }
 
@@ -256,16 +259,18 @@ impl WriteFailureReason {
             Self::TableMissing => 2,
             Self::CommitLogAppend => 3,
             Self::MemtableWrite => 4,
+            Self::SchemaChanged => 5,
         }
     }
 }
 
-const WRITE_FAILURE_REASONS: [WriteFailureReason; 5] = [
+const WRITE_FAILURE_REASONS: [WriteFailureReason; 6] = [
     WriteFailureReason::DiskReserve,
     WriteFailureReason::MemtableBackpressure,
     WriteFailureReason::TableMissing,
     WriteFailureReason::CommitLogAppend,
     WriteFailureReason::MemtableWrite,
+    WriteFailureReason::SchemaChanged,
 ];
 
 /// Why `FileFlushTarget::flush_files` refused to publish a staged SSTable
@@ -626,7 +631,8 @@ static WRITE_PHASE_MICROS_MAX: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7]
 static WRITE_PHASE_COUNT_TOTAL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 static WRITE_TOTAL: AtomicU64 = AtomicU64::new(0);
 static WRITE_FAILURE_TOTAL: AtomicU64 = AtomicU64::new(0);
-static WRITE_FAILURE_REASON_TOTAL: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static WRITE_FAILURE_REASON_TOTAL: [AtomicU64; WRITE_FAILURE_REASONS.len()] =
+    [const { AtomicU64::new(0) }; WRITE_FAILURE_REASONS.len()];
 static SSTABLE_PUBLICATION_REFUSED_TOTAL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static WRITE_INLINE_FLUSH_TOTAL: AtomicU64 = AtomicU64::new(0);
 

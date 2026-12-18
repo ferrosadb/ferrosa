@@ -12,7 +12,7 @@ use ferrosa_common::key::DecoratedKey;
 use ferrosa_net::codec::Lane;
 use ferrosa_net::message::Message;
 use ferrosa_net::peer::PeerManager;
-use ferrosa_sstable::types::Row;
+use ferrosa_storage::column_layout::PlannedRow;
 use ferrosa_storage::{
     InlineWrite, InlineWriteRefusal, PendingObserverDispatch, StorageEngine, TableId,
 };
@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 
 use crate::consistency::ConsistencyLevel;
 use crate::error::ClusterError;
-use crate::pair::coordinator::encode_single_row_mutation;
+use crate::row_layout::encode_single_row;
 
 use super::metrics;
 use super::post_quorum_drainer::PostQuorumDrainer;
@@ -180,7 +180,7 @@ enum LocalWriteWork {
     Write {
         table_id: TableId,
         key: DecoratedKey,
-        row: Arc<Row>,
+        planned: PlannedRow,
         timestamp: i64,
     },
     Observers(PendingObserverDispatch),
@@ -192,9 +192,9 @@ impl LocalWriteWork {
             Self::Write {
                 table_id,
                 key,
-                row,
+                planned: PlannedRow { row, columns },
                 timestamp,
-            } => storage.write(&table_id, &key, row, timestamp),
+            } => storage.write_planned(&table_id, &key, row, timestamp, &columns),
             Self::Observers(pending) => {
                 pending.complete();
                 Ok(())
@@ -226,36 +226,38 @@ fn write_local_replica(
     storage: &Arc<StorageEngine>,
     table_id: &TableId,
     key: &DecoratedKey,
-    row: Arc<Row>,
+    planned: PlannedRow,
     timestamp: i64,
     context: &'static str,
 ) -> LocalReplicaWrite {
     metrics::inc_replica_write_attempt(true);
-    let (work, reason) = match storage.try_write_inline(table_id, key, row, timestamp) {
-        Ok(InlineWrite::Applied) => {
-            metrics::inc_local_write_inline();
-            metrics::inc_replica_write_ack(true);
-            return LocalReplicaWrite::Done(ReplicaResult::Ack { host_id: None });
-        }
-        Ok(InlineWrite::NeedsBlockingThread { row, reason }) => (
-            LocalWriteWork::Write {
-                table_id: table_id.clone(),
-                key: key.clone(),
-                row,
-                timestamp,
-            },
-            reason,
-        ),
-        Ok(InlineWrite::NeedsObserverDispatch(pending)) => (
-            LocalWriteWork::Observers(pending),
-            InlineWriteRefusal::TableHasObservers,
-        ),
-        Err(e) => {
-            tracing::warn!(%e, context, "local write failed");
-            metrics::inc_replica_write_failure(true);
-            return LocalReplicaWrite::Done(ReplicaResult::Failure { host_id: None });
-        }
-    };
+    let PlannedRow { row, columns } = planned;
+    let (work, reason) =
+        match storage.try_write_inline(table_id, key, row, timestamp, Some(&columns)) {
+            Ok(InlineWrite::Applied) => {
+                metrics::inc_local_write_inline();
+                metrics::inc_replica_write_ack(true);
+                return LocalReplicaWrite::Done(ReplicaResult::Ack { host_id: None });
+            }
+            Ok(InlineWrite::NeedsBlockingThread { row, reason }) => (
+                LocalWriteWork::Write {
+                    table_id: table_id.clone(),
+                    key: key.clone(),
+                    planned: PlannedRow { row, columns },
+                    timestamp,
+                },
+                reason,
+            ),
+            Ok(InlineWrite::NeedsObserverDispatch(pending)) => (
+                LocalWriteWork::Observers(pending),
+                InlineWriteRefusal::TableHasObservers,
+            ),
+            Err(e) => {
+                tracing::warn!(%e, context, "local write failed");
+                metrics::inc_replica_write_failure(true);
+                return LocalReplicaWrite::Done(ReplicaResult::Failure { host_id: None });
+            }
+        };
 
     metrics::inc_local_write_handoff(reason);
     let storage = Arc::clone(storage);
@@ -373,6 +375,7 @@ impl ReplicaOutcome for (ReplicaResult, String) {
 /// What the replica writes still pending after the coordinator stops waiting
 /// need in order to be hinted, and the drainer that will poll them.
 struct StragglerHint {
+    incarnation: Option<uuid::Uuid>,
     drainer: Arc<PostQuorumDrainer>,
     hint_store: Option<Arc<crate::hints::HintStore>>,
     table_id: TableId,
@@ -392,7 +395,7 @@ fn should_refresh_peer_pool(err: &str) -> bool {
 impl ClusterCoordinator {
     fn store_hints_with_store(
         hint_store: Option<&Arc<crate::hints::HintStore>>,
-        table_id: &TableId,
+        (table_id, incarnation): (&TableId, Option<uuid::Uuid>),
         key: &DecoratedKey,
         body: &[u8],
         timestamp: i64,
@@ -420,7 +423,7 @@ impl ClusterCoordinator {
         };
 
         let hint_key = key.key.as_bytes().to_vec();
-        let hint_row = body.to_vec();
+        let hint_row = crate::hints::bind_hint(incarnation, body);
         for peer_id in &peers {
             if let Err(e) = hint_store.store(
                 *peer_id,
@@ -446,7 +449,7 @@ impl ClusterCoordinator {
 
     fn store_hints_for_replicas(
         &self,
-        table_id: &TableId,
+        (table_id, incarnation): (&TableId, Option<uuid::Uuid>),
         key: &DecoratedKey,
         body: &[u8],
         timestamp: i64,
@@ -455,7 +458,7 @@ impl ClusterCoordinator {
     ) -> crate::error::Result<()> {
         Self::store_hints_with_store(
             self.hint_store.as_ref(),
-            table_id,
+            (table_id, incarnation),
             key,
             body,
             timestamp,
@@ -489,13 +492,14 @@ impl ClusterCoordinator {
     /// The hint context for a write with remote replicas.
     fn straggler_hint(
         &self,
-        table_id: &TableId,
+        (table_id, incarnation): (&TableId, Option<uuid::Uuid>),
         key: &DecoratedKey,
         body: &Bytes,
         timestamp: i64,
         reason: &'static str,
     ) -> StragglerHint {
         StragglerHint {
+            incarnation,
             drainer: Arc::clone(&self.post_quorum_drainer),
             hint_store: self.hint_store.clone(),
             table_id: table_id.clone(),
@@ -591,7 +595,7 @@ impl ClusterCoordinator {
         &self,
         table_id: &TableId,
         key: &DecoratedKey,
-        row: Arc<Row>,
+        row: PlannedRow,
         timestamp: i64,
     ) -> crate::error::Result<()> {
         self.coordinate_write_with(
@@ -612,7 +616,7 @@ impl ClusterCoordinator {
         &self,
         table_id: &TableId,
         key: &DecoratedKey,
-        row: Arc<Row>,
+        row: PlannedRow,
         timestamp: i64,
         cl: ConsistencyLevel,
         rf: usize,
@@ -680,6 +684,9 @@ impl ClusterCoordinator {
             self.storage.check_write_admission().map_err(|e| {
                 ClusterError::Overloaded(format!("local replica write admission failed: {e}"))
             })?;
+            self.storage
+                .check_planned(table_id, &row)
+                .map_err(ClusterError::Storage)?;
         }
 
         // Lazy mutation encoding: only serialise the mutation if at least
@@ -692,16 +699,14 @@ impl ClusterCoordinator {
         let has_remote = replica_targets
             .iter()
             .any(|(replica_id, _)| *replica_id != self.local_node_id);
+        let incarnation = row
+            .columns
+            .table_uuid
+            .or_else(|| self.storage.column_layout(table_id).ok()?.table_uuid);
         let body = if has_remote {
             // The row is only borrowed: it is moved into the local replica write
             // below, so encoding must not take ownership of it either.
-            Some(encode_single_row_mutation(
-                &table_id.keyspace,
-                &table_id.table,
-                key,
-                &row,
-                timestamp,
-            ))
+            Some(encode_single_row(table_id, key, &row, timestamp))
         } else {
             None
         };
@@ -821,7 +826,7 @@ impl ClusterCoordinator {
             .collect();
         if let Some(body) = &body {
             fan_out.hint_if_abandoned(self.straggler_hint(
-                table_id,
+                (table_id, incarnation),
                 key,
                 body,
                 timestamp,
@@ -852,7 +857,7 @@ impl ClusterCoordinator {
                 if !failed_replicas.is_empty() {
                     if let Some(ref body) = body {
                         self.store_hints_for_replicas(
-                            table_id,
+                            (table_id, incarnation),
                             key,
                             body,
                             timestamp,
@@ -885,7 +890,7 @@ impl ClusterCoordinator {
         if !failed_replicas.is_empty() {
             if let Some(ref body) = body {
                 self.store_hints_for_replicas(
-                    table_id,
+                    (table_id, incarnation),
                     key,
                     body,
                     timestamp,
@@ -932,7 +937,7 @@ impl ClusterCoordinator {
         &self,
         table_id: &TableId,
         key: &DecoratedKey,
-        row: Arc<Row>,
+        row: PlannedRow,
         timestamp: i64,
         cl: ConsistencyLevel,
     ) -> crate::error::Result<()> {
@@ -981,8 +986,7 @@ impl ClusterCoordinator {
         // Build the mutation payload. Encoded from borrowed parts: the row is
         // needed owned by the local replica write below, so it is not cloned
         // into a throwaway Mutation just to be serialized.
-        let body =
-            encode_single_row_mutation(&table_id.keyspace, &table_id.table, key, &row, timestamp);
+        let body = encode_single_row(table_id, key, &row, timestamp);
 
         let mut local_row = Some(row);
         let mut acks = 0usize;
@@ -1103,7 +1107,7 @@ impl ClusterCoordinator {
         &self,
         table_id: &TableId,
         key: &DecoratedKey,
-        row: Arc<Row>,
+        row: PlannedRow,
         timestamp: i64,
         cl: ConsistencyLevel,
         strategy: &crate::ring::strategy::ReplicationStrategy,
@@ -1176,13 +1180,19 @@ impl ClusterCoordinator {
             self.storage.check_write_admission().map_err(|e| {
                 ClusterError::Overloaded(format!("local replica write admission failed: {e}"))
             })?;
+            self.storage
+                .check_planned(table_id, &row)
+                .map_err(ClusterError::Storage)?;
         }
 
         // Build the mutation payload. Encoded from borrowed parts: the row is
         // needed owned by the local replica write below, so it is not cloned
         // into a throwaway Mutation just to be serialized.
-        let body =
-            encode_single_row_mutation(&table_id.keyspace, &table_id.table, key, &row, timestamp);
+        let incarnation = row
+            .columns
+            .table_uuid
+            .or_else(|| self.storage.column_layout(table_id).ok()?.table_uuid);
+        let body = encode_single_row(table_id, key, &row, timestamp);
 
         let replica_targets: Vec<ReplicaWriteTarget> = replicas
             .iter()
@@ -1309,7 +1319,7 @@ impl ClusterCoordinator {
                 })
                 .collect();
         fan_out.hint_if_abandoned(self.straggler_hint(
-            table_id,
+            (table_id, incarnation),
             key,
             &body,
             timestamp,
@@ -1341,7 +1351,7 @@ impl ClusterCoordinator {
             if satisfied {
                 if !failed_replicas.is_empty() {
                     self.store_hints_for_replicas(
-                        table_id,
+                        (table_id, incarnation),
                         key,
                         &body,
                         timestamp,
@@ -1363,7 +1373,7 @@ impl ClusterCoordinator {
         // so replay can fix divergence when nodes recover.
         if !failed_replicas.is_empty() {
             self.store_hints_for_replicas(
-                table_id,
+                (table_id, incarnation),
                 key,
                 &body,
                 timestamp,
@@ -1412,7 +1422,7 @@ async fn drain_post_quorum<T: ReplicaOutcome>(
         let failed_count = failed_replicas.len();
         if let Err(e) = ClusterCoordinator::store_hints_with_store(
             hint.hint_store.as_ref(),
-            &hint.table_id,
+            (&hint.table_id, hint.incarnation),
             &hint.key,
             &hint.body,
             hint.timestamp,
@@ -1713,7 +1723,12 @@ mod tests {
         let row = test_row();
 
         coordinator
-            .coordinate_write(&table_id, &key, Arc::new(row), 1000)
+            .coordinate_write(
+                &table_id,
+                &key,
+                crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
+                1000,
+            )
             .await
             .unwrap();
 
@@ -1744,7 +1759,12 @@ mod tests {
         let row = test_row();
 
         let result = coordinator
-            .coordinate_write(&table_id, &key, Arc::new(row), 1000)
+            .coordinate_write(
+                &table_id,
+                &key,
+                crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
+                1000,
+            )
             .await;
         assert!(result.is_err());
         match result.unwrap_err().into_kind() {
@@ -1803,7 +1823,7 @@ mod tests {
         let row = test_row();
 
         coordinator
-            .coordinate_write_with(&table_id, &key, Arc::new(row), 1000, ConsistencyLevel::LocalQuorum, 3)
+            .coordinate_write_with(&table_id, &key, crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)), 1000, ConsistencyLevel::LocalQuorum, 3)
             .await
             .expect("RF=3 LOCAL_QUORUM should succeed with local + one remote ACK when exactly one replica is down");
 
@@ -1856,7 +1876,7 @@ mod tests {
             .coordinate_write_with(
                 &table_id,
                 &key,
-                Arc::new(row),
+                crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
                 1000,
                 ConsistencyLevel::All,
                 2,
@@ -1905,7 +1925,11 @@ mod tests {
             .coordinate_write_with(
                 &table_id,
                 &key,
-                Arc::new(test_row()),
+                crate::row_layout::planned_now(
+                    &coordinator.storage,
+                    &table_id,
+                    Arc::new(test_row()),
+                ),
                 1000,
                 ConsistencyLevel::EachQuorum,
                 1,
@@ -1990,7 +2014,7 @@ mod tests {
             .coordinate_write_with(
                 &table_id,
                 &key,
-                Arc::new(row),
+                crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
                 1000,
                 ConsistencyLevel::All,
                 3,
@@ -2088,7 +2112,12 @@ mod tests {
             let row = test_row();
 
             coordinator
-                .coordinate_write(&table_id, &key, Arc::new(row), 1000)
+                .coordinate_write(
+                    &table_id,
+                    &key,
+                    crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
+                    1000,
+                )
                 .await
                 .unwrap();
 
@@ -2148,7 +2177,12 @@ mod tests {
 
             // With no real connections, remote replicas fail. Local ACK=1, required=2.
             let result = coordinator
-                .coordinate_write(&table_id, &key, Arc::new(row), 1000)
+                .coordinate_write(
+                    &table_id,
+                    &key,
+                    crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
+                    1000,
+                )
                 .await;
 
             // The write should time out (only 1 ACK from local, need 2 for QUORUM).
@@ -2219,7 +2253,12 @@ mod tests {
 
             // CL=ONE: local ACK satisfies the requirement immediately.
             coordinator
-                .coordinate_write(&table_id, &key, Arc::new(row), 1000)
+                .coordinate_write(
+                    &table_id,
+                    &key,
+                    crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
+                    1000,
+                )
                 .await
                 .unwrap();
 
@@ -2321,7 +2360,12 @@ mod tests {
 
         // Write should succeed (local ACK meets CL=ONE).
         coordinator
-            .coordinate_write(&table_id, &key, Arc::new(row), 1000)
+            .coordinate_write(
+                &table_id,
+                &key,
+                crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
+                1000,
+            )
             .await
             .unwrap();
 
@@ -2387,7 +2431,12 @@ mod tests {
         let row = test_row();
 
         let result = coordinator
-            .coordinate_write(&table_id, &key, Arc::new(row), 1000)
+            .coordinate_write(
+                &table_id,
+                &key,
+                crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
+                1000,
+            )
             .await;
 
         assert!(
@@ -2544,7 +2593,7 @@ mod tests {
             .coordinate_write_nts(
                 &table,
                 &history_key,
-                Arc::new(test_row()),
+                crate::row_layout::planned_now(&writer.storage, &table, Arc::new(test_row())),
                 1000,
                 ConsistencyLevel::LocalQuorum,
                 &strategy,
@@ -2627,7 +2676,11 @@ mod tests {
             .coordinate_write_nts(
                 &TableId::new("test_ks", "test_tbl"),
                 &test_key(),
-                Arc::new(test_row()),
+                crate::row_layout::planned_now(
+                    &coordinator.storage,
+                    &TableId::new("test_ks", "test_tbl"),
+                    Arc::new(test_row()),
+                ),
                 1000,
                 cl,
                 &strategy,
@@ -2766,7 +2819,7 @@ mod tests {
             .coordinate_write_nts(
                 &table_id,
                 &key,
-                Arc::new(row),
+                crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
                 1000,
                 ConsistencyLevel::LocalQuorum,
                 &strategy,
@@ -2836,7 +2889,7 @@ mod tests {
             .coordinate_write_nts(
                 &table_id,
                 &key,
-                Arc::new(row),
+                crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
                 1000,
                 ConsistencyLevel::EachQuorum,
                 &strategy,
@@ -2905,7 +2958,7 @@ mod tests {
             .coordinate_write_nts(
                 &table_id,
                 &key,
-                Arc::new(row),
+                crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
                 1000,
                 ConsistencyLevel::All,
                 &strategy,
@@ -2997,7 +3050,16 @@ mod tests {
         let table_id = TableId::new("test_ks", "test_tbl");
 
         coordinator
-            .coordinate_write(&table_id, &test_key(), Arc::new(test_row()), 1000)
+            .coordinate_write(
+                &table_id,
+                &test_key(),
+                crate::row_layout::planned_now(
+                    &coordinator.storage,
+                    &table_id,
+                    Arc::new(test_row()),
+                ),
+                1000,
+            )
             .await
             .unwrap();
         wait_for_pending_hint_count(&hint_store, remotes[0], 1).await;
@@ -3005,7 +3067,16 @@ mod tests {
 
         let before = alive_tasks();
         coordinator
-            .coordinate_write(&table_id, &test_key(), Arc::new(test_row()), 1001)
+            .coordinate_write(
+                &table_id,
+                &test_key(),
+                crate::row_layout::planned_now(
+                    &coordinator.storage,
+                    &table_id,
+                    Arc::new(test_row()),
+                ),
+                1001,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -3035,7 +3106,11 @@ mod tests {
             coordinator.coordinate_write_nts(
                 &table_id,
                 &key,
-                Arc::new(test_row()),
+                crate::row_layout::planned_now(
+                    &coordinator.storage,
+                    &table_id,
+                    Arc::new(test_row()),
+                ),
                 ts,
                 ConsistencyLevel::One,
                 &strategy,
@@ -3129,7 +3204,11 @@ mod tests {
             let write = coordinator.coordinate_write_nts(
                 &table_id,
                 &key,
-                Arc::new(test_row()),
+                crate::row_layout::planned_now(
+                    &coordinator.storage,
+                    &table_id,
+                    Arc::new(test_row()),
+                ),
                 1000,
                 ConsistencyLevel::All,
                 &strategy,
@@ -3239,7 +3318,11 @@ mod tests {
             .coordinate_write_with(
                 &table_id,
                 &key,
-                Arc::new(test_row()),
+                crate::row_layout::planned_now(
+                    &coordinator.storage,
+                    &table_id,
+                    Arc::new(test_row()),
+                ),
                 1000,
                 ConsistencyLevel::One,
                 2,
@@ -3252,7 +3335,11 @@ mod tests {
             coordinator.coordinate_write_with(
                 &table_id,
                 &key,
-                Arc::new(test_row()),
+                crate::row_layout::planned_now(
+                    &coordinator.storage,
+                    &table_id,
+                    Arc::new(test_row()),
+                ),
                 1001,
                 ConsistencyLevel::One,
                 2,
@@ -3320,7 +3407,11 @@ mod tests {
             coordinator.coordinate_write_with(
                 &table_id,
                 &key,
-                Arc::new(test_row()),
+                crate::row_layout::planned_now(
+                    &coordinator.storage,
+                    &table_id,
+                    Arc::new(test_row()),
+                ),
                 timestamp,
                 ConsistencyLevel::One,
                 2,
@@ -3465,7 +3556,7 @@ mod tests {
             .coordinate_write_with(
                 &table_id,
                 &key,
-                Arc::new(row),
+                crate::row_layout::planned_now(&coordinator.storage, &table_id, Arc::new(row)),
                 1000,
                 ConsistencyLevel::All,
                 2,
@@ -3514,6 +3605,9 @@ mod tests {
             ConsistencyLevel::One,
         );
 
+        let columns = storage
+            .column_layout(&TableId::new("test_ks", "test_tbl"))
+            .unwrap();
         // Create two mutations: one to a valid table, one to a nonexistent table.
         let good_mutation = ferrosa_storage::Mutation::new(
             "test_ks".to_string(),
@@ -3521,14 +3615,16 @@ mod tests {
             test_key(),
             vec![Arc::new(test_row())],
             1000,
-        );
+        )
+        .planned_under(&columns);
         let bad_mutation = ferrosa_storage::Mutation::new(
             "nonexistent_ks".to_string(),
             "nonexistent_tbl".to_string(),
             test_key(),
             vec![Arc::new(test_row())],
             2000,
-        );
+        )
+        .planned_under(&columns);
 
         // The batch should fail (partial failure)
         let result = coordinator

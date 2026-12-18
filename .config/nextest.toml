@@ -74,14 +74,6 @@ compile-bound = { max-threads = 1 }
 # `threads-required = "num-test-threads"` takes the whole group's slot so no two
 # of these ever overlap.
 [[profile.default.overrides]]
-# Run 49909778702 shard 3 ran this three-node Batch WAL workload beside
-# other cluster writers. Two statements exceeded Accord's 10s dependency
-# bound. Reserve the runner for the 8 racing clients and 240 statements.
-# The database timeout and transaction assertions stay unchanged.
-filter = "binary(pg_update_predicates_cluster) & test(=distinct_key_upserts_and_unnest_joins_never_surface_40001)"
-threads-required = "num-test-threads"
-
-[[profile.default.overrides]]
 filter = "binary(range_scan_multi_replica_paging)"
 test-group = "serial-range-scans"
 slow-timeout = { period = "300s", terminate-after = 2 }

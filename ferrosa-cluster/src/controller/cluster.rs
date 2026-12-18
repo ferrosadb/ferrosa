@@ -402,17 +402,16 @@ pub(super) fn should_run_bootstrap_streaming(has_recovered_topology_state: bool)
 /// Whether THIS node may send a peer its schema snapshot on join.
 ///
 /// **Only the Raft leader may send.** The receiving handler
-/// (`PairSchemaSyncHandler`) does not merely add tables: it treats every table
-/// its own schema holds that the incoming snapshot lacks as a table that was
-/// dropped, and unregisters it -- releasing the table and deleting its local
-/// SSTable directory, exactly as `DropTable` would.
+/// (`PairSchemaSyncHandler`) does not merely add tables. In pair mode, and in
+/// cluster mode on builds before t_6da20a45, it treats a table the incoming
+/// snapshot lacks as dropped: it unregisters the table and deletes its local
+/// SSTable directory, exactly as `DropTable` would. This build refuses such a
+/// snapshot in cluster mode, but an older receiver may still be in the cluster.
 ///
-/// That is correct when the snapshot comes from the authoritative side and the
-/// receiver is behind. It is **destructive in the other direction**: a node
-/// holding a stale schema would tell a healthy peer that the newer tables it
-/// never learned about had been dropped, and the healthy peer would delete them.
-/// A naive "send my schema when a peer joins" therefore turns a benign
-/// divergence into data loss.
+/// Sending is therefore **destructive in the wrong direction**: a node holding a
+/// stale schema would tell a healthy peer that the newer tables it never learned
+/// about had been dropped, and the healthy peer would delete them. A naive "send
+/// my schema when a peer joins" turns a benign divergence into data loss.
 ///
 /// The leader is the authority for schema: DDL is committed through Raft, so the
 /// leader's applied schema is the cluster's. Leadership can move between the
@@ -1536,6 +1535,12 @@ impl ModeController {
                 lazy_raft.clone(),
             )),
         );
+        self.registry.register(
+            MsgType::SchemaAppliedRequest,
+            Arc::new(crate::raft::schema_applied::SchemaAppliedHandler::new(
+                lazy_raft.clone(),
+            )),
+        );
         let mut physical_registration = match self.physical_raft_workers.reserve(
             crate::raft::RaftGroupId::for_dc(&self.config.data_center),
             state_machine.physical_lifecycle(),
@@ -2410,6 +2415,8 @@ impl ModeController {
             self.registry
                 .register(MsgType::AccordApplyV2Region, accord_handler.clone());
             self.registry
+                .register(MsgType::AccordDeadline, accord_handler.clone());
+            self.registry
                 .register(MsgType::AccordRecover, accord_handler);
         }
 
@@ -2490,6 +2497,8 @@ impl ModeController {
                     urgent_flush_interval_millis,
                 ));
                 let mut ticks = 0u64;
+                let mut applies_stalled = false;
+                let mut commits_overdue = false;
                 loop {
                     // Stop promptly on shutdown instead of being force-aborted.
                     tokio::select! {
@@ -2543,6 +2552,20 @@ impl ModeController {
                         );
                     }
 
+                    // A committed write-set storage refused is this replica's only
+                    // copy: the coordinator does not send the Apply again.
+                    let retry_ticks = (1_000u64 / urgent_flush_interval_millis).max(1);
+                    if ticks.is_multiple_of(retry_ticks) {
+                        let retried =
+                            crate::accord::handlers::retry_refused_applies(&accord_state).await;
+                        if let Some(applied @ 1..) = retried {
+                            tracing::info!(
+                                applied,
+                                "maintenance: applied Accord write-sets storage had refused"
+                            );
+                        }
+                    }
+
                     let prune_ticks = (60_000u64 / urgent_flush_interval_millis).max(1);
                     if ticks.is_multiple_of(prune_ticks) {
                         // Prune applied Accord transactions to prevent unbounded
@@ -2572,24 +2595,55 @@ impl ModeController {
                             );
                         }
 
-                        // Reclaim parked write-sets whose dependency never arrived.
-                        // The graph bounds its own bookkeeping; this bounds the parked
-                        // PAYLOADS. Reported at ERROR — a fact, never a silent drop.
-                        let reclaimed =
-                            crate::accord::handlers::on_state_machine(&accord_state, move |sm| {
-                                sm.reclaim_stale_parked_applies_default()
+                        // Name what a stalled backlog is queued on. One line a
+                        // minute while it lasts, and one when it clears.
+                        let stalled =
+                            crate::accord::handlers::on_state_machine(&accord_state, |sm| {
+                                sm.stalled_applies_default()
                             })
-                            .await;
-                        if let Some(reclaimed) = reclaimed {
-                            if !reclaimed.is_empty() {
-                                tracing::error!(
-                                    count = reclaimed.len(),
-                                    "maintenance: reclaimed unresolvable parked Accord write-sets \
-                                     (dependency never arrived; NOT applied — the coordinator \
-                                     abandons the txn and the client retries)"
-                                );
-                            }
+                            .await
+                            .flatten();
+                        match &stalled {
+                            Some((stalled, root_phase)) => tracing::error!(
+                                total = stalled.total,
+                                refused = stalled.refused,
+                                oldest = ?stalled.oldest,
+                                waited = ?stalled.waited,
+                                root = ?stalled.root,
+                                ?root_phase,
+                                root_write_set = ?stalled.root_write_set,
+                                "maintenance: committed Accord write-sets are not applying on \
+                                 this replica; they are kept until the root transaction applies"
+                            ),
+                            None if applies_stalled => tracing::info!(
+                                "maintenance: the stalled Accord write-sets have applied"
+                            ),
+                            None => {}
                         }
+                        applies_stalled = stalled.is_some();
+
+                        // An Apply kept for a Commit that has not arrived. Same
+                        // rhythm: one line a minute, and one when it clears.
+                        let overdue =
+                            crate::accord::handlers::on_state_machine(&accord_state, |sm| {
+                                sm.overdue_early_applies_default()
+                            })
+                            .await
+                            .flatten();
+                        match &overdue {
+                            Some(overdue) => tracing::error!(
+                                total = overdue.total,
+                                oldest = ?overdue.oldest,
+                                waited = ?overdue.waited,
+                                "maintenance: Accord write-sets arrived here but their Commit has \
+                                 not; they are kept until it does"
+                            ),
+                            None if commits_overdue => tracing::info!(
+                                "maintenance: no Accord write-set is waiting for its Commit"
+                            ),
+                            None => {}
+                        }
+                        commits_overdue = overdue.is_some();
 
                         // Log table-level memory stats.
                         let table_count = storage.table_count();
@@ -3621,6 +3675,14 @@ impl ModeController {
                     // replaced the pair handler at the start of this transition
                     // (`LazyClusterDdlForwardHandler`), so a forward that raced
                     // this point was proposed through Raft, not applied locally.
+                    if has_recovered_topology_state {
+                        let voters=crate::raft::schema_applied::PeerVoters {
+                            peers:&peer_manager_for_ddl, node_map:&node_map_for_ddl,
+                        };
+                        if !voters.await_rejoin(&raft_arc).await { return; }
+                    }
+                    let peers_for_drain = Arc::clone(&peer_manager_for_ddl);
+                    let node_map_for_drain = Arc::clone(&node_map_for_ddl);
                     ddl_path.store(Arc::new(DdlPath::Cluster {
                         raft: raft_arc.clone(),
                         peer_manager: peer_manager_for_ddl,
@@ -3637,7 +3699,15 @@ impl ModeController {
                         let raft_for_drain = raft_arc.clone();
                         let replayed = drain_ddl_queue(rx, |op| {
                             let raft = raft_for_drain.clone();
-                            async move { execute_via_raft(&raft, &op).await.map(|_| ()) }
+                            let peers = Arc::clone(&peers_for_drain);
+                            let node_map = Arc::clone(&node_map_for_drain);
+                            async move {
+                                let voters = crate::raft::schema_applied::PeerVoters {
+                                    peers: &peers,
+                                    node_map: &node_map,
+                                };
+                                execute_via_raft(&raft, &op, &voters).await.map(|_| ())
+                            }
                         })
                         .await;
                         if replayed > 0 {
@@ -3901,7 +3971,7 @@ impl ModeController {
                                 // time, into the per-owner batches. There is no row
                                 // cap: the capped read this replaces silently dropped
                                 // the tail of a table larger than the limit.
-                                let by_node = match super::bootstrap::bootstrap_stream::stream_row_fallback_into(
+                                let super::bootstrap::bootstrap_stream::RowFallback { by_node, layout } = match super::bootstrap::bootstrap_stream::stream_row_fallback_into(
                                     &storage_for_bootstrap,
                                     &table_id,
                                     ks,
@@ -3909,7 +3979,7 @@ impl ModeController {
                                     local_node_id,
                                     |token| ring.primary_owner(token).unwrap_or(local_node_id),
                                 ) {
-                                    Ok(by_node) => by_node,
+                                    Ok(read) => read,
                                     Err(e) => {
                                         tracing::warn!(%e, ks, tbl, "bootstrap: failed to stream in-memory table");
                                         continue;
@@ -3923,7 +3993,7 @@ impl ModeController {
                                         session_counter += 1;
                                         let count = mutations.len();
                                         if let Err(e) = StreamSender::send_stream(
-                                            mutations,
+                                            crate::streaming::NumberedRows { layout: &layout, mutations },
                                             &peer_manager_for_bootstrap,
                                             uuid,
                                             session_counter,

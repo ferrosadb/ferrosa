@@ -88,7 +88,20 @@ struct Node {
     pm: Arc<PeerManager>,
     id: Uuid,
     addr: SocketAddr,
-    _dir: tempfile::TempDir,
+    schema: Arc<ferrosa_schema::Schema>,
+    dir: tempfile::TempDir,
+}
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
 impl Node {
     fn transition(&self, peers: Vec<(Uuid, SocketAddr)>) {
@@ -99,7 +112,24 @@ impl Node {
         Self::start_with(id, 5, false).await
     }
     async fn start_with(id: Uuid, expected: usize, auto_join: bool) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap(), id, expected, auto_join).await
+    }
+    /// Stop this node and return a copy of its data directory, for
+    /// [`Self::start_in`]. A copy, because in this process the stopped node's
+    /// handlers keep its Raft log open, and the log takes one owner.
+    async fn stop(self) -> tempfile::TempDir {
+        // The controller does not stop Raft, which would keep voting and keep the
+        // log directory locked.
+        if let Some(raft) = self.controller.raft() {
+            raft.shutdown().await.expect("stop this node's Raft");
+        }
+        self.controller.shutdown().await;
+        self.server.shutdown(Duration::from_millis(50)).await;
+        let copy = tempfile::tempdir().unwrap();
+        copy_tree(self.dir.path(), copy.path());
+        copy
+    }
+    async fn start_in(dir: tempfile::TempDir, id: Uuid, expected: usize, auto_join: bool) -> Self {
         let config = Arc::new(ClusterConfig {
             expected_cluster_size: expected,
             auto_join,
@@ -114,6 +144,7 @@ impl Node {
         let registry = Arc::new(HandlerRegistry::new());
         let storage = test_storage(dir.path());
         use ferrosa_net::codec::MsgType;
+        registry.register(MsgType::Ping, Arc::new(ferrosa_net::rpc::PingHandler));
         registry.register(
             MsgType::MutationForward,
             Arc::new(crate::MutationForwardHandler::new(storage.clone())),
@@ -132,12 +163,13 @@ impl Node {
             MsgType::RepairApplyRequest,
             Arc::new(crate::repair::rpc::RepairApplyHandler::new(storage.clone())),
         );
+        let schema = test_schema();
         let (controller, handles) = ModeController::new(
             config,
             net.clone(),
             id,
             storage,
-            test_schema(),
+            Arc::clone(&schema),
             registry.clone(),
         );
         let pm = Arc::new(PeerManager::new(net.clone(), id, Arc::new(NoopListener)));
@@ -151,7 +183,8 @@ impl Node {
             pm,
             id,
             addr,
-            _dir: dir,
+            schema,
+            dir,
         }
     }
 }
@@ -180,6 +213,172 @@ async fn dial_all(nodes: &[Node]) {
         }
         source.controller.connected_peers.store(Arc::new(connected));
     }
+}
+
+/// Holds `schema`'s lifecycle lock on a thread of its own until dropped. A node
+/// with this schema applies no DDL entry; joins and token entries do not need it.
+struct DdlApplyHold {
+    release: std::sync::mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl DdlApplyHold {
+    fn new(schema: Arc<ferrosa_schema::Schema>) -> Self {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (taken, is_taken) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _held = schema.lifecycle_write();
+            taken.send(()).expect("the test waits for the lock");
+            // Ends on a message or when the sender is dropped.
+            let _ended = released.recv();
+        });
+        is_taken.recv().expect("the holder thread takes the lock");
+        Self {
+            release,
+            thread: Some(thread),
+        }
+    }
+}
+impl Drop for DdlApplyHold {
+    fn drop(&mut self) {
+        // An error means the thread has already ended, and the lock is free.
+        let _already_ended = self.release.send(());
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("the holder thread must not panic");
+        }
+    }
+}
+
+/// Poll `condition` until it holds; `false` if it does not within `budget`.
+async fn eventually(budget: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + budget;
+    while !condition() {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
+}
+
+/// t_3c5eef9f. A DDL does not wait for a voter that is down, so a voter that
+/// comes back must apply what it missed before it serves clients. Otherwise a
+/// client that connects to it is told that a keyspace created long ago does not
+/// exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_returning_node_accepts_no_clients_until_it_has_applied_the_ddl_it_missed() {
+    const MISSED: &str = "created_while_away";
+    let mut nodes = Vec::new();
+    for id in 1..=3u128 {
+        nodes.push(Node::start_with(Uuid::from_u128(id), 3, false).await);
+    }
+    dial_all(&nodes).await;
+    for node in &nodes {
+        node.transition((**node.controller.connected_peers.load()).clone());
+    }
+    let formed = eventually(Duration::from_secs(30), || {
+        nodes.iter().all(|n| n.controller.accepts_cql_connections())
+    })
+    .await;
+    assert!(formed, "setup: the cluster formed");
+
+    let leader = nodes[0]
+        .controller
+        .raft()
+        .and_then(|raft| raft.metrics().borrow().current_leader)
+        .expect("a formed cluster has a leader");
+    let away = nodes
+        .iter()
+        .position(|n| uuid_to_node_id(n.id) != leader)
+        .expect("a follower");
+    let away_id = nodes[away].id;
+    let departed = nodes.remove(away);
+    let dir = departed.stop().await;
+    // Stopping the listener leaves accepted connections alive in this shared
+    // runtime. Close those lanes as a real process exit would. Keep the Raft
+    // voter and its node-map entry until dial_all reconnects the same host.
+    for node in &nodes {
+        node.pm.remove_peer(away_id).await;
+    }
+
+    let leading = nodes
+        .iter()
+        .find(|n| uuid_to_node_id(n.id) == leader)
+        .expect("the leader is still up");
+    leading
+        .controller
+        .ddl_path
+        .load_full()
+        .execute(crate::pair::ddl::DdlOperation::CreateKeyspace(
+            ferrosa_schema::metadata::keyspace::KeyspaceMetadata {
+                name: MISSED.to_string(),
+                durable_writes: true,
+                replication: ferrosa_schema::metadata::keyspace::ReplicationParams {
+                    strategy: "SimpleStrategy".to_string(),
+                    options: std::collections::HashMap::from([(
+                        "replication_factor".to_string(),
+                        "3".to_string(),
+                    )]),
+                },
+            },
+        ))
+        .await
+        .expect("two of three voters commit a DDL");
+    let missed_index = leading
+        .controller
+        .raft()
+        .and_then(|raft| raft.metrics().borrow().last_applied)
+        .expect("the leader applied the DDL")
+        .index;
+
+    nodes.push(Node::start_in(dir, away_id, 3, false).await);
+    let back = nodes.last().expect("the node that came back");
+    let hold = DdlApplyHold::new(Arc::clone(&back.schema));
+    dial_all(&nodes).await;
+    back.transition((**back.controller.connected_peers.load()).clone());
+    let stored = eventually(Duration::from_secs(30), || {
+        back.controller.declared_topology_is_ready()
+            && back
+                .controller
+                .raft()
+                .is_some_and(|raft| raft.metrics().borrow().last_log_index >= Some(missed_index))
+    })
+    .await;
+    assert!(
+        stored,
+        "setup: the node rejoined and has the missed DDL (index {missed_index}) in its log: \
+         mode {:?}, raft {:?}",
+        back.controller.mode(),
+        back.controller.raft().map(|raft| {
+            let m = raft.metrics().borrow().clone();
+            (m.state, m.current_leader, m.last_log_index, m.last_applied)
+        })
+    );
+    assert!(
+        !back.schema.snapshot().keyspaces.contains_key(MISSED),
+        "setup: it has not applied the missed DDL"
+    );
+
+    // "Never opens" has no event, so it is watched for a while. Before the fix
+    // the node opened as soon as it had published its DDL path.
+    let opened_early = eventually(Duration::from_secs(5), || {
+        back.controller.accepts_cql_connections()
+    })
+    .await;
+    drop(hold);
+    let opened = eventually(Duration::from_secs(30), || {
+        back.controller.accepts_cql_connections()
+    })
+    .await;
+    let caught_up = back.schema.snapshot().keyspaces.contains_key(MISSED);
+    for node in nodes {
+        node.stop().await;
+    }
+    assert!(
+        !opened_early,
+        "the node accepted clients before it had applied a DDL committed while it was away"
+    );
+    assert!(opened, "the node accepts clients once it has caught up");
+    assert!(caught_up, "and it has the keyspace by then");
 }
 
 /// CL-78: a leader whose own ring admission was lost must still be admitted.
@@ -368,7 +567,7 @@ async fn a_slow_raft_fsync_does_not_cost_the_leader_its_leadership() {
         .clone();
 
     for n in &nodes {
-        crate::raft::log_store::FsyncDelay::set(n._dir.path(), FSYNC);
+        crate::raft::log_store::FsyncDelay::set(n.dir.path(), FSYNC);
     }
     let writer = {
         let raft = raft.clone();
@@ -437,7 +636,7 @@ async fn a_slow_raft_fsync_does_not_cost_the_leader_its_leadership() {
     }
     let (ok, failed) = writer.await.unwrap();
     for n in &nodes {
-        crate::raft::log_store::FsyncDelay::set(n._dir.path(), Duration::ZERO);
+        crate::raft::log_store::FsyncDelay::set(n.dir.path(), Duration::ZERO);
     }
     for node in &nodes {
         tokio::time::timeout(Duration::from_secs(10), node.controller.shutdown())
@@ -664,7 +863,7 @@ async fn slow_vote_election(first: u128, fsync: Duration, run: Duration) -> Slow
     assert_eq!((gone.len(), survivors.len()), (1, 2));
 
     for n in &survivors {
-        crate::raft::log_store::FsyncDelay::set(n._dir.path(), fsync);
+        crate::raft::log_store::FsyncDelay::set(n.dir.path(), fsync);
     }
     for n in &gone {
         let raft = n.controller.raft().unwrap();
@@ -721,7 +920,7 @@ async fn slow_vote_election(first: u128, fsync: Duration, run: Duration) -> Slow
         })
         .collect();
     for n in &survivors {
-        crate::raft::log_store::FsyncDelay::set(n._dir.path(), Duration::ZERO);
+        crate::raft::log_store::FsyncDelay::set(n.dir.path(), Duration::ZERO);
     }
     for n in &survivors {
         tokio::time::timeout(Duration::from_secs(10), n.controller.shutdown())
@@ -1062,7 +1261,16 @@ async fn verification_membership_sequential_three_four_five_preserves_rf5_canary
         .write(
             &table,
             &key,
-            Arc::new(row.clone()),
+            crate::row_layout::planned_now(
+                nodes[leader_index]
+                    .controller
+                    .write_path
+                    .load_full()
+                    .local_engine()
+                    .unwrap(),
+                &table,
+                Arc::new(row.clone()),
+            ),
             1000,
             CL::Quorum,
             &strategy,

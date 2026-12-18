@@ -15,6 +15,10 @@ name: Nightly Slow Tests
 #   slow. They stay `#[ignore]`d and PR CI's `integration` job already runs
 #   them against a real cluster; this workflow re-runs the same `--ignored`
 #   selection nightly for the same reason it re-runs everything else.
+# * Tests that need something no PR job has: macOS, an S3 server, Cassandra, or
+#   a jepsen Docker cluster. The jobs `macos-tests`, `storage-service-tests` and
+#   `jepsen-docker-tests` provide it and name each test; run-exactly.sh fails
+#   the job if a named test is gone.
 #
 # This job is the other half of the slow-tests bargain. Gating a slow test
 # without a nightly that runs it does not make it cheap, it deletes it: the
@@ -177,21 +181,21 @@ jobs:
           FERROSA_TEST_CONTAINERS: "1"
         run: |
           cargo test --workspace --all-targets --all-features --no-fail-fast \
-            --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
+            --exclude ferrosa-jepsen \
             -- ::slow::
 
       # `--ignored` runs ONLY the cluster-gated tests, the same set PR CI's
       # `integration` job runs against its own cluster. Nothing here re-runs
       # the fast suite; that already ran on the commit that produced this tree.
       #
-      # jepsen and loadgen are excluded exactly as PR CI excludes them; they run
-      # in their own workflows (Elle, Multi-DC Jepsen).
+      # jepsen is excluded exactly as PR CI excludes it; it runs in its own jobs
+      # and workflows (Jepsen Smoke Tier, Elle, Multi-DC Jepsen).
       - name: Run the ignored (cluster-gated) tests
         env:
           FERROSA_TEST_CONTAINERS: "1"
         run: |
           cargo test --workspace --all-targets --all-features --no-fail-fast \
-            --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
+            --exclude ferrosa-jepsen \
             -- --ignored
 
       - name: Collect cluster logs on failure
@@ -215,7 +219,7 @@ jobs:
         run: |
           set -euo pipefail
           slow_count=$(cargo test --workspace --all-targets --all-features \
-                    --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
+                    --exclude ferrosa-jepsen \
                     -- ::slow:: --list 2>/dev/null \
                   | grep -c ': test$' || true)
           echo "slow tests selected: $slow_count"
@@ -227,7 +231,7 @@ jobs:
           fi
 
           ignored_count=$(cargo test --workspace --all-targets --all-features \
-                    --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
+                    --exclude ferrosa-jepsen \
                     -- --ignored --list 2>/dev/null \
                   | grep -c ': test$' || true)
           echo "ignored tests selected: $ignored_count"
@@ -238,10 +242,184 @@ jobs:
             exit 1
           fi
 
+  # Code that exists only on macOS, and residency tests that read it through
+  # macOS's own memory map. No PR job runs on macOS.
+  macos-tests:
+    name: macOS-only tests
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "1"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
+      - name: Install capnproto
+        run: |
+          if brew tap | grep -qx 'aws/tap'; then
+            brew untap aws/tap
+          fi
+          brew install capnp
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' }}
+      - name: Run the macOS-only tests
+        run: |
+          set -euo pipefail
+          scripts/ci/run-exactly.sh 1 cargo test -p ferrosa-net --all-features --lib -- --exact error::tests::bind_diagnostic_macos_port_7000_names_controlcenter
+          scripts/ci/run-exactly.sh 3 cargo test -p ferrosa-sstable --all-features --test index_mmap_residency
+          scripts/ci/run-exactly.sh 1 cargo test -p ferrosa-storage --all-features --lib -- --exact commitlog::config::tests::weaker_sync_modes_say_they_do_not_survive_power_loss
+          scripts/ci/run-exactly.sh 2 cargo test -p ferrosa --all-features --test port_band -- --exact port_probes_and_allocations_query_kernel_configuration_once port_band_kernel_query_probe
+
+  # An S3 server (RustFS), real Cassandra, and the load generator as its own
+  # process.
+  storage-service-tests:
+    name: S3, Cassandra and load-generator tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "1"
+      FERROSA_TEST_CONTAINERS: "1"
+      FERROSA_TEST_LOADGEN: "1"
+      FERROSA_CASSANDRA_IMAGE: downloads.ferrosa.ai/cassandra@sha256:8819d1b7877ee6621751a761cc163332e9c3eaf671c8ef672f7c77a7c5bff05f
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
+      - name: Install capnproto
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y capnproto libunwind-dev
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' }}
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache /usr/local/.ghcup /usr/local/share/boost \
+            /usr/share/swift || true
+          df -h /
+      - name: Start the S3 server and create the buckets
+        run: |
+          set -euo pipefail
+          compose=(docker compose -f tests/docker-compose.compaction-test.yml)
+          mapfile -t images < <(
+            grep -oE 'downloads\.ferrosa\.ai/[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}' \
+              tests/docker-compose.compaction-test.yml | sort -u
+          )
+          scripts/pull-images.sh "${images[@]}" "$FERROSA_CASSANDRA_IMAGE"
+          "${compose[@]}" up -d --wait ct-rustfs
+          "${compose[@]}" run --rm ct-rustfs-init
+          "${compose[@]}" run --rm --entrypoint aws ct-rustfs-init \
+            --endpoint-url http://ct-rustfs:9000 s3api create-bucket --bucket ferrosa-strict-verify-nightly
+      - name: Run the load-generator tests
+        run: |
+          set -euo pipefail
+          scripts/ci/run-exactly.sh 3 cargo test -p ferrosa-loadgen --all-features --test ucs_load_s3_test -- --test-threads=1
+          scripts/ci/run-exactly.sh 4 cargo test -p ferrosa-loadgen --all-features --test binary_smoke -- --test-threads=1
+      - name: Read ferrosa's SSTables with real Cassandra
+        run: scripts/ci/run-exactly.sh 2 cargo test -p ferrosa-storage --all-features --lib -- --test-threads=1 --exact engine::tests::cassandra_reads_compacted_sstable_from_s3 engine::tests::compaction_end_to_end_pipeline
+      - name: Replay a strict pair's mutation from S3
+        env:
+          # The test's own gate for a real S3 endpoint; this one is RustFS.
+          FERROSA_TEST_FLY: "1"
+          FERROSA_LIVE_S3_TEST_BUCKET: ferrosa-strict-verify-nightly
+          FERROSA_LIVE_S3_TEST_ENDPOINT: http://127.0.0.1:29000
+          AWS_ACCESS_KEY_ID: rustfsadmin
+          AWS_SECRET_ACCESS_KEY: rustfsadmin # pragma: allowlist secret
+          AWS_REGION: us-east-1
+          AWS_ALLOW_HTTP: "true"
+        run: scripts/ci/run-exactly.sh 1 cargo test -p ferrosa-cluster --all-features --lib -- --exact pair::coordinator::tests::strict_pair_live_s3_ack_replays_exact_mutation
+      - name: Collect container logs on failure
+        if: failure()
+        run: docker compose -f tests/docker-compose.compaction-test.yml logs --no-color | tail -300
+      - name: Stop the S3 server
+        if: always()
+        run: docker compose -f tests/docker-compose.compaction-test.yml down -v
+
+  # The jepsen harness against real clusters: it starts and stops them, applies
+  # faults while a workload runs, and judges the recorded history.
+  jepsen-docker-tests:
+    name: Jepsen Docker cluster tests
+    needs: build-node-image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "1"
+      FERROSA_TEST_CONTAINERS: "1"
+      FERROSA_NIGHTLY_IMAGE: ferrosa-test-node:latest
+      FERROSA_ALPINE_IMAGE: downloads.ferrosa.ai/alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+      FERROSA_CASSANDRA_IMAGE: downloads.ferrosa.ai/cassandra@sha256:8819d1b7877ee6621751a761cc163332e9c3eaf671c8ef672f7c77a7c5bff05f
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
+      - name: Install capnproto
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y capnproto libunwind-dev
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' }}
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache /usr/local/.ghcup /usr/local/share/boost \
+            /usr/share/swift || true
+          df -h /
+      - name: Download prebuilt node image
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: ferrosa-node-image
+          path: .
+      - name: Load the node image and pull the others
+        run: |
+          set -euo pipefail
+          docker load < ferrosa-node-image.tar.gz
+          mapfile -t images < <(
+            grep -ohE 'downloads\.ferrosa\.ai/[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}' \
+              ferrosa-jepsen/tests/docker/jepsen-cluster.yml ferrosa-jepsen/tests/docker/jepsen-cluster-t3.yml | sort -u
+          )
+          scripts/pull-images.sh "${images[@]}" "$FERROSA_ALPINE_IMAGE" "$FERROSA_CASSANDRA_IMAGE"
+      # Each of these starts its own cluster and removes it.
+      - name: Start and stop clusters
+        run: |
+          set -euo pipefail
+          scripts/ci/run-exactly.sh 2 cargo test -p ferrosa-jepsen --all-features --lib -- --test-threads=1 --exact docker_provision::tests::orchestrator_docker_cluster_provision docker_provision::tests::orchestrator_cluster_teardown
+          scripts/ci/run-exactly.sh 1 cargo test -p ferrosa-jepsen --all-features --test t3_topology -- --exact t3_topology_brings_up_two_dcs
+      - name: Run workloads, without and with faults
+        env:
+          RUST_LOG: info
+        run: |
+          set -euo pipefail
+          scripts/ci/run-exactly.sh 1 cargo test -p ferrosa-jepsen --all-features --test smoke_tier -- --nocapture --exact smoke_tier_end_to_end
+          scripts/ci/run-exactly.sh 2 cargo test -p ferrosa-jepsen --all-features --test nemesis_correctness -- --nocapture --test-threads=1 --exact nemesis_partition_halves_docker nemesis_kill_minority_docker
+      - name: Connect the Rust driver to a running cluster
+        run: |
+          set -euo pipefail
+          docker compose -f ferrosa-jepsen/tests/docker/jepsen-cluster.yml up -d --no-build
+          curl -sf --retry 60 --retry-delay 2 --retry-all-errors -o /dev/null http://127.0.0.1:29090/health
+          scripts/ci/run-exactly.sh 2 cargo test -p ferrosa-jepsen --all-features --lib -- --exact cql_session::tests::rust_driver_connects_to_cluster driver::rust_driver::tests::rust_driver_connects_to_cluster
+          docker compose -f ferrosa-jepsen/tests/docker/jepsen-cluster.yml down -v
+      - name: Bring up the three-node test cluster
+        run: |
+          ./scripts/test-cluster-up-ci.sh > /tmp/cluster-env
+          cat /tmp/cluster-env >> "$GITHUB_ENV"
+      - name: Check its ring
+        run: scripts/ci/run-exactly.sh 3 cargo test -p ferrosa-jepsen --all-features --test cluster_topology_invariants
+      - name: Collect container logs on failure
+        if: failure()
+        run: |
+          docker ps -a
+          docker ps -aq | xargs -r -n1 docker logs --tail 200 2>&1
+      - name: Remove the clusters
+        if: always()
+        run: |
+          docker compose -f ferrosa-jepsen/tests/docker/jepsen-cluster.yml down -v
+          docker compose -f ferrosa-jepsen/tests/docker/jepsen-cluster-t3.yml down -v
+          ./scripts/test-cluster-down.sh --ci
+
   # A failed or cancelled scheduled run opens (or comments on) this workflow's
   # `scheduled-failure` issue. See scheduled-failure-alert.yml.
   alert:
-    needs: [build-node-image, slow-tests]
+    needs: [build-node-image, slow-tests, macos-tests, storage-service-tests, jepsen-docker-tests]
     if: (failure() || cancelled()) && github.event_name == 'schedule'
     permissions:
       contents: read

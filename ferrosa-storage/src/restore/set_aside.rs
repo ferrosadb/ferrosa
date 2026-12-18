@@ -8,7 +8,8 @@
 //!
 //! The replaced state is moved, not deleted, into
 //! `{data_dir}/pre-restore-<snapshot>-<unix_ms>/`: the `sstables` tree, every
-//! `commitlog-*.log` segment, and the commit-log checkpoint. A restore is an
+//! `commitlog-*.log` segment, the commit-log checkpoint and, when the snapshot
+//! brings its own, the schema files (t_6ed16a61). A restore is an
 //! operator action that discards writes; keeping them one `mv` away is the
 //! recovery path if the wrong snapshot was named. Every move is logged at
 //! WARN, and a failed move fails the restore (nothing is half set aside
@@ -22,14 +23,27 @@ use crate::StorageEngineConfig;
 /// Prefix of the directory a restore moves the replaced local state into.
 pub const SET_ASIDE_PREFIX: &str = "pre-restore-";
 
+/// The registry's schema and the engine's own flat copy of it.
+const SCHEMA_FILES: [&str; 2] = ["schema.json", "storage-schema.json"];
+
 /// Move the SSTables, commit-log segments and checkpoint that a restore of
-/// `snapshot` replaces out of the live paths. Returns the set-aside directory,
-/// or `None` when there was nothing local to replace.
+/// `snapshot` replaces out of the live paths, and the schema files too if
+/// `replaces_schema`. Returns the set-aside directory, or `None` when there
+/// was nothing local to replace.
 pub fn set_aside_local_state(
     config: &StorageEngineConfig,
     snapshot: &str,
+    replaces_schema: bool,
 ) -> ferrosa_common::Result<Option<PathBuf>> {
-    let moves = planned_moves(config)?;
+    let mut moves = planned_moves(config)?;
+    if replaces_schema {
+        moves.extend(
+            SCHEMA_FILES
+                .iter()
+                .map(|name| (config.data_dir.join(name), PathBuf::from(name)))
+                .filter(|(from, _)| from.exists()),
+        );
+    }
     if moves.is_empty() {
         return Ok(None);
     }
@@ -127,7 +141,7 @@ fn sanitize(snapshot: &str) -> String {
         .collect()
 }
 
-fn unix_millis() -> ferrosa_common::Result<u128> {
+pub(super) fn unix_millis() -> ferrosa_common::Result<u128> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -150,7 +164,7 @@ mod tests {
     fn nothing_local_means_nothing_set_aside() {
         let dir = tempfile::tempdir().unwrap();
         let config = StorageEngineConfig::test_config(dir.path());
-        assert_eq!(set_aside_local_state(&config, "snap").unwrap(), None);
+        assert_eq!(set_aside_local_state(&config, "snap", true).unwrap(), None);
     }
 
     #[test]
@@ -163,7 +177,9 @@ mod tests {
         std::fs::write(dir.path().join(CHECKPOINT_FILENAME), b"{}").unwrap();
         std::fs::write(dir.path().join("schema.json"), b"{}").unwrap();
 
-        let aside = set_aside_local_state(&config, "snap/1").unwrap().unwrap();
+        let aside = set_aside_local_state(&config, "snap/1", false)
+            .unwrap()
+            .unwrap();
 
         assert!(aside.join("sstables/t1/x").is_file());
         assert!(aside.join("commitlog/commitlog-7.log").is_file());

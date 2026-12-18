@@ -5527,6 +5527,7 @@ struct LostRoleSwapReply {
 fn verification_mutation() -> ferrosa_storage::Mutation {
     use ferrosa_common::{CellValue, DecoratedKey, PartitionKey, Token};
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+    use ferrosa_storage::column_layout::ColumnLayout;
     ferrosa_storage::Mutation::new(
         "smoke_ks".into(),
         "kv".into(),
@@ -5542,6 +5543,7 @@ fn verification_mutation() -> ferrosa_storage::Mutation {
         })],
         1000,
     )
+    .planned_under(&ColumnLayout::for_table(&switchover_kv_table(false)).unwrap())
 }
 
 fn verification_replica(storage: Arc<StorageEngine>, schema: Arc<Schema>) -> Arc<ModeController> {
@@ -5660,7 +5662,11 @@ async fn pair_replica_admits_reads_without_admitting_client_writes() {
             .write(
                 &table,
                 &mutation.key,
-                mutation.rows[0].clone(),
+                crate::row_layout::planned_now(
+                    path.local_engine().unwrap(),
+                    &table,
+                    mutation.rows[0].clone()
+                ),
                 mutation.timestamp,
                 crate::consistency::ConsistencyLevel::One,
                 &crate::ring::strategy::ReplicationStrategy::Simple {
@@ -5762,7 +5768,11 @@ async fn promoted_pair_survivor_refuses_all_rf2_without_a_follower() {
         .write(
             &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
             &mutation.key,
-            mutation.rows[0].clone(),
+            crate::row_layout::planned_now(
+                handles.write_path.load_full().local_engine().unwrap(),
+                &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
+                mutation.rows[0].clone(),
+            ),
             mutation.timestamp,
             ConsistencyLevel::All,
             &ReplicationStrategy::Simple {
@@ -5779,7 +5789,11 @@ async fn promoted_pair_survivor_refuses_all_rf2_without_a_follower() {
         path.write(
             &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
             &mutation.key,
-            mutation.rows[0].clone(),
+            crate::row_layout::planned_now(
+                path.local_engine().unwrap(),
+                &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
+                mutation.rows[0].clone(),
+            ),
             mutation.timestamp,
             cl,
             &ReplicationStrategy::Simple {
@@ -8253,7 +8267,11 @@ async fn restarted_promoted_survivor_operator_action_preserves_rf2_all_requireme
         .write(
             &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
             &mutation.key,
-            mutation.rows[0].clone(),
+            crate::row_layout::planned_now(
+                path.local_engine().unwrap(),
+                &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
+                mutation.rows[0].clone(),
+            ),
             mutation.timestamp,
             ConsistencyLevel::All,
             &ReplicationStrategy::Simple {
@@ -8269,7 +8287,11 @@ async fn restarted_promoted_survivor_operator_action_preserves_rf2_all_requireme
         path.write(
             &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
             &mutation.key,
-            mutation.rows[0].clone(),
+            crate::row_layout::planned_now(
+                path.local_engine().unwrap(),
+                &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
+                mutation.rows[0].clone(),
+            ),
             mutation.timestamp,
             cl,
             &ReplicationStrategy::Simple {

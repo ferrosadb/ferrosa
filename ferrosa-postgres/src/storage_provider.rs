@@ -106,6 +106,7 @@ use std::sync::{Arc, Mutex};
 use ferrosa_common::{CqlType, CqlValue};
 use ferrosa_schema::{ColumnKind, Schema, TableMetadata};
 use ferrosa_sql::{Column, RelSchema, Row, TableProvider, Value};
+use ferrosa_storage::column_layout::{ColumnLayout, ReadPartition, UnknownColumn};
 use ferrosa_storage::{StorageEngine, TableId};
 use futures::{FutureExt, StreamExt};
 use tokio::runtime::Handle;
@@ -317,6 +318,9 @@ fn storage_to_table_indices(meta: &TableMetadata) -> Vec<usize> {
     pairs.into_iter().map(|(_, table_idx)| table_idx).collect()
 }
 
+#[cfg(test)]
+thread_local! {pub(crate) static PARTITION_COPIES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};}
+
 /// The per-table decode projections a row image needs — computed **once** per
 /// table for a commit, not once per row.
 ///
@@ -331,6 +335,7 @@ fn storage_to_table_indices(meta: &TableMetadata) -> Vec<usize> {
 /// defect" rule applied to the read path: remove the repeated allocation rather
 /// than shrink the schema.
 pub(crate) struct TableCodec {
+    storage_table: TableId,
     pub(crate) table_id: uuid::Uuid,
     /// Declared column names, in declared order.
     names: Vec<String>,
@@ -342,6 +347,8 @@ pub(crate) struct TableCodec {
     ck: Vec<usize>,
     /// Storage ordinal -> declared-index map for regular/static columns.
     storage_to_table: Vec<usize>,
+    /// The columns `storage_to_table` is indexed by.
+    columns: Arc<ColumnLayout>,
 }
 
 impl TableCodec {
@@ -367,12 +374,14 @@ impl TableCodec {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
         Ok(Self {
+            storage_table: TableId::new(keyspace, table),
             table_id: meta.id,
             names,
             types,
             pk: pk_indices(meta),
             ck: ck_indices(meta),
             storage_to_table: storage_to_table_indices(meta),
+            columns: ColumnLayout::for_table(meta).map_err(|error| error.to_string())?,
         })
     }
 
@@ -434,10 +443,60 @@ struct ScanKeyMetrics {
     capacity: std::sync::atomic::AtomicUsize,
 }
 
+/// Exact single-integer membership, with one bit per key in each occupied
+/// 64-key block. Sparse IDs never allocate space for the gaps between blocks.
+/// All other keys keep their SQL equality and hashing semantics.
+struct SeenKeys<K> {
+    integers: std::collections::HashMap<i64, u64>,
+    other: std::collections::HashSet<K>,
+}
+
+impl<K> Default for SeenKeys<K> {
+    fn default() -> Self {
+        Self {
+            integers: Default::default(),
+            other: Default::default(),
+        }
+    }
+}
+
+impl<K: std::borrow::Borrow<[Value]> + Eq + std::hash::Hash> SeenKeys<K> {
+    fn insert(&mut self, key: K) -> bool {
+        let [Value::Int(n)] = key.borrow() else {
+            return self.other.insert(key);
+        };
+        let bits = self.integers.entry(n >> 6).or_default();
+        let mask = 1u64 << (n & 63);
+        let fresh = *bits & mask == 0;
+        *bits |= mask;
+        fresh
+    }
+
+    fn contains(&self, key: &[Value]) -> bool {
+        match key {
+            [Value::Int(n)] => self
+                .integers
+                .get(&(n >> 6))
+                .is_some_and(|bits| bits & (1u64 << (n & 63)) != 0),
+            _ => self.other.contains(key),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.other.len()
+            + self
+                .integers
+                .values()
+                .map(|bits| bits.count_ones() as usize)
+                .sum::<usize>()
+    }
+}
+
 /// Exact membership is needed to restore a row first deleted AFTER a physical
 /// row was emitted without emitting it twice. Own decoded keys, never rows.
 struct ScanSeen {
-    keys: std::collections::HashSet<ScanKey>,
+    keys: SeenKeys<ScanKey>,
     #[cfg(test)]
     metrics: Arc<ScanKeyMetrics>,
 }
@@ -456,9 +515,10 @@ impl ScanSeen {
             use std::sync::atomic::Ordering::Relaxed;
             let live = self.metrics.live.fetch_add(1, Relaxed) + 1;
             self.metrics.peak.fetch_max(live, Relaxed);
-            self.metrics
-                .capacity
-                .fetch_max(self.keys.capacity(), Relaxed);
+            self.metrics.capacity.fetch_max(
+                self.keys.other.capacity() + self.keys.integers.capacity(),
+                Relaxed,
+            );
         }
         #[cfg(not(test))]
         let _ = inserted;
@@ -689,6 +749,9 @@ fn validate_decoded_row(row: &[Option<CqlValue>]) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+thread_local! { pub(crate) static IMAGE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 #[cfg(test)]
 mod validation_tests {
@@ -1268,7 +1331,7 @@ pub(crate) fn staged_overlay(
 ///
 /// `writes` is an iterator of `&Mutation` (not `&[PgWrite]`) so a caller that
 /// already owns the mutations — the transactional-`COPY` commit's
-/// `prepare_row_changes` — does not have to CLONE the whole write-set into a
+/// `collect_images` — does not have to CLONE the whole write-set into a
 /// throwaway `Vec<PgWrite>` first. That clone was a full extra copy of every
 /// buffered row (a megabyte-per-thousand-rows of pure waste on the commit's
 /// peak), since this function makes a single pass.
@@ -1342,27 +1405,35 @@ where
         if ferrosa_storage::table_tombstone::is_table_tombstone_key(&mutation.key) {
             continue;
         }
-        let pk_parts = ferrosa_row_bridge::decode_pk(&mutation.key, codec.pk.len());
-        for mutation_row in &mutation.rows {
+        // The statement may have numbered its cells before an ALTER.
+        let rows = mutation
+            .rows_numbered_by(&codec.columns, UnknownColumn::Refuse)
+            .map_err(|error| error.to_string())?;
+        for mutation_row in rows.iter() {
             let ck_parts =
                 ferrosa_row_bridge::decode_clustering(&mutation_row.clustering, codec.ck.len());
             let mut key = Vec::with_capacity(codec.pk.len() + codec.ck.len());
             let mut values = vec![Value::Null; codec.names.len()];
-            for (index, part) in codec.pk.iter().zip(pk_parts.iter()) {
+            for (index, part) in codec.pk.iter().zip(ferrosa_row_bridge::row::pk_components(
+                &mutation.key,
+                codec.pk.len(),
+            )) {
                 let cql = ferrosa_row_bridge::decode_value(&codec.types[*index], part)
                     .map_err(|error| error.to_string())?;
-                let value = cql_to_value(&cql)?;
+                let value = decoded_cell_value(Some(cql))?;
                 key.push(value.clone());
                 values[*index] = value;
             }
             for (index, part) in codec.ck.iter().zip(ck_parts.iter()) {
                 let cql = ferrosa_row_bridge::decode_value(&codec.types[*index], part)
                     .map_err(|error| error.to_string())?;
-                let value = cql_to_value(&cql)?;
+                let value = decoded_cell_value(Some(cql))?;
                 key.push(value.clone());
                 values[*index] = value;
             }
             if let Some(partition_keys) = partition_keys.as_deref_mut() {
+                #[cfg(test)]
+                PARTITION_COPIES.set(PARTITION_COPIES.get() + 1);
                 partition_keys.insert(key.clone(), mutation.key.key.as_bytes().to_vec());
             }
 
@@ -1405,10 +1476,12 @@ where
                 };
                 values[table_index] = match &cell.value {
                     Some(bytes) => {
-                        let cql =
-                            ferrosa_row_bridge::decode_value(&codec.types[table_index], bytes)
-                                .map_err(|error| error.to_string())?;
-                        cql_to_value(&cql)?
+                        let cql = ferrosa_row_bridge::codec::decode_value_owned(
+                            &codec.types[table_index],
+                            bytes.clone(),
+                        )
+                        .map_err(|error| error.to_string())?;
+                        decoded_cell_value(Some(cql))?
                     }
                     None => Value::Null,
                 };
@@ -1431,14 +1504,23 @@ pub(crate) fn read_row_image(
     mutation: &ferrosa_storage::Mutation,
     clustering: &[u8],
 ) -> Result<Option<(Vec<Value>, Row)>, String> {
-    let table_id = TableId::new(&mutation.keyspace, &mutation.table);
-    let looked_up = engine
-        .read_clustering_row(&table_id, &mutation.key, clustering)
+    #[cfg(test)]
+    IMAGE_PROBES.set(IMAGE_PROBES.get() + 1);
+    if codec.storage_table.keyspace != mutation.keyspace
+        || codec.storage_table.table != mutation.table
+    {
+        return Err("MVCC image codec belongs to a different table".into());
+    }
+    let (looked_up, columns) = engine
+        .read_with_layout(&codec.storage_table, || {
+            engine.read_clustering_row(&codec.storage_table, &mutation.key, clustering)
+        })
         .map_err(|error| error.to_string())?;
     let Some(partition) = looked_up else {
         return Ok(None);
     };
-    partition_row_image(codec, &mutation.keyspace, &mutation.table, &partition)
+    let found = ReadPartition { partition, columns };
+    partition_row_image(codec, &mutation.keyspace, &mutation.table, found)
 }
 
 /// Decode one storage [`Partition`](ferrosa_sstable::types::Partition) into a SQL
@@ -1451,10 +1533,14 @@ pub(crate) fn partition_row_image(
     codec: &TableCodec,
     keyspace: &str,
     table: &str,
-    partition: &ferrosa_sstable::types::Partition,
+    found: ReadPartition,
 ) -> Result<Option<(Vec<Value>, Row)>, String> {
+    // Storage and the registry take an ALTER one after the other.
+    let partition = found
+        .numbered_by(&codec.columns)
+        .map_err(|error| error.to_string())?;
     let rows = ferrosa_row_bridge::partition_to_rows_with_clustering(
-        partition,
+        &partition,
         &codec.names,
         &codec.types,
         &codec.pk,
@@ -1542,13 +1628,17 @@ where
         return Ok(cache);
     }
     let table_id = TableId::new(keyspace, table);
-    let images = engine
-        .read_clustering_rows_batch(&table_id, &requests)
+    let (images, columns) = engine
+        .read_with_layout(&table_id, || {
+            engine.read_clustering_rows_batch(&table_id, &requests)
+        })
         .map_err(|error| error.to_string())?;
     for (key, partition) in keys.into_iter().zip(images) {
         let image = match partition {
             Some(partition) => {
-                partition_row_image(codec, keyspace, table, &partition)?.map(|(_, row)| row)
+                let columns = Arc::clone(&columns);
+                let found = ReadPartition { partition, columns };
+                partition_row_image(codec, keyspace, table, found)?.map(|(_, row)| row)
             }
             None => None,
         };
@@ -1561,6 +1651,62 @@ where
 mod tests {
     use super::*;
     use ferrosa_sql::ColumnType;
+
+    #[test]
+    fn sparse_integer_membership_matches_sql_key_equality() {
+        let mut seen = super::SeenKeys::default();
+        let mut reference = std::collections::HashSet::new();
+        let keys = [
+            i64::MIN,
+            i64::MIN + 64,
+            -129,
+            -65,
+            -64,
+            -63,
+            -1,
+            0,
+            1,
+            62,
+            63,
+            64,
+            65,
+            i64::MAX,
+        ];
+        for n in keys.into_iter().chain(keys) {
+            assert_eq!(seen.insert([Value::Int(n)]), reference.insert(n));
+            for probe in keys {
+                assert_eq!(
+                    seen.contains(&[Value::Int(probe)]),
+                    reference.contains(&probe)
+                );
+            }
+        }
+        assert_eq!(seen.len(), reference.len());
+        assert!(!seen.contains(&[Value::Null]));
+        assert!(!seen.contains(&[Value::Bool(true)]));
+    }
+
+    #[test]
+    fn integer_scan_tracks_exact_keys_compactly() {
+        let failure = super::ScanFailure::default();
+        let mut seen = super::ScanSeen::new(&failure);
+        let (calls, bytes) = crate::mvcc::tests::allocation_probe::measure(|| {
+            for i in 0..5000 {
+                seen.insert(smallvec::smallvec![Value::Int(i)]);
+            }
+        });
+        eprintln!("scan keys=5000 calls={calls} bytes={bytes}");
+        seen.insert(smallvec::smallvec![Value::Int(1), Value::Int(2)]);
+        seen.insert(smallvec::smallvec![Value::Int(1)]);
+        assert!(seen.contains(&[Value::Int(1)]));
+        assert!(seen.contains(&[Value::Int(1), Value::Int(2)]));
+        assert!(!seen.contains(&[Value::Int(2), Value::Int(1)]));
+        assert!(!seen.contains(&[Value::Int(5000)]));
+        assert!(
+            bytes < 200_000,
+            "retained full SQL values for integer keys: {bytes}"
+        );
+    }
 
     #[test]
     fn single_column_scan_key_does_not_allocate_a_vector() {
@@ -2773,7 +2919,7 @@ mod tests {
     /// and shipped WITHOUT the differential guard it owed. This is that guard.
     ///
     /// The SAME request set is driven through BOTH reads:
-    ///   * the PER-ROW path — `query::prepare_row_changes`, which calls
+    ///   * the PER-ROW path — `query::prepare_row_changes_from_source`, which calls
     ///     `read_row_image` once per row; and
     ///   * the BATCHED path — `query::prepare_accord_writes`, which resolves a whole
     ///     4096-row window of before-images against ONE store view.
@@ -2819,6 +2965,7 @@ mod tests {
         // before-image); the rest are MISSING (no storage row).
         let mutations: Vec<ferrosa_storage::Mutation> = (0..TOTAL)
             .map(|i| ferrosa_storage::Mutation {
+                layout: None,
                 mutation_id: [0x42u8; 16],
                 keyspace: "ks".to_string(),
                 table: "t".to_string(),
@@ -2833,7 +2980,7 @@ mod tests {
         );
 
         // Per-row oracle.
-        let changes = crate::query::prepare_row_changes(&engine, &schema, &mutations)
+        let changes = crate::query::prepare_row_changes_from_source(&engine, &schema, &mutations)
             .expect("the per-row path must build row versions");
         let mut by_partition: HashMap<Vec<u8>, Vec<crate::mvcc::RowChange>> = HashMap::new();
         for change in changes {
@@ -2883,8 +3030,14 @@ mod tests {
             saw_present_before |= got.iter().any(|change| change.before.is_some());
             saw_missing_before |= got.iter().any(|change| change.before.is_none());
 
-            let mut bytes = vec![0; mutation.serialized_size()];
-            mutation.serialize_into(&mut bytes);
+            let mut bytes = Vec::new();
+            let columns = engine
+                .column_layout(&ferrosa_storage::TableId::new(
+                    &mutation.keyspace,
+                    &mutation.table,
+                ))
+                .unwrap();
+            mutation.serialize_with_layout_into(&columns, &mut bytes);
             assert_eq!(
                 storage,
                 bytes.as_slice(),
@@ -2927,6 +3080,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, width)| ferrosa_storage::Mutation {
+                layout: None,
                 mutation_id: [0x5Au8; 16],
                 keyspace: "ks".to_string(),
                 table: "t".to_string(),
@@ -2945,8 +3099,14 @@ mod tests {
         let fresh: Vec<Vec<u8>> = mutations
             .iter()
             .map(|mutation| {
-                let mut bytes = vec![0; mutation.serialized_size()];
-                mutation.serialize_into(&mut bytes);
+                let mut bytes = Vec::new();
+                let columns = engine
+                    .column_layout(&ferrosa_storage::TableId::new(
+                        &mutation.keyspace,
+                        &mutation.table,
+                    ))
+                    .unwrap();
+                mutation.serialize_with_layout_into(&columns, &mut bytes);
                 bytes
             })
             .collect();
@@ -3023,6 +3183,7 @@ mod tests {
 
         let mutations: Vec<ferrosa_storage::Mutation> = (0..TOTAL)
             .map(|i| ferrosa_storage::Mutation {
+                layout: None,
                 mutation_id: [0x33u8; 16],
                 keyspace: "ks".to_string(),
                 table: "t".to_string(),

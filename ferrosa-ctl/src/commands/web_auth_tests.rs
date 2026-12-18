@@ -9,7 +9,7 @@ use super::*;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 /// Accept one request, answer `status` with `body`, return its request line
-/// plus headers.
+/// and headers, then a blank line and the request body.
 async fn serve_once(status: u16, body: &'static str) -> (u16, tokio::task::JoinHandle<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -39,7 +39,7 @@ async fn serve_once(status: u16, body: &'static str) -> (u16, tokio::task::JoinH
             body.len()
         );
         socket.write_all(response.as_bytes()).await.unwrap();
-        headers
+        format!("{headers}\r\n{}", String::from_utf8(request).unwrap())
     });
     (port, server)
 }
@@ -131,4 +131,60 @@ async fn rebalance_sends_basic_auth() {
         headers.to_ascii_lowercase().contains(OPERATOR_AUTH),
         "got: {headers}"
     );
+}
+
+/// The JSON body of a request `serve_once` captured.
+fn json_body(request: &str) -> serde_json::Value {
+    let (_, body) = request
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("no body in {request}"));
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}"))
+}
+
+/// `POST /api/restore` reads the snapshot's name from `snapshot`
+/// (ferrosa/src/web/snapshots.rs `RestoreRequest`). `ferrosa-ctl restore` sent
+/// it as `snapshot_name`, so the server refused every restore it asked
+/// (t_1c03945e).
+#[tokio::test]
+async fn restore_names_the_snapshot_the_way_the_server_reads_it() {
+    let (port, server) = serve_once(202, "{}").await;
+    restore(
+        "127.0.0.1",
+        port,
+        "daily-backup",
+        Some("2026-03-18T12:00:00Z"),
+        false,
+        Some(&operator()),
+    )
+    .await
+    .unwrap();
+    let request = server.await.unwrap();
+    assert!(
+        request.starts_with("POST /api/restore HTTP/1.1\r\n"),
+        "got: {request}"
+    );
+    assert!(
+        request.to_ascii_lowercase().contains(OPERATOR_AUTH),
+        "got: {request}"
+    );
+    let body = json_body(&request);
+    assert_eq!(body["snapshot"], "daily-backup", "sent: {body}");
+    assert_eq!(
+        body["point_in_time"], "2026-03-18T12:00:00Z",
+        "sent: {body}"
+    );
+    assert_eq!(body["force"], false, "sent: {body}");
+}
+
+/// Without a point in time the request carries none, and `force` as given.
+#[tokio::test]
+async fn restore_without_a_point_in_time_sends_none() {
+    let (port, server) = serve_once(202, "{}").await;
+    restore("127.0.0.1", port, "my-snap", None, true, None)
+        .await
+        .unwrap();
+    let body = json_body(&server.await.unwrap());
+    assert_eq!(body["snapshot"], "my-snap", "sent: {body}");
+    assert!(body.get("point_in_time").is_none(), "sent: {body}");
+    assert_eq!(body["force"], true, "sent: {body}");
 }

@@ -336,6 +336,15 @@ struct Node {
     _dir: tempfile::TempDir,
 }
 
+/// Every commit-log sync takes this long INSTEAD of the real one, so a stalled
+/// disk cannot decide these tests (t_2e226483, CI run 49909778702).
+///
+/// The fixture syncs each write (`Batch`), and an Apply waits at most 10 s for
+/// the transactions ordered before it. With 7 s syncs on the two peers that
+/// wait runs out: both refuse the Apply, the coordinator abandons it with zero
+/// acks and the client reads 40001. At 1.5 s or less nothing fails.
+const SYNC: Duration = Duration::from_millis(1);
+
 fn build_nodes() -> Vec<Node> {
     use ferrosa_cluster::accord::{AccordHandler, AccordStateMachine, EngineStorageApplier};
     use ferrosa_storage::accord::sync_writer::MockSyncWriter;
@@ -357,6 +366,9 @@ fn build_nodes() -> Vec<Node> {
         engine
             .register_table(bl_storage_schema())
             .expect("register bl");
+        engine
+            .commit_log_sync_faults_for_test()
+            .simulate_device(SYNC);
         let engine = Arc::new(engine);
         let node_id = u64::from_be_bytes(host.as_bytes()[..8].try_into().expect("8 bytes"));
         let applier = Arc::new(EngineStorageApplier::new(engine.clone()));

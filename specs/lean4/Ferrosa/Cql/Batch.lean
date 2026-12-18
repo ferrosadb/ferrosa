@@ -2,14 +2,14 @@
   Ferrosa formal specification — CQL front end: what a BATCH is allowed to be.
   ==========================================================================
 
-  `specs/reference/cql.md:275-282` documents Batch CAS: a `BEGIN BATCH … APPLY BATCH` whose
-  members carry `IF` is routed through Accord, and the reply carries `[applied]`. The batch is
-  also the CQL unit of atomicity for the LOGGED type — all of its members apply or none.
+  `specs/reference/cql.md` documents Batch CAS: a `BEGIN BATCH … APPLY BATCH` whose members carry
+  `IF` is decided whole when every member writes one partition of one table, the reply carries
+  `[applied]`, and a wider one is refused by name. The batch is also the CQL unit of atomicity for
+  the LOGGED type — all of its members apply or none.
 
   Two ways to send a batch reach that semantics and, until this module's bug, took different code
   paths. The text form parses to `Statement::Batch` and goes to `router::route_batch`, which
-  refuses a conditional member loudly (`CqlError::ConditionalUnsupported`) and applies a LOGGED
-  batch through a single `write_batch` call. The protocol form — opcode 0x0D — is decoded by
+  applies a LOGGED batch through a single `write_batch` call. The protocol form — opcode 0x0D — is decoded by
   `connection::handle_batch`, which routed each member through `router::route` on its own and
   answered void (t_70b83093). Measured on a three-node cluster through the scylla driver:
 
@@ -26,12 +26,11 @@
   disagree once the handler delegates the whole batch to `route_batch` (`one_batch_one_verdict`).
 
   Scope. A member is abstract over the two facts the contract reads: whether it carries an `IF`,
-  and whether the router accepted it. The condition itself is not evaluated — the contract is
+  and whether the router accepted it (for a conditional member, whether its condition held). The condition itself is not evaluated — the contract is
   about whether a condition is *honoured*, not about how a row compares, and
-  `Ferrosa/Cql/Lwt.lean` is where a condition's value is decided. Accord-backed Batch CAS is not
-  modelled: it is not implemented, and the named refusal here is what stands in its place.
-  `Ferrosa/Cql/Conformance.lean` already classifies a mixed batch as non-blind, which is why the
-  refusal is the correct behaviour rather than a loss of function. UNLOGGED batches carry no
+  `Ferrosa/Cql/Lwt.lean` is where a condition's value is decided. The Accord transaction that decides
+  a batch is not modelled, nor is `USING DEADLINE`: `ferrosa-cluster/src/accord/deadline_tests.rs`
+  holds that rule. UNLOGGED batches carry no
   atomicity obligation (Cassandra defines them as non-atomic), so `step` applies that obligation
   to LOGGED alone.
 -/
@@ -66,6 +65,8 @@ structure Effect where
 structure Batch where
   batchType : BatchType
   members : List Effect
+  /-- Every member writes one partition of one table. -/
+  onePartition : Bool
   deriving DecidableEq, Repr
 
 /-- Does any member carry a condition? -/
@@ -76,17 +77,21 @@ def Batch.anyConditional (b : Batch) : Bool :=
 def Batch.allAccepted (b : Batch) : Bool :=
   b.members.all (fun m => m.accepted)
 
+/-- Can the batch's conditions be decided in one step? One read of one partition decides them all,
+    and one mutation writes every member. A COUNTER batch has no value to compare. -/
+def Batch.decidableAtOnce (b : Batch) : Bool :=
+  b.onePartition && b.batchType != .counter
+
 /-! ## The reply vocabulary
 
 The three replies a batch can have. They are spelled as `List String` because that is how a client
 reads a CQL result: one row per element. -/
 
-/-- The refusal row, verbatim — the message `CqlError::ConditionalUnsupported` renders for the
-    BATCH scope. It is a literal rather than an interpolation so the obligations below are decided
-    by evaluation instead of by re-deriving the formatting. -/
+/-- The refusal row, verbatim — the message `router::conditional_batch` sends when members write
+    different partitions. It is a literal rather than an interpolation so the obligations below are
+    decided by evaluation instead of by re-deriving the formatting. -/
 def batchRefusal : String :=
-  "IF conditions are not supported in a BATCH statement: the statement was rejected and nothing \
-   was written (issue the conditional statement on its own instead)"
+  "every statement of a conditional BATCH must write the same partition"
 
 /-- The batch is refused: the client is told, by name, and nothing was written. -/
 def refused (message : String) : List String := [message]
@@ -112,13 +117,16 @@ paths violated.
 
 /-- **What a batch owes the client.**
 
-    * A member carrying `IF` refuses the whole batch, by name, whatever the condition would have
-      said. A condition is never dropped and its write never applied unconditionally.
+    * A batch with a member carrying `IF` is decided whole: `[applied]=true` when every condition
+      held, else `[applied]=false` and no member is written. A conditional member's `accepted` is
+      whether its condition held.
+    * When one read cannot decide it, the whole batch is refused by name. A condition is never
+      dropped and its write never applied unconditionally.
     * A LOGGED batch whose declared member failed applies nothing — all or none.
     * Otherwise every member applies, and the reply states whether the batch applied. -/
 def step (b : Batch) : List String :=
   if b.anyConditional then
-    refused batchRefusal
+    if b.decidableAtOnce then b.verdict else refused batchRefusal
   else
     match b.batchType with
     | .logged => if b.allAccepted then b.verdict else failedAtomically
@@ -136,17 +144,18 @@ structure Request where
   textForm : Bool
   batchType : BatchType
   members : List Effect
+  onePartition : Bool
   deriving DecidableEq, Repr
 
 /-- The batch a request denotes. The spelling is not consulted, which is what makes a single
     contract applicable to both. -/
-def Request.toBatch (r : Request) : Batch := ⟨r.batchType, r.members⟩
+def Request.toBatch (r : Request) : Batch := ⟨r.batchType, r.members, r.onePartition⟩
 
 /-- **The two spellings denote the same batch.** No decoder can make a text batch and an opcode
     batch differ in what the contract sees, so a disagreement between them is always a decoder
     skipping `step` — never a difference in the request. -/
-theorem spellings_denote_the_same_batch (t : BatchType) (ms : List Effect) :
-    (⟨true, t, ms⟩ : Request).toBatch = (⟨false, t, ms⟩ : Request).toBatch := rfl
+theorem spellings_denote_the_same_batch (t : BatchType) (ms : List Effect) (one : Bool) :
+    (⟨true, t, ms, one⟩ : Request).toBatch = (⟨false, t, ms, one⟩ : Request).toBatch := rfl
 
 /-- The wire encoding of a batch type, as the protocol defines it. The shipped decoder read this
     byte and then never used it, which is how a LOGGED batch lost its atomicity. -/
@@ -177,23 +186,26 @@ def newOpcode (b : Batch) : List String := step b
 
 /-! ### Witness batches
 
-Three batches, each the smallest shape that exhibits one defect: a conditional member beside an
-unconditional one (with the condition true, and with it stale), and a LOGGED batch whose second
-member the router rejected. Nothing here is a premise — each is a value the obligations below are
+Four batches, each the smallest shape that exhibits one case: a conditional member beside an
+unconditional one (with the condition true, with it stale, and over two partitions), and a LOGGED
+batch whose second member the router rejected. Nothing here is a premise — each is a value the obligations below are
 checked against.
 -/
 
 /-- One conditional member that holds, and one unconditional member that applies. -/
-def bConditionalApplying : Batch := ⟨.logged, [⟨true, true⟩, ⟨false, true⟩]⟩
+def bConditionalApplying : Batch := ⟨.logged, [⟨true, true⟩, ⟨false, true⟩], true⟩
 
 /-- The same batch with the condition stale. -/
-def bConditionalStale : Batch := ⟨.logged, [⟨true, false⟩, ⟨false, true⟩]⟩
+def bConditionalStale : Batch := ⟨.logged, [⟨true, false⟩, ⟨false, true⟩], true⟩
+
+/-- The same batch with the second member in another partition. -/
+def bConditionalWide : Batch := ⟨.logged, [⟨true, true⟩, ⟨false, true⟩], false⟩
 
 /-- A LOGGED batch of blind writes where the second member was rejected. -/
-def bLoggedMemberFails : Batch := ⟨.logged, [⟨false, true⟩, ⟨false, false⟩]⟩
+def bLoggedMemberFails : Batch := ⟨.logged, [⟨false, true⟩, ⟨false, false⟩], false⟩
 
 /-- A LOGGED batch of blind writes that all apply. -/
-def bLoggedAllApply : Batch := ⟨.logged, [⟨false, true⟩, ⟨false, true⟩]⟩
+def bLoggedAllApply : Batch := ⟨.logged, [⟨false, true⟩, ⟨false, true⟩], false⟩
 
 /-! ### The anomalies, each named
 
@@ -226,21 +238,54 @@ Stated over an ARBITRARY batch, so they are properties of the specification rath
 three witnesses above. They are what closes both defects.
 -/
 
-/-- **No conditional batch is ever acked.** Whatever its conditions would have said, and whichever
-    spelling it arrived in, the reply is the named refusal. -/
-theorem a_conditional_batch_is_never_acked (b : Batch) (h : b.anyConditional = true) :
+/-- **No conditional batch is ever acked blind.** Whatever its shape, its conditions and its
+    spelling, the reply is an `[applied]` row or the named refusal, never void. -/
+theorem a_conditional_batch_is_never_acked_blind (b : Batch) (h : b.anyConditional = true) :
+    step b ≠ ["void"] := by
+  unfold step Batch.verdict appliedReply refused batchRefusal
+  simp only [h, ite_true]
+  split
+  · split <;> decide
+  · decide
+
+/-- **A conditional batch on one partition reports whether every condition held.** -/
+theorem a_conditional_batch_on_one_partition_is_decided (b : Batch)
+    (h : b.anyConditional = true) (hone : b.decidableAtOnce = true) :
+    step b = appliedReply b.allAccepted := by
+  unfold step Batch.verdict
+  simp [h, hone]
+
+/-- **`[applied]=true` means every condition held**, so one stale condition holds back the whole
+    batch. -/
+theorem an_applied_conditional_batch_had_every_condition_hold (b : Batch)
+    (h : b.anyConditional = true) (happlied : step b = appliedReply true) :
+    b.allAccepted = true := by
+  by_cases hone : b.decidableAtOnce = true
+  · rw [a_conditional_batch_on_one_partition_is_decided b h hone] at happlied
+    cases hall : b.allAccepted
+    · rw [hall] at happlied
+      exact absurd happlied (by decide)
+    · rfl
+  · simp only [Bool.not_eq_true] at hone
+    have hrefused : step b = refused batchRefusal := by
+      unfold step
+      simp [h, hone]
+    rw [hrefused] at happlied
+    exact absurd happlied (by decide)
+
+/-- **A conditional batch no single read can decide is refused by name**, whatever its conditions
+    would have said. -/
+theorem a_conditional_batch_over_partitions_is_refused (b : Batch)
+    (h : b.anyConditional = true) (hwide : b.decidableAtOnce = false) :
     step b = refused batchRefusal := by
   unfold step
-  rw [h]
-  rfl
+  simp [h, hwide]
 
-/-- **The contract refuses a conditional batch by name**, and the name is the BATCH scope — the
-    same one the text form reports, so a client can branch on the message whatever spelling it
-    used. This is the text-path theorem and the opcode-path theorem in one: `step` is what both
-    spellings are routed through. -/
-theorem the_contract_refuses_a_conditional_batch_by_name :
-    step bConditionalApplying = refused batchRefusal :=
-  a_conditional_batch_is_never_acked _ rfl
+/-- **The contract refuses a wide conditional batch by name**, so a client can branch on the message
+    whatever spelling it used. -/
+theorem the_contract_refuses_a_wide_conditional_batch_by_name :
+    step bConditionalWide = refused batchRefusal :=
+  a_conditional_batch_over_partitions_is_refused _ rfl rfl
 
 /-- **The contract applies nothing when a LOGGED member fails**, which is the atomicity the shipped
     opcode decoder did not have. -/
@@ -259,11 +304,11 @@ theorem the_refusal_is_the_text_form_message :
 theorem a_logged_batch_answers_the_failure_iff_a_member_was_rejected
     (b : Batch) (hnoCond : b.anyConditional = false) (hlog : b.batchType = BatchType.logged) :
     step b = failedAtomically ↔ b.allAccepted = false := by
-  obtain ⟨t, ms⟩ := b
+  obtain ⟨t, ms, one⟩ := b
   simp only at hlog
   subst hlog
   simp only [step, hnoCond]
-  by_cases h : (⟨BatchType.logged, ms⟩ : Batch).allAccepted = false
+  by_cases h : (⟨BatchType.logged, ms, one⟩ : Batch).allAccepted = false
   · simp [h]
   · simp [h, Batch.verdict, hnoCond, failedAtomically]
 
@@ -271,7 +316,7 @@ theorem a_logged_batch_answers_the_failure_iff_a_member_was_rejected
 theorem an_accepted_unconditional_batch_is_acked (b : Batch)
     (hnoCond : b.anyConditional = false) (hacc : b.allAccepted = true) :
     step b = ["void"] := by
-  obtain ⟨t, ms⟩ := b
+  obtain ⟨t, ms, one⟩ := b
   cases t <;> simp_all [step, Batch.verdict]
 
 /-- **UNLOGGED carries no atomicity obligation.** A rejected member in an UNLOGGED batch does not
@@ -281,7 +326,7 @@ theorem an_accepted_unconditional_batch_is_acked (b : Batch)
 theorem an_unlogged_batch_has_no_atomicity_obligation (b : Batch)
     (hnoCond : b.anyConditional = false) (hunlog : b.batchType = BatchType.unlogged) :
     step b ≠ failedAtomically := by
-  obtain ⟨t, ms⟩ := b
+  obtain ⟨t, ms, one⟩ := b
   simp only at hunlog
   subst hunlog
   simp [step, hnoCond, Batch.verdict, failedAtomically]
@@ -294,41 +339,43 @@ to `route_batch`. So the closing theorem is a delegation equation, quantified ov
 /-- **One batch, one verdict.** When the opcode handler routes the whole batch through the same
     `route_batch` the text form uses, the two spellings answer identically for every batch. There
     is no batch on which a driver and a text client disagree. -/
-theorem one_batch_one_verdict (t : BatchType) (ms : List Effect) :
-    newOpcode (⟨true, t, ms⟩ : Request).toBatch = newOpcode (⟨false, t, ms⟩ : Request).toBatch := by
+theorem one_batch_one_verdict (t : BatchType) (ms : List Effect) (one : Bool) :
+    newOpcode (⟨true, t, ms, one⟩ : Request).toBatch
+      = newOpcode (⟨false, t, ms, one⟩ : Request).toBatch := by
   rw [spellings_denote_the_same_batch]
 
 /-- **And the delegation is what turns the red obligation green**: the fixed opcode decoder
-    satisfies the same conditional-refusal theorem the text path does, for every batch. -/
-theorem new_opcode_refuses_every_conditional_batch (b : Batch) (h : b.anyConditional = true) :
-    newOpcode b = refused batchRefusal :=
-  a_conditional_batch_is_never_acked b h
+    satisfies the same obligation the text path does, for every batch. -/
+theorem new_opcode_never_acks_a_conditional_batch_blind (b : Batch)
+    (h : b.anyConditional = true) : newOpcode b ≠ ["void"] :=
+  a_conditional_batch_is_never_acked_blind b h
 
 /-! ## The ledger
 
-Four obligations are discharged by the fix. Two are red because the feature each names is not
-implemented — Accord-backed Batch CAS, and a condition inside a `BEGIN TRANSACTION` block. Both red
-rows are the other two shapes the bug report measured as refused, and both are outside this
-change: the batch refusal above is the loud holding position the documented Batch CAS will
-replace.
+Two items are red because the feature each names is not implemented: a conditional batch over
+several partitions, and a condition inside a `BEGIN TRANSACTION` block. Both are refused loudly
+rather than answered wrongly.
 
 The red count is pinned, so closing a gap breaks the build until this ledger says so, and dropping
 one cannot happen without deleting the theorem it cites (`Ferrosa/Witnesses.lean` `#check`s them).
 -/
 
 def ledger : List SpecItem := [
-  ⟨"a BATCH whose member carries IF is refused by name, on the text form and on the opcode",
-   .met "Batch.the_contract_refuses_a_conditional_batch_by_name"⟩,
-  ⟨"a conditional BATCH is never acked, whatever its condition would have said",
-   .met "Batch.a_conditional_batch_is_never_acked"⟩,
+  ⟨"a conditional BATCH that spans partitions is refused by name, on the text form and the opcode",
+   .met "Batch.the_contract_refuses_a_wide_conditional_batch_by_name"⟩,
+  ⟨"a conditional BATCH is never acked blind, whatever its shape and conditions",
+   .met "Batch.a_conditional_batch_is_never_acked_blind"⟩,
+  ⟨"Batch CAS on one partition: a conditional BATCH applies whole or not at all and returns \
+     [applied]",
+   .met "Batch.an_applied_conditional_batch_had_every_condition_hold"⟩,
   ⟨"a LOGGED BATCH applies all of its members or none",
    .met "Batch.a_logged_batch_answers_the_failure_iff_a_member_was_rejected"⟩,
   ⟨"the text form and the opcode form of one batch answer identically",
    .met "Batch.one_batch_one_verdict"⟩,
-  ⟨"Batch CAS: a conditional BATCH applies atomically through Accord and returns [applied]",
+  ⟨"Batch CAS over several partitions or tables applies atomically through Accord",
    .failing
-     "Accord Batch CAS is not implemented; the batch is refused instead. specs/reference/cql.md \
-      :275-282 documents it as supported, and that section is now corrected to say it is refused."
+     "A conditional BATCH is one Accord transaction on one key; a wider one is refused by \
+      router::conditional_batch instead."
      "Batch.old_opcode_acks_a_conditional_batch"⟩,
   ⟨"a conditional statement inside a BEGIN TRANSACTION block aborts the block",
    .failing
@@ -337,9 +384,9 @@ def ledger : List SpecItem := [
      "Batch.old_opcode_acks_a_batch_whose_condition_is_stale"⟩
 ]
 
-/-- Four of the six batch obligations are discharged; the two reds are the unimplemented Accord
-    Batch CAS and the unimplemented conditional transaction block, both refused loudly rather than
-    answered wrongly. -/
+/-- Five of the seven batch obligations are discharged; the two reds are the unimplemented Batch CAS
+    over several partitions and the unimplemented conditional transaction block, both refused
+    loudly rather than answered wrongly. -/
 theorem ledger_has_two_red_items : redCount ledger = 2 := by decide
 
 /-- Render the ledger: `lake env lean --run Ferrosa/Cql/Batch.lean` prints it,

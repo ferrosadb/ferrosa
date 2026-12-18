@@ -199,10 +199,10 @@ pub const REDS: &[Red] = &[
         claim_kind: ClaimKind::Design,
     },
     Red {
-        name: "cql_batch__batch_cas_a_conditional_batch_applies_atomically_through_accord_and_returns_applied",
+        name: "cql_batch__batch_cas_over_several_partitions_or_tables_applies_atomically_through_accord",
         module: "Ferrosa.Cql.Batch",
-        claim: "Batch CAS: a conditional BATCH applies atomically through Accord and returns [applied]",
-        why: "Accord Batch CAS is not implemented; the batch is refused instead. specs/reference/cql.md :275-282 documents it as supported, and that section is now corrected to say it is refused.",
+        claim: "Batch CAS over several partitions or tables applies atomically through Accord",
+        why: "A conditional BATCH is one Accord transaction on one key; a wider one is refused by router::conditional_batch instead.",
         witness: "Batch.old_opcode_acks_a_conditional_batch",
         claim_kind: ClaimKind::Design,
     },

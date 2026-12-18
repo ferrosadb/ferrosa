@@ -245,8 +245,7 @@ pub(crate) fn column_extension(column: &str, keyspace: &str, name: &str) -> (Str
 
 /// The enum `(keyspace, name)` a column is typed by, if any.
 pub(crate) fn column_enum<'a>(meta: &'a TableMetadata, column: &str) -> Option<(&'a str, &'a str)> {
-    meta.extensions
-        .get(&format!("{ENUM_COLUMN_PREFIX}{column}"))
+    crate::pg_types::column_marker(meta, ENUM_COLUMN_PREFIX, column)
         .and_then(|qualified| qualified.split_once('.'))
 }
 

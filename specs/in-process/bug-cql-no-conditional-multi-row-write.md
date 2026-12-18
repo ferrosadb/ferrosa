@@ -165,8 +165,12 @@ runs on single-node installs.
 - [x] T2 opcode LOGGED BATCH members are applied atomically (one fails -> none visible).
       `..._a_batch_opcode_whose_later_member_fails_applies_nothing`; watched RED first (first
       member's row present behind the error reply).
+- [x] T3a single-partition Batch CAS, 2026-12-16: `router/conditional_batch.rs`, on the text form
+      and the opcode, standalone and in a cluster. `local_lwt::tests::deadline`,
+      `lwt_deadline_wire.rs`. T1's refusal now applies to a batch that leaves its partition or
+      table (`a_conditional_batch_opcode_over_two_tables_is_refused_by_name`).
 - [ ] T3 (a) cross-table Batch CAS: condition true -> all applied + `[applied]=true`; false -> none
-      applied + `[applied]=false` with current values. **NOT DONE** — needs Accord Batch CAS;
+      applied + `[applied]=false` with current values. **NOT DONE** — needs multi-key Batch CAS;
       refused loudly in the meantime (ledger red in `Ferrosa/Cql/Batch.lean`).
 - [ ] T4 (c) interactive txn: concurrent write to a read row between SELECT and COMMIT -> COMMIT
       refused, nothing applied; disjoint concurrent write -> COMMIT succeeds. **NOT DONE**

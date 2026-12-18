@@ -43,9 +43,6 @@ jobs:
       - name: Validate tier-multi-dc wiring (config-only)
         run: |
           set -o pipefail
-          # --all-features compiles in the live-infra
-          # `tier_multi_dc_one_hour_bank_workload`; the two name filters below
-          # do not select it.
           cargo test --release -p ferrosa-jepsen --all-features \
             --test tier_multi_dc \
             -- tier_multi_dc_resolves_to_t3 \

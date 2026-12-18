@@ -63,7 +63,8 @@ It is a near-leaf in the dependency graph: it depends only on `ferrosa-common`
   Apply `AccordApplyV2Region` `0x7E`, whose body is a capnp index HEADER followed by
   ONE contiguous region of write-set payload bytes addressed by `(offset, length)`
   rather than inline; `encode_accord_apply_v2_region` /
-  `decode_accord_apply_v2_region`), and bootstrap message types
+  `decode_accord_apply_v2_region`; and `AccordDeadline` `0x7F`, the PreAccept, Accept
+  or Commit of a write with a deadline, and its refusal), and bootstrap message types
   (`MsgType` discriminants `0x01`..=`0x83`). Optional trailing fields decode to
   `None` on pre-extension peers for backward compatibility.
 - **PSK-HMAC handshake** (`handshake`) — `initiate_handshake` /
@@ -106,6 +107,10 @@ It is a near-leaf in the dependency graph: it depends only on `ferrosa-common`
   `char_width` is framed only for a leader with this bit too, and sent as bincode
   to one without it (v0.41.4/v0.41.5 readers ignore the field). Bit 6 stays
   retired (it was `CAP_JSONB_V1`);
+  `CAP_ACCORD_DEADLINE` (1<<18) — the peer serves `AccordDeadline` (`0x7F`), the
+  PreAccept, Accept or Commit of a write with `USING DEADLINE`; there is no
+  fallback frame, because an older build would vote without looking at the
+  deadline, so the statement is refused instead;
   `CAP_CLUSTERING_ORDER_V2` (1<<16) — the peer merges replica rows in typed
   clustering order (clustering-order version 2); a replica streams a range read to
   a requester without it (0.38.10, or unknown) in raw clustering byte order, which
@@ -124,6 +129,10 @@ It is a near-leaf in the dependency graph: it depends only on `ferrosa-common`
   (`0x19`) / `SchemaDropRecordResponse` (`0x1A`): whether it recorded a DROP of
   given types, indexes or functions. A peer without the bit is never asked and
   counts as unable to say, never as "no" (ferrosa-cluster CL-107);
+  `CAP_SCHEMA_APPLIED` (1<<18) — the peer serves `SchemaAppliedRequest`
+  (`0x1B`) / `SchemaAppliedResponse` (`0x1C`): it answers once it has applied a
+  committed DDL. A DDL waits only for voters with the bit (ferrosa-cluster
+  CL-120);
   `CAP_RESULT_CURSOR_PAGE`
   `CAP_PAIR_DISSOLVE` gates `PairDissolve` / `PairDissolveAck` (0x4A/0x4B),
   phase 1 of the operator downgrade from cluster to pair (t_47bbeb66).

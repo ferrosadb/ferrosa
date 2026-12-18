@@ -119,7 +119,62 @@ pub struct CopyDecoder {
 /// The legacy end-of-data marker: a text-format line consisting of exactly a backslash and a dot.
 const TEXT_END_OF_DATA_MARKER: &[u8] = b"\\.";
 
+pub(crate) type TextRow = Vec<Option<ferrosa_common::SharedText>>;
+
+pub(crate) fn owned_text(row: CopyRow) -> TextRow {
+    row.into_iter()
+        .map(|field| {
+            field.map(|bytes| match String::from_utf8(bytes) {
+                Ok(s) => s.into(),
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned().into(),
+            })
+        })
+        .collect()
+}
+
 impl CopyDecoder {
+    /// Ordinary text fields borrow the frame. Escapes, CSV and a partial
+    /// prefix use the existing stateful decoder, including marker handling.
+    pub(crate) fn push_frame(
+        &mut self,
+        chunk: bytes::Bytes,
+        capacity: usize,
+    ) -> Result<Vec<TextRow>, CopyDecodeError> {
+        if self.ended {
+            return Ok(Vec::new());
+        }
+        if self.opts.format != CopyFormat::Text
+            || !self.pending.is_empty()
+            || chunk.contains(&b'\\')
+        {
+            return self
+                .push(chunk.into())
+                .map(|rows| rows.into_iter().map(owned_text).collect());
+        }
+        let mut rows = Vec::new();
+        for line in chunk.split_inclusive(|b| *b == b'\n') {
+            let Some(raw) = line.strip_suffix(b"\n") else {
+                self.pending.extend_from_slice(line);
+                break;
+            };
+            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+            let fields = raw
+                .split(|b| *b == self.opts.delimiter)
+                .map(|field| {
+                    if field == self.opts.null {
+                        return None;
+                    }
+                    Some(
+                        ferrosa_common::SharedText::from_frame(chunk.slice_ref(field), capacity)
+                            .unwrap_or_else(|_| String::from_utf8_lossy(field).into_owned().into()),
+                    )
+                })
+                .collect();
+            rows.push(fields);
+        }
+        Ok(rows)
+    }
+
     pub fn new(opts: CopyOptions) -> Self {
         Self {
             opts,
@@ -410,6 +465,39 @@ mod tests {
 
     fn text() -> CopyDecoder {
         CopyDecoder::new(CopyOptions::text())
+    }
+
+    #[test]
+    fn copy_cost_frame_matches_owned_decoder_at_every_split() {
+        for (decoder, input) in [
+            (
+                text as fn() -> CopyDecoder,
+                b"abc\tdef\r\n\t\nbad\t\xff\n".as_slice(),
+            ),
+            (text, b"first\n\\N\tsecond\\tfield\n\\.\nignored\n"),
+            (csv, b"\"a,b\",\"b\nc\"\r\nlast,\n"),
+        ] {
+            let mut reference = decoder();
+            let expected: Vec<_> = reference
+                .push(input.to_vec())
+                .unwrap()
+                .into_iter()
+                .map(owned_text)
+                .collect();
+            for cut in 0..=input.len() {
+                let mut actual = decoder();
+                let mut rows = Vec::new();
+                for part in [&input[..cut], &input[cut..]] {
+                    rows.extend(
+                        actual
+                            .push_frame(bytes::Bytes::copy_from_slice(part), part.len())
+                            .unwrap(),
+                    );
+                }
+                rows.extend(actual.finish().unwrap().into_iter().map(owned_text));
+                assert_eq!(rows, expected, "frame split at {cut}");
+            }
+        }
     }
 
     /// The ordinary shape: tab-separated fields, newline-terminated rows.

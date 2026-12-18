@@ -48,7 +48,7 @@ SHARDS=3
 
 # What CI compiles. Every --all-features --workspace test lane uses this set;
 # the shard plan adds the targets (scripts/ci/plan-test-shards.py targets N).
-SELECTION=(--all-features --workspace --exclude ferrosa-jepsen --exclude ferrosa-loadgen)
+SELECTION=(--all-features --workspace --exclude ferrosa-jepsen)
 
 # The trailing `--skip <fuzz prop>` flags exclude the file-IO-heavy
 # repair fuzz harness (ferrosa-storage `fuzz-fileio` feature, on under
@@ -138,20 +138,8 @@ SKIPS=(
   --skip apply_writeset_borrowed_does_not_hold_the_decoded_batch_resident
   --skip a_materialized_decoded_batch_trips_the_residency_guard
   --skip a_retained_input_payload_trips_the_residency_guard
-  --skip batch_atomicity
-  --skip pause_resume
-  --skip recovery_coordinator
   --skip cassandra_reads_compacted
   --skip compaction_end_to_end_pipeline
-  --skip dep_wait_ordering
-  --skip lwt_batch_atomicity_all
-  --skip clock_skew_large_preaccept
-  --skip binary_
-  --skip concurrent_write
-  --skip many_flushes
-  --skip flush_2000
-  --skip single_writer
-  --skip write_flush_compact
   --skip reads_never_panic_on_arbitrary_content
   --skip corrupt_sstable_bytes_never_panic_never_oom
   --skip peak_resident_readers_within_cap
@@ -171,6 +159,14 @@ SKIPS=(
   --skip count_range_metadata_merger_dedups_real_typed_edges_sstables
   --skip promote_dir_fsync_lazyfs_crash_loses_neither_copy
   --skip first_ddl_after_formation_with_a_late_node_succeeds_and_is_visible
+  # ferrosa-loadgen's live tests: four spawn `cargo run` (FERROSA_TEST_LOADGEN),
+  # three need an S3 endpoint (FERROSA_TEST_CONTAINERS). Whole names: a pattern
+  # like `binary_` also matched 33 tests in other crates.
+  --skip binary_list_profiles
+  --skip binary_help
+  --skip binary_short_load_test
+  --skip binary_write_heavy_no_resource_abort
+  --skip ucs_load_s3_
 )
 
 # Every `ferrosa/tests/*_process.rs` binary: each spawns real `ferrosa`

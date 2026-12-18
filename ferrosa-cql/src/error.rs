@@ -128,8 +128,6 @@ pub struct DdlProposalNotAgreedInfo {
     pub operation: String,
     pub required: usize,
     pub alive: usize,
-    pub timeout_ms: u64,
-    pub elapsed_ms: u64,
 }
 
 /// Payload of [`CqlError::WriteTimeout`].
@@ -270,19 +268,11 @@ impl CqlError {
 
 impl CqlError {
     /// Build a [`CqlError::DdlProposalNotAgreed`].
-    pub fn ddl_proposal_not_agreed(
-        operation: String,
-        required: usize,
-        alive: usize,
-        timeout_ms: u64,
-        elapsed_ms: u64,
-    ) -> Self {
+    pub fn ddl_proposal_not_agreed(operation: String, required: usize, alive: usize) -> Self {
         Self::DdlProposalNotAgreed(Box::new(DdlProposalNotAgreedInfo {
             operation,
             required,
             alive,
-            timeout_ms,
-            elapsed_ms,
         }))
     }
 
@@ -482,14 +472,12 @@ impl std::fmt::Display for CqlErrorKind {
                     operation,
                     required,
                     alive,
-                    timeout_ms,
-                    elapsed_ms,
                 } = &**info;
                 write!(
                     f,
-                    "DDL proposal not agreed: {operation} was not committed within {timeout_ms}ms \
-                     (waited {elapsed_ms}ms, quorum required={required}, alive={alive}); the DDL is \
-                     unconfirmed, retry it"
+                    "DDL proposal not agreed: {operation} was not committed: the Raft leader \
+                     reaches {alive} of the {required} voters a commit needs, so it did not \
+                     propose it; retry it"
                 )
             }
             Self::WriteTimeout(info) => {
@@ -643,6 +631,12 @@ impl From<ferrosa_common::Error> for CqlError {
             ferrosa_common::ErrorKind::Overloaded { reason, table } => {
                 return Self::Overloaded(format!("table={table} reason={reason}"));
             }
+            // Nothing was written and the same statement, planned again, will
+            // fit. Overloaded is the protocol's "retry" answer; Invalid would
+            // tell the driver to give up.
+            ferrosa_common::ErrorKind::SchemaChanged { .. } => {
+                return Self::Overloaded(err.to_string());
+            }
             // A coordinator's timeouts and unavailability arrive typed through
             // `WritePath` and leave as the protocol's own errors, so drivers
             // classify them (outage 2026-10-10, t_43f70b3a).
@@ -765,9 +759,7 @@ impl From<ferrosa_cluster::ClusterError> for CqlError {
                 operation,
                 required,
                 alive,
-                timeout_ms,
-                elapsed_ms,
-            } => Self::ddl_proposal_not_agreed(operation, required, alive, timeout_ms, elapsed_ms),
+            } => Self::ddl_proposal_not_agreed(operation, required, alive),
             ferrosa_cluster::error::ClusterErrorKind::ReadTimeout {
                 consistency,
                 received,
@@ -800,6 +792,7 @@ impl From<ferrosa_cluster::ClusterError> for CqlError {
                 if matches!(
                     e.kind(),
                     ferrosa_common::ErrorKind::Overloaded { .. }
+                        | ferrosa_common::ErrorKind::SchemaChanged { .. }
                         | ferrosa_common::ErrorKind::ReadTimeout { .. }
                         | ferrosa_common::ErrorKind::WriteTimeout { .. }
                         | ferrosa_common::ErrorKind::Unavailable { .. }
@@ -871,8 +864,7 @@ mod tests {
             0x1000
         );
         assert_eq!(
-            CqlError::ddl_proposal_not_agreed("DropTable ks.tbl".into(), 2, 1, 5000, 5001)
-                .error_code(),
+            CqlError::ddl_proposal_not_agreed("DropTable ks.tbl".into(), 2, 1).error_code(),
             0x1000
         );
         assert_eq!(CqlError::Overloaded("test".into()).error_code(), 0x1001);
@@ -991,7 +983,7 @@ mod tests {
         // deserialize the frame ("Malformed error field CONSISTENCY … failed to
         // fill whole buffer"), as the TransactionTimeout variant learned against
         // Accord commit timeouts (t_03c8b79b).
-        let err = CqlError::ddl_proposal_not_agreed("DropTable ks.tbl".into(), 2, 1, 5000, 5012);
+        let err = CqlError::ddl_proposal_not_agreed("DropTable ks.tbl".into(), 2, 1);
         let body = err.encode_body();
 
         assert_eq!(&body[..4], &0x1000u32.to_be_bytes());
@@ -1036,8 +1028,6 @@ mod tests {
                 operation: "DropTable ks.tbl".into(),
                 required: 2,
                 alive: 1,
-                timeout_ms: 5000,
-                elapsed_ms: 5003,
             },
         );
 
@@ -1046,12 +1036,35 @@ mod tests {
         let message = cql_err.to_string();
         assert!(
             message.contains("DropTable ks.tbl"),
-            "the client must be told which DDL was left unconfirmed, got: {message}"
+            "the client must be told which DDL was not committed, got: {message}"
         );
         assert!(
-            message.contains("5000"),
-            "the client must be told the bound that expired, got: {message}"
+            message.contains("not committed") && message.contains("retry"),
+            "the client must be told it may retry, got: {message}"
         );
+    }
+
+    /// t_3c5eef9f: a DDL whose fate is unknown must not reach the client as
+    /// `Unavailable`, which drivers retry on their own, and its message must
+    /// say the change may still take effect.
+    #[test]
+    fn a_ddl_outcome_unknown_is_not_retried_by_the_driver_and_says_so() {
+        let cluster_err = ferrosa_cluster::ClusterError::from(
+            ferrosa_cluster::error::ClusterErrorKind::DdlOutcomeUnknown {
+                operation: "CreateTable ks.tbl".into(),
+                reason: "only 1 of the 2 voters a commit needs are reachable".into(),
+            },
+        );
+        let cql_err: CqlError = cluster_err.into();
+        assert_eq!(
+            cql_err.error_code(),
+            0x0000,
+            "a server error, not Unavailable"
+        );
+        let message = cql_err.to_string();
+        assert!(message.contains("CreateTable ks.tbl"), "got: {message}");
+        assert!(message.contains("may still take effect"), "got: {message}");
+        assert!(!message.contains("not committed"), "got: {message}");
     }
 
     /// The cluster error a forwarded DDL meets when the peer it reached

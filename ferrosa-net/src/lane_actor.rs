@@ -2461,19 +2461,29 @@ mod tests {
 
     /// Time out enough requests to cross the failure threshold. The probe that
     /// follows also times out against the silent peer and condemns the lane.
+    ///
+    /// Only a request that was sent says anything about the peer. One whose
+    /// budget ran out in the queue is an error to its caller but no failure of
+    /// the lane, so it must not be counted here either: on a busy host any ping
+    /// can expire that way. The first one always does.
     async fn drive_lane_to_condemnation(handle: &LaneHandle) {
-        for nonce in 0..u64::from(crate::reconnect::lane_failure_threshold()) {
-            let sent = handle
-                .send(
-                    Message::Ping { nonce, sent_at: 0 },
-                    Some(Duration::from_millis(100)),
-                )
-                .await;
-            assert!(
-                sent.is_err(),
-                "the silent peer must not answer, got {sent:?}"
-            );
+        const MAX_PINGS: u64 = 100;
+        let mut sent = 0;
+        for nonce in 0..MAX_PINGS {
+            let budget = Duration::from_millis(if nonce == 0 { 0 } else { 100 });
+            let error = handle
+                .send(Message::Ping { nonce, sent_at: 0 }, Some(budget))
+                .await
+                .expect_err("the silent peer must not answer")
+                .to_string();
+            let expired_in_queue = error.contains("not sent");
+            assert!(nonce > 0 || expired_in_queue, "no budget: {error}");
+            sent += u32::from(!expired_in_queue);
+            if sent == crate::reconnect::lane_failure_threshold() {
+                return;
+            }
         }
+        panic!("only {sent} of {MAX_PINGS} pings left the queue");
     }
 
     /// Bounded wait for `counter` to reach `want`: well past the probe timeout

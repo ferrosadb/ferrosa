@@ -108,6 +108,11 @@ pub enum MsgType {
     SchemaDropRecordRequest = 0x19,
     /// Reply to [`MsgType::SchemaDropRecordRequest`].
     SchemaDropRecordResponse = 0x1A,
+    /// Asks a voter to answer once it has applied a committed DDL. Sent ONLY to
+    /// a peer that advertised [`crate::handshake::CAP_SCHEMA_APPLIED`].
+    SchemaAppliedRequest = 0x1B,
+    /// Reply to [`MsgType::SchemaAppliedRequest`].
+    SchemaAppliedResponse = 0x1C,
     // Data
     MutationGroup = 0x84,
     MutationForward = 0x20,
@@ -248,6 +253,10 @@ pub enum MsgType {
     /// the bit would read the unknown type byte as a protocol error and drop the
     /// connection.
     AccordApplyV2Region = 0x7E,
+    /// One voting step of a conditional write with a deadline. Sent ONLY to a
+    /// peer that advertised [`crate::handshake::CAP_ACCORD_DEADLINE`]. As a
+    /// reply it means the replica refused because the deadline has passed.
+    AccordDeadline = 0x7F,
     // Bootstrap coordination
     BootstrapComplete = 0x80,
     BootstrapCompleteAck = 0x81,
@@ -335,6 +344,8 @@ impl TryFrom<u8> for MsgType {
             0x18 => Ok(Self::RaftRepairSnapshotResponse),
             0x19 => Ok(Self::SchemaDropRecordRequest),
             0x1A => Ok(Self::SchemaDropRecordResponse),
+            0x1B => Ok(Self::SchemaAppliedRequest),
+            0x1C => Ok(Self::SchemaAppliedResponse),
             0x84 => Ok(Self::MutationGroup),
             0x20 => Ok(Self::MutationForward),
             0x21 => Ok(Self::MutationAck),
@@ -413,6 +424,7 @@ impl TryFrom<u8> for MsgType {
             0x7C => Ok(Self::AccordApplyV2),
             0x7D => Ok(Self::AccordApplyV2Capnp),
             0x7E => Ok(Self::AccordApplyV2Region),
+            0x7F => Ok(Self::AccordDeadline),
             0x80 => Ok(Self::BootstrapComplete),
             0x81 => Ok(Self::BootstrapCompleteAck),
             0x82 => Ok(Self::ClusterMembershipForward),

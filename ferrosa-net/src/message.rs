@@ -193,6 +193,11 @@ pub enum Message {
     SchemaDropRecordRequest(Bytes),
     /// Reply to [`Message::SchemaDropRecordRequest`].
     SchemaDropRecordResponse(Bytes),
+    /// Asks a voter to answer once it has applied a committed DDL. Sent only to
+    /// a peer advertising [`crate::handshake::CAP_SCHEMA_APPLIED`].
+    SchemaAppliedRequest(Bytes),
+    /// Reply to [`Message::SchemaAppliedRequest`]: the applied Raft index.
+    SchemaAppliedResponse(Bytes),
 
     // Data — opaque payloads
     MutationForward(Bytes),
@@ -383,6 +388,9 @@ pub enum Message {
     /// [`crate::handshake::CAP_ACCORD_CAPNP`] but not
     /// [`crate::handshake::CAP_ACCORD_APPLY_REGION`] is served the inline frame.
     AccordApplyV2Region(Bytes),
+    /// A PreAccept, Accept or Commit that carries a write deadline, or, as a
+    /// reply, the refusal of a replica whose clock has reached it.
+    AccordDeadline(Bytes),
 
     // Bootstrap coordination
     /// Sent by a non-leader node to the leader after bootstrap streaming completes.
@@ -439,6 +447,8 @@ impl Message {
             Self::RaftRepairSnapshotResponse(_) => MsgType::RaftRepairSnapshotResponse,
             Self::SchemaDropRecordRequest(_) => MsgType::SchemaDropRecordRequest,
             Self::SchemaDropRecordResponse(_) => MsgType::SchemaDropRecordResponse,
+            Self::SchemaAppliedRequest(_) => MsgType::SchemaAppliedRequest,
+            Self::SchemaAppliedResponse(_) => MsgType::SchemaAppliedResponse,
             Self::MutationGroup(_) => MsgType::MutationGroup,
             Self::MutationForward(_) => MsgType::MutationForward,
             Self::MutationAck(_) => MsgType::MutationAck,
@@ -519,6 +529,7 @@ impl Message {
             Self::AccordApplyV2(_) => MsgType::AccordApplyV2,
             Self::AccordApplyV2Capnp(_) => MsgType::AccordApplyV2Capnp,
             Self::AccordApplyV2Region(_) => MsgType::AccordApplyV2Region,
+            Self::AccordDeadline(_) => MsgType::AccordDeadline,
             Self::BootstrapComplete { .. } => MsgType::BootstrapComplete,
             Self::BootstrapCompleteAck => MsgType::BootstrapCompleteAck,
             Self::ClusterMembershipForward(_) => MsgType::ClusterMembershipForward,
@@ -659,6 +670,8 @@ impl Message {
             | Self::RaftRepairSnapshotResponse(b)
             | Self::SchemaDropRecordRequest(b)
             | Self::SchemaDropRecordResponse(b)
+            | Self::SchemaAppliedRequest(b)
+            | Self::SchemaAppliedResponse(b)
             | Self::MutationForward(b)
             | Self::MutationAck(b)
             | Self::ReadRequest(b)
@@ -734,6 +747,7 @@ impl Message {
             | Self::AccordApplyV2(b)
             | Self::AccordApplyV2Capnp(b)
             | Self::AccordApplyV2Region(b)
+            | Self::AccordDeadline(b)
             | Self::ClusterMembershipForward(b)
             | Self::ClusterMembershipForwardAck(b) => buf.put_slice(b),
             Self::BootstrapComplete { node_id } => buf.put_slice(node_id.as_bytes()),
@@ -905,6 +919,12 @@ impl Message {
             MsgType::SchemaDropRecordResponse => {
                 Self::SchemaDropRecordResponse(body.split_to(body.remaining()))
             }
+            MsgType::SchemaAppliedRequest => {
+                Self::SchemaAppliedRequest(body.split_to(body.remaining()))
+            }
+            MsgType::SchemaAppliedResponse => {
+                Self::SchemaAppliedResponse(body.split_to(body.remaining()))
+            }
             MsgType::MutationGroup => {
                 let Some(&count) = body.first() else {
                     return Err(NetError::Protocol("missing group count".into()));
@@ -1067,6 +1087,7 @@ impl Message {
             MsgType::AccordApplyV2Region => {
                 Self::AccordApplyV2Region(body.split_to(body.remaining()))
             }
+            MsgType::AccordDeadline => Self::AccordDeadline(body.split_to(body.remaining())),
             MsgType::BootstrapComplete => {
                 let mut id_bytes = [0u8; 16];
                 if body.remaining() >= 16 {
@@ -1545,6 +1566,14 @@ mod tests {
             (
                 MsgType::SchemaDropRecordResponse,
                 Message::SchemaDropRecordResponse(Bytes::from_static(b"drop-response")),
+            ),
+            (
+                MsgType::SchemaAppliedRequest,
+                Message::SchemaAppliedRequest(Bytes::from_static(b"applied-request")),
+            ),
+            (
+                MsgType::SchemaAppliedResponse,
+                Message::SchemaAppliedResponse(Bytes::from_static(b"applied-response")),
             ),
         ];
 

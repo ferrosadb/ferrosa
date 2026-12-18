@@ -19,6 +19,7 @@ pub mod cross_dc_adapter;
 pub mod cross_dc_dispatch;
 pub mod cross_shard;
 pub mod ddl_drain;
+pub mod deadline;
 pub mod dep_wait;
 #[cfg(test)]
 mod driver_cross_shard_e2e;
@@ -58,6 +59,7 @@ pub mod transaction_commit;
 pub mod transport;
 pub mod two_phase_ddl;
 pub mod uda_integration;
+pub mod wait_log;
 pub(crate) mod wire;
 
 pub use apply::{
@@ -70,13 +72,14 @@ pub use clock_validation::{
 };
 pub use coordinator::{
     fast_quorum_size, slow_quorum_size, AccordCoordinator, AccordCoordinatorDriver,
-    AccordDriverError, ConditionGate, CoordinatorDecision, CoordinatorPhase,
+    AccordDriverError, ConditionGate, CoordinatorDecision, CoordinatorPhase, CurrentRow,
 };
 pub use cross_dc_adapter::{
     cross_dc_vote_commit_count, CrossDcAccordAdapter, CROSS_DC_VOTE_COMMITS,
 };
 pub use cross_shard::{CrossShardCoordinator, CrossShardOutcome, ShardId, ShardResult};
 pub use ddl_drain::{DdlDrainGuard, DrainError};
+pub use deadline::{DeadlineClock, DEADLINE_UNCERTAINTY_ENV, DEFAULT_DEADLINE_UNCERTAINTY};
 pub use dep_wait::{DepWaitError, DepWaitGraph};
 pub use durability::{DurabilityHealth, DurabilityService, ExclusiveSyncPoint, ShardProgress};
 pub use electorate::{Electorate, ElectorateError, JoinGate, MemberStatus, ProtocolHistory};

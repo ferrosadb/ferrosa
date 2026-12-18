@@ -12,27 +12,12 @@
 mod common;
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use uuid::Uuid;
-
 use common::raft_harness::TestCluster;
-use ferrosa_cluster::ddl_path::DdlPath;
+use ferrosa_cluster::ddl_path::{route_ddl_to_leader, DdlRoute};
 use ferrosa_cluster::pair::ddl::DdlOperation;
-use ferrosa_net::config::NetConfig;
-use ferrosa_net::peer::{PeerEventListener, PeerManager};
-use ferrosa_net::rpc::handler::PeerId;
 use ferrosa_schema::metadata::keyspace::{KeyspaceMetadata, ReplicationParams};
-
-struct NoopListener;
-impl PeerEventListener for NoopListener {
-    fn on_peer_connected(&self, _p: PeerId) {}
-    fn on_peer_disconnected(&self, _p: PeerId) {}
-    fn on_peer_suspected(&self, _p: PeerId) {}
-    fn on_peer_recovered(&self, _p: Uuid) {}
-    fn on_peer_failed(&self, _p: Uuid) {}
-}
 
 fn create_keyspace(name: &str) -> DdlOperation {
     let mut options = HashMap::new();
@@ -47,19 +32,16 @@ fn create_keyspace(name: &str) -> DdlOperation {
     })
 }
 
-/// The cluster DDL path of `node_id`. The peer manager knows no peers: these
-/// tests only pass when the DDL commits on `node_id` itself.
-fn ddl_path_on(cluster: &TestCluster, node_id: u64) -> DdlPath {
-    DdlPath::Cluster {
-        raft: cluster.raft_for_node_id(node_id).expect("raft handle"),
-        peer_manager: Arc::new(PeerManager::new(
-            Arc::new(NetConfig::default()),
-            Uuid::new_v4(),
-            Arc::new(NoopListener),
-        )),
-        node_map: Arc::new(RwLock::new(HashMap::new())),
-        relay: None,
-    }
+/// Exercise the same election retry as DdlPath::Cluster. Use the harness
+/// transport for reachability: the other voter remains reachable even while
+/// vote replies are lost. No forwarding target can satisfy this test.
+async fn route(
+    cluster: &TestCluster,
+    node_id: u64,
+    op: DdlOperation,
+) -> ferrosa_cluster::error::Result<DdlRoute> {
+    let raft = cluster.raft_for_node_id(node_id).expect("raft handle");
+    route_ddl_to_leader(&raft, &op, |_| None, &cluster.voters_for(node_id)).await
 }
 
 /// Make a follower campaign without ever learning it won: the leader is
@@ -105,6 +87,7 @@ async fn campaigning_follower(cluster: &TestCluster) -> u64 {
     }
     cluster.lose_vote_replies_to(follower, true);
     cluster.isolate_by_node_id(leader);
+    cluster.set_lost(leader, true);
     let raft = cluster.raft_for_node_id(follower).expect("raft handle");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -128,7 +111,6 @@ async fn campaigning_follower(cluster: &TestCluster) -> u64 {
 async fn ddl_without_a_leader_waits_for_the_election_and_commits() {
     let cluster = TestCluster::with_voters(3).await;
     let follower = campaigning_follower(&cluster).await;
-    let path = ddl_path_on(&cluster, follower);
 
     let heal_later = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -136,10 +118,13 @@ async fn ddl_without_a_leader_waits_for_the_election_and_commits() {
         cluster.lose_vote_replies_to(follower, false);
     };
     let (res, ()) = tokio::join!(
-        path.execute(create_keyspace("ddl_leader_wait_ks")),
+        route(&cluster, follower, create_keyspace("ddl_leader_wait_ks")),
         heal_later
     );
-    res.expect("a DDL sent during an election must commit once a leader is elected");
+    assert!(
+        matches!(res, Ok(DdlRoute::Committed(_))),
+        "the candidate must commit the DDL once it wins: {res:?}"
+    );
     // The isolated old leader still believes it leads, so ask the follower.
     let m = cluster
         .raft_for_node_id(follower)
@@ -161,11 +146,9 @@ async fn ddl_without_a_leader_waits_for_the_election_and_commits() {
 async fn ddl_that_never_finds_a_leader_fails_by_name_within_its_bound() {
     let cluster = TestCluster::with_voters(3).await;
     let follower = campaigning_follower(&cluster).await;
-    let path = ddl_path_on(&cluster, follower);
 
     let started = Instant::now();
-    let err = path
-        .execute(create_keyspace("ddl_no_leader_ks"))
+    let err = route(&cluster, follower, create_keyspace("ddl_no_leader_ks"))
         .await
         .expect_err("no leader was ever elected: the DDL must fail");
     let waited = started.elapsed();

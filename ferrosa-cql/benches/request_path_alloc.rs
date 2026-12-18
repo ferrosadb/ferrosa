@@ -195,10 +195,53 @@ fn run(fx: &mut Fixture, write: bool, first: i64, ops: u64) {
     });
 }
 
+/// Count client polls separately. A guard spanning an await would also charge
+/// server tasks on the current-thread runtime to the client.
+fn measured_write(fx: &mut Fixture, first: i64) -> u64 {
+    use std::future::{poll_fn, Future};
+    let mut client_calls = 0;
+    let started = Instant::now();
+    let total = allocation_counter::measure(|| {
+        fx.rt.block_on(async {
+            let mut client = std::pin::pin!(async {
+                for i in 0..MEASURED_OPS {
+                    fx.client
+                        .execute(&fx.insert, first + i as i64, Some(&[0xAB; VALUE_BYTES]))
+                        .await;
+                    assert_eq!(fx.client.response, [0, 0, 0, 1], "expected RESULT VOID");
+                }
+            });
+            poll_fn(|cx| {
+                let mut result = std::task::Poll::Pending;
+                client_calls +=
+                    allocation_counter::measure(|| result = client.as_mut().poll(cx)).count_total;
+                result
+            })
+            .await
+        });
+    });
+    let ops = MEASURED_OPS as f64;
+    let server = total.count_total - client_calls;
+    eprintln!(
+        "write first={first} client={:.3} nonclient={:.3} total_bytes={:.1} us={:.2} target=2",
+        client_calls as f64 / ops,
+        server as f64 / ops,
+        total.bytes_total as f64 / ops,
+        started.elapsed().as_secs_f64() * 1e6 / ops
+    );
+    server
+}
+
 fn report_allocations(fx: &mut Fixture) {
     // Warm both paths (prepared-plan caches, memtable shards, channel blocks).
     run(fx, true, 0, 2_000);
     run(fx, false, 0, 2_000);
+    let overwrite = measured_write(fx, 0);
+    let insert = measured_write(fx, 10_000);
+    assert!(
+        overwrite <= 8 * MEASURED_OPS && insert <= 12 * MEASURED_OPS,
+        "prepared write allocation regression"
+    );
     for (name, write) in [("write", true), ("read", false)] {
         let started = Instant::now();
         let counted = allocation_counter::measure(|| run(fx, write, 0, MEASURED_OPS));

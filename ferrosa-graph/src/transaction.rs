@@ -13,8 +13,9 @@ use ferrosa_cluster::{
     write_path::{PartitionResultStream, WritePath},
 };
 use ferrosa_common::DecoratedKey;
-use ferrosa_sstable::types::{DeletionTime, Partition, Row};
-use ferrosa_storage::{BatchOp, Mutation, StorageEngine, TableId};
+use ferrosa_sstable::types::{DeletionTime, Partition};
+use ferrosa_storage::column_layout::PlannedRow;
+use ferrosa_storage::{Mutation, StorageEngine, TableId};
 use futures::StreamExt;
 
 use crate::executor::io::GraphWrite;
@@ -130,15 +131,7 @@ impl LocalTransaction {
             // RUN streams are drained before COMMIT; never copy an outstanding
             // read snapshot into a second committed write set.
             let m = Arc::try_unwrap(m).map_err(|_| invalid("transaction read is still active"))?;
-            for row in m.rows {
-                batch.stage(BatchOp::Write {
-                    keyspace: m.keyspace.clone(),
-                    table: m.table.clone(),
-                    key: m.key.clone(),
-                    row,
-                    timestamp: m.timestamp,
-                });
-            }
+            batch.stage_mutation(m);
         }
         batch.commit()
     }
@@ -297,16 +290,15 @@ impl GraphWrite for LocalTransaction {
         &self,
         table_id: &TableId,
         key: &DecoratedKey,
-        row: Arc<Row>,
+        row: PlannedRow,
         timestamp: i64,
         _cl: ConsistencyLevel,
         _strategy: &ReplicationStrategy,
     ) -> ferrosa_common::Result<()> {
-        self.stage(vec![Mutation::new(
-            table_id.keyspace.clone(),
-            table_id.table.clone(),
+        self.stage(vec![Mutation::of_planned_row(
+            table_id,
             key.clone(),
-            vec![row],
+            row,
             timestamp,
         )])
     }

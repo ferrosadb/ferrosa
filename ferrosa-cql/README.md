@@ -353,12 +353,23 @@ unaffected (see [Bridge re-export](#bridge-re-export-d10)).
   `accord_router::eval_if_conditions` the cluster path gates on, atomically
   under a per-partition lock (`local_lwt.rs`) held until the write lands; the
   reply is the standard `[applied]` row (plus current values when not applied).
-  Conditions inside `BEGIN TRANSACTION` blocks and inside any `BATCH`
-  (logged/unlogged/counter) are rejected with the typed
+  Conditions inside `BEGIN TRANSACTION` blocks are rejected with the typed
   `CqlError::ConditionalUnsupported` (code 0x2200) before anything is written.
-  That refusal is one decision, not two: `BEGIN BATCH … APPLY BATCH` and the
+  **A conditional `BATCH` is decided whole on one partition**
+  (`router/conditional_batch.rs`): one read decides every condition and one
+  mutation writes every member, as one Accord transaction in a cluster and under
+  the partition lock standalone. A batch that leaves its table or partition, uses
+  `USING TIMESTAMP` or is a `COUNTER` batch is refused.
+  **`USING DEADLINE` (`router/deadline.rs`).** A conditional statement or batch
+  applies only before the given epoch-millisecond deadline, else it answers
+  `[applied]=false, [deadline_exceeded]=true`. `route` reads the deadline before
+  any dispatch and refuses it where it cannot be honoured (unconditional
+  statement, transaction, null or unset value, a cluster with an older build);
+  the INSERT fast paths, which skip `route`, hand such a statement on. The rule
+  and its limits: `specs/reference/cql.md`, "Write deadlines".
+  A batch is one decision, not two: `BEGIN BATCH … APPLY BATCH` and the
   protocol BATCH (opcode 0x0D) both build an `ast::BatchStatement` and route it
-  through `route_batch`, so the same reply, the same M12 size cap, the same
+  through `route`, so the same reply, the same M12 size cap, the same
   per-member authorization and the same LOGGED atomicity apply to a text client
   and a driver (CQL-32, t_70b83093 — the opcode handler used to apply members one
   by one and answer void, which acked a conditional batch and broke LOGGED
@@ -595,7 +606,7 @@ pair whose peer is gone. Test: `router::tests::forming_ddl_tests`.
 ### Per-request task size and allocation bench (t_7cba4b23)
 
 `spawned_request_task_stays_small` (`request_task_size_tests.rs`) bounds the
-future spawned per request at 6144 B (13984 B before, 5320 B now). Schema,
+reusable request worker future at 6144 B (13984 B before boxing cold paths). Schema,
 role and function statements route through `route_schema_statement`, boxed;
 serial reads, LWTs, `route_transactional`, QUERY, BATCH and EXECUTE's
 general-router fallback are boxed too, so the prepared fast paths size the
@@ -608,6 +619,20 @@ allocator, plus criterion times:
 ```bash
 cargo bench -p ferrosa-cql --bench request_path_alloc
 ```
+
+Ready connections reuse Tokio workers. Each completed response returns one
+idle worker to the connection. Workers start lazily and remain available up to
+the peak admitted concurrency until disconnect. Each worker owns a single-slot
+crossbeam queue and a Tokio notification. A slow handler cannot accept another
+request while it is busy.
+
+The allocation probe measures overwrites and new partitions separately, with
+2,000 successful prepared writes each after warmup. It counts client polls
+separately on the same thread. The remainder includes runtime and transport
+work. The two-call goal is aspirational. The regression ceilings of 8 and 12
+calls per write apply to this standalone bigint/blob fixture only. Counts
+exclude tasks on other threads, replication, flush and compaction. Use
+`cargo test -p ferrosa-cql --bench request_path_alloc` for the debug smoke run.
 
 A request's partition key is decoded from the frame once and never copied
 after that (t_7a1e2cc3). EXECUTE hands the prepared fast paths its bind values
@@ -827,9 +852,13 @@ The timestamp suppresses older and equal writes even after restart. Column,
 transactional and conditional slices are refused. Archive and snapshot
 restrictions apply to the local range journal.
 
-Conditional UPDATE batches require distinct full row keys in one partition
-and one table. Integer arithmetic transactions validate all reads before
-committing the write set. A failed condition or stale read aborts the set.
+A conditional batch (INSERT, UPDATE and DELETE) writes one partition of one
+table and is one decision: every condition holds and all members are written,
+or none is and the reply is `[applied] = false`. Each member names one row by
+its full primary key and writes no static column. A condition may read one on a
+standalone node only: the votes a cluster decides on carry no static values.
+Integer arithmetic transactions validate all reads before committing the write
+set. A failed condition or stale read aborts the set. They refuse a deadline.
 ScyllaDB Rust Driver 1.10 or newer receives native vector schema names during
 metadata discovery. Unknown clients and older versions retain blob metadata.
 
@@ -846,3 +875,14 @@ of a whole column and its fields are rejected before the write.
 UDTs are schema types. The WASM function runtime does not participate.
 Legacy whole-value columns without the field layout require migration
 before partial updates. No automatic migration runs at startup.
+
+## Write frames name their columns (t_91e466cd)
+
+An Accord write-set frame ends with the column layout its rows were built under,
+so a replica whose `ALTER TABLE` state differs stores each value under the right
+column or refuses it. See `ferrosa-cluster/specs/row-column-layout.md`.
+
+A statement on one node is protected the same way: a write planned before an
+ALTER is stored by column name, or refused so that the client can retry it
+(0x1001). A read that decides a write, such as an `IF` condition, a counter or an atomic UPDATE block, is matched to the statement's
+columns by name.

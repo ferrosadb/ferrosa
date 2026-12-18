@@ -11,7 +11,7 @@
 # Mirrors the "Run tests" step in .github/workflows/ci.yml. Run in full, it is:
 #
 #   cargo test --all-features --workspace --lib --tests \
-#       --exclude ferrosa-jepsen --exclude ferrosa-loadgen \
+#       --exclude ferrosa-jepsen \
 #       -- --skip <infrastructure-gated-test> ...
 #
 # The skipped tests run in the CI integration job under
@@ -40,7 +40,7 @@ fi
 # Decide the scope before anything slow. A failure to work it out stops the push.
 # The whole workspace is the default, and what
 # scripts/ci/guard-all-features-lane-live-infra.py checks this lane as.
-SCOPE=(--workspace --exclude ferrosa-jepsen --exclude ferrosa-loadgen)
+SCOPE=(--workspace --exclude ferrosa-jepsen)
 scope=--workspace
 if [ "${FERROSA_PREPUSH_ALL:-0}" = 1 ]; then
   echo "FERROSA_PREPUSH_ALL=1 — testing the whole workspace"
@@ -53,8 +53,8 @@ if [ "$scope" != --workspace ]; then
   SCOPE=()
   for crate in $scope; do
     case "$crate" in
-      # CI's "Run tests" step leaves these two out as well.
-      ferrosa-jepsen | ferrosa-loadgen) echo "pre-push: $crate changed; its tests do not run here or in CI's test step" >&2 ;;
+      # CI's test shards leave it out as well; its own jobs run it.
+      ferrosa-jepsen) echo "pre-push: $crate changed; its tests run in CI's Jepsen jobs, not here" >&2 ;;
       *) SCOPE+=(-p "$crate") ;;
     esac
   done
@@ -82,20 +82,8 @@ SKIPS=(
   --skip apply_writeset_borrowed_does_not_hold_the_decoded_batch_resident
   --skip a_materialized_decoded_batch_trips_the_residency_guard
   --skip a_retained_input_payload_trips_the_residency_guard
-  --skip batch_atomicity
-  --skip pause_resume
-  --skip recovery_coordinator
   --skip cassandra_reads_compacted
   --skip compaction_end_to_end_pipeline
-  --skip dep_wait_ordering
-  --skip lwt_batch_atomicity_all
-  --skip clock_skew_large_preaccept
-  --skip binary_
-  --skip concurrent_write
-  --skip many_flushes
-  --skip flush_2000
-  --skip single_writer
-  --skip write_flush_compact
   --skip reads_never_panic_on_arbitrary_content
   --skip corrupt_sstable_bytes_never_panic_never_oom
   --skip peak_resident_readers_within_cap
@@ -121,6 +109,14 @@ SKIPS=(
   # harness step; as above, `cargo test` cannot filter a binary, so the mirror
   # skips its test name and ci.yml carries the same `--skip` to keep the sets equal.
   --skip first_ddl_after_formation_with_a_late_node_succeeds_and_is_visible
+  # ferrosa-loadgen's live tests: four spawn `cargo run` (FERROSA_TEST_LOADGEN),
+  # three need an S3 endpoint (FERROSA_TEST_CONTAINERS). Whole names: a pattern
+  # like `binary_` also matched 33 tests in other crates.
+  --skip binary_list_profiles
+  --skip binary_help
+  --skip binary_short_load_test
+  --skip binary_write_heavy_no_resource_abort
+  --skip ucs_load_s3_
 )
 
 # Linux-only live-infra tests: real on Linux (ci.yml and nightly run them

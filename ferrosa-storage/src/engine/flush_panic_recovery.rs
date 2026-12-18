@@ -524,3 +524,87 @@ fn a_crash_between_segment_generations_leaves_the_finished_ones_readable() {
         );
     }
 }
+
+/// The table after `ALTER TABLE ADD added text`: `val` moves from 0 to 1.
+fn altered_schema() -> TableSchema {
+    let mut schema = schema();
+    let mut added = schema.regular_columns[0].clone();
+    added.name = "added".to_string();
+    schema.regular_columns.insert(0, added);
+    schema
+}
+
+/// An ALTER publishes the new columns, then writes the old memtable out. Until
+/// that SSTable is installed, readers merge the old memtable under the new
+/// columns, so its rows must be renumbered like an older SSTable's are. The
+/// two columns have one type: read by position, `val` comes back as `added`
+/// with no error.
+#[tokio::test]
+async fn rows_of_a_memtable_sealed_by_an_alter_read_under_their_own_column() {
+    use futures::StreamExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine(dir.path());
+    write(&engine, "a", 1_000);
+    arm(FlushFault::AfterSwap);
+    let alter = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.update_table_schema(&tid(), altered_schema())
+    }));
+    assert!(alter.is_err(), "the armed ALTER must stop after the swap");
+
+    let expected = vec![(1u16, b"a".to_vec())];
+    let cells = |partition: &Partition| -> Vec<(u16, Vec<u8>)> {
+        let cells = partition.rows.iter().flat_map(|row| &row.cells);
+        cells
+            .map(|(at, cell)| (*at, cell.value.as_ref().expect("live").to_vec()))
+            .collect()
+    };
+    let ck = [0x00, 0x00, 0x00, 0x01];
+    let point = engine.read(&tid(), &key("a")).unwrap().unwrap();
+    let row = engine.read_clustering_row(&tid(), &key("a"), &ck).unwrap();
+    let tokens = engine
+        .read_token_range(&tid(), i64::MIN, i64::MAX, 10)
+        .unwrap();
+    let scan: Vec<_> = engine.range_iter(&tid(), None, None).collect().await;
+    let projected: Vec<_> = engine
+        .range_iter_projected(&tid(), vec![1], None, None, None)
+        .collect()
+        .await;
+    let read = [
+        ("point read", cells(&point)),
+        ("row read", cells(&row.unwrap())),
+        ("token range", cells(&tokens[0])),
+        ("scan", cells(scan[0].as_ref().unwrap())),
+        ("projected scan", cells(projected[0].as_ref().unwrap())),
+    ];
+    let wrong: Vec<_> = read.iter().filter(|(_, got)| *got != expected).collect();
+    assert!(wrong.is_empty(), "want {expected:?}, got {wrong:?}");
+    let layout = engine.column_layout(&tid()).unwrap();
+    let altered = crate::column_layout::ColumnLayout::from_schema(&altered_schema()).unwrap();
+    assert_eq!(*layout, altered, "the layout these rows are sent under");
+}
+
+/// A memtable's rows move both ways between two schemas: forward under an
+/// ALTER, and back for a scan that keeps the schema it started with and
+/// resumes on a view an ALTER has replaced. Static columns shift the regulars.
+#[test]
+fn memtable_rows_are_renumbered_forward_and_back() {
+    use crate::range_merger::ColumnOrdinalMapping;
+    let before = schema();
+    let mut after = altered_schema();
+    let mut fixed = before.regular_columns[0].clone();
+    fixed.name = "fixed".to_string();
+    after.static_columns.push(fixed);
+
+    let live = |v: &str| CellValue::live(v.as_bytes().to_vec(), 1);
+    let ordinals = |row: &Row| row.cells.iter().map(|(at, _)| *at).collect::<Vec<_>>();
+
+    let mut old = row("v", 1);
+    ColumnOrdinalMapping::for_memtable(&after, &before).remap_regular_row(&mut old);
+    assert_eq!(ordinals(&old), [2], "fixed, added, val");
+
+    let mut new = row("v", 1);
+    new.cells = vec![(1, live("added")), (2, live("val"))];
+    ColumnOrdinalMapping::for_memtable(&before, &after).remap_regular_row(&mut new);
+    assert_eq!(ordinals(&new), [0], "only val existed");
+    assert_eq!(new.cells[0].1.value.as_deref(), Some(b"val".as_slice()));
+}

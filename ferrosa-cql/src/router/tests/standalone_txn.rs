@@ -726,12 +726,11 @@ async fn atomic_decision_transfer_abort_and_retry() {
     else {
         panic!()
     };
-    let plans = atomic_decision::members(&state, &b.ctx, &statements, false).unwrap();
+    let plans = atomic_decision::members(&state, &b.ctx, &statements).unwrap();
     assert!(
         atomic_decision::stage(&state, &b.ctx, b.shim.unwrap(), plans)
             .await
             .unwrap()
-            .is_none()
     );
     a.run(transfer).await.unwrap();
     let Err(error) = b.run(&format!("COMMIT TRANSACTION {id}")).await else {
@@ -746,4 +745,38 @@ async fn atomic_decision_transfer_abort_and_retry() {
     b.run(transfer).await.unwrap();
     assert_eq!(decision_cell(&mut a, debit).await, 700i32.to_be_bytes());
     assert_eq!(decision_cell(&mut a, credit).await, 300i32.to_be_bytes());
+}
+
+/// A cluster decides a batch on rows its replicas voted on, and a vote has no
+/// static row: `IF s = null` would hold on a partition whose `s` is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clustered_batch_refuses_a_condition_on_a_static_column() {
+    let (state, _dir) = setup();
+    let auth = dev_auth();
+    let mut session = Session::new(&state, &auth);
+    for q in [
+        "CREATE KEYSPACE ks WITH replication = {'class':'SimpleStrategy','replication_factor':1}",
+        "CREATE TABLE ks.st (p int, c int, s text static, v text, PRIMARY KEY(p,c))",
+    ] {
+        session.run(q).await.unwrap();
+    }
+    for (condition, refused) in [
+        ("IF s = null", true),
+        ("IF v = 'a' AND s = 'x'", true),
+        ("IF v = 'a'", false),
+        ("IF EXISTS", false),
+    ] {
+        let cql = format!(
+            "BEGIN BATCH UPDATE ks.st SET v='b' WHERE p=1 AND c=1 {condition}; APPLY BATCH"
+        );
+        let Statement::Batch(batch) = crate::parser::parse(&cql).unwrap() else {
+            panic!("not a batch: {cql}");
+        };
+        let plan = ConditionalBatch::plan(&state, &session.ctx, &batch, None).unwrap();
+        let verdict = plan.refuse_unvoted_columns(&state.schema);
+        assert_eq!(verdict.is_err(), refused, "{condition}: {verdict:?}");
+        if let Err(error) = verdict {
+            assert!(error.to_string().contains("static column s"), "{error}");
+        }
+    }
 }

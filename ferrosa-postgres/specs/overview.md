@@ -1,7 +1,7 @@
 ---
 crate: ferrosa-postgres
 status: developer-preview
-last_updated: 2026-12-05
+last_updated: 2026-12-17
 executive_summary: >
   The PostgreSQL v3 wire-protocol front-end for ferrosa. Implements the
   frontend/backend protocol (startup, SCRAM-SHA-256, simple + extended query),
@@ -94,6 +94,12 @@ TCP accept (server::serve)
        Describe / Execute / Sync / Close / Terminate; authz::authorize before any
        statement touches storage (42501 on denial)
 ```
+
+The connection loop decodes Bind synchronously from the receive frame.
+Up to eight parameter slices fit inline. Larger binds spill descriptors to
+a vector. Typed portal values outlive the frame. The owned codec entry
+point uses the same validation and materializes raw parameter bytes for
+callers that require them.
 
 Note: the sans-IO `connection::Connection` also contains a minimal `Ready`-phase
 fallback (it answers `Q` with `0A000` "not yet implemented"); the **real**
@@ -231,6 +237,14 @@ the complete default set without stopping startup. Expired transactions fail
 on subsequent snapshot validation with SQLSTATE `40001`. Tuning guidance and
 query-materialization caveats are in the public
 [`PROFILE.md`](../../PROFILE.md).
+
+Local COPY batches reuse multi-row INSERT validation within each decoded frame.
+Autocommit splits at the remaining flush capacity. Inside a transaction the same
+size bounds statement construction and only COMMIT applies the staged writes.
+Local image preparation borrows one mutation at a time and retains the first
+before-image (including absence) and final value per table and key. The resulting
+MVCC history still scales with distinct keys. A single read-set update registers
+all written keys and retries the whole set on a publication race.
 
 MVCC publishes persistent `imbl` HAMT roots through `arc-swap`. Active snapshots
 own structurally shared roots and immutable `Arc` row payloads. Dropping the last
@@ -526,7 +540,9 @@ COPY ownership remain t_b6306006 and t_4c825e03.
 
 ## Single-row COUNT pushdown
 
-Unfiltered `COUNT(*)` on tables with one partition-key column and no clustering/static columns uses a key/liveness count capability. It avoids SQL payload decoding and the per-row producer channel. The physical key pass reconciles sparse own-write and live MVCC before-images, records visited keys, includes historical rows absent from storage, and refuses expired snapshots. Cluster counts retain the requested consistency and replication strategy; an unsupported count capability may use the existing cluster scan, while a count error fails the query. This is a linear scan, not a cached table cardinality. Other table/query shapes retain the normal scan.
+Unfiltered `COUNT(*)` on tables with one partition-key column and no clustering/static columns uses a key/liveness count capability. It avoids SQL payload decoding and the per-row producer channel. The accumulator excludes physical rows replaced by staged writes or snapshot images, then adds each visible replacement once. With no history or overlay, the physical pass skips SQL key decoding entirely.
+
+While a local snapshot remains active, its before-images are immutable. First touches can add entries, including implicit absences stored only in the live registry. A change in either table cardinality across the pass triggers one retry with exact membership. A distributed version chain can change without adding a key, so remote snapshot counts use exact membership from the start and issue one count request. Expired snapshots fail. Unsupported remote counts fall back to the cluster scan under the requested consistency, and errors propagate.
 
 ## Immutable scalar scan values
 
@@ -593,3 +609,26 @@ use a single stable flushed generation and score its full-precision postings.
 The executor orders the selected rows again using the original SQL expression.
 Filters, joins, overlays, historical images and incomplete coverage use ordinary
 SQL scans. Multi-list training, probes and replicated index DDL are unsupported.
+
+## COPY batch ownership
+
+Autocommit COPY shares complete, unescaped text fields with the incoming frame. CSV,
+escapes and fragmented rows use the owned decoder. Resident COPY batches borrow
+immutable mutations across commit passes. Once the staging budget is exceeded the
+prefix spills in order. Explicit transactions retain serialized staging. MVCC shares
+key values and publishes the commit epoch once per table incarnation.
+
+## Immutable row images
+
+An INSERT binds each input column on first use and reuses the column maps across rows.
+Explicit NULL values overwrite earlier slots. Trigger images take ownership when
+needed. Local MVCC shares the immutable write-set root with an empty point-read set
+and retains prior reads otherwise. The COPY allocation test counts only the requesting
+thread.
+
+## Batch allocation behavior
+
+COPY looks up schema markers with stack storage for common identifiers. A local
+commit retains key and row images, while the Accord encoder also retains physical
+partition routing. The account allocation regression uses one current-thread batch of
+1,000 four-column rows. It excludes background workers.

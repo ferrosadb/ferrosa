@@ -4,7 +4,7 @@
 //! All types in this module are `pub(crate)` — they are an internal
 //! serialisation contract and must not leak through the crate's public API.
 
-use ferrosa_common::accord::{BallotNumber, Timestamp, TxnId};
+use ferrosa_common::accord::{BallotNumber, Timestamp, TxnId, WriteDeadline};
 
 // ---------------------------------------------------------------------------
 // Coordinator → Replica
@@ -52,6 +52,30 @@ pub(crate) struct RecoverPayload {
     pub(crate) txn_id: TxnId,
     pub(crate) t0: Timestamp,
     pub(crate) ballot: BallotNumber,
+}
+
+/// One voting step of a conditional write with a deadline.
+///
+/// Its own message type, sent only to peers that advertised
+/// [`CAP_ACCORD_DEADLINE`](ferrosa_net::handshake::CAP_ACCORD_DEADLINE): a field
+/// appended to the payloads above would be ignored by an older replica, which
+/// would then vote without honouring the deadline.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DeadlinePayload {
+    pub(crate) deadline: WriteDeadline,
+    /// Partition key bytes, so a Commit can register the conflict itself.
+    pub(crate) key: Vec<u8>,
+    pub(crate) step: DeadlineStep,
+}
+
+/// The step a [`DeadlinePayload`] asks a replica to vote on. A granted vote is
+/// answered with the same message as the step without a deadline; a refusal is
+/// answered with `AccordDeadline`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum DeadlineStep {
+    PreAccept(PreAcceptPayload),
+    Accept(AcceptPayload),
+    Commit(CommitPayload),
 }
 
 // ---------------------------------------------------------------------------
@@ -273,6 +297,19 @@ pub struct RowRead<'a> {
     pub table: &'a str,
     /// The one row to return, or `None` for the whole partition.
     pub clustering: Option<&'a [u8]>,
+    /// The columns to number the returned cells by: those of the node that
+    /// decodes them. `None` keeps this node's own.
+    pub layout: Option<&'a ferrosa_storage::column_layout::ColumnLayout>,
+}
+
+impl<'a> RowRead<'a> {
+    /// This read, answered in the columns of `layout`.
+    pub fn in_layout(
+        self,
+        layout: Option<&'a ferrosa_storage::column_layout::ColumnLayout>,
+    ) -> Self {
+        Self { layout, ..self }
+    }
 }
 
 impl ReadPredicate {
@@ -283,6 +320,7 @@ impl ReadPredicate {
                 keyspace,
                 table,
                 clustering: None,
+                layout: None,
             }),
             Self::ReadClusteringRow {
                 keyspace,
@@ -292,6 +330,7 @@ impl ReadPredicate {
                 keyspace,
                 table,
                 clustering: Some(clustering),
+                layout: None,
             }),
             Self::NotExists | Self::SnapshotBarrier | Self::Always => None,
         }

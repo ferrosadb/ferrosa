@@ -133,15 +133,24 @@ and applies through `SessionCore`'s write path / `StorageEngine`. LWT statements
 (`IF <cond>`/`IF EXISTS`/`IF NOT EXISTS`) take `local_lwt::lock_partition`, read the
 row, evaluate with `accord_router::eval_if_conditions`, and write only if it holds,
 replying `[applied]` (+ current values). A conditional inside a transaction block
-or any BATCH is rejected with `CqlError::ConditionalUnsupported`. A void/applied
-RESULT frame is encoded back.
+is rejected with `CqlError::ConditionalUnsupported`. A BATCH with a conditional
+member goes to `router::conditional_batch`: it must write one partition, which is
+read once and written in one mutation, through Accord in a cluster and under
+`lock_partition` standalone. A void/applied RESULT frame is encoded back.
+
+**Write deadlines.** `router::deadline::statement_deadline` runs at the top of
+`route()` and gives every later path the statement's `WriteDeadline`, or refuses
+the statement. In a cluster the deadline goes to the Accord driver
+(`ferrosa_cluster::accord::deadline`), after a check that every known peer
+advertises `CAP_ACCORD_DEADLINE`; standalone it is compared with the clock under
+the partition lock, after the read and right before the write.
 
 **One `route_batch`, two spellings.** Both `BEGIN BATCH … APPLY BATCH` and the
 protocol BATCH (opcode 0x0D) build an `ast::BatchStatement` and route it as
 `Statement::Batch`. `connection::handle_batch` decodes the members (and maps the
 type byte through `batch_type_from_wire`, refusing an unknown one), then hands the
 whole batch to `router::route_batch`; it does NOT route members one by one. That is
-what makes the conditional refusal, the size cap, the per-member authorization and
+what makes the conditional verdict, the size cap, the per-member authorization and
 LOGGED atomicity identical for a text client and a driver — before this, the opcode
 path applied a conditional batch's unconditional members and answered void, and
 dropped the batch type (CQL-32, t_70b83093). The contract is formalised in
@@ -274,6 +283,9 @@ See [data-flow.md](data-flow.md) for the sequence diagrams.
 5a. **A condition is never dropped.** Every write path either evaluates its `IF`
    clause atomically or rejects the statement (`ConditionalUnsupported`) before
    writing; none applies a conditional statement unconditionally (t_cd5142b5).
+5b. **A deadline is never dropped.** A statement with `USING DEADLINE` is either
+   bounded by it or refused; unset and null bindings are refused, not treated as
+   "no deadline".
 6. **16-byte TimeUUID from `now()`.** `eval_now()` guarantees a 16-byte encoding —
    a short one wedges TimeUUID-clustered tables at flush.
 
@@ -463,9 +475,13 @@ The timestamp suppresses older and equal writes even after restart. Column,
 transactional and conditional slices are refused. Archive and snapshot
 restrictions apply to the local range journal.
 
-Conditional UPDATE batches require distinct full row keys in one partition
-and one table. Integer arithmetic transactions validate all reads before
-committing the write set. A failed condition or stale read aborts the set.
+A conditional batch (INSERT, UPDATE and DELETE) writes one partition of one
+table and is one decision: every condition holds and all members are written,
+or none is and the reply is `[applied] = false`. Each member names one row by
+its full primary key and writes no static column. A condition may read one on a
+standalone node only: the votes a cluster decides on carry no static values.
+Integer arithmetic transactions validate all reads before committing the write
+set. A failed condition or stale read aborts the set. They refuse a deadline.
 ScyllaDB Rust Driver 1.10 or newer receives native vector schema names during
 metadata discovery. Unknown clients and older versions retain blob metadata.
 
@@ -482,3 +498,30 @@ of a whole column and its fields are rejected before the write.
 UDTs are schema types. The WASM function runtime does not participate.
 Legacy whole-value columns without the field layout require migration
 before partial updates. No automatic migration runs at startup.
+
+### Prepared INSERT ownership
+
+The connection shares its authenticated role through an Arc. Each request
+still checks permissions and consistency. The prepared layout keeps the
+storage table ID, the access-counter key and the transaction advisory flag.
+Reuse requires the same live schema snapshot, resolved keyspace and table.
+A miss rebuilds column types and checks counter-table restrictions. Counter
+updates borrow the cached key after successful writes.
+
+Two bind terms, one partition component and one regular cell fit inline.
+Wider shapes spill to vectors. Blob binds move directly into a literal and
+then into shared cell storage. The response writer moves its frozen buffer
+into the outgoing frame. A new partition additionally retains a skiplist
+entry, a synchronized slot, a shared partition and its row list.
+
+### Per-connection worker reuse
+
+Concurrent dispatch takes a permit before selecting an idle worker or starting
+a new one. The response carries both the permit and the only idle worker
+handle. A dispatch fills that worker's single slot and drops the handle to
+notify it. Dropping an unused handle wakes the worker with an empty slot and
+retires it. A request already accepted still runs to completion after a
+disconnect. Each iteration receives a fresh keyspace and authentication
+snapshot, stream ID, tracing span and timer. The negotiated metadata scope
+belongs to the connection. Memory for idle workers follows the connection's
+peak admitted concurrency until the connection closes.

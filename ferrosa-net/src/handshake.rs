@@ -124,7 +124,9 @@ pub const LOCAL_CAPABILITIES: u32 = CAP_PAIR_AUTHORITY
     | CAP_MUTATION_GROUP
     | CAP_RAFT_SCHEMA_CHAR_WIDTH
     | CAP_CLUSTERING_ORDER_V2
-    | CAP_SCHEMA_DROP_RECORD;
+    | CAP_SCHEMA_DROP_RECORD
+    | CAP_ACCORD_DEADLINE
+    | CAP_SCHEMA_APPLIED;
 
 /// Can apply bounded groups and return one status byte per mutation.
 pub const CAP_MUTATION_GROUP: u32 = 1 << 14;
@@ -161,6 +163,20 @@ pub const CAP_CLUSTERING_ORDER_V2: u32 = 1 << 16;
 /// peer without the bit is never asked, and the asker treats it as unable to
 /// say, never as "no". Appended; never renumber.
 pub const CAP_SCHEMA_DROP_RECORD: u32 = 1 << 17;
+
+/// The node serves `MsgType::AccordDeadline`: the PreAccept, Accept or Commit
+/// of a conditional write that carries `USING DEADLINE`. A build without it
+/// would vote without looking at the deadline, so a coordinator refuses the
+/// statement while any peer lacks the bit. The deadline never travels in a
+/// frame an older build can decode. Appended; never renumber.
+pub const CAP_ACCORD_DEADLINE: u32 = 1 << 18;
+
+/// The node serves `MsgType::SchemaAppliedRequest`: it answers once it has
+/// applied a committed DDL (`ferrosa_cluster::raft::schema_applied`). A peer
+/// without the bit is never asked, a DDL does not wait for it, and the leader
+/// logs that voter as "not confirmed". Bits 18 to 20 are left to other open
+/// branches (t_3c5eef9f); never renumber.
+pub const CAP_SCHEMA_APPLIED: u32 = 1 << 21;
 
 /// Peer metadata learned from a completed handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,6 +478,16 @@ mod tests {
         assert_ne!(LOCAL_CAPABILITIES & CAP_RAFT_SCHEMA_CAPNP, 0);
     }
 
+    /// The deadline bit is a shipped contract: a collision with a bit an older
+    /// build advertises would make it look able to honour a deadline.
+    #[test]
+    fn the_accord_deadline_bit_is_pinned_and_advertised() {
+        assert_eq!(CAP_ACCORD_DEADLINE, 1 << 18);
+        let other_bits = (LOCAL_CAPABILITIES & !CAP_ACCORD_DEADLINE) | (1 << 6);
+        assert_eq!(other_bits & CAP_ACCORD_DEADLINE, 0);
+        assert_ne!(LOCAL_CAPABILITIES & CAP_ACCORD_DEADLINE, 0);
+    }
+
     /// The clustering-order-v2 bit (t_f8252859) is appended after the
     /// char_width bit, collides with no other advertised bit, and is
     /// advertised: a replica streams raw byte order to any peer without it.
@@ -471,6 +497,16 @@ mod tests {
         let other_bits = (LOCAL_CAPABILITIES & !CAP_CLUSTERING_ORDER_V2) | (1 << 6);
         assert_eq!(other_bits & CAP_CLUSTERING_ORDER_V2, 0);
         assert_ne!(LOCAL_CAPABILITIES & CAP_CLUSTERING_ORDER_V2, 0);
+    }
+
+    /// The schema-applied bit (t_3c5eef9f) collides with no other advertised bit
+    /// and is advertised: a DDL waits only for voters that have it.
+    #[test]
+    fn the_schema_applied_bit_is_pinned_and_advertised() {
+        assert_eq!(CAP_SCHEMA_APPLIED, 1 << 21);
+        let other_bits = (LOCAL_CAPABILITIES & !CAP_SCHEMA_APPLIED) | (1 << 6);
+        assert_eq!(other_bits & CAP_SCHEMA_APPLIED, 0);
+        assert_ne!(LOCAL_CAPABILITIES & CAP_SCHEMA_APPLIED, 0);
     }
 
     fn test_config(cluster: &str, psk: Option<&str>) -> NetConfig {

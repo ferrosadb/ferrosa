@@ -75,6 +75,7 @@ use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, Config, NoTls};
 
 mod common;
+use common::ddl::create_confirmed;
 use common::ports::PortAllocator;
 
 /// `base64("ferrosa_admin:ferrosa_admin")` — the seeded development superuser.
@@ -677,28 +678,17 @@ async fn a_committed_row_survives_a_sigkill_and_is_repaired_onto_the_restarted_r
 
     // ── 1. The table, through the replicated DDL path.
     let admin = pg_connect(nodes[0].ports.pg).await;
-    {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            match admin
-                .batch_execute(&format!(
-                    "CREATE TABLE {table} (id int PRIMARY KEY, v text)"
-                ))
-                .await
-            {
-                Ok(()) => break,
-                Err(e) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "CREATE TABLE {table} never succeeded: {}{}",
-                        describe(&e),
-                        dump_all_logs(&nodes, 40)
-                    );
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            }
-        }
-    }
+    let create = format!("CREATE TABLE {table} (id int PRIMARY KEY, v text)");
+    create_confirmed(Duration::from_secs(120), || async {
+        admin.batch_execute(&create).await.map_err(|e| describe(&e))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "CREATE TABLE {table} failed: {e}{}",
+            dump_all_logs(&nodes, 40)
+        )
+    });
 
     // ── 2. The membership-settling write. Right after bootstrap a write can be
     //      refused while Accord's participant set fills in, and a retry there

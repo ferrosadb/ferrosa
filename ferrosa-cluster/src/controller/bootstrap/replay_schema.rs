@@ -98,6 +98,8 @@ pub fn is_retryable_forward_error(error: &ClusterError) -> bool {
         | crate::error::ClusterErrorKind::ReplicationFailed(_)
         | crate::error::ClusterErrorKind::CatchUpRequired
         | crate::error::ClusterErrorKind::DdlProposalNotAgreed { .. }
+        // Replay converges: a round resends what the schema still lacks.
+        | crate::error::ClusterErrorKind::DdlOutcomeUnknown { .. }
         | crate::error::ClusterErrorKind::DdlFormationInProgress { .. } => true,
         crate::error::ClusterErrorKind::Storage(_)
         | crate::error::ClusterErrorKind::PairWriteUnavailable
@@ -152,6 +154,10 @@ impl RoundFailures {
 /// caller reports the round.
 pub async fn replay_round(target: &ReplayTarget<'_>, ops: Vec<LabeledDdl>) -> RoundFailures {
     let mut failures = RoundFailures::default();
+    let voters = crate::raft::schema_applied::PeerVoters {
+        peers: target.peer_manager,
+        node_map: target.node_map,
+    };
     let leader = target.raft.current_leader().await;
     let leader_uuid = leader.and_then(|lid| {
         target
@@ -167,7 +173,7 @@ pub async fn replay_round(target: &ReplayTarget<'_>, ops: Vec<LabeledDdl>) -> Ro
                 crate::error::ClusterErrorKind::NotLeader { leader_id: None },
             )),
             (Some(lid), _) if lid == target.local_node_id => {
-                crate::ddl_path::execute_via_raft(target.raft, &ddl.op)
+                crate::ddl_path::execute_via_raft(target.raft, &ddl.op, &voters)
                     .await
                     .map(|_| ())
             }
@@ -425,8 +431,6 @@ mod tests {
                 operation: "DropTable ks.tbl".into(),
                 required: 2,
                 alive: 1,
-                timeout_ms: 5000,
-                elapsed_ms: 5002,
             }
         )));
     }

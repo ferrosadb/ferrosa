@@ -13,6 +13,8 @@ pub mod consensus_health;
 pub mod consistency;
 pub mod controller;
 pub mod coordinator;
+#[cfg(test)]
+mod ddl_layout_tests;
 pub mod ddl_path;
 pub mod error;
 mod hex;
@@ -32,11 +34,14 @@ pub mod repair;
 #[cfg(test)]
 mod result_size_ratchets;
 pub mod ring;
+pub(crate) mod row_layout;
 pub mod state;
 pub mod streaming;
 pub mod system_table_loader;
 pub mod system_table_writer;
 pub mod telemetry;
+#[cfg(test)]
+mod test_tracing;
 pub mod txn_fence;
 pub mod write_path;
 

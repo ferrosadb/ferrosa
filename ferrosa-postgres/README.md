@@ -35,13 +35,19 @@ Other query gaps include `UPDATE`/`DELETE … RETURNING` and `= ANY($N)` / IN-li
 
 ## Scan and count ownership
 
-Single-column scan keys use `smallvec` inline storage; metadata COUNT keeps its
-one eligible partition-key value inline. MVCC roots share immutable `Arc<[Value]>`
-keys and accept borrowed slices for lookup, avoiding temporary key vectors.
-Composite scan keys can still allocate, and exact MVCC deduplication retains a
-key set. These changes do not remove the COUNT callback mutex or make counting
-constant time. Inline keys enlarge hash-set entries; end-to-end gains for this
-latest change have not yet been measured.
+Eligible `COUNT(*)` queries accumulate physical liveness. Plain counts skip
+SQL key decoding. Staged writes and stable local snapshots exclude replacements
+from the physical sum and add visible replacements once. These paths need no
+visited-key set or per-key mutex. The count still visits storage.
+
+Remote snapshot counts and a local retry after concurrent first-touch changes
+retain exact membership to reconcile late deletes. Scans use the same membership
+format. Single integer keys use a bitmap per occupied block of 64 values.
+Other keys retain SQL equality and can grow with the number of distinct keys.
+
+Prepared execution shares an immutable portal for the bounded execution path.
+A rebind reuses the allocation only when the previous binding has no other
+owner. Accord reserves at most one prefetch chunk, sized to the write count.
 
 ## What's implemented
 
@@ -126,7 +132,9 @@ latest change have not yet been measured.
 - **Extended query protocol** — `Parse`/`Bind`/`Describe`/`Execute`/`Sync`/`Close`
   with a per-connection [`Session`] (prepared statements + portals), `$N`
   parameter type inference (`ParameterDescription`), text + binary parameter and
-  result encodings, and Postgres error-skip-until-`Sync` semantics. `SELECT`,
+  result encodings, and Postgres error-skip-until-`Sync` semantics. The server
+  decodes Bind parameters from borrowed frame slices. Only typed values
+  survive in the portal. `SELECT`,
   no-`FROM` expression selects (incl. scalar subqueries), AND parameterized
   `INSERT` / `UPDATE` / `DELETE` can be prepared. This is the path
   `Ecto.Repo.insert/update/delete/all` drives. **DDL can be prepared too**
@@ -378,7 +386,7 @@ latest change have not yet been measured.
   - **The reserved marker key is skipped when the transaction's row images are
     built.** The tombstone is buffered as a `Mutation` under a reserved partition
     key (`ferrosa_storage::table_tombstone::table_tombstone_key`), whose bytes are the
-    marker magic — not a value of any key column. `query::prepare_row_changes` builds
+    marker magic — not a value of any key column. `query::prepare_row_changes_from_source` builds
     MVCC row images for the transaction's DML rows, and
     `storage_provider::apply_pending_writes_with_partition_keys` (which the read
     overlay also uses) decodes each mutation's key as its column type; both now
@@ -435,6 +443,10 @@ latest change have not yet been measured.
   `CopyData`/`CopyDone` (or aborted by the client with `CopyFail`). Every row goes through
   the SAME `query::execute_insert` seam a DML `INSERT` uses — same coercion, same synthetic
   `_sys_ck_` minting — so there is **no second write path**.
+  - **Statement batching.** Rows from one decoded frame share INSERT setup up to
+    the next flush boundary. Single-row frames still use one setup each.
+    The local commit folds staged mutations in order, reads the original image
+    once per distinct key and registers all written keys in one MVCC update.
   - **Transactional.** Inside a `BEGIN` the rows BUFFER into the transaction's write-set
     (the seam `INSERT` and `TRUNCATE` share), become visible at `COMMIT` and are discarded
     by `ROLLBACK` — the old `25001` refusal is gone. Autocommit instead stages the rows and
@@ -589,7 +601,7 @@ Adjacent crates, adjudicated the same way (not changed here — see the notes):
 | `FERROSA_CQL_MAX_BATCH_STATEMENTS` (500) | statements in one BATCH | REFUSES the whole batch (`CqlError::Invalid`) | **ILLEGITIMATE — removal REFUSED, evidence** | `ferrosa-cql/src/router.rs::route_batch` refuses `> max`; `route_logged_batch` builds a resident `Vec<Mutation>` sized by the statement count and calls `write_batch(Vec<..>)`, so removing the cap lets ONE request build an unbounded resident `Vec`. Blocked on a streaming atomic batch apply. |
 
 Two deliberate remaining materializations (named, NOT claimed fixed): the MVCC
-history `Vec<RowChange>` in `prepare_row_changes`, and the cluster branch's
+history `Vec<RowChange>` in `prepare_row_changes_from_source`, and the cluster branch's
 `prepare_accord_writes` Accord-apply payload. Bounding either needs an on-disk
 version store / a streaming Accord apply. See `specs/roadmap.md` and
 `ferrosa-storage` FMEA ST-WS-02.
@@ -1460,3 +1472,37 @@ use a single stable flushed generation and score its full-precision postings.
 The executor orders the selected rows again using the original SQL expression.
 Filters, joins, overlays, historical images and incomplete coverage use ordinary
 SQL scans. Multi-list training, probes and replicated index DDL are unsupported.
+
+## COPY batch ownership
+
+Autocommit COPY shares complete, unescaped text fields with the incoming frame. CSV,
+escapes and fragmented rows use the owned decoder. Resident COPY batches borrow
+immutable mutations across commit passes. Once the staging budget is exceeded the
+prefix spills in order. Explicit transactions retain serialized staging. MVCC shares
+key values and publishes the commit epoch once per table incarnation.
+
+## Immutable row images
+
+An INSERT binds each input column on first use and reuses the column maps across rows.
+Explicit NULL values overwrite earlier slots. Trigger images take ownership when
+needed. Local MVCC shares the immutable write-set root with an empty point-read set
+and retains prior reads otherwise. The COPY allocation test counts only the requesting
+thread.
+
+## Batch allocation behavior
+
+COPY looks up schema markers with stack storage for common identifiers. A local
+commit retains key and row images, while the Accord encoder also retains physical
+partition routing. The account allocation regression uses one current-thread batch of
+1,000 four-column rows. It excludes background workers.
+
+## Write frames name their columns (t_91e466cd)
+
+A staged write's frame ends with the column layout its rows were built under,
+so a replica whose `ALTER TABLE` state differs stores each value under the right
+column or refuses it. See `ferrosa-cluster/specs/row-column-layout.md`.
+
+A statement on one node is protected the same way: a write planned before an
+ALTER is stored by column name, or refused so that the client can retry it
+(SQLSTATE 40001, not retried automatically). A read that decides a write, such as `SET c = c + 1`, is matched to the statement's
+columns by name.

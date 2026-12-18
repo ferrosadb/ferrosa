@@ -131,15 +131,13 @@ jobs:
             cargo test --all-features --workspace --lib --tests \
               --exclude ferrosa-jepsen \
               -- -Z unstable-options --report-time \
-                 --skip batch_atomicity --skip pause_resume --skip recovery_coordinator \
+                 --skip binary_list_profiles --skip binary_help \
+                 --skip binary_short_load_test --skip binary_write_heavy_no_resource_abort \
                  --skip cassandra_reads_compacted --skip compaction_end_to_end_pipeline \
-                 --skip dep_wait_ordering --skip disk_fail_no_phantom \
-                 --skip packet_reorder_linearizability --skip lwt_batch_atomicity_all \
-                 --skip clock_skew_large_preaccept \
-                 --skip binary_ --skip ucs_load_s3_ \
+                 --skip disk_fail_no_phantom \
+                 --skip packet_reorder_linearizability \
+                 --skip ucs_load_s3_ \
                  --skip ucs_load_read_heavy --skip ucs_load_balanced --skip ucs_load_write_heavy \
-                 --skip concurrent_write --skip many_flushes \
-                 --skip flush_2000 --skip single_writer --skip write_flush_compact \
                  --skip reads_never_panic_on_arbitrary_content \
                  --skip corrupt_sstable_bytes_never_panic_never_oom \
                  --skip peak_resident_readers_within_cap --skip streaming_equals_single_pass \

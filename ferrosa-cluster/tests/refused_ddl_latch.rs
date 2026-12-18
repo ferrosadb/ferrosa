@@ -177,6 +177,7 @@ async fn a_refused_drop_keyspace_surfaces_and_leaves_the_core_serving() {
 
     let tid = TableId::new(KS, TBL);
     let leader_raft = cluster.raft_for_node_id(leader_id).expect("leader raft");
+    let voters = cluster.voters_for(leader_id);
     let engine = {
         let nodes = cluster.nodes();
         let leader = nodes
@@ -210,8 +211,12 @@ async fn a_refused_drop_keyspace_surfaces_and_leaves_the_core_serving() {
     {
         let _restore = make_undeletable(&table_dir);
 
-        let drop =
-            execute_via_raft(&leader_raft, &DdlOperation::DropKeyspace(KS.to_string())).await;
+        let drop = execute_via_raft(
+            &leader_raft,
+            &DdlOperation::DropKeyspace(KS.to_string()),
+            &voters,
+        )
+        .await;
         let refusal = drop.expect_err(
             "a DROP KEYSPACE whose table unregistration was refused must fail loud \
              to the client, but the cluster route reported success",
@@ -327,6 +332,7 @@ async fn a_create_over_an_unremovable_directory_surfaces_and_leaves_the_core_ser
 
     let tid = TableId::new(KS, TBL);
     let leader_raft = cluster.raft_for_node_id(leader_id).expect("leader raft");
+    let voters = cluster.voters_for(leader_id);
     let table_dir = {
         let nodes = cluster.nodes();
         let leader = nodes
@@ -364,6 +370,7 @@ async fn a_create_over_an_unremovable_directory_surfaces_and_leaves_the_core_ser
                 keyspace: KS.to_string(),
                 table: TBL.to_string(),
             },
+            &voters,
         )
         .await;
         assert!(
@@ -376,6 +383,7 @@ async fn a_create_over_an_unremovable_directory_surfaces_and_leaves_the_core_ser
         let create = execute_via_raft(
             &leader_raft,
             &DdlOperation::CreateTable(Box::new(table_named(KS, TBL))),
+            &voters,
         )
         .await;
         let refusal = create.expect_err(

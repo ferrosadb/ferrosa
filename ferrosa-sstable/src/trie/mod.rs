@@ -26,4 +26,5 @@
 
 pub mod builder;
 pub mod node;
+pub mod seek;
 pub mod walker;

@@ -30,6 +30,7 @@ use ferrosa_common::CellValue;
 use ferrosa_net::config::NetConfig;
 use ferrosa_net::peer::{PeerEventListener, PeerManager};
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+use ferrosa_storage::column_layout::PlannedRow;
 use ferrosa_storage::{
     CommitLogConfig, CompactionConfig, StorageEngine, StorageEngineConfig, TableId,
 };
@@ -190,8 +191,10 @@ where
 #[tokio::test(flavor = "current_thread")]
 async fn coordinator_never_copies_the_partition_key() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = single_node_write_path(engine(dir.path()));
+    let storage = engine(dir.path());
     let table = TableId::new(KS, TBL);
+    let columns = storage.column_layout(&table).expect("table columns");
+    let path = single_node_write_path(storage);
     let strategy = ReplicationStrategy::Simple {
         replication_factor: 1,
     };
@@ -202,24 +205,45 @@ async fn coordinator_never_copies_the_partition_key() {
 
     // Warm the paths (table store, memtable shards, metrics).
     for (k, r) in keys[..OPS].iter().zip(&rows[..OPS]) {
-        path.write(&table, k, Arc::clone(r), 1_000, cl, &strategy)
-            .await
-            .expect("warm write");
+        path.write(
+            &table,
+            k,
+            PlannedRow::new(Arc::clone(r), Arc::clone(&columns)),
+            1_000,
+            cl,
+            &strategy,
+        )
+        .await
+        .expect("warm write");
     }
 
     let fresh = per_op("write (new partition)", || async {
         for (k, r) in keys[OPS..].iter().zip(&rows[OPS..2 * OPS]) {
-            path.write(&table, k, Arc::clone(r), 2_000, cl, &strategy)
-                .await
-                .expect("write");
+            path.write(
+                &table,
+                k,
+                PlannedRow::new(Arc::clone(r), Arc::clone(&columns)),
+                2_000,
+                cl,
+                &strategy,
+            )
+            .await
+            .expect("write");
         }
     })
     .await;
     let over = per_op("write (existing partition)", || async {
         for (k, r) in keys[..OPS].iter().zip(&rows[2 * OPS..]) {
-            path.write(&table, k, Arc::clone(r), 3_000, cl, &strategy)
-                .await
-                .expect("overwrite");
+            path.write(
+                &table,
+                k,
+                PlannedRow::new(Arc::clone(r), Arc::clone(&columns)),
+                3_000,
+                cl,
+                &strategy,
+            )
+            .await
+            .expect("overwrite");
         }
     })
     .await;

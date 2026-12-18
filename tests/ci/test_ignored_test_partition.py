@@ -81,7 +81,7 @@ def excluded_packages(command: str) -> set[str]:
 
 
 # Packages no --workspace test lane runs (they need Firecracker / a load rig).
-WORKSPACE_EXCLUDES = {"ferrosa-jepsen", "ferrosa-loadgen"}
+WORKSPACE_EXCLUDES = {"ferrosa-jepsen"}
 # A real `#[ignore` attribute starts its line; mentions in comments do not.
 IGNORE_ATTR = re.compile(r"(?m)^\s*#\[ignore\b")
 

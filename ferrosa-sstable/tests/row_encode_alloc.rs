@@ -1,9 +1,7 @@
 //! T-037 RE3: row-body encoding must not allocate in steady state.
 //!
-//! Uses a counting `#[global_allocator]` (the only one in this test binary;
-//! all three shapes run inside ONE `#[test]` function so a thread-unaware,
-//! process-wide counter isn't corrupted by other tests running concurrently)
-//! to measure whether serializing MORE rows into an already-warm
+//! Counts the allocations of the encoding thread (`ferrosa_alloc_count`) to
+//! measure whether serializing MORE rows into an already-warm
 //! `SSTableWriter` costs any additional heap allocation.
 //!
 //! This drives `SSTableWriter::serialize_rows_for_test` (a `#[doc(hidden)]`
@@ -26,46 +24,16 @@
 //! a two-per-row one. Fixed in `marshal.rs` by making `top_level_args` an
 //! allocation-free iterator.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use ferrosa_alloc_count::thread_allocations;
 use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
 use ferrosa_sstable::statistics::SerializationHeader;
 use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Partition, Row};
 use ferrosa_sstable::writer::{SSTableWriter, WriteOptions};
 
-struct CountingAllocator;
-
-static ALLOC_EVENTS: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        unsafe { System.alloc_zeroed(layout) }
-    }
-}
-
 #[global_allocator]
-static GLOBAL: CountingAllocator = CountingAllocator;
-
-fn alloc_events() -> usize {
-    ALLOC_EVENTS.load(Ordering::Relaxed)
-}
+static GLOBAL: ferrosa_alloc_count::CountingAllocator = ferrosa_alloc_count::CountingAllocator;
 
 const INT32: &str = "org.apache.cassandra.db.marshal.Int32Type";
 const LONG: &str = "org.apache.cassandra.db.marshal.LongType";
@@ -194,11 +162,11 @@ fn assert_row_loop_is_alloc_free(hdr: SerializationHeader, make_row: impl Fn(i32
     writer.add_partition(&warmup).expect("warmup add_partition");
 
     let more = partition(1, (0..30i32).map(&make_row).collect());
-    let before = alloc_events();
+    let before = thread_allocations();
     writer
         .serialize_rows_for_test(&more)
         .expect("serialize_rows_for_test");
-    let delta = alloc_events() - before;
+    let delta = thread_allocations() - before;
 
     assert_eq!(
         delta, 0,
@@ -207,7 +175,6 @@ fn assert_row_loop_is_alloc_free(hdr: SerializationHeader, make_row: impl Fn(i32
     );
 }
 
-// A single test function, not three — see the module doc for why.
 #[test]
 fn row_encode_alloc_row_body_is_allocation_free() {
     assert_row_loop_is_alloc_free(

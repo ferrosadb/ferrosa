@@ -339,12 +339,27 @@ pub fn column_type_key(column: &str) -> String {
     format!("{COLUMN_TYPE_PREFIX}{column}")
 }
 
+/// Look up a namespaced column marker without constructing a heap String.
+/// Normal identifiers fit in the stack buffer. Longer names spill without
+/// truncation. Empty extension maps need no key at all.
+pub(crate) fn column_marker<'a>(
+    meta: &'a TableMetadata,
+    prefix: &str,
+    column: &str,
+) -> Option<&'a str> {
+    if meta.extensions.is_empty() {
+        return None;
+    }
+    let mut key = smallvec::SmallVec::<[u8; 128]>::new();
+    key.extend_from_slice(prefix.as_bytes());
+    key.extend_from_slice(column.as_bytes());
+    let name = std::str::from_utf8(&key).expect("two UTF-8 strings concatenate to UTF-8");
+    meta.extensions.get(name).map(String::as_str)
+}
+
 /// Whether `column` of `meta` is a `timestamptz` column.
 pub fn is_timestamptz_column(meta: &TableMetadata, column: &str) -> bool {
-    meta.extensions
-        .get(&column_type_key(column))
-        .map(String::as_str)
-        == Some(TIMESTAMPTZ_MARKER)
+    column_marker(meta, COLUMN_TYPE_PREFIX, column) == Some(TIMESTAMPTZ_MARKER)
 }
 
 /// The PostgreSQL type of `column` in `meta`, given the type its stored CQL type maps to:

@@ -107,3 +107,15 @@ A non-frozen UDT assembles live cells by the two-byte position in the
 declared field list. Missing sibling fields are null. If all fields have been
 deleted or expired the column itself is null. A frozen UDT continues to
 decode as one whole value.
+
+## Immutable row images
+
+Use `codec::decode_value_owned` when a cell already owns its bytes. The text and blob
+decoders retain the immutable cell across PostgreSQL MVCC images. The borrowed wire
+decoder remains available for transient buffers.
+
+## Batch allocation behavior
+
+Row construction uses inline cell backing for fixed-width scalars and shares blob
+owners. Other values retain their normal wire encoding. Tombstones, expiration
+metadata and column ordering are unchanged.

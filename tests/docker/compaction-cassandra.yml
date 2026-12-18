@@ -16,7 +16,8 @@ services:
   # the containerised Cassandra.
 
   cassandra:
-    image: cassandra:5
+    # CI sets our digest-pinned mirror; the default keeps a local run working.
+    image: ${FERROSA_CASSANDRA_IMAGE:-cassandra:5}
     container_name: ferrosa-cassandra-test
     environment:
       CASSANDRA_CLUSTER_NAME: ferrosa-compat-test

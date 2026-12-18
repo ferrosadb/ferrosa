@@ -21,6 +21,9 @@ crossbeam-utils = "0.8"
 # `CqlValue::Jsonb` holds the validated value (T-150, dsm.md F1). ferrosa-jsonb is
 # a leaf crate, so this edge cannot form a cycle.
 ferrosa-jsonb = { path = "../ferrosa-jsonb" }
+# Persistent B-tree behind `DepSet`: consecutive Accord dependency lists share
+# their blocks. Same pin as ferrosa-postgres.
+imbl = "=7.0.2"
 num-bigint = "0.4"
 proptest = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
@@ -44,6 +47,8 @@ alloc-probe = []
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
 allocation-counter = "0.8.1"
+# The internode encoding of Accord state (`DepSet` must match `HashSet`).
+bincode = "1"
 proptest = "1"
 # The deployment-mode tests round-trip the enum; it moved here from
 # ferrosa-cluster, which already had serde_json.

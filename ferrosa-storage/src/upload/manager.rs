@@ -160,6 +160,41 @@ impl UploadTask {
             Self::Shutdown => "shutdown",
         }
     }
+
+    /// The caller waiting for this task's outcome, if any.
+    fn into_on_complete(self) -> Option<CompletionSender> {
+        match self {
+            Self::SSTable { on_complete, .. }
+            | Self::SSTableBytes { on_complete, .. }
+            | Self::DeleteSSTable { on_complete, .. } => on_complete,
+            Self::IndexFiles { .. } | Self::CommitLogSegment { .. } | Self::Shutdown => None,
+        }
+    }
+}
+
+/// Answer a task the stopped dispatcher will never hand to a worker.
+fn refuse_task(task: UploadTask) {
+    if !task.counts_toward_queue_depth() {
+        return;
+    }
+    crate::metrics::dec_upload_queue_depth();
+    tracing::warn!(
+        task = task.kind(),
+        "upload dispatcher stopped before this task ran; it was not uploaded"
+    );
+    Completion(task.into_on_complete())
+        .finish(Err("upload dispatcher stopped before this task ran".into()));
+}
+
+/// Refuse everything still queued, and everything a submitter that already had
+/// its queue slot posts from now on. Dropping the receiver instead drains the
+/// queue once: a task posted just after stays there, unanswered, for as long as
+/// the manager holds its sender (t_f6b0eade).
+async fn refuse_late_tasks(mut rx: mpsc::Receiver<UploadTask>) {
+    rx.close();
+    while let Some(task) = rx.recv().await {
+        refuse_task(task);
+    }
 }
 
 type CompletionSender = tokio::sync::oneshot::Sender<Result<(), String>>;
@@ -432,7 +467,7 @@ impl UploadManager {
 
                 let idx = next_worker % worker_txs.len();
                 next_worker = next_worker.wrapping_add(1);
-                if worker_txs[idx].send(task).await.is_err() {
+                if let Err(unsent) = worker_txs[idx].send(task).await {
                     // A worker ends only on Shutdown; tasks no longer panic
                     // it to death. If one is gone anyway, say so loudly: every
                     // later submit fails with "upload channel closed".
@@ -441,9 +476,11 @@ impl UploadManager {
                         "upload worker is gone; the upload dispatcher stops and the \
                          write-behind pipeline is closed"
                     );
+                    refuse_task(unsent.0);
                     break;
                 }
             }
+            refuse_late_tasks(rx).await;
             tracing::debug!("upload dispatcher stopped");
         });
 
@@ -736,14 +773,58 @@ impl UploadManager {
         }
     }
 
+    /// What still needs an SSTable that is due for deletion: a snapshot that
+    /// lists it (deleting the snapshot releases it), or the live manifest.
+    ///
+    /// Asked after the grace period, so a snapshot taken meanwhile counts. If
+    /// it cannot be answered the file stays, and the error says so.
+    async fn still_needed(
+        store: &Arc<dyn ObjectStore>,
+        prefix: &str,
+        table_id: &str,
+        sstable_id: &str,
+    ) -> Result<Option<String>, String> {
+        let kept = |e: ferrosa_common::Error| {
+            let msg = format!("{table_id}/{sstable_id} kept, it may still be needed: {e}");
+            tracing::error!(table = table_id, sstable = sstable_id, error = %e,
+                "uploaded SSTable kept: cannot tell whether it is still needed");
+            msg
+        };
+        let (live, _version) = crate::manifest::Manifest::load(store.as_ref(), prefix)
+            .await
+            .map_err(kept)?;
+        let in_live_manifest = live
+            .sstables
+            .get(table_id)
+            .is_some_and(|entries| entries.iter().any(|entry| entry.id == sstable_id));
+        if in_live_manifest {
+            return Ok(Some("the live manifest lists it".into()));
+        }
+        let listing = crate::snapshot::SnapshotManager::new(Arc::clone(store), prefix)
+            .snapshot_listing(table_id, sstable_id)
+            .await
+            .map_err(kept)?;
+        Ok(listing.map(|name| format!("snapshot '{name}' lists it")))
+    }
+
     async fn delete_sstable_after_grace(
-        store: &dyn ObjectStore,
+        store: &Arc<dyn ObjectStore>,
         prefix: &str,
         table_id: &str,
         sstable_id: &str,
         grace_period: Duration,
     ) -> Result<(), String> {
         tokio::time::sleep(grace_period).await;
+
+        if let Some(reason) = Self::still_needed(store, prefix, table_id, sstable_id).await? {
+            tracing::info!(
+                table = table_id,
+                sstable = sstable_id,
+                reason,
+                "uploaded SSTable kept: it is still needed"
+            );
+            return Ok(());
+        }
 
         let hex_prefix = hex_prefix_for(sstable_id);
         let components = [
@@ -1281,6 +1362,44 @@ mod tests {
             assert_eq!(durable.len(), total_len);
             assert_eq!(durable.as_ref(), data.as_slice());
         });
+    }
+
+    /// A submit that had its queue slot when the dispatcher stopped, and posts
+    /// just after, is told so. Dropping the receiver drains the queue once, so
+    /// such a task stayed queued for as long as the manager lived and its
+    /// caller waited forever (t_f6b0eade). One thread, so the stop has fully
+    /// run by the time `closed()` returns here.
+    #[tokio::test]
+    async fn a_task_posted_just_after_the_dispatcher_stops_is_answered() {
+        let manager = Arc::new(UploadManager::new(
+            Arc::new(InMemory::new()) as Arc<dyn ObjectStore>,
+            "late".into(),
+            16,
+            &tokio::runtime::Handle::current(),
+        ));
+        let sender = manager.task_tx.clone();
+        let slot = sender.reserve().await.unwrap();
+        let stopping = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move { manager.shutdown().await }
+        });
+        sender.closed().await;
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        slot.send(UploadTask::SSTableBytes {
+            table_id: "ks.t".into(),
+            sstable_id: "42".into(),
+            files: Vec::new(),
+            on_complete: Some(tx),
+        });
+
+        let answer = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("the caller of a task posted after the stop is still waiting")
+            .expect("the task is refused, not dropped without a word");
+        let refusal = answer.expect_err("nothing ran the upload");
+        assert!(refusal.contains("stopped"), "{refusal}");
+        stopping.await.unwrap();
     }
 
     #[test]

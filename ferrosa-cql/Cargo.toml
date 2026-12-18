@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+crossbeam-queue = "0.3"
+smallvec = "1.15"
 bytemuck = "1"
 arc-swap = "1.7"
 async-trait = "0.1"

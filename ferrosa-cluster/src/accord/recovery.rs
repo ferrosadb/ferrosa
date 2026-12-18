@@ -15,8 +15,10 @@
 
 use ferrosa_common::accord::{
     AcceptedBallot, BallotGenerator, BallotNumber, Timestamp, TxnId, TxnPhase, TxnState,
+    WriteDeadline,
 };
-use std::collections::{HashMap, HashSet};
+use ferrosa_common::accord_deps::DepSet;
+use std::collections::HashMap;
 
 /// Node identifier (same as `openraft::NodeId`).
 pub type NodeId = u64;
@@ -30,10 +32,7 @@ pub type NodeId = u64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryDecision {
     /// A value was accepted at some ballot — commit it with these deps and timestamp.
-    Commit {
-        deps: HashSet<TxnId>,
-        timestamp: Timestamp,
-    },
+    Commit { deps: DepSet, timestamp: Timestamp },
     /// No replica has seen this transaction — run the PreAccept phase from scratch.
     RunPreAccept,
     /// Transaction should be aborted (e.g., superseded by a conflicting transaction).
@@ -158,6 +157,11 @@ impl RecoveryCoordinator {
             .max_by_key(|r| r.state.accepted_ballot);
 
         match highest_accepted {
+            // A write whose time is not before its deadline was never applied
+            // and never may be (`crate::accord::deadline`).
+            Some(resp) if self.deadline().is_some_and(|d| !d.admits(&resp.state.t)) => {
+                RecoveryDecision::Abort
+            }
             Some(resp) if resp.state.accepted_ballot != AcceptedBallot::default() => {
                 // A value was accepted at some ballot — re-propose it.
                 RecoveryDecision::Commit {
@@ -171,6 +175,13 @@ impl RecoveryCoordinator {
                 RecoveryDecision::RunPreAccept
             }
         }
+    }
+
+    /// The write deadline any response carries. Whoever continues the recovered
+    /// transaction sends every step with it, so replicas judge it by their
+    /// clocks again and a recovery after the deadline gathers no votes.
+    pub fn deadline(&self) -> Option<WriteDeadline> {
+        self.responses.iter().find_map(|r| r.state.deadline)
     }
 
     /// Collect all superseding transaction IDs reported across responses.
@@ -375,7 +386,7 @@ mod tests {
     ) -> TxnState {
         let mut state = TxnState::new(txn_id, t0);
         state.t = t;
-        state.deps = deps;
+        state.deps = deps.into();
         // Set ballots — max_ballot_seen must be >= accepted_ballot.
         state.accepted_ballot = AcceptedBallot(accepted_ballot);
         state.max_ballot_seen = PromisedBallot(max_ballot_seen);

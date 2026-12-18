@@ -1,6 +1,13 @@
 //! The write path into [`StorageEngine`]: single-row writes, batches, and observer-derived mutations.
 
+use std::borrow::Cow;
+
 use super::*;
+use crate::column_layout::{ColumnLayout, UnknownColumn};
+
+#[cfg(test)]
+#[path = "planned_write_tests.rs"]
+mod planned_write_tests;
 
 #[cfg(test)]
 #[path = "inline_write_tests.rs"]
@@ -23,6 +30,15 @@ enum BlockingWork<'a> {
     Allowed,
     /// The caller is on an async runtime worker: stop before any such work.
     Refused(&'a Arc<StorageEngine>),
+}
+
+/// How [`StorageEngine::write_row`] treats a row.
+struct RowWrite<'a> {
+    /// The columns its cells are numbered by; `None` is the table's current
+    /// ones.
+    planned: Option<&'a Arc<ColumnLayout>>,
+    admission: WatermarkAdmission,
+    blocking: BlockingWork<'a>,
 }
 
 /// Outcome of [`StorageEngine::try_write_inline`].
@@ -154,36 +170,34 @@ impl StorageEngine {
             );
             return;
         }
-        if let Err(e) = self.commit_log.append(dm) {
+        if let Err(e) = self.store_derived_mutation(dm) {
             tracing::error!(
                 %e,
                 keyspace = %dm.keyspace,
                 table = %dm.table,
-                "observer drain: commit log append failed for derived mutation"
+                "observer drain: derived mutation not stored"
             );
-            return;
         }
-        let dtid = TableId::new(&dm.keyspace, &dm.table);
+    }
+
+    /// Append a mutation an observer derived, then put its rows into the
+    /// memtable the append was numbered for.
+    pub(super) fn store_derived_mutation(&self, dm: &Mutation) -> ferrosa_common::Result<()> {
+        let table_id = TableId::new(&dm.keyspace, &dm.table);
         let tables = self.tables.load();
-        if let Some(state) = tables.get(&dtid) {
-            for row in &dm.rows {
-                if let Err(e) = state.store.write(&dm.key, Arc::clone(row)) {
-                    tracing::error!(
-                        %e,
-                        keyspace = %dm.keyspace,
-                        table = %dm.table,
-                        "observer drain: memtable write failed for derived mutation"
-                    );
-                }
-            }
-        } else {
-            tracing::error!(
-                keyspace = %dm.keyspace,
-                table = %dm.table,
-                "observer drain: target table not registered — derived mutation dropped; \
-                 register the adjacency table with StorageEngine before registering the observer"
-            );
+        let state = tables.get(&table_id).ok_or_else(|| {
+            ferrosa_common::Error::InvalidFormat(format!(
+                "table not registered: {table_id}; register the target table before its observer"
+            ))
+        })?;
+        let admission = state.store.admit()?;
+        let own = state.store.admitted_layout(&admission)?;
+        let dm = renumbered(dm, &own)?;
+        self.commit_log.append(&dm)?;
+        for row in &dm.rows {
+            state.store.write_to(&admission, &dm.key, Arc::clone(row))?;
         }
+        Ok(())
     }
 
     /// A plain write of one row: admitted against the row's timestamp
@@ -200,10 +214,61 @@ impl StorageEngine {
             key,
             row,
             timestamp,
-            WatermarkAdmission::PlainWrite,
-            BlockingWork::Allowed,
+            RowWrite {
+                planned: None,
+                admission: WatermarkAdmission::PlainWrite,
+                blocking: BlockingWork::Allowed,
+            },
         )?;
         Self::require_applied(outcome)
+    }
+
+    /// [`Self::write`] of a row whose cells are numbered by `planned`. If an
+    /// `ALTER` changed the table's columns since, the cells are renumbered by
+    /// name; a column the table does not have refuses the whole write with
+    /// the retryable `ErrorKind::SchemaChanged`.
+    pub fn write_planned(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        row: Arc<Row>,
+        timestamp: i64,
+        planned: &Arc<ColumnLayout>,
+    ) -> ferrosa_common::Result<()> {
+        let outcome = self.write_row(
+            table_id,
+            key,
+            row,
+            timestamp,
+            RowWrite {
+                planned: Some(planned),
+                admission: WatermarkAdmission::PlainWrite,
+                blocking: BlockingWork::Allowed,
+            },
+        )?;
+        Self::require_applied(outcome)
+    }
+
+    /// Whether `row` fits `table_id`'s columns now. A coordinator asks before
+    /// it sends the row anywhere, so a statement planned under columns this
+    /// node no longer has is refused whole instead of stored on some replicas.
+    /// The write itself checks again, and is what reports a table this node
+    /// does not serve.
+    pub fn check_planned(
+        &self,
+        table_id: &TableId,
+        planned: &crate::column_layout::PlannedRow,
+    ) -> ferrosa_common::Result<()> {
+        if !self.tables.load().contains_key(table_id) {
+            return Ok(());
+        }
+        let own = self.column_layout(table_id)?;
+        crate::store::admission::mapping_between(&planned.columns, &own)
+            .map_rows(&mut [Arc::clone(&planned.row)], UnknownColumn::Refuse)
+            .map(drop)
+            .map_err(|e| {
+                crate::store::admission::schema_changed(&table_id.keyspace, &table_id.table, &e)
+            })
     }
 
     /// [`Self::write`] for a caller on an async runtime worker: the same
@@ -229,6 +294,7 @@ impl StorageEngine {
         key: &DecoratedKey,
         row: Arc<Row>,
         timestamp: i64,
+        planned: Option<&Arc<ColumnLayout>>,
     ) -> ferrosa_common::Result<InlineWrite> {
         if crate::range_tombstone::tagged(&row) || self.commit_log.append_waits_for_fsync() {
             return Ok(InlineWrite::NeedsBlockingThread {
@@ -247,8 +313,11 @@ impl StorageEngine {
             key,
             row,
             timestamp,
-            WatermarkAdmission::PlainWrite,
-            BlockingWork::Refused(self),
+            RowWrite {
+                planned,
+                admission: WatermarkAdmission::PlainWrite,
+                blocking: BlockingWork::Refused(self),
+            },
         )
     }
 
@@ -289,14 +358,18 @@ impl StorageEngine {
         key: &DecoratedKey,
         row: Arc<Row>,
         timestamp: i64,
+        planned: Option<&Arc<ColumnLayout>>,
     ) -> ferrosa_common::Result<()> {
         let outcome = self.write_row(
             table_id,
             key,
             row,
             timestamp,
-            WatermarkAdmission::ReplicaCopy,
-            BlockingWork::Allowed,
+            RowWrite {
+                planned,
+                admission: WatermarkAdmission::ReplicaCopy,
+                blocking: BlockingWork::Allowed,
+            },
         )?;
         Self::require_applied(outcome)
     }
@@ -307,9 +380,13 @@ impl StorageEngine {
         key: &DecoratedKey,
         row: Arc<Row>,
         timestamp: i64,
-        admission: WatermarkAdmission,
-        blocking: BlockingWork<'_>,
+        write: RowWrite<'_>,
     ) -> ferrosa_common::Result<InlineWrite> {
+        let RowWrite {
+            planned,
+            admission,
+            blocking,
+        } = write;
         let total_start = Instant::now();
         // Per-write span emitted at DEBUG level so it is free at the
         // default INFO subscriber filter — every span allocation was
@@ -340,8 +417,8 @@ impl StorageEngine {
         );
 
         let phase_start = Instant::now();
-        let log_key = {
-            let tables = self.tables.load();
+        let tables = self.tables.load();
+        let (state, log_key) = {
             let state = match tables.get(table_id) {
                 Some(state) => state,
                 None => {
@@ -386,9 +463,10 @@ impl StorageEngine {
                 );
                 return Err(e);
             }
-            *state
+            let log_key = *state
                 .commit_log_key
-                .get_or_init(|| self.commit_log.table_key(table_id))
+                .get_or_init(|| self.commit_log.table_key(table_id));
+            (state, log_key)
         };
         crate::metrics::observe_write_phase(
             crate::metrics::WritePhase::AdmissionMemtable,
@@ -404,18 +482,30 @@ impl StorageEngine {
             WatermarkAdmission::ReplicaCopy => None,
         };
 
+        // Entered before the append and held until the insert, so an ALTER
+        // cannot change the columns between the two: the log entry and the
+        // memtable row use the same numbers.
+        let memtable = state.store.admit()?;
+        // `row` keeps its own numbers: a refusal below hands it back to be
+        // written again.
+        let stored = state.store.renumber(&memtable, &row, planned)?;
+        let observed_columns = self
+            .has_observers_for_table(table_id)
+            .then(|| state.store.admitted_layout(&memtable))
+            .transpose()?;
+
         // 1. Append to commit log for durability.
         let phase_start = Instant::now();
         let appended = match blocking {
             BlockingWork::Allowed => self
                 .commit_log
-                .append_keyed_row(table_id, Some(log_key), key, &row, timestamp)
+                .append_keyed_row(table_id, Some(log_key), key, &stored, timestamp)
                 .map(Some),
             BlockingWork::Refused(_) => self.commit_log.try_append_keyed_row_without_rotation(
                 table_id,
                 Some(log_key),
                 key,
-                &row,
+                &stored,
                 timestamp,
             ),
         };
@@ -452,44 +542,27 @@ impl StorageEngine {
             crate::metrics::WritePhase::CommitLogAppend,
             phase_start.elapsed(),
         );
-        let observer_mutation = if self.has_observers_for_table(table_id) {
-            // The observer shares the row the memtable stores (one `Arc`,
-            // no copy of its cells).
-            Some(Mutation::new(
+        // The observer shares the row the memtable stores (one `Arc`, no copy
+        // of its cells).
+        let observer_mutation = observed_columns.map(|columns| {
+            Mutation::new(
                 table_id.keyspace.clone(),
                 table_id.table.clone(),
                 key.clone(),
-                vec![Arc::clone(&row)],
+                vec![Arc::clone(&stored)],
                 timestamp,
-            ))
-        } else {
-            None
-        };
+            )
+            .planned_under(&columns)
+        });
+
+        // Past the last refusal that hands it back. The memtable merges into a
+        // row it alone holds without copying the cells.
+        drop(row);
 
         // 2. Write to the table's memtable and track commit log position.
         let phase_start = Instant::now();
         {
-            let tables = self.tables.load();
-            let state = match tables.get(table_id) {
-                Some(state) => state,
-                None => {
-                    crate::metrics::observe_write_phase(
-                        crate::metrics::WritePhase::MemtableWrite,
-                        phase_start.elapsed(),
-                    );
-                    crate::metrics::observe_write_phase(
-                        crate::metrics::WritePhase::Total,
-                        total_start.elapsed(),
-                    );
-                    crate::metrics::inc_write_failure_reason(
-                        crate::metrics::WriteFailureReason::TableMissing,
-                    );
-                    return Err(ferrosa_common::Error::InvalidFormat(format!(
-                        "table not registered: {table_id}"
-                    )));
-                }
-            };
-            if let Err(e) = state.store.write(key, row) {
+            if let Err(e) = state.store.write_to(&memtable, key, stored) {
                 crate::metrics::observe_write_phase(
                     crate::metrics::WritePhase::MemtableWrite,
                     phase_start.elapsed(),
@@ -519,6 +592,8 @@ impl StorageEngine {
                     std::sync::atomic::Ordering::Relaxed,
                 );
             }
+            // Left before the observers run: one may flush this table.
+            drop(memtable);
             self.request_flush_if_needed(state);
         }
         crate::metrics::observe_write_phase(
@@ -657,13 +732,61 @@ impl StorageEngine {
         if ops.is_empty() {
             return Ok(());
         }
-        let mutations: Vec<Mutation> = ops.into_iter().map(BatchOp::into_mutation).collect();
+        self.apply_batch_mutations(ops.into_iter().map(BatchOp::into_mutation).collect())
+    }
+
+    /// [`Self::apply_batch`] for mutations, which keep the columns they were
+    /// planned under.
+    pub(super) fn apply_batch_mutations(
+        &self,
+        mutations: Vec<Mutation>,
+    ) -> ferrosa_common::Result<()> {
+        if mutations.is_empty() {
+            return Ok(());
+        }
         let record = crate::commitlog::transaction_record::encode(
             &mutations,
             self.commit_log.max_entry_size(),
         )?;
         self.write_atomic_batch_inner(mutations, Some(record), Watermarks::Enforce)
     }
+}
+
+/// [`renumbered`] for one entry of a batch whose tables have `columns`.
+pub(super) fn fit_batch_entry<'m>(
+    columns: &HashMap<TableId, Arc<ColumnLayout>>,
+    table_id: &TableId,
+    mutation: &'m Mutation,
+) -> ferrosa_common::Result<Cow<'m, Mutation>> {
+    let own = columns.get(table_id).ok_or_else(|| {
+        ferrosa_common::Error::InvalidData(format!("batch target {table_id} was not admitted"))
+    })?;
+    renumbered(mutation, own)
+}
+
+/// `mutation` with its rows numbered by `own`, borrowed when they already are.
+/// An unlabelled mutation is taken to use `own`.
+pub(super) fn renumbered<'m>(
+    mutation: &'m Mutation,
+    own: &Arc<ColumnLayout>,
+) -> ferrosa_common::Result<Cow<'m, Mutation>> {
+    let Some(planned) = &mutation.layout else {
+        return Ok(Cow::Borrowed(mutation));
+    };
+    let mapping = crate::store::admission::mapping_between(planned, own);
+    // A tombstone names no columns, and an ALTER may have moved none of these.
+    let rows = &mutation.rows;
+    if rows.iter().all(|r| mapping.keeps_every_ordinal(&r.cells)) {
+        return Ok(Cow::Borrowed(mutation));
+    }
+    let mut mutation = mutation.clone();
+    mapping
+        .map_rows(&mut mutation.rows, UnknownColumn::Refuse)
+        .map_err(|e| {
+            crate::store::admission::schema_changed(&mutation.keyspace, &mutation.table, &e)
+        })?;
+    mutation.layout = Some(Arc::clone(own));
+    Ok(Cow::Owned(mutation))
 }
 
 #[cfg(test)]

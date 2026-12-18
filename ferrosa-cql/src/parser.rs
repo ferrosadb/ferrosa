@@ -142,6 +142,14 @@ fn statement_type_name(stmt: &Statement) -> &'static str {
     }
 }
 
+/// The options of one `USING` clause.
+#[derive(Debug, Default, PartialEq)]
+struct UsingClause {
+    timestamp: Option<Term>,
+    ttl: Option<Term>,
+    deadline: Option<Term>,
+}
+
 /// Parser state wrapping a [`Lexer`] and tracking nesting depth.
 struct Parser<'input> {
     lexer: Lexer<'input>,
@@ -669,7 +677,7 @@ impl<'input> Parser<'input> {
         let if_not_exists = self.parse_if_not_exists()?;
 
         // Optional USING
-        let (using_timestamp, using_ttl) = self.parse_using_clause()?;
+        let using = self.parse_using_clause()?;
 
         Ok(InsertStatement {
             json_default,
@@ -678,8 +686,9 @@ impl<'input> Parser<'input> {
             columns,
             values,
             if_not_exists,
-            using_timestamp,
-            using_ttl,
+            using_timestamp: using.timestamp,
+            using_ttl: using.ttl,
+            using_deadline: using.deadline,
         })
     }
 
@@ -692,12 +701,7 @@ impl<'input> Parser<'input> {
         let (keyspace, table) = self.parse_table_ref()?;
 
         // Optional USING before SET
-        let (mut using_timestamp, mut using_ttl) = (None, None);
-        if self.lexer.eat(&TokenKind::Keyword(Keyword::Using))? {
-            let (ts, ttl) = self.parse_using_clause_body()?;
-            using_timestamp = ts;
-            using_ttl = ttl;
-        }
+        let mut using = self.parse_using_clause()?;
 
         self.lexer.expect(&TokenKind::Keyword(Keyword::Set))?;
         let assignments = self.parse_assignments()?;
@@ -709,10 +713,13 @@ impl<'input> Parser<'input> {
         let (if_exists, if_conditions) = self.parse_if_clause()?;
 
         // Optional USING after WHERE (some syntaxes allow it here too)
-        if using_timestamp.is_none() && using_ttl.is_none() {
-            let (ts, ttl) = self.parse_using_clause()?;
-            using_timestamp = ts;
-            using_ttl = ttl;
+        if using == UsingClause::default() {
+            using = self.parse_using_clause()?;
+            if using.deadline.is_some() {
+                return Err(CqlError::SyntaxError(
+                    "USING DEADLINE goes before SET in an UPDATE".into(),
+                ));
+            }
         }
 
         Ok(UpdateStatement {
@@ -722,8 +729,9 @@ impl<'input> Parser<'input> {
             where_clauses,
             if_exists,
             if_conditions,
-            using_timestamp,
-            using_ttl,
+            using_timestamp: using.timestamp,
+            using_ttl: using.ttl,
+            using_deadline: using.deadline,
         })
     }
 
@@ -820,8 +828,8 @@ impl<'input> Parser<'input> {
         self.lexer.expect(&TokenKind::Keyword(Keyword::From))?;
         let (keyspace, table) = self.parse_table_ref()?;
 
-        // Optional USING TIMESTAMP
-        let (using_timestamp, _) = self.parse_using_clause()?;
+        // Optional USING TIMESTAMP / DEADLINE
+        let using = self.parse_using_clause()?;
 
         self.lexer.expect(&TokenKind::Keyword(Keyword::Where))?;
         let where_clauses = self.parse_scalar_where_clauses()?;
@@ -835,7 +843,8 @@ impl<'input> Parser<'input> {
             where_clauses,
             if_exists,
             if_conditions,
-            using_timestamp,
+            using_timestamp: using.timestamp,
+            using_deadline: using.deadline,
         })
     }
 
@@ -1105,8 +1114,8 @@ impl<'input> Parser<'input> {
 
         self.lexer.expect(&TokenKind::Keyword(Keyword::Batch))?;
 
-        // Optional USING TIMESTAMP
-        let (using_timestamp, _) = self.parse_using_clause()?;
+        // Optional USING TIMESTAMP / DEADLINE
+        let using = self.parse_using_clause()?;
 
         // Statements (only INSERT/UPDATE/DELETE)
         let mut statements = vec![];
@@ -1127,7 +1136,8 @@ impl<'input> Parser<'input> {
         Ok(BatchStatement {
             batch_type,
             statements,
-            using_timestamp,
+            using_timestamp: using.timestamp,
+            using_deadline: using.deadline,
         })
     }
 
@@ -3444,11 +3454,11 @@ impl<'input> Parser<'input> {
     // USING clause
     // ---------------------------------------------------------------
 
-    fn parse_using_clause(&mut self) -> Result<(Option<Term>, Option<Term>), CqlError> {
+    fn parse_using_clause(&mut self) -> Result<UsingClause, CqlError> {
         if self.lexer.eat(&TokenKind::Keyword(Keyword::Using))? {
             self.parse_using_clause_body()
         } else {
-            Ok((None, None))
+            Ok(UsingClause::default())
         }
     }
 
@@ -3456,51 +3466,31 @@ impl<'input> Parser<'input> {
     /// `Term` (literal or bind marker) so the prepare path can register
     /// `USING TIMESTAMP ?` / `USING TTL ?` placeholders correctly
     /// (Gap 10 in `ferrosa-nosqlbench/docs/initial-gaps-found.md`).
-    fn parse_using_clause_body(&mut self) -> Result<(Option<Term>, Option<Term>), CqlError> {
-        let mut timestamp: Option<Term> = None;
-        let mut ttl: Option<Term> = None;
+    ///
+    /// `DEADLINE` is the last option: its marker then always binds after those
+    /// of `TIMESTAMP` and `TTL`. It is not a reserved word, so a column may
+    /// still be named `deadline`.
+    fn parse_using_clause_body(&mut self) -> Result<UsingClause, CqlError> {
+        let mut using = UsingClause::default();
         loop {
             let tok = self.lexer.peek()?;
             match &tok.kind {
                 TokenKind::Keyword(Keyword::Timestamp) => {
                     self.lexer.next_token()?;
-                    let val_tok = self.lexer.next_token()?;
-                    match val_tok.kind {
-                        TokenKind::IntegerLiteral(n) => timestamp = Some(Term::IntegerLiteral(n)),
-                        TokenKind::QuestionMark => timestamp = Some(Term::BindMarker(None)),
-                        TokenKind::NamedBind(name) => {
-                            timestamp = Some(Term::BindMarker(Some(name.to_string())))
-                        }
-                        _ => {
-                            return Err(CqlError::SyntaxError(format!(
-                                "expected integer or bind marker after TIMESTAMP, \
-                                 got {:?} at position {}",
-                                val_tok.kind, val_tok.pos
-                            )))
-                        }
-                    }
+                    using.timestamp = Some(self.parse_using_value("TIMESTAMP")?);
                 }
                 TokenKind::Keyword(Keyword::Ttl) => {
                     self.lexer.next_token()?;
-                    let val_tok = self.lexer.next_token()?;
-                    match val_tok.kind {
-                        TokenKind::IntegerLiteral(n) => ttl = Some(Term::IntegerLiteral(n)),
-                        TokenKind::QuestionMark => ttl = Some(Term::BindMarker(None)),
-                        TokenKind::NamedBind(name) => {
-                            ttl = Some(Term::BindMarker(Some(name.to_string())))
-                        }
-                        _ => {
-                            return Err(CqlError::SyntaxError(format!(
-                                "expected integer or bind marker after TTL, \
-                                 got {:?} at position {}",
-                                val_tok.kind, val_tok.pos
-                            )))
-                        }
-                    }
+                    using.ttl = Some(self.parse_using_value("TTL")?);
+                }
+                TokenKind::Ident(name) if name.eq_ignore_ascii_case("deadline") => {
+                    self.lexer.next_token()?;
+                    using.deadline = Some(self.parse_using_value("DEADLINE")?);
                 }
                 _ => {
                     return Err(CqlError::SyntaxError(format!(
-                        "expected TIMESTAMP or TTL in USING clause, got {:?} at position {}",
+                        "expected TIMESTAMP, TTL or DEADLINE in USING clause, \
+                         got {:?} at position {}",
                         tok.kind, tok.pos
                     )))
                 }
@@ -3508,8 +3498,27 @@ impl<'input> Parser<'input> {
             if !self.lexer.eat(&TokenKind::Keyword(Keyword::And))? {
                 break;
             }
+            if using.deadline.is_some() {
+                return Err(CqlError::SyntaxError(
+                    "DEADLINE must be the last option of a USING clause".into(),
+                ));
+            }
         }
-        Ok((timestamp, ttl))
+        Ok(using)
+    }
+
+    /// The value of one `USING` option: an integer or a bind marker.
+    fn parse_using_value(&mut self, option: &str) -> Result<Term, CqlError> {
+        let tok = self.lexer.next_token()?;
+        match tok.kind {
+            TokenKind::IntegerLiteral(n) => Ok(Term::IntegerLiteral(n)),
+            TokenKind::QuestionMark => Ok(Term::BindMarker(None)),
+            TokenKind::NamedBind(name) => Ok(Term::BindMarker(Some(name))),
+            _ => Err(CqlError::SyntaxError(format!(
+                "expected integer or bind marker after {option}, got {:?} at position {}",
+                tok.kind, tok.pos
+            ))),
+        }
     }
 
     // ---------------------------------------------------------------
@@ -5511,6 +5520,59 @@ mod tests {
                 assert_eq!(s.using_ttl, Some(Term::IntegerLiteral(60)));
             }
             other => panic!("expected Update, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_using_deadline_on_every_conditional_statement() {
+        let want = Some(Term::IntegerLiteral(99));
+        let deadline = |cql: &str| match parse(cql).unwrap_or_else(|e| panic!("{cql}: {e}")) {
+            Statement::Insert(s) => s.using_deadline,
+            Statement::Update(s) => s.using_deadline,
+            Statement::Delete(s) => s.using_deadline,
+            Statement::Batch(s) => s.using_deadline,
+            other => panic!("unexpected {other:?}"),
+        };
+        for cql in [
+            "INSERT INTO t (k) VALUES (1) IF NOT EXISTS USING DEADLINE 99",
+            "INSERT INTO t (k) VALUES (1) IF NOT EXISTS USING TTL 5 AND DEADLINE 99",
+            "UPDATE t USING DEADLINE 99 SET v = 1 WHERE k = 1 IF v = 0",
+            "update t using ttl 5 and deadline 99 set v = 1 where k = 1 if exists",
+            "DELETE FROM t USING DEADLINE 99 WHERE k = 1 IF EXISTS",
+            "BEGIN BATCH USING DEADLINE 99 DELETE FROM t WHERE k = 1 IF EXISTS; APPLY BATCH",
+        ] {
+            assert_eq!(deadline(cql), want, "{cql}");
+        }
+        assert_eq!(
+            deadline("UPDATE t USING DEADLINE ? SET v = 1 WHERE k = 1 IF v = 0"),
+            Some(Term::BindMarker(None))
+        );
+        assert_eq!(deadline("UPDATE t SET v = 1 WHERE k = 1 IF v = 0"), None);
+    }
+
+    /// Markers bind in text order, so the one order that can be bound is the
+    /// one that parses.
+    #[test]
+    fn parse_using_deadline_must_be_last_and_have_a_value() {
+        for cql in [
+            "UPDATE t USING DEADLINE 99 AND TTL 5 SET v = 1 WHERE k = 1 IF v = 0",
+            "UPDATE t USING DEADLINE SET v = 1 WHERE k = 1 IF v = 0",
+            "UPDATE t USING DEADLINE 'soon' SET v = 1 WHERE k = 1 IF v = 0",
+            "UPDATE t USING EXPIRY 99 SET v = 1 WHERE k = 1 IF v = 0",
+        ] {
+            assert!(parse(cql).is_err(), "{cql}");
+        }
+    }
+
+    #[test]
+    fn deadline_is_still_a_column_name() {
+        for cql in [
+            "CREATE TABLE ks.t (k int PRIMARY KEY, deadline bigint)",
+            "INSERT INTO t (k, deadline) VALUES (1, 2)",
+            "UPDATE t SET deadline = 3 WHERE k = 1 IF deadline = 2",
+            "SELECT deadline FROM t WHERE k = 1",
+        ] {
+            parse(cql).unwrap_or_else(|e| panic!("{cql}: {e}"));
         }
     }
 

@@ -337,6 +337,41 @@ where
     query_loop(&mut stream, &mut frames, ctx, session, buf).await
 }
 
+enum Request {
+    Bound,
+    Message(FrontendMessage),
+}
+
+// Decode Bind inline while its frame is alive. Parse malformed frames even
+// during error recovery, but suppress portal changes and replies until Sync.
+fn next_request(
+    frames: &mut BytesMut,
+    session: &mut Session,
+    out: &mut BytesMut,
+    limits: &ferrosa_jsonb::Limits,
+) -> Result<Option<Request>, CodecError> {
+    let Some((tag, mut frame)) = codec::take_frame(frames)? else {
+        return Ok(None);
+    };
+    if tag != b'B' {
+        return Ok(codec::parse_frame(tag, frame)?.map(Request::Message));
+    }
+    let bind = codec::bind_view(&mut frame)?;
+    if !session.is_error_pending() {
+        session
+            .bind_values(
+                bind.portal,
+                bind.stmt_name,
+                &bind.param_formats,
+                &bind.param_values,
+                bind.result_formats,
+                limits,
+            )
+            .encode(out);
+    }
+    Ok(Some(Request::Bound))
+}
+
 /// Frame and serve queries — both the **simple** (`Q`) and **extended**
 /// (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`/`Close`) protocols — until the
 /// client terminates or the socket closes. `frames` is seeded with any
@@ -359,8 +394,13 @@ where
         if session.is_advisory_fenced() {
             return terminate_fenced(stream, &mut output).await;
         }
-        match codec::read_frontend(frames) {
-            Ok(Some(msg)) => {
+        match next_request(frames, &mut session, &mut output, &ctx.jsonb_limits) {
+            Ok(Some(Request::Bound)) => {
+                if output.len() >= RESPONSE_BUFFER_BYTES {
+                    flush_output(stream, &mut output).await?;
+                }
+            }
+            Ok(Some(Request::Message(msg))) => {
                 // `COPY ... FROM STDIN` is the one statement that cannot be answered in a single
                 // step: the client sends the payload only AFTER `CopyInResponse`. So it is driven
                 // here, where the frame buffer, the stream and the read buffer are in scope,
@@ -1444,9 +1484,9 @@ fn point_read_row_key(
         return None;
     }
     Some(crate::mvcc::RowKey {
-        table: format!("{keyspace}.{}", select.from.table),
+        table: format!("{keyspace}.{}", select.from.table).into(),
         table_id: table.id,
-        key: vec![column_value.clone()],
+        key: vec![column_value.clone()].into(),
     })
 }
 
@@ -2951,17 +2991,17 @@ async fn execute_portal_inner(
     session: &mut Session,
     portal_name: &str,
 ) -> Vec<BackendMessage> {
-    let Some(portal) = session.portal(portal_name) else {
+    let Some(portal) = session.portal_for_execution(portal_name) else {
         return vec![session.fail(query::error_response(
             "34000",
             &format!("portal \"{portal_name}\" does not exist"),
         ))];
     };
-    let stmt_name = portal.stmt_name.clone();
-    let params = portal.params.clone();
-    let result_formats = portal.result_formats.clone();
+    let stmt_name = &portal.stmt_name;
+    let params = &portal.params;
+    let result_formats = &portal.result_formats;
 
-    let Some(stmt) = session.statement(&stmt_name) else {
+    let Some(stmt) = session.statement(stmt_name) else {
         return vec![session.fail(query::error_response(
             "26000",
             &format!("prepared statement \"{stmt_name}\" does not exist"),
@@ -3007,7 +3047,7 @@ async fn execute_portal_inner(
             scalar_ctx.timestamp_micros = session.timestamp_micros();
             match query::execute_scalar_select(&items, scalar_ctx).await {
                 Ok(result) => {
-                    let msgs = query::render_execute_result(Ok(result), &result_formats);
+                    let msgs = query::render_execute_result(Ok(result), result_formats);
                     if matches!(msgs.first(), Some(BackendMessage::ErrorResponse { .. })) {
                         session.mark_error();
                     }
@@ -3029,27 +3069,26 @@ async fn execute_portal_inner(
             // triggers (D13) fire before the result returns.
             let returning_opts = query::ReturningOpts {
                 with_row_description: false,
-                result_formats: &result_formats,
+                result_formats,
             };
             let statement = ferrosa_sql::Statement::Insert(ins);
             let msgs =
-                execute_dml_firing(ctx, session, &statement, &params, returning_opts, 0).await;
+                execute_dml_firing(ctx, session, &statement, params, returning_opts, 0).await;
             execute_dml(session, msgs)
         }
         PreparedKind::Update(upd) => {
             let returning_opts = query::ReturningOpts {
                 with_row_description: false,
-                result_formats: &result_formats,
+                result_formats,
             };
             let statement = ferrosa_sql::Statement::Update(upd);
             let msgs =
-                execute_dml_firing(ctx, session, &statement, &params, returning_opts, 0).await;
+                execute_dml_firing(ctx, session, &statement, params, returning_opts, 0).await;
             execute_dml(session, msgs)
         }
         PreparedKind::Advisory(call) => {
             let msgs =
-                crate::advisory::execute(ctx, session, &call, &params, &result_formats, false)
-                    .await;
+                crate::advisory::execute(ctx, session, &call, params, result_formats, false).await;
             if msgs
                 .iter()
                 .any(|m| matches!(m, BackendMessage::ErrorResponse { .. }))
@@ -3064,7 +3103,7 @@ async fn execute_portal_inner(
                 ctx,
                 session,
                 *statement,
-                &params,
+                params,
                 crate::procedural::Protocol::Extended,
             )
             .await;
@@ -3088,7 +3127,7 @@ async fn execute_portal_inner(
                     ..dml_context(ctx, txn)
                 },
                 &del,
-                &params,
+                params,
             )
             .await;
             execute_dml(session, msgs)
@@ -4757,7 +4796,8 @@ pub(crate) mod txn_atomicity_tests {
             .collect();
         assert_eq!(mutations.len(), 2);
 
-        let changes = query::prepare_row_changes(&ctx.engine, &ctx.schema, &mutations).unwrap();
+        let changes =
+            query::prepare_row_changes_from_source(&ctx.engine, &ctx.schema, &mutations).unwrap();
         let metadata = crate::row_change_codec::encode_partition(&changes).unwrap();
         let txn_id =
             ferrosa_common::accord::TxnId::new(1, ferrosa_common::accord::Timestamp::synthetic(21));
@@ -4833,6 +4873,39 @@ pub(crate) mod txn_atomicity_tests {
         ctx.engine.shutdown().unwrap();
     }
 
+    #[tokio::test]
+    async fn small_accord_write_does_not_reserve_a_full_prefetch_chunk() {
+        let (_dir, ctx) = make_ctx().await;
+        let mut writer = Session::new(superuser());
+        execute_simple(&ctx, &mut writer, "BEGIN ISOLATION LEVEL SERIALIZABLE").await;
+        execute_simple(&ctx, &mut writer, "INSERT INTO kv (k, v) VALUES ('k', 'v')").await;
+        let mutations: Vec<_> = writer
+            .take_txn_writes()
+            .unwrap()
+            .into_iter()
+            .map(|w| w.0)
+            .collect();
+        assert_eq!(mutations.len(), 1);
+        let mut emitted = 0;
+        let (calls, bytes) = crate::mvcc::tests::allocation_probe::measure(|| {
+            let count = query::prepare_accord_writes_streaming(
+                &ctx.engine,
+                &ctx.schema,
+                &mutations,
+                &mut |write| {
+                    assert_eq!(write.key, b"k");
+                    emitted += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(count, 1);
+        });
+        assert_eq!(emitted, 1);
+        eprintln!("accord single write calls={calls} bytes={bytes}");
+        assert!(bytes < 256 * 1024, "small batch reserved {bytes} bytes");
+    }
+
     /// The cluster COMMIT now builds its Accord write-set in ONE streaming pass
     /// (`prepare_accord_writes`) instead of a whole-table `Vec<RowChange>` plus a
     /// `changes_by_partition` re-grouping. The output must be **identical** to the
@@ -4860,7 +4933,8 @@ pub(crate) mod txn_atomicity_tests {
         assert_eq!(mutations.len(), 8);
 
         // Old path: whole-table row images, then grouped by partition bytes.
-        let changes = query::prepare_row_changes(&ctx.engine, &ctx.schema, &mutations).unwrap();
+        let changes =
+            query::prepare_row_changes_from_source(&ctx.engine, &ctx.schema, &mutations).unwrap();
         let mut by_partition: std::collections::HashMap<Vec<u8>, Vec<crate::mvcc::RowChange>> =
             std::collections::HashMap::new();
         for change in changes {
@@ -4910,8 +4984,15 @@ pub(crate) mod txn_atomicity_tests {
                 "per-partition row-version metadata must match the whole-table path"
             );
 
-            let mut bytes = vec![0; mutation.serialized_size()];
-            mutation.serialize_into(&mut bytes);
+            let mut bytes = Vec::new();
+            let columns = ctx
+                .engine
+                .column_layout(&ferrosa_storage::TableId::new(
+                    &mutation.keyspace,
+                    &mutation.table,
+                ))
+                .unwrap();
+            mutation.serialize_with_layout_into(&columns, &mut bytes);
             assert_eq!(
                 storage,
                 bytes.as_slice(),
@@ -6858,6 +6939,91 @@ pub(crate) mod txn_atomicity_tests {
 
     fn pg_sync() -> Vec<u8> {
         pg_frame(b'S', &[])
+    }
+
+    // One prepared statement per connection. Keep the client, input buffer and
+    // reply validation outside thread-local allocator accounting.
+    fn measure_prepared_requests(n: usize, size: usize, execute: bool) -> (f64, f64) {
+        use tokio::io::AsyncReadExt;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_dir, ctx) = runtime.block_on(make_ctx());
+        let mut frames = BytesMut::new();
+        frames.extend_from_slice(&pg_parse("INSERT INTO kv (k,v) VALUES ($1,$2)", &[25, 25]));
+        let value = "v".repeat(size);
+        for i in 0..n {
+            frames.extend_from_slice(&pg_bind(&[&i.to_string(), &value], 0));
+            if execute {
+                frames.extend_from_slice(&pg_execute());
+                frames.extend_from_slice(&pg_sync());
+            }
+        }
+        if !execute {
+            frames.extend_from_slice(&pg_sync());
+        }
+        frames.extend_from_slice(&pg_frame(b'X', &[]));
+        let (mut client, mut server) = tokio::io::duplex(1 << 20);
+        let session = Session::new(superuser());
+        let start = std::time::Instant::now();
+        let (calls, bytes) = crate::mvcc::tests::allocation_probe::measure(|| {
+            runtime
+                .block_on(query_loop(
+                    &mut server,
+                    &mut frames,
+                    &ctx,
+                    session,
+                    &mut [0; 4096],
+                ))
+                .unwrap();
+        });
+        let elapsed = start.elapsed();
+        drop(server);
+        let mut reply = Vec::new();
+        runtime.block_on(client.read_to_end(&mut reply)).unwrap();
+        let tags: Vec<_> = backend_frames(&reply)
+            .into_iter()
+            .map(|(tag, _)| tag)
+            .collect();
+        let expected = if execute {
+            format!("1{}", "2CZ".repeat(n))
+        } else {
+            format!("1{}Z", "2".repeat(n))
+        };
+        assert_eq!(
+            tags,
+            expected.as_bytes(),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
+        let per = (calls as f64 / n as f64, bytes as f64 / n as f64);
+        eprintln!(
+            "execute={execute} n={n} payload={size} calls/op={:.3} bytes/op={:.2} ns/op={}",
+            per.0,
+            per.1,
+            elapsed.as_nanos() / n as u128
+        );
+        per
+    }
+
+    #[test]
+    fn bind_only_owns_one_text_payload() {
+        let small = measure_prepared_requests(128, 16, false);
+        let large = measure_prepared_requests(128, 4096, false);
+        assert!(
+            large.1 - small.1 <= 4096.0,
+            "extra payload copy: {small:?} {large:?}"
+        );
+    }
+
+    #[test]
+    fn prepared_request_cost() {
+        for execute in [false, true] {
+            for n in [1, 1000] {
+                measure_prepared_requests(n, 600, execute);
+            }
+        }
     }
 
     /// The backend frames of a reply, as (tag, body).

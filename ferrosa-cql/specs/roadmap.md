@@ -97,11 +97,14 @@ real backlog is structural and security-shaped.
 - **Conditional writes are evaluated on every path (t_cd5142b5 / CQL-25).**
   Standalone `IF`/`IF EXISTS`/`IF NOT EXISTS` run atomically under a
   per-partition lock and return `[applied]`; conditions in `BEGIN TRANSACTION`
-  blocks and batches are rejected with `CqlError::ConditionalUnsupported`
-  instead of being dropped. Open follow-ups: evaluate conditions inside
-  Accord transactions (needs a condition slot on `TransactionWrite`) and
-  support single-partition conditional batches with per-row `[applied]`
-  results.
+  blocks are rejected with `CqlError::ConditionalUnsupported` instead of being
+  dropped. Open follow-up: evaluate conditions inside Accord transactions (needs
+  a condition slot on `TransactionWrite`).
+- **Conditional batches and write deadlines (2026-12-16).** A conditional
+  `BATCH` on one partition is decided whole, and `USING DEADLINE` bounds a
+  conditional statement or batch. Open follow-ups: conditional batches over
+  several partitions or tables (needs a multi-key read and gate in the Accord
+  driver).
 
 - **Decodable system-schema aggregates (CQL-22, 2026-09-17).**
   `SELECT count(*) FROM system_schema.tables` now emits one bigint column and
