@@ -15,12 +15,15 @@
 //! Opt-in document HTTP API on the live Ferrosa deployment.
 mod api;
 mod cluster;
+mod connectors;
 mod discovery;
 mod documents;
+mod ingest;
 mod multidc;
 mod pit;
 mod query;
 mod store;
+mod tasks;
 mod usage;
 mod validation;
 
@@ -129,6 +132,7 @@ struct Index {
     next: u64,
 }
 struct Catalog {
+    services: connectors::Records,
     indexes: BTreeMap<Arc<str>, Index>,
     store: store::Store,
 }
@@ -138,18 +142,31 @@ struct Service {
     usage: Arc<usage::Usage>,
     // All requests on this listener share one bounded lease budget.
     leases: Arc<pit::Registry>,
+    authenticated: bool,
+    workers: Arc<tokio::sync::Semaphore>,
     core: Arc<SessionCore>,
     serial: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Mount behind the graph listener's credential middleware.
 pub fn router(core: Arc<SessionCore>) -> Router {
-    Router::new().fallback(handle).with_state(Service {
+    router_with_auth(core, false)
+}
+
+/// Enable guest jobs only when the enclosing listener authenticates every request.
+pub fn router_with_auth(core: Arc<SessionCore>, authenticated: bool) -> Router {
+    // A weak reference lets the timer stop when the listener is dropped.
+    let state = Arc::new(Service {
         core,
+        authenticated,
+        // Four slots cap guest stores and in-flight catalog work per listener.
+        workers: Arc::new(tokio::sync::Semaphore::new(4)),
         serial: Default::default(),
         leases: Default::default(),
         usage: Default::default(),
-    })
+    });
+    cluster::start_clock(Arc::downgrade(&state));
+    Router::new().fallback(handle).with_state(state)
 }
 
 // Reject maintenance before schema creation or a partition read. Split first
@@ -188,7 +205,7 @@ fn preflight(auth: &AuthContext, path: &str) -> Result<()> {
 }
 
 async fn handle(
-    State(state): State<Service>,
+    State(state): State<Arc<Service>>,
     Extension(auth): Extension<AuthContext>,
     method: Method,
     uri: Uri,
@@ -223,7 +240,33 @@ async fn handle(
             return reply;
         }
     }
-    response(cluster::execute(&state, method, uri, params, body, pair_one, &auth.role).await)
+    if tasks::background(&method, uri.path(), &params) {
+        if uri.path().trim_matches('/') == "_jobs/_run"
+            && (!state.authenticated || state.core.auth_warn)
+        {
+            return response(Err(error(
+                403,
+                "security_exception",
+                "guest jobs require enforced authentication",
+            )));
+        }
+        if pair_one {
+            return response(Err(bad("background tasks require normal consistency")));
+        }
+        return response(tasks::submit(state, auth.role, method, uri, params, body).await);
+    }
+    response(
+        cluster::execute(
+            &state,
+            method,
+            uri,
+            params,
+            body,
+            pair_one,
+            tasks::Caller::Client(&auth.role),
+        )
+        .await,
+    )
 }
 
 fn valid_name(name: &str) -> Result<()> {
@@ -281,6 +324,33 @@ impl Catalog {
             return Err(api::unregistered(method, path, parts.len()));
         }
         validation::validate(method, &parts, bytes.is_empty(), p)?;
+        if method == "POST" && path.trim_matches('/') == "_jobs/_run" {
+            if !p.is_empty() || bytes.len() > 49152 {
+                return Err(bad("unexpected parameters or oversized job"));
+            }
+            return self.queue_wasm(decode(bytes)?);
+        }
+        if let ["_tasks", tail @ ..] = parts.as_slice() {
+            return self.tasks(method, tail, p, bytes);
+        }
+        if parts == ["_cat", "tasks"]
+            && method == "GET"
+            && bytes.is_empty()
+            && p.len() == 1
+            && p.get("format").is_some_and(|s| s == "json")
+        {
+            return self.cat_tasks();
+        }
+        if let ["_connector", tail @ ..] = parts.as_slice() {
+            return self.connector(method, tail, p, bytes);
+        }
+        if let ["_ingest", tail @ ..] = parts.as_slice() {
+            if !p.is_empty() {
+                return Err(bad("unsupported ingest option"));
+            }
+            return self.ingest(method, tail, bytes);
+        }
+        self.services.pipeline = None;
         for (key, value) in p {
             let supported = match (method, parts.last().copied(), key.as_str()) {
                 ("GET", _, "format") if parts[0] == "_cat" => value == "json",
@@ -292,6 +362,18 @@ impl Catalog {
                 }
                 ("PUT" | "POST" | "DELETE", _, "if_seq_no" | "if_primary_term") => {
                     parts.len() == 3 && matches!(parts[1], "_doc" | "_update" | "_create")
+                }
+                ("POST" | "PUT", _, "pipeline")
+                    if matches!(
+                        parts.as_slice(),
+                        [_, "_doc" | "_create", _] | [_, "_doc"] | ["_bulk"] | [_, "_bulk"]
+                    ) =>
+                {
+                    self.services.pipeline = Some(self.pipeline(value)?);
+                    true
+                }
+                ("POST", _, "wait_for_completion") if path.trim_matches('/') == "_reindex" => {
+                    matches!(value.as_str(), "true" | "false")
                 }
                 (_, _, "pretty") => true,
                 _ => false,
@@ -355,6 +437,9 @@ impl Catalog {
             decode(bytes)?
         };
         if method == "POST" && parts == ["_reindex"] {
+            if tasks::background(&Method::POST, path, p) {
+                return self.queue_reindex(body);
+            }
             return self.reindex(&body);
         }
         if method == "PUT" && tail.is_empty() {

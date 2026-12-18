@@ -640,8 +640,7 @@ impl Index {
 // The catalog lives for one request. Only the staged SSTable rows cross
 // the commit boundary, so reindex can serialize directly from borrowed sources.
 impl Catalog {
-    pub(super) fn reindex(&mut self, body: &V) -> Reply {
-        let start = Instant::now();
+    pub(super) fn reindex_targets<'a>(&self, body: &'a V) -> Result<(Arc<str>, &'a str)> {
         if object(body)?.len() != 2
             || single(&body["source"])?.0 != "index"
             || single(&body["dest"])?.0 != "index"
@@ -654,6 +653,11 @@ impl Catalog {
         if self.resolve(dest).is_ok() {
             return Err(bad("reindex requires a new destination"));
         }
+        Ok((source, dest))
+    }
+    pub(super) fn reindex(&mut self, body: &V) -> Reply {
+        let start = Instant::now();
+        let (source, dest) = self.reindex_targets(body)?;
         let idx = &self.indexes[&source];
         // Serialize the borrowed mapping once, without carrying aliases to the destination.
         #[derive(Serialize)]

@@ -330,6 +330,33 @@ async fn membership(
     }
 }
 
+pub(super) fn start_clock(weak: std::sync::Weak<Service>) {
+    tokio::spawn(async move {
+        loop {
+            let now = time::OffsetDateTime::now_utc().unix_timestamp().max(0) as u64;
+            tokio::time::sleep(std::time::Duration::from_secs(60 - now % 60)).await;
+            let Some(service) = weak.upgrade() else { break };
+            if !service.core.schema.snapshot().keyspaces.contains_key(KS) {
+                continue;
+            }
+            let minute = time::OffsetDateTime::now_utc().unix_timestamp().max(0) as u64 / 60;
+            if let Err(e) = execute(
+                &service,
+                Method::POST,
+                Uri::from_static("/_connector"),
+                Params::new(),
+                Bytes::new(),
+                false,
+                tasks::Caller::Tick(minute),
+            )
+            .await
+            {
+                tracing::warn!(status = e.0, "connector scheduling tick deferred");
+            }
+        }
+    });
+}
+
 pub async fn execute(
     service: &Service,
     method: Method,
@@ -337,8 +364,13 @@ pub async fn execute(
     params: Params,
     body: Bytes,
     pair_one: bool,
-    role: &str,
+    caller: tasks::Caller<'_>,
 ) -> Reply {
+    let (role, run, tick) = match caller {
+        tasks::Caller::Client(role) => (role, None, None),
+        tasks::Caller::Tick(minute) => ("", None, Some(minute)),
+        tasks::Caller::Worker(role, id) => (role, Some(id), None),
+    };
     let core = &service.core;
     let controller = &core.mode_controller;
     let mode = controller.mode();
@@ -392,6 +424,18 @@ pub async fn execute(
         _ => return Err(unavailable("waiting for deployment coordinator")),
     };
     let route = uri.path().trim_matches('/');
+    // The reserved partition is outside both user metadata and the document catalog.
+    let service_route = matches!(
+        percent_encoding::percent_decode_str(route.split('/').next().unwrap_or_default())
+            .decode_utf8()
+            .map_err(|_| bad("invalid service path"))?
+            .as_ref(),
+        "_connector" | "_ingest" | "_tasks" | "_jobs"
+    );
+    let service_route = service_route || route == "_cat/tasks";
+    let submitting = tasks::background(&method, uri.path(), &params);
+    let load_services =
+        service_route || params.contains_key("pipeline") || submitting || run.is_some();
     let term = || {
         controller
             .raft()
@@ -469,6 +513,9 @@ pub async fn execute(
             return result;
         }
     }
+    if tick.is_some() && !writable {
+        return ok(V::Null);
+    }
     let _guard = local_snapshot_guard(&service.serial, mode).await;
     if !ready()
         || matches!(&*path, WritePath::Pair(pair) if writable != (pair.role()==PairRole::Primary))
@@ -545,7 +592,7 @@ pub async fn execute(
     // replay an update or a bulk request.
     // The blocking worker owns its input. Accord may need that same input
     // after a clean abort, so share one allocation across attempts.
-    let request = Arc::new((method, uri, params, body));
+    let request = Arc::new((method, uri, params, body, run));
     for attempt in 0..8 {
         if attempt > 0 {
             let window = 8_u64 << attempt;
@@ -560,7 +607,20 @@ pub async fn execute(
             None => None,
         };
         let mut reads = Vec::new();
-        let mut catalog = store::Store::load(read(&path, &strategy, &mut reads, None).await?)?;
+        let mut catalog = if service_route && special.is_none() {
+            store::Store::load(None)?
+        } else {
+            store::Store::load(read(&path, &strategy, &mut reads, None).await?)?
+        };
+        if load_services {
+            catalog.services.principal = role.into();
+            catalog.services.node = core.node_config.host_id;
+            if let Some(part) =
+                read(&path, &strategy, &mut reads, Some(connectors::PARTITION)).await?
+            {
+                catalog.load_services(part)?;
+            }
+        }
         if let Some((target, ttl)) = &special {
             let name = catalog.resolve(target)?;
             let mut index = catalog
@@ -614,7 +674,7 @@ pub async fn execute(
         }
         // A bulk item can override the URL index. Include every partition in
         // the bounded catalog so the size limit covers the whole request.
-        for (name, index) in &mut catalog.indexes {
+        for (name, index) in catalog.indexes.iter_mut().filter(|_| !submitting) {
             if let Some(part) = read(&path, &strategy, &mut reads, Some(name)).await? {
                 catalog.store.include_documents(name, index, part)?;
             }
@@ -623,9 +683,31 @@ pub async fn execute(
             Arc::new(ColumnLayout::from_schema(&table().to_storage_schema()).map_err(internal)?);
         let (mut reply, batch) = {
             let request = Arc::clone(&request);
+            let grants = tick.map(|_| core.schema.snapshot());
+            let executor = (request.4.is_some()
+                && service.authenticated
+                && !core.auth_warn
+                && core
+                    .schema
+                    .snapshot()
+                    .roles
+                    .get(role)
+                    .is_some_and(|r| r.can_login && r.is_superuser))
+            .then(|| Arc::clone(&core.udf_executor));
             tokio::task::spawn_blocking(move || {
-                let (method, uri, params, body) = request.as_ref();
-                let result = catalog.dispatch(method.as_str(), uri.path(), params, body);
+                let (method, uri, params, body, run) = request.as_ref();
+                let result = if let (Some(minute), Some(snapshot)) = (tick, grants) {
+                    catalog.tick(minute, |owner| {
+                        snapshot
+                            .roles
+                            .get(owner)
+                            .is_some_and(|r| r.is_superuser && r.can_login)
+                    })
+                } else if let Some(id) = run {
+                    catalog.run_once(id, executor.as_deref())
+                } else {
+                    catalog.dispatch(method.as_str(), uri.path(), params, body)
+                };
                 let batch = if result.is_ok() {
                     mutations(catalog.store.pending, layout)
                 } else {

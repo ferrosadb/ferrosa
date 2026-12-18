@@ -196,6 +196,13 @@ impl Catalog {
         p: &Params,
         meta: &V,
     ) -> Reply {
+        if let Some(pipeline) = &self.services.pipeline {
+            if matches!(action, "index" | "create") {
+                pipeline.run(&mut body)?
+            } else {
+                return Err(bad("pipeline requires index or create"));
+            }
+        }
         if id.is_empty() || id.len() > 512 {
             return Err(bad("invalid document id"));
         }

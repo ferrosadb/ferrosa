@@ -4407,7 +4407,7 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
             auth_disabled,
         };
         let extra = if search_enabled {
-            ferrosa_search::router(shared_state.core.clone())
+            ferrosa_search::router_with_auth(Arc::clone(&shared_state.core), !auth_disabled)
         } else {
             axum::Router::new()
         };

@@ -793,3 +793,383 @@ async fn pool_waiter_is_visible_and_cancellation_clears_queue() {
     assert_eq!(rows[0]["queue"], "0");
     assert_eq!(rows[0]["active"], "0");
 }
+
+#[test]
+fn connector_lifecycle_and_job_fencing() {
+    let mut cat = library();
+    let mut call =
+        |m: &str, path: &str, body: &str| cat.dispatch(m, path, &Params::new(), body.as_bytes());
+    let path = "/_connector/feed";
+    assert_eq!(
+        call("PUT", path, r#"{"name":"orders","index_name":"books"}"#)
+            .unwrap()
+            .0,
+        201
+    );
+    assert_eq!(call("GET", path, "").unwrap().1["name"], "orders");
+    assert_eq!(call("GET", "/_connector", "").unwrap().1["count"], 1);
+    let jobs = "/_connector/_sync_job";
+    let (_, job) = call("POST", jobs, r#"{"id":"feed","job_type":"full"}"#).unwrap();
+    let url = format!("{jobs}/{}", job["id"].as_str().unwrap());
+    let claim = format!("{url}/_claim");
+    assert_eq!(
+        call("PUT", &claim, r#"{"worker_hostname":"w"}"#).unwrap().0,
+        200
+    );
+    assert_eq!(
+        call("PUT", &claim, r#"{"worker_hostname":"other"}"#)
+            .unwrap_err()
+            .0,
+        409
+    );
+    assert_eq!(call("DELETE", path, "").unwrap_err().0, 409);
+    assert_eq!(call("GET", jobs, "").unwrap().1["count"], 1);
+    call("PUT", &format!("{url}/_cancel"), "").unwrap();
+    assert_eq!(call("GET", &url, "").unwrap().1["status"], "canceling");
+    call("PUT", &format!("{url}/_error"), r#"{"error":"aborted"}"#).unwrap();
+    call("DELETE", &url, "").unwrap();
+    call("DELETE", path, "").unwrap();
+    assert_eq!(call("GET", path, "").unwrap_err().0, 404);
+    assert_eq!(call("POST", "/_connector", "").unwrap().0, 201);
+    assert_eq!(
+        call("PUT", path, r#"{"password":"unsafe"}"#).unwrap_err().0,
+        400
+    );
+}
+
+#[test]
+fn reload_private_jobs_from_coordinator_rows() {
+    use ferrosa_common::key::{DecoratedKey, PartitionKey};
+    use ferrosa_sstable::types::{DeletionTime, Partition};
+    let mut cat = library();
+    cat.services.principal = "alice".into();
+    let p = Params::new();
+    cat.dispatch("PUT", "/_connector/feed", &p, b"").unwrap();
+    cat.dispatch("POST", "/_connector/_sync_job", &p, br#"{"id":"feed"}"#)
+        .unwrap();
+    let key = cluster::routing_key(Some(connectors::PARTITION));
+    let rows = cat
+        .store
+        .pending
+        .remove(&key)
+        .unwrap()
+        .into_values()
+        .collect();
+    assert!(cat.store.pending.is_empty());
+    let mut reload = store::Store::load(None).unwrap();
+    reload
+        .load_services(Partition {
+            key: DecoratedKey::new(PartitionKey::new(key)),
+            deletion: DeletionTime::LIVE,
+            static_row: None,
+            rows,
+        })
+        .unwrap();
+    for (role, count) in [("alice", 1), ("bob", 0)] {
+        reload.services.principal = role.into();
+        for path in ["/_connector", "/_connector/_sync_job"] {
+            assert_eq!(
+                reload.dispatch("GET", path, &p, b"").unwrap().1["count"],
+                count
+            );
+        }
+    }
+    assert_eq!(
+        reload
+            .dispatch("DELETE", "/_connector/feed", &p, b"")
+            .unwrap_err()
+            .0,
+        404
+    );
+    assert!(reload.store.pending.is_empty());
+}
+
+#[test]
+fn ingest_runs_the_same_processors_on_simulation_index_and_bulk() {
+    let mut cat = library();
+    let p = Params::new();
+    let path = "/_ingest/pipeline/normalize";
+    let definition=br#"{"processors":[{"grok":{"field":"line","patterns":["%{WORD:name}"]}},{"lowercase":{"field":"name"}},{"remove":{"field":"line"}}]}"#;
+    let patterns = cat
+        .dispatch("GET", "/_ingest/processor/grok", &p, b"")
+        .unwrap()
+        .1;
+    assert!(patterns["patterns"]["WORD"].is_string());
+    cat.dispatch("PUT", path, &p, definition).unwrap();
+    assert_eq!(
+        cat.dispatch("GET", path, &p, b"").unwrap().1["normalize"],
+        decode(definition).unwrap()
+    );
+    let result = cat
+        .dispatch(
+            "POST",
+            "/_ingest/pipeline/normalize/_simulate",
+            &p,
+            br#"{"docs":[{"_source":{"line":"HELLO"}}]}"#,
+        )
+        .unwrap()
+        .1;
+    assert_eq!(result["docs"][0]["doc"]["_source"], json!({"name":"hello"}));
+    let args = Params::from([("pipeline".into(), "normalize".into())]);
+    cat.dispatch("PUT", "/library/_doc/a", &args, br#"{"line":"HELLO"}"#)
+        .unwrap();
+    cat.dispatch(
+        "POST",
+        "/library/_bulk",
+        &args,
+        b"{\"index\":{\"_id\":\"b\"}}\n{\"line\":\"HELLO\"}\n",
+    )
+    .unwrap();
+    for id in ["a", "b"] {
+        assert_eq!(
+            cat.indexes["library"].docs[id].source.as_ref(),
+            Some(&json!({"name":"hello"}))
+        )
+    }
+    assert!(cat
+        .dispatch("PUT", "/library/_doc/missing", &args, b"{}")
+        .is_err());
+    assert!(!cat.indexes["library"].docs.contains_key("missing"));
+    cat.dispatch("DELETE", path, &p, b"").unwrap();
+    assert!(cat
+        .dispatch("PUT", "/library/_doc/c", &args, b"{}")
+        .is_err());
+}
+
+#[test]
+fn pipeline_ownership_and_rejected_edits() {
+    let mut cat = library();
+    let path = "/_ingest/pipeline/cleanup";
+    let p = Params::new();
+    cat.services.principal = "alice".into();
+    cat.dispatch("PUT", path, &p, br#"{"processors":[]}"#)
+        .unwrap();
+    cat.store.pending.clear();
+    cat.services.principal = "bob".into();
+    assert_eq!(cat.dispatch("GET", path, &p, b"").unwrap().0, 404);
+    assert_eq!(
+        cat.dispatch("PUT", path, &p, br#"{"processors":[]}"#)
+            .unwrap_err()
+            .0,
+        404
+    );
+    assert!(cat.dispatch("DELETE", path, &p, b"").is_err());
+    cat.services.principal = "alice".into();
+    assert!(cat
+        .dispatch(
+            "PUT",
+            path,
+            &p,
+            br#"{"processors":[{"script":{"field":"foo"}}]}"#
+        )
+        .is_err());
+    assert!(cat.store.pending.is_empty());
+}
+
+#[test]
+fn reindex_wait_parameter_selects_execution_without_changing_the_operation() {
+    let body = br#"{"source":{"index":"library"},"dest":{"index":"copy"}}"#;
+    let mut cat = library();
+    let mut p = Params::from([("wait_for_completion".into(), "true".into())]);
+    assert_eq!(
+        cat.dispatch("POST", "/_reindex", &p, body).unwrap().1["created"],
+        3
+    );
+    p.insert("wait_for_completion".into(), "sometimes".into());
+    assert!(library().dispatch("POST", "/_reindex", &p, body).is_err());
+    p.insert("wait_for_completion".into(), "false".into());
+    let mut async_cat = library();
+    let queued = async_cat.dispatch("POST", "/_reindex", &p, body).unwrap().1;
+    assert!(!async_cat.indexes.contains_key("copy"));
+    let task = format!("/_tasks/{}", queued["task"].as_str().unwrap());
+    assert_eq!(
+        async_cat
+            .dispatch("GET", &task, &Params::new(), b"")
+            .unwrap()
+            .1["completed"],
+        false
+    );
+}
+
+#[test]
+fn one_off_result_and_active_list_share_the_task_row() {
+    let mut cat = library();
+    let args = Params::from([("wait_for_completion".into(), "false".into())]);
+    let empty = Params::new();
+    let task = cat
+        .dispatch(
+            "POST",
+            "/_reindex",
+            &args,
+            br#"{"source":{"index":"library"},"dest":{"index":"saved"}}"#,
+        )
+        .unwrap()
+        .1;
+    let id = task["task"].as_str().unwrap();
+    let url = format!("/_tasks/{id}");
+    let list = cat.dispatch("GET", "/_tasks", &empty, b"").unwrap().1;
+    assert_eq!(
+        list["nodes"][uuid::Uuid::nil().to_string()]["tasks"][id]["status"]["state"],
+        "pending"
+    );
+    cat.run_once(id, None).unwrap();
+    let result = cat.dispatch("GET", &url, &empty, b"").unwrap().1;
+    assert_eq!(result["completed"], true);
+    assert_eq!(result["response"]["created"], 3);
+    assert_eq!(
+        cat.dispatch("GET", "/_tasks", &empty, b"").unwrap().1["nodes"],
+        json!({})
+    );
+    cat.services.principal = "other".into();
+    assert_eq!(cat.dispatch("GET", &url, &empty, b"").unwrap_err().0, 404);
+    cat.services.principal = "".into();
+    cat.dispatch("DELETE", &url, &empty, b"").unwrap();
+    assert!(cat.run_once(id, None).is_err());
+}
+
+#[test]
+fn cancel_before_claim_or_fail_on_changed_destination() {
+    for cancel in [false, true] {
+        let mut cat = library();
+        let queued = cat
+            .queue_reindex(json!({"source":{"index":"library"},"dest":{"index":"target"}}))
+            .unwrap()
+            .1;
+        let id = queued["task"].as_str().unwrap();
+        let url = format!("/_tasks/{id}");
+        if cancel {
+            cat.dispatch("POST", &format!("{url}/_cancel"), &Params::new(), b"")
+                .unwrap();
+            assert!(cat.run_once(id, None).is_err());
+        } else {
+            cat.indexes.insert("target".into(), books());
+            cat.run_once(id, None).unwrap();
+        }
+        let task = cat.dispatch("GET", &url, &Params::new(), b"").unwrap().1;
+        assert_eq!(task["completed"], true);
+        assert!(task["error"].is_object());
+        assert!(!cat
+            .store
+            .pending
+            .contains_key(&cluster::routing_key(Some("target"))));
+    }
+}
+
+#[test]
+fn wasm_one_off_requires_owner_and_returns_a_batch() {
+    let mut cat = library();
+    let p = Params::new();
+    let bytes = wat::parse_str(
+        r#"(module
+      (memory (export "memory") 1)
+      (func (export "alloc") (param i32) (result i32) i32.const 0)
+      (func (export "run") (param i32 i32) (result i32 i32) local.get 0 local.get 1))"#,
+    )
+    .unwrap();
+    let mut body =
+        json!({"wasm":hex::encode(bytes),"records":[{"name":"hello"}],"connector":"missing"});
+    assert!(cat
+        .dispatch(
+            "POST",
+            "/_jobs/_run",
+            &p,
+            &serde_json::to_vec(&body).unwrap()
+        )
+        .is_err());
+    body.as_object_mut().unwrap().remove("connector");
+    let task = cat
+        .dispatch(
+            "POST",
+            "/_jobs/_run",
+            &p,
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap()
+        .1;
+    let id = task["task"].as_str().unwrap();
+    let executor = ferrosa_udf::UdfExecutor::new(Default::default()).unwrap();
+    cat.run_once(id, Some(&executor)).unwrap();
+    let result = cat
+        .dispatch("GET", &format!("/_tasks/{id}"), &p, b"")
+        .unwrap()
+        .1;
+    assert_eq!(result["response"]["records"], body["records"]);
+    assert!(result.get("input").is_none());
+}
+
+#[test]
+fn cron_submission_coalesces_and_respects_existing_claims() {
+    let mut cat = library();
+    let p = Params::new();
+    cat.services.principal = "owner".into();
+    cat.dispatch("PUT", "/_connector/feed", &p, b"").unwrap();
+    let path = "/_connector/feed/_scheduling";
+    assert!(cat
+        .dispatch(
+            "PUT",
+            path,
+            &p,
+            br#"{"scheduling":{"full":{"enabled":true,"interval":"unsupported"}}}"#
+        )
+        .is_err());
+    cat.dispatch(
+        "PUT",
+        path,
+        &p,
+        br#"{"scheduling":{"full":{"enabled":true,"interval":"0 */5 * * * ?"}}}"#,
+    )
+    .unwrap();
+    let minute = time::OffsetDateTime::now_utc().unix_timestamp() as u64 / 60 + 30;
+    cat.tick(minute, |_| false).unwrap();
+    assert_eq!(
+        cat.dispatch("GET", "/_connector/_sync_job", &p, b"")
+            .unwrap()
+            .1["count"],
+        0
+    );
+    for t in [minute, minute, minute + 10] {
+        cat.tick(t, |role| role == "owner").unwrap();
+    }
+    let jobs = cat
+        .dispatch("GET", "/_connector/_sync_job", &p, b"")
+        .unwrap()
+        .1;
+    assert_eq!(jobs["count"], 1);
+    assert_eq!(jobs["results"][0]["trigger_method"], "scheduled");
+    let id = jobs["results"][0]["id"].as_str().unwrap();
+    cat.dispatch(
+        "PUT",
+        &format!("/_connector/_sync_job/{id}/_cancel"),
+        &p,
+        b"",
+    )
+    .unwrap();
+    cat.tick(minute, |_| true).unwrap();
+    assert_eq!(
+        cat.dispatch("GET", "/_connector/_sync_job", &p, b"")
+            .unwrap()
+            .1["count"],
+        1
+    );
+    cat.tick(minute + 10, |_| true).unwrap();
+    assert_eq!(
+        cat.dispatch("GET", "/_connector/_sync_job", &p, b"")
+            .unwrap()
+            .1["count"],
+        2
+    );
+    cat.dispatch(
+        "PUT",
+        path,
+        &p,
+        br#"{"scheduling":{"full":{"enabled":false,"interval":"0 */5 * * * ?"}}}"#,
+    )
+    .unwrap();
+    cat.tick(minute + 60, |_| true).unwrap();
+    assert_eq!(
+        cat.dispatch("GET", "/_connector/_sync_job", &p, b"")
+            .unwrap()
+            .1["count"],
+        2
+    );
+}

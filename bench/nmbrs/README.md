@@ -96,7 +96,7 @@ with a concrete request. Its reference came from a single Elasticsearch
 
 | Reference result | Requests | Ferrosa matches |
 | --- | ---: | ---: |
-| Success | 134 | 67 |
+| Success | 134 | 76 |
 | Validation, missing resources and disabled features | 369 | 369 |
 | Deliberately invalid parameters on disruptive operations | 37 | 37 |
 
@@ -116,7 +116,7 @@ python bench/nmbrs/elastic_api.py --ferrosa-bin target/debug/ferrosa \
 The [runner](elastic_api.py) starts a fresh loopback node and writes the
 operation IDs and mismatch reasons to the report. CI publishes it as
 `elastic-api`. The job fails on transport failures, server errors, missing
-cycles or a change to the [67 known gaps](elastic_gaps.txt). Use `--strict`
+cycles or a change to the [58 known gaps](elastic_gaps.txt). Use `--strict`
 to fail on every mismatch. After fixing a route, remove its ID from the gap
 list and rerun the workload. The separate 78-case suite below must stay green.
 
