@@ -16,16 +16,61 @@
 """Run the same fresh, locked dependency checks locally and in Security CI."""
 
 import argparse
+from collections import Counter, defaultdict
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 
 CARGO_DENY_VERSION = "0.20.2"
+
+
+def version_errors(lock, packages, base=None):
+    """Check each independent resolution, including dev and target-only crates."""
+    counts = Counter(pkg["name"] for pkg in packages)
+    direct = defaultdict(set)
+    for pkg in packages:
+        if "source" not in pkg:  # Workspace and local path dependencies.
+            for edge in pkg.get("dependencies", []):
+                # Cargo disambiguates duplicate package names with version and
+                # (when necessary) source. Keep the entire package identifier.
+                direct[edge.split()[0]].add(edge)
+    for name, edges in sorted(direct.items()):
+        if len(edges) > 1:
+            yield f"{lock}: conflicting direct dependencies: {', '.join(sorted(edges))}"
+    if base is not None:
+        previous = Counter(pkg["name"] for pkg in base)
+        for name, count in sorted(counts.items()):
+            if count > max(1, previous[name]):
+                yield f"{lock}: {name} grew from {previous[name]} to {count} copies"
+
+
+def check_versions(root, locks, base_ref):
+    errors = []
+    tracked = set()
+    if base_ref:
+        tracked = set(subprocess.check_output(
+            ["git", "ls-tree", "-r", "-z", "--name-only", base_ref], cwd=root,
+            text=True).split("\0"))
+    for lock in locks:
+        packages = tomllib.loads((root / lock).read_text())["package"]
+        base = None
+        if base_ref:
+            base = []
+            if str(lock) in tracked:
+                data = subprocess.check_output(
+                    ["git", "show", f"{base_ref}:{lock}"], cwd=root, text=True)
+                base = tomllib.loads(data)["package"]
+        errors.extend(version_errors(lock, packages, base))
+    for error in errors:
+        print(error, file=sys.stderr)
+    return not errors
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tool-version", action="store_true")
+    parser.add_argument("--base-ref", help="reject additional transitive copies vs this revision")
     args = parser.parse_args()
     if args.tool_version:
         print(CARGO_DENY_VERSION)
@@ -50,6 +95,9 @@ def main():
         if not (root / lock.with_name("Cargo.toml")).is_file():
             print(f"Dependency gate: no Cargo.toml beside tracked {lock}.", file=sys.stderr)
             return 1
+
+    if not check_versions(root, locks, args.base_ref):
+        return 1
 
     try:
         version = subprocess.run(["cargo", "deny", "--version"], text=True,

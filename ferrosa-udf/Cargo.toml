@@ -55,8 +55,8 @@ rquickjs = { version = "0.9", features = [
 ], optional = true }
 tokio = { version = "1", features = ["rt"], optional = true }
 # Wrap the asc core module into a component matching the `udf` WIT world.
-wit-component = { version = "0.244", optional = true }
-wit-parser = { version = "0.244", optional = true }
+wit-component = { version = "0.254", optional = true }
+wit-parser = { version = "0.254", optional = true }
 
 [features]
 # Inline AssemblyScript UDF compilation (pulls QuickJS via rquickjs) and
@@ -68,7 +68,8 @@ live-infra-tests = []
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
-wat = "1.248"
+# Keep the WAT parser on Wasmtime 48’s wasm-tools release line.
+wat = "~1.254.2"
 anyhow = "1"
 
 # Spike/demo: drive the inline asc compiler end-to-end. Needs the asc-udf feature.

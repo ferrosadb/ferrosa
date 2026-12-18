@@ -2686,7 +2686,7 @@ pub(crate) fn commit_mutations<S: crate::txn_write_set::PgWriteSource>(
             changes.push(crate::mvcc::LocalChange {
                 table: name.clone(),
                 table_id: id,
-                before: images.before.remove(&key).flatten(),
+                before: images.before.remove(&key),
                 key,
                 after,
             });
@@ -2702,11 +2702,16 @@ pub(crate) fn commit_mutations<S: crate::txn_write_set::PgWriteSource>(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Per-table state for local MVCC. Only the first and final images per key
 /// survive the visit, even when the source replays a spilled transaction.
 struct LocalImages {
     codec: TableCodec,
-    before: std::collections::HashMap<Vec<SqlValue>, Option<Row>>,
+    before: std::collections::HashMap<Vec<SqlValue>, Row>,
     after: std::collections::HashMap<Vec<SqlValue>, Option<Row>>,
     partitions: std::collections::HashMap<Vec<SqlValue>, Vec<u8>>,
 }
@@ -2759,6 +2764,9 @@ fn collect_images<S: crate::txn_write_set::PgWriteSource>(
         })
         .map_err(MvccCommitError::Storage)?;
 
+    #[cfg(test)]
+    BEFORE_ENTRIES
+        .set(BEFORE_ENTRIES.get() + tables.values().map(|t| t.before.len()).sum::<usize>());
     Ok(tables)
 }
 
@@ -2783,7 +2791,7 @@ pub(crate) fn prepare_row_changes_from_source<S: crate::txn_write_set::PgWriteSo
                         "could not map PostgreSQL row version to its partition".to_string(),
                     ))
                 })?,
-                before: images.before.remove(&key).flatten(),
+                before: images.before.remove(&key),
                 key,
                 after,
             });
@@ -3074,7 +3082,7 @@ impl<'a> AccordWriteSetBuilder<'a> {
             };
             let overlay = self.overlays.entry(table.clone()).or_default();
             // Scoped to this one mutation; dropped at the end of the iteration.
-            let mut before_images: std::collections::HashMap<Vec<SqlValue>, Option<Row>> =
+            let mut before_images: std::collections::HashMap<Vec<SqlValue>, Row> =
                 std::collections::HashMap::new();
             let mut partition_keys: std::collections::HashMap<Vec<SqlValue>, Vec<u8>> =
                 std::collections::HashMap::new();
@@ -3125,7 +3133,7 @@ impl<'a> AccordWriteSetBuilder<'a> {
                 let changes: Vec<RowChange> = partition_keys
                     .into_iter()
                     .map(|(key, partition_bytes)| {
-                        let before = before_images.get(&key).cloned().flatten();
+                        let before = before_images.remove(&key);
                         let after = overlay.get(&key).cloned().flatten();
                         RowChange {
                             table: format!("{}.{}", table.0, table.1),
@@ -3690,7 +3698,7 @@ pub(crate) async fn execute_insert(
         }
         _ => None,
     };
-    let mut claimed: std::collections::HashSet<Vec<SqlValue>> = std::collections::HashSet::new();
+    let mut claimed: std::collections::HashSet<ClaimKey> = std::collections::HashSet::new();
     // A plain INSERT never overwrites: where the declared key is the storage key, a key
     // that exists (committed, written earlier in this transaction, or proposed earlier in
     // this statement) is a unique violation, as in PostgreSQL (t_ffc81e6e). A PK-less
@@ -3957,7 +3965,17 @@ pub(crate) async fn execute_insert(
             Ok(row_key) => row_key,
             Err(error) => return vec![error],
         };
-        let row = ferrosa_row_bridge::build_row(&regular_cells, row_key, timestamp, None);
+        let previous = mutations
+            .last()
+            .and_then(|m| m.0.rows.first())
+            .map(Arc::as_ref);
+        let row = ferrosa_row_bridge::row::build_row_reusing(
+            &regular_cells,
+            row_key,
+            timestamp,
+            None,
+            previous,
+        );
         mutations.push(PgWrite(
             Mutation::new(
                 ks.to_string(),
@@ -4098,18 +4116,21 @@ fn refuse_duplicate_key(
     meta: &ferrosa_schema::TableMetadata,
     table_id: &ferrosa_storage::TableId,
     row: &ConflictKey<'_>,
-    claimed: &mut std::collections::HashSet<Vec<SqlValue>>,
+    claimed: &mut std::collections::HashSet<ClaimKey>,
     txn: Option<&mut TxnWriteSet>,
 ) -> Result<(), BackendMessage> {
-    let key = row
-        .pk
-        .iter()
-        .chain(row.ck)
-        .map(|v| crate::storage_provider::cql_to_value(v).map_err(|e| error_response("22000", &e)))
-        .collect::<Result<Vec<_>, _>>()?;
+    let key = row.claim_key()?;
     if !claimed.contains(&key) {
-        let existing =
-            read_current_row_in_table(engine, schema, table_id, row.pk, row.ck, txn, None)?;
+        let existing = read_current_row_in_table(
+            engine,
+            schema,
+            table_id,
+            row.pk,
+            row.ck,
+            txn,
+            None,
+            Some(&key),
+        )?;
         if existing.is_none() {
             claimed.insert(key);
             return Ok(());
@@ -4200,6 +4221,21 @@ struct ConflictKey<'a> {
     proposed: &'a std::collections::HashMap<String, SqlValue>,
 }
 
+// Keep scalar primary keys inline in the statement duplicate set.
+type ClaimKey = smallvec::SmallVec<[SqlValue; 1]>;
+
+impl ConflictKey<'_> {
+    fn claim_key(&self) -> Result<ClaimKey, BackendMessage> {
+        self.pk
+            .iter()
+            .chain(self.ck)
+            .map(|v| {
+                crate::storage_provider::cql_to_value(v).map_err(|e| error_response("22000", &e))
+            })
+            .collect()
+    }
+}
+
 /// Decide one proposed row. The existing row is read with
 /// [`read_current_row_for_update`] (committed storage under the transaction's own
 /// writes), so the read joins the read set a serializable COMMIT validates. `DO
@@ -4210,15 +4246,10 @@ fn conflict_outcome(
     cx: &ConflictRow<'_>,
     action: &ConflictAction,
     row: &ConflictKey<'_>,
-    claimed: &mut std::collections::HashSet<Vec<SqlValue>>,
+    claimed: &mut std::collections::HashSet<ClaimKey>,
     txn: Option<&mut TxnWriteSet>,
 ) -> Result<ConflictOutcome, BackendMessage> {
-    let key = row
-        .pk
-        .iter()
-        .chain(row.ck)
-        .map(|v| crate::storage_provider::cql_to_value(v).map_err(|e| error_response("22000", &e)))
-        .collect::<Result<Vec<_>, _>>()?;
+    let key = row.claim_key()?;
     if !claimed.insert(key) {
         return match action {
             ConflictAction::Nothing => Ok(ConflictOutcome::Skip),
@@ -6360,9 +6391,11 @@ pub(crate) fn read_current_row_for_update(
         ck_values,
         txn,
         fetched,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_current_row_in_table(
     engine: &StorageEngine,
     schema: &Schema,
@@ -6371,6 +6404,7 @@ fn read_current_row_in_table(
     ck_values: &[CqlValue],
     txn: Option<&mut TxnWriteSet>,
     fetched: Option<Option<ReadPartition>>,
+    claimed_key: Option<&[SqlValue]>,
 ) -> Result<Option<Row>, BackendMessage> {
     let ks = table_id.keyspace();
     let table = table_id.table();
@@ -6382,12 +6416,18 @@ fn read_current_row_in_table(
         .map_err(|e| error_response("22000", &e.to_string()))?;
     // Preserve key conversion errors even on a storage miss. A single
     // component fits inline and can probe the overlay as a borrowed slice.
-    let mut key = smallvec::SmallVec::<[SqlValue; 1]>::new();
-    for v in pk_values.iter().chain(ck_values) {
-        key.push(
-            crate::storage_provider::cql_to_value(v).map_err(|e| error_response("22000", &e))?,
-        );
-    }
+    let mut converted = ClaimKey::new();
+    let key = if let Some(key) = claimed_key {
+        key
+    } else {
+        for v in pk_values.iter().chain(ck_values) {
+            converted.push(
+                crate::storage_provider::cql_to_value(v)
+                    .map_err(|e| error_response("22000", &e))?,
+            );
+        }
+        converted.as_slice()
+    };
     // Rows this transaction has already written, merged over their committed base —
     // so an earlier `UPDATE` in the same transaction is seen, not the stale base.
     let mut overlay: HashMap<Vec<SqlValue>, Option<Row>> = HashMap::new();
@@ -6414,7 +6454,7 @@ fn read_current_row_in_table(
         })?;
     }
 
-    if let Some(found) = overlay.remove(key.as_slice()) {
+    if let Some(found) = overlay.remove(key) {
         return Ok(found);
     }
     let row = {
@@ -10384,6 +10424,21 @@ mod txn_buffer_tests {
         }
 
         engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn copy_cost_integer_claim_is_inline() {
+        let row = ConflictKey {
+            pk: &[CqlValue::Int(42)],
+            ck: &[],
+            proposed: &std::collections::HashMap::new(),
+        };
+        let allocations = crate::mvcc::tests::allocation_probe::count(|| {
+            let key = row.claim_key().unwrap();
+            assert_eq!(key.len(), 1);
+            std::hint::black_box(key);
+        });
+        assert_eq!(allocations, 0);
     }
 
     #[tokio::test]

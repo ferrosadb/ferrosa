@@ -208,7 +208,7 @@ mod tests {
     use super::*;
 
     fn toml(s: &str) -> toml::Value {
-        s.parse().unwrap()
+        toml::from_str(s).unwrap()
     }
 
     fn none() -> NodeTls {
