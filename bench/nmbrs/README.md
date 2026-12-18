@@ -54,6 +54,54 @@ and CQL IDs are compared, including generated serial IDs.
 The CQL comparison checks the non-frozen UDT field update and the entire
 row read back, including both address columns. There are no UDT exclusions.
 
+## Search HTTP conformance
+
+The [search workload](workloads/search_coverage.yaml) defines the first
+HTTP contract for `ferrosa-search`. It runs 78 operations in order on a
+single node. The [reference](references/search.jsonl) was recorded against
+[Elasticsearch 8.17.0](https://www.elastic.co/guide/en/elasticsearch/reference/8.17/rest-apis.html)
+with one primary shard and no replicas.
+
+| Area | What the suite checks |
+| --- | --- |
+| Index lifecycle | Create, inspect, extend and reject mappings, inspect field capabilities, add and remove an alias, delete the index |
+| Documents | Create, replace, read, project fields, update, upsert, reject a stale write, delete and verify absence |
+| Batch requests | Multi-get, multi-search and NDJSON bulk operations with per-item successes and conflicts |
+| Search | Text analysis, matching, phrases, ranges, Boolean filters, query strings, ranking, sorting, highlighting, pagination and aggregations |
+
+The [mock](mock_search.py) listens on a temporary loopback port. It checks
+the method, path, query string, request body and payload type before returning
+each recorded reply. CI runs this check without a database. A passing replay
+verifies the driver and fixtures. Only a live run tests the server.
+
+Run either command from the repository root after building nmbrs above.
+
+```sh
+# Offline replay
+python bench/nmbrs/mock_search.py --nmbrs-bin target/nmbrs-source/target/debug/nmbrs
+
+# Live comparison against a disposable, unauthenticated HTTP node on loopback
+python bench/nmbrs/search.py --nmbrs-bin target/nmbrs-source/target/debug/nmbrs --port 9200
+```
+
+The live run creates a random index and deletes it at the end. If interrupted,
+check the printed index name before cleaning up. To capture a new baseline,
+run the live command against Elasticsearch 8.17.0 with `--record /tmp/search.jsonl`.
+Review the differences before replacing the reference and regenerating
+`fixtures.json` with `python manifest.py > fixtures.json` from this directory.
+
+The [comparator](search.py) checks every operation and cycle, exact HTTP
+status, document values, hit order, error types and bulk item outcomes.
+It allows timing, generated IDs, sequence numbers, numeric relevance scores
+and error wording to vary. It checks that the server reports a version
+without requiring a particular product identity.
+
+The contract covers the listed REST operations. Authentication, TLS,
+client product checks, distributed ranking, scrolling, snapshots and
+cluster administration remain outside this suite. Ferrosa's
+[graph HTTP router](../../ferrosa-graph/src/http.rs) shows how the server
+currently handles Axum routing, Basic authentication and TLS.
+
 ## Local dashboard and retained results
 
 Start the native service with `nmbrs web --bind 127.0.0.1 --port 8080` and open

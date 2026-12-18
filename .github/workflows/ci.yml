@@ -884,7 +884,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/nmbrs-venv"
           source "$RUNNER_TEMP/nmbrs-venv/bin/activate"
           python -m pip install PyYAML==6.0.3
-          python -m unittest -v test_gate test_ab
+          python -m unittest -v test_gate test_ab test_search
           python -c 'import gate; gate.check_fixtures()'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -897,6 +897,10 @@ jobs:
         run: |
           git rev-parse HEAD
           cargo build --locked -p nmbrs --bin nmbrs
+      - name: Verify search HTTP requests against the recorded mock
+        run: |
+          "$RUNNER_TEMP/nmbrs-venv/bin/python" bench/nmbrs/mock_search.py \
+            --nmbrs-bin nmbrs-source/target/debug/nmbrs
       - name: Replay PostgreSQL, CQL, Bolt and SPARQL
         run: |
           "$RUNNER_TEMP/nmbrs-venv/bin/python" bench/nmbrs/gate.py \
