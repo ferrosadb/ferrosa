@@ -5278,7 +5278,7 @@ mod tests {
     }
 
     fn udf_toml(v: &str) -> toml::Value {
-        format!("[udf]\nmax_memory_bytes = {v}\n").parse().unwrap()
+        toml::from_str(&format!("[udf]\nmax_memory_bytes = {v}\n")).unwrap()
     }
 
     #[test]
@@ -5570,7 +5570,7 @@ mod tests {
     }
 
     fn jsonb_toml(body: &str) -> toml::Value {
-        format!("[jsonb]\n{body}\n").parse().unwrap()
+        toml::from_str(&format!("[jsonb]\n{body}\n")).unwrap()
     }
 
     fn no_env(_: &str) -> Option<String> {
@@ -8437,10 +8437,11 @@ mod tests {
     /// production gate for every listener, Flight included, and internode.
     #[test]
     fn one_node_wide_certificate_satisfies_the_production_gate() {
-        let toml: toml::Value = "[tls]\ncert = \"/n.crt\"\nkey = \"/n.key\"\n\
-                                 ca = \"/ca.crt\"\nrequire = true\n"
-            .parse()
-            .unwrap();
+        let toml: toml::Value = toml::from_str(
+            "[tls]\ncert = \"/n.crt\"\nkey = \"/n.key\"\n\
+                                 ca = \"/ca.crt\"\nrequire = true\n",
+        )
+        .unwrap();
         let node = listener_tls::resolve_node_tls(&toml).unwrap();
         let mut inputs = ListenerTlsInputs::resolve(&toml, &node);
         inputs.graph_enabled = true;
@@ -8473,10 +8474,11 @@ mod tests {
         assert_eq!(net.tls_ca_path.as_deref(), Some("/ca.crt"));
 
         // A listener that opts out explicitly is still refused by name.
-        let opt_out: toml::Value = "[tls]\ncert = \"/n.crt\"\nkey = \"/n.key\"\n\
-                                    require = true\n[flight]\nrequire_tls = false\n"
-            .parse()
-            .unwrap();
+        let opt_out: toml::Value = toml::from_str(
+            "[tls]\ncert = \"/n.crt\"\nkey = \"/n.key\"\n\
+                                    require = true\n[flight]\nrequire_tls = false\n",
+        )
+        .unwrap();
         let mut inputs = ListenerTlsInputs::resolve(&opt_out, &node);
         inputs.flight_enabled = Some(true);
         let messages: Vec<String> = production_violations(&inputs, true)
@@ -8491,10 +8493,11 @@ mod tests {
 
     #[test]
     fn flight_tls_keys_come_from_the_flight_section() {
-        let toml: toml::Value = "[flight]\ntls_cert = \"/f.crt\"\ntls_key = \"/f.key\"\n\
-                                 require_tls = true\n"
-            .parse()
-            .unwrap();
+        let toml: toml::Value = toml::from_str(
+            "[flight]\ntls_cert = \"/f.crt\"\ntls_key = \"/f.key\"\n\
+                                 require_tls = true\n",
+        )
+        .unwrap();
         let inputs = ListenerTlsInputs::resolve(&toml, &listener_tls::NodeTls::default());
         assert_eq!(
             inputs.flight,
@@ -8552,17 +8555,18 @@ mod tests {
     #[test]
     fn internode_tls_keys_come_from_toml_and_require_tls_is_strict() {
         let mut cfg = ferrosa_net::config::NetConfig::default();
-        let toml: toml::Value = "[internode]\ntls_cert = \"/c.pem\"\ntls_key = \"/k.pem\"\n\
-                                 tls_ca = \"/ca.pem\"\nrequire_tls = true\n"
-            .parse()
-            .unwrap();
+        let toml: toml::Value = toml::from_str(
+            "[internode]\ntls_cert = \"/c.pem\"\ntls_key = \"/k.pem\"\n\
+                                 tls_ca = \"/ca.pem\"\nrequire_tls = true\n",
+        )
+        .unwrap();
         apply_internode_toml_overrides(&mut cfg, &toml).unwrap();
         assert_eq!(cfg.tls_cert_path.as_deref(), Some("/c.pem"));
         assert_eq!(cfg.tls_key_path.as_deref(), Some("/k.pem"));
         assert_eq!(cfg.tls_ca_path.as_deref(), Some("/ca.pem"));
         assert!(cfg.require_tls);
 
-        let typo: toml::Value = "[internode]\nrequire_tls = \"ture\"\n".parse().unwrap();
+        let typo: toml::Value = toml::from_str("[internode]\nrequire_tls = \"ture\"\n").unwrap();
         let mut cfg = ferrosa_net::config::NetConfig::default();
         let err = apply_internode_toml_overrides(&mut cfg, &typo)
             .expect_err("a typo must not read as require_tls = false");
@@ -8594,9 +8598,9 @@ mod tests {
     #[test]
     fn flight_enabled_defaults_on_and_parses_strictly() {
         assert_eq!(resolve_flight_enabled(&empty_config()), Ok(true));
-        let off: toml::Value = "[flight]\nenabled = false\n".parse().unwrap();
+        let off: toml::Value = toml::from_str("[flight]\nenabled = false\n").unwrap();
         assert_eq!(resolve_flight_enabled(&off), Ok(false));
-        let typo: toml::Value = "[flight]\nenabled = \"flase\"\n".parse().unwrap();
+        let typo: toml::Value = toml::from_str("[flight]\nenabled = \"flase\"\n").unwrap();
         assert!(resolve_flight_enabled(&typo).is_err());
     }
 

@@ -331,7 +331,16 @@ pub(crate) fn global() -> ferrosa_common::Result<&'static Arc<ResidentCache>> {
 /// published file adopts them ([`crate::SSTableReader::adopt_written_chunks`]);
 /// dropping them instead (a refused publication) evicts them.
 pub struct WrittenChunks {
+    allow_eviction: bool,
     handle: chunks::CacheHandle,
+}
+
+impl std::fmt::Debug for WrittenChunks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WrittenChunks")
+            .field("allow_eviction", &self.allow_eviction)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WrittenChunks {
@@ -339,13 +348,14 @@ impl WrittenChunks {
     /// it (legacy per-reader cache settings). A cache that failed to
     /// initialise is logged here and fails again, loudly, when the reader
     /// opens.
-    pub(crate) fn open() -> Option<Self> {
+    pub(crate) fn open(allow_eviction: bool) -> Option<Self> {
         if crate::reader::legacy_chunk_cache_configured() {
             return None;
         }
         match global() {
             Ok(cache) => Some(Self {
                 handle: cache.handle(),
+                allow_eviction,
             }),
             Err(error) => {
                 tracing::warn!(%error, "SSTable write-through off: resident cache unavailable");
@@ -358,7 +368,7 @@ impl WrittenChunks {
     /// (`admission_refusals_total`) and the chunk is read from the file when
     /// first needed.
     pub(crate) fn admit(&self, index: usize, bytes: &[u8]) {
-        self.handle.admit_written(index, bytes);
+        self.handle.admit_written(index, bytes, self.allow_eviction);
     }
 
     pub(crate) fn into_handle(self) -> chunks::CacheHandle {

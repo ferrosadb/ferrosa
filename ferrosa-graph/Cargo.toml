@@ -66,7 +66,7 @@ bincode = "1"
 base64 = "0.22"
 bytes = "1"
 proptest = "1"
-rcgen = "0.14"
+rcgen.workspace = true
 serde_json = "1"
 tempfile = "3"
 # Paused virtual time (`start_paused`) makes timer tests deterministic: time moves
