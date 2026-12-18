@@ -62,31 +62,42 @@ Remove credentials and private data. [Report security issues privately](SECURITY
 
 ## How a write reaches object storage
 
-Each replica keeps a local commit log and an in-memory write buffer. With
-S3-compatible storage enabled, background uploads move flushed files to the
-bucket.
-
-With three replicas and `QUORUM`, the [coordinator](ferrosa-cluster/README.md)
-can reply after two replicas acknowledge the write. Neither replica needs to
-finish uploading a file to S3 first.
+The protocol determines how Ferrosa turns a request into rows. The
+[storage engine](ferrosa-storage/README.md) records those rows in a local
+commit log and keeps them in memory until a flush writes an immutable
+file called an SSTable.
 
 ```mermaid
 flowchart TD
-    C["CQL client"] --> Q["Coordinator"]
-    Q --> R["Replica write"]
-    Q --> P["Other replicas"]
-    R --> L["Local commit log"]
+    F["Arrow Flight · DoPut or DoExchange"] -->|one INSERT per row| R["CQL router"]
+    C["CQL · INSERT"] --> R
+    R --> W["Row write path"]
+    G["Cypher · Bolt or HTTP"] -->|node and relationship rows| W
+    S["SPARQL · HTTP"] -->|RDF triple rows| W
+    P["PostgreSQL · INSERT or COPY"] --> T["Transaction commit"]
+    W --> E["Storage engine on each replica"]
+    T --> E
+    E --> L["Local commit log"]
     L --> M["Memtable"]
-    M --> A["Replica reply"]
-    P --> K["Enough replies for the requested consistency"]
-    A --> K
-    K --> C
-    M -->|flush| F["Immutable SSTable"]
-    F -.->|when configured| O["Object storage"]
+    M -->|flush| B["SSTable"]
+    B -.->|background upload| O["S3-compatible object storage"]
 ```
 
-If a disk fails before upload, the bucket may lack writes the client saw
-succeed.
+- [Arrow Flight](ferrosa-flight/src/service.rs) sends each generated insert
+  through the [CQL router](ferrosa-cql/README.md) at consistency `ONE`.
+  A batch can fail after earlier rows have been written.
+- [Cypher](ferrosa-graph/README.md) stores nodes and relationships in graph
+  tables. [SPARQL Update](ferrosa-sparql/src/update.rs) writes RDF triples
+  to a separate table.
+- [PostgreSQL](ferrosa-postgres/README.md) stages changes inside an explicit
+  transaction until `COMMIT`. In autocommit mode, each statement commits
+  on its own.
+
+For a CQL insert at `QUORUM` with three
+replicas, the [coordinator](ferrosa-cluster/README.md) needs two replica
+acknowledgements. With background uploads enabled, both can arrive before
+the SSTable reaches the bucket. A restore from that bucket alone can miss
+acknowledged writes.
 
 ## Reading an update after a flush
 
