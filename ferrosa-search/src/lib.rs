@@ -165,7 +165,9 @@ pub fn router_with_auth(core: Arc<SessionCore>, authenticated: bool) -> Router {
         leases: Default::default(),
         usage: Default::default(),
     });
-    cluster::start_clock(Arc::downgrade(&state));
+    if authenticated && !state.core.auth_warn {
+        cluster::start_clock(Arc::downgrade(&state));
+    }
     Router::new().fallback(handle).with_state(state)
 }
 

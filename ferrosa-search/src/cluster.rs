@@ -615,6 +615,14 @@ pub async fn execute(
         if load_services {
             catalog.services.principal = role.into();
             catalog.services.node = core.node_config.host_id;
+            catalog.services.can_schedule = service.authenticated
+                && !core.auth_warn
+                && core
+                    .schema
+                    .snapshot()
+                    .roles
+                    .get(role)
+                    .is_some_and(|r| r.can_login && r.is_superuser);
             if let Some(part) =
                 read(&path, &strategy, &mut reads, Some(connectors::PARTITION)).await?
             {

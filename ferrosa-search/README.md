@@ -83,6 +83,7 @@ PUT /_connector/feed/_scheduling
 {"scheduling":{"full":{"enabled":true,"interval":"0 */5 * * * ?"}}}
 ```
 
+Schedules require enforced authentication and a superuser login.
 The listener checks the schedule each UTC minute. The example queues a
 full sync every five minutes. The first field fixes seconds at zero.
 The [clock](../ferrosa-jobs/README.md#connector-clock) also accepts

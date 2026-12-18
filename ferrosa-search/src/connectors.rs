@@ -22,6 +22,7 @@ pub(super) const PARTITION: &str = "_ferrosa_jobs_v1";
 pub(super) struct Records {
     pub principal: Box<str>,
     pub node: uuid::Uuid,
+    pub can_schedule: bool,
     pub(super) pipeline: Option<super::ingest::Pipeline>,
     rows: BTreeMap<String, Record>,
 }
@@ -173,6 +174,13 @@ impl Catalog {
         ok(json!({"count":count,"results":results}))
     }
     pub(super) fn connector(&mut self, m: &str, path: &[&str], p: &Params, bytes: &[u8]) -> Reply {
+        if m == "PUT" && matches!(path, [_, "_scheduling"]) && !self.services.can_schedule {
+            return Err(error(
+                403,
+                "security_exception",
+                "connector schedules require an authenticated login role",
+            ));
+        }
         if bytes.len() > 65536 {
             return Err(error(
                 413,

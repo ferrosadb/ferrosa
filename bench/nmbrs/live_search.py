@@ -129,6 +129,12 @@ def main():
             if send("/async-copy/_doc/123")["_source"] != {"name": "river"}:
                 raise ValueError("task completed before its output was visible")
             send("/_connector/feed", "PUT", {"index_name": "restart"})
+            expect(
+                "/_connector/feed/_scheduling",
+                403,
+                "PUT",
+                {"scheduling": {"full": {"enabled": True, "interval": "0 * * * * ?"}}},
+            )
             queued = send("/_connector/_sync_job", "POST", {"id": "feed"})
             job = "/_connector/_sync_job/" + queued["id"]
             send(job + "/_claim", "PUT", {"worker_hostname": "first"})

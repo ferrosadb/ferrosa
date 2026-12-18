@@ -1104,6 +1104,18 @@ fn cron_submission_coalesces_and_respects_existing_claims() {
     cat.services.principal = "owner".into();
     cat.dispatch("PUT", "/_connector/feed", &p, b"").unwrap();
     let path = "/_connector/feed/_scheduling";
+    assert_eq!(
+        cat.dispatch(
+            "PUT",
+            path,
+            &p,
+            br#"{"scheduling":{"full":{"enabled":true,"interval":"0 * * * * ?"}}}"#
+        )
+        .unwrap_err()
+        .0,
+        403
+    );
+    cat.services.can_schedule = true;
     assert!(cat
         .dispatch(
             "PUT",
