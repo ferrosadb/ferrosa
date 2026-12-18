@@ -66,6 +66,10 @@ impl ConditionalBatch {
         let mut conditions = Vec::new();
         for member in &batch.statements {
             let (table_id, key, row) = materialize_member(state, ctx, member, timestamp)?;
+            // Layout compatibility only has meaning within the same table.
+            if let Some(first) = &target {
+                require_same_partition(first, &table_id, &key)?;
+            }
             let PlannedRow { row, columns } = row;
             if !row.cells.is_empty() {
                 if layout.as_ref().is_some_and(|previous| previous != &columns) {
@@ -86,10 +90,7 @@ impl ConditionalBatch {
                 });
             }
             rows.push(row);
-            match &target {
-                None => target = Some((table_id, key)),
-                Some(first) => require_same_partition(first, &table_id, &key)?,
-            }
+            target.get_or_insert((table_id, key));
         }
         let (table_id, key) = target
             .ok_or_else(|| CqlError::Invalid("a conditional BATCH has no statements".into()))?;
