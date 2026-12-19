@@ -28,7 +28,7 @@ A traditional relational database would struggle here for a few reasons:
 * The data grows without bound. After a year of operation, a single building generates over 3 billion rows. Queries against a table that large require careful indexing and partitioning that most relational databases were not designed for.
 * You need the system to stay up even when hardware fails. A single-server database is a single point of failure.
 
-Ferrosa (and the Cassandra data model it implements) was built for exactly this kind of workload.
+Use a partition per device to group readings for the same sensor.
 Writes are fast because they go to an append-only commit log.
 Data is automatically distributed across the cluster.
 And with a replication factor of 3, the system keeps running even if a node goes down.
@@ -99,7 +99,7 @@ include::schema.cql[lines=31..38]
 
 With `device_id` as the sole primary key, each device gets exactly one row.
 Every time a new reading arrives, your application writes to both `sensor_readings` (the full history) and `latest_reading` (overwriting the previous value).
-This is a common pattern in Cassandra-style databases called *denormalization* -- you trade a little extra write work for dramatically faster reads.
+This is *denormalization*. An extra write lets you read the result directly.
 
 NOTE: *Why two tables?* In a relational database, you would write one INSERT and use a query like `SELECT DISTINCT ON (device_id) ... ORDER BY reading_time DESC`. That works because relational databases can scan and sort arbitrary columns. In Ferrosa, queries must follow the primary key structure. By maintaining a separate `latest_reading` table, you get a single-partition, single-row lookup -- the fastest possible query.
 

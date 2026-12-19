@@ -204,7 +204,7 @@ WHERE symbol = 'MSFT'
 ----
 
 Each query hits a different partition, so they can run concurrently on different nodes.
-This is one of the strengths of the Cassandra data model -- queries that touch different partitions scale horizontally by nature.
+Queries on different partitions can run in parallel.
 
 === Volume analysis
 
@@ -242,7 +242,7 @@ You have built a complete market data analytics backend.
 Here is what you practiced:
 
 * *Composite partition keys for bounded partitions.* Using `(symbol, trade_date)` as the partition key keeps each partition to one stock's ticks for one day. Partitions stay small and predictable, even as the total dataset grows to billions of rows.
-* *Pre-computed aggregations for fast dashboards.* Instead of computing OHLC candles from raw ticks on every query, you maintain a `candles_1m` table with pre-aggregated data. This is the "write more, read fast" philosophy of the Cassandra data model.
+* *Pre-computed aggregations for fast dashboards.* Instead of computing OHLC candles from raw ticks on every query, you maintain a `candles_1m` table with pre-aggregated data.
 * *Multiple tables for multiple access patterns.* Raw ticks for detailed history, 1-minute candles for charts, daily summaries for reports -- three tables serving three different query patterns, all from the same underlying data.
 * *Using `decimal` for financial data.* Floating-point types introduce rounding errors that are unacceptable in finance. The `decimal` type stores exact values.
 * *Descending clustering order for "latest first" queries.* By sorting newest trades first on disk, the most common query pattern -- "show me what just happened" -- reads the first few rows of the partition without a separate sort step.

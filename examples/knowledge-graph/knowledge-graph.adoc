@@ -5,7 +5,7 @@
 
 A research knowledge graph tracks the relationships between papers, authors, institutions, topics, and funding.
 These relationships are what make academic data valuable -- citation networks reveal influence, co-authorship reveals collaboration patterns, and funding links reveal the flow of resources through the research ecosystem.
-This tutorial builds a complete research knowledge graph in Ferrosa, querying it with both CQL and Cypher.
+This tutorial builds a complete research knowledge graph in Ferrosa, querying it with CQL and the Cypher® query language.
 
 NOTE: Complete the link:cluster-setup.html[3-Node Cluster Setup] tutorial first.
 Your cluster must have `FERROSA_GRAPH_ENABLED=true` set (which our cluster-setup tutorial includes).
@@ -20,9 +20,7 @@ University research offices, funding agencies, and academic publishers all need 
 * Who are the most influential researchers in a subfield, measured by transitive citation impact?
 * Which institutions share the most topic overlap?
 
-In a traditional Cassandra deployment, each of these questions requires multiple round trips and application-side join logic.
-A separate graph database (Neo4j, Neptune) adds ETL complexity and consistency headaches.
-Ferrosa eliminates both problems: the same CQL tables serve key-value lookups and graph traversals, with no data duplication.
+Use CQL for key lookups and Graph for traversals over the same tables.
 
 === The data model
 
@@ -104,7 +102,7 @@ This design means CQL can efficiently answer "which papers did Alice author?" (p
 === Secondary indexes
 
 Secondary indexes on frequently queried columns (name, venue, year, country) enable CQL to filter without full table scans.
-Ferrosa's secondary indexes are backed by local token-range scans and the graph adjacency index, making them far more efficient than Cassandra's legacy secondary indexes.
+Ferrosa uses local token-range scans and the graph adjacency index for these lookups.
 
 === The full schema
 
@@ -212,7 +210,8 @@ These queries are impossible to express in a single CQL statement:
 include::queries.cql[lines=15..-1]
 ----
 
-== Cypher Graph Queries
+[[_cypher_graph_queries]]
+== Graph Queries
 
 Ferrosa exposes a graph HTTP endpoint on port `7474`.
 The same data you inserted via CQL is immediately available for Cypher queries.

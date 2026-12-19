@@ -8,13 +8,13 @@
 :docinfo: shared
 :nofooter:
 
-A weather station reports 23 degrees. Write that reading once through PostgreSQL and look it up by key through CQL. Then send a document to Search and find it by station name.
+A weather station reports 23 degrees. Write that reading once with SQL and look it up by key through CQL. Then send a document to Search and find it by station name.
 
-NOTE: SQL and CQL share the table. The Elasticsearch HTTP API reads a separate index. If the row changes, index the updated document again using the same ID.
+NOTE: SQL and CQL share the table. Search reads a separate index. If the row changes, index the updated document again using the same ID.
 
 == Before you begin
 
-Use a fresh local node with PostgreSQL, CQL and graph HTTP enabled. Set `FERROSA_SEARCH_ENABLED=true` before starting the node.
+Use a fresh local node with SQL, CQL and graph HTTP enabled. Set `FERROSA_SEARCH_ENABLED=true` before starting the node.
 Run the commands from link:https://github.com/ferrosadb/ferrosa/tree/main/examples/sql-cql-search[examples/sql-cql-search].
 Configure `psql` and `cqlsh` for the same node and use a role that can create and read tables and insert rows in `public`.
 
@@ -26,7 +26,8 @@ base=http://127.0.0.1:7474
 
 With authentication enabled, add `-u "$SEARCH_USER"` to each curl command and enter the password when prompted. Search requires a superuser. Use HTTPS outside loopback.
 
-== 1. Insert through PostgreSQL
+[[_1_insert_through_postgresql]]
+== 1. Insert with SQL
 
 [source,sql]
 ----
@@ -91,7 +92,8 @@ psql -X -v ON_ERROR_STOP=1 --csv -f export.sql |
   curl -fsS -X PUT "$base/weather-demo/_doc/4" --json @-
 ----
 
-== 4. Find the station through Elasticsearch HTTP
+[[_4_find_the_station_through_elasticsearch_http]]
+== 4. Find the station with Search
 
 [source,json]
 ----

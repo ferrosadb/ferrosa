@@ -70,7 +70,7 @@ TIP: `replication_factor: 1` means every write lands on the only node that exist
 
 Pair mode adds a hot standby that receives replicated writes in real time.
 If the primary fails, the secondary can serve reads immediately.
-Think of it like PostgreSQL streaming replication, but it also replicates DDL -- schema changes propagate automatically.
+The pair replicates both data and schema changes.
 
 === Add node2
 

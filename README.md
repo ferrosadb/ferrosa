@@ -13,11 +13,11 @@
 **One database. Keep the clients you already use.**
 
 Ferrosa is a distributed database written in Rust. One storage engine serves
-CQL, PostgreSQL, Cypher over Bolt or HTTP, SPARQL over HTTP, and Apache
+CQL, SQL, Graph over Bolt or HTTP, SPARQL over HTTP, and Apache
 Arrow Flight over gRPC. Standalone nodes can also serve
 [document search over HTTP](ferrosa-search/README.md).
 
-Your application keeps writing sensor readings through its PostgreSQL
+Your application keeps writing sensor readings through its PostgreSQL®
 driver. A monitoring service reads the latest values over CQL. A Python
 notebook pulls a month of readings through Arrow Flight. All three use
 the same table, without an export job or a second database.
@@ -28,14 +28,14 @@ the same table, without an export job or a second database.
 
 | Client interface | Write | Read |
 | --- | --- | --- |
-| [PostgreSQL](ferrosa-postgres/README.md) | Insert rows or load a file with `COPY FROM STDIN` | Join tables and aggregate results with SQL |
+| [SQL](ferrosa-postgres/README.md) | Insert rows or load a file with `COPY FROM STDIN` | Join tables and aggregate results with SQL |
 | [CQL](ferrosa-cql/README.md) | Insert and update partitioned rows | Fetch a key range or [subscribe to changes](drivers/README.md) |
-| [Cypher over Bolt or HTTP](ferrosa-graph/README.md) | Create nodes and relationships | Traverse paths with `MATCH` |
+| [Graph over Bolt or HTTP](ferrosa-graph/README.md) | Create nodes and relationships | Traverse paths with `MATCH` |
 | [Search over HTTP](ferrosa-search/README.md) · preview | Index JSON documents and send bulk writes | Rank text matches, filter and aggregate results |
 | [SPARQL over HTTP](ferrosa-sparql/README.md) | Add or remove RDF triples | Match triple patterns and return JSON, XML, CSV or TSV |
 | [Arrow Flight over gRPC](ferrosa-flight/README.md) | Send record batches with `DoPut` | Stream a CQL query as Arrow batches with `DoGet` |
 
-CQL, PostgreSQL and Flight can access the same table. Cypher uses a property
+CQL, SQL and Flight can access the same table. Graph uses a property
 graph and SPARQL uses RDF triples. Search stores JSON documents in its own
 catalog.
 See [listener ports and build options](ferrosa/README.md#listeners--ports)
@@ -46,11 +46,11 @@ to enable the interfaces you need.
 | Task | Guides |
 | --- | --- |
 | Start a node | [Install Ferrosa](https://www.ferrosa.ai/productdocs/database/getting-started.html#install) · [Run the server](https://www.ferrosa.ai/productdocs/database/getting-started.html#run) · [Configure a node](https://www.ferrosa.ai/productdocs/database/getting-started.html#config) |
-| Connect a client | [Cassandra drivers](https://www.ferrosa.ai/productdocs/database/getting-started.html#connect) · [PostgreSQL clients](https://www.ferrosa.ai/productdocs/database/postgres.html#protocol) |
-| Query data | [CQL](https://www.ferrosa.ai/productdocs/database/cql-compatibility.html#dml) · [SQL](https://www.ferrosa.ai/productdocs/database/postgres.html#select) · [Cypher](https://www.ferrosa.ai/productdocs/database/cypher.html#match) · [SPARQL](https://www.ferrosa.ai/productdocs/database/sparql.html) |
+| Connect a client | [CQL drivers](https://www.ferrosa.ai/productdocs/database/getting-started.html#connect) · [SQL clients](https://www.ferrosa.ai/productdocs/database/postgres.html#protocol) |
+| Query data | [CQL](https://www.ferrosa.ai/productdocs/database/cql-compatibility.html#dml) · [SQL](https://www.ferrosa.ai/productdocs/database/postgres.html#select) · [Graph](https://www.ferrosa.ai/productdocs/database/cypher.html#match) · [SPARQL](https://www.ferrosa.ai/productdocs/database/sparql.html) |
 | Search and stream | [Index and search JSON documents](ferrosa-search/README.md#first-request) · [Query a background job](ferrosa-search/README.md#query-a-one-off-task) · [Build a vector index](https://www.ferrosa.ai/productdocs/database/vector-indexes.html#example) · [Subscribe to changes](https://www.ferrosa.ai/productdocs/database/cql-compatibility.html#subscribe) |
 | Deploy a cluster | [Add a replica with ferrosa-ctl](ferrosa-ctl/README.md#add-a-replica-to-an-existing-node) · [Configure S3](https://www.ferrosa.ai/productdocs/database/migration.html#s3) · [Join three nodes](https://www.ferrosa.ai/productdocs/database/clustering.html#formation) · [Verify membership](https://www.ferrosa.ai/productdocs/database/clustering.html#verify) |
-| Migrate from Cassandra | [Check compatibility](https://www.ferrosa.ai/productdocs/database/migration.html#compatibility) · [Move the data](https://www.ferrosa.ai/productdocs/database/migration.html#steps) · [Compare reads](https://www.ferrosa.ai/productdocs/database/migration.html#dual-read) |
+| Migrate from Apache Cassandra | [Check compatibility](https://www.ferrosa.ai/productdocs/database/migration.html#compatibility) · [Move the data](https://www.ferrosa.ai/productdocs/database/migration.html#steps) · [Compare reads](https://www.ferrosa.ai/productdocs/database/migration.html#dual-read) |
 
 ## Document search over HTTP
 
@@ -89,9 +89,9 @@ before migrating. On-disk formats can change.
 
 ## How a write reaches object storage
 
-In a cluster, [PostgreSQL](ferrosa-postgres/README.md) and
+In a cluster, [SQL](ferrosa-postgres/README.md) and
 [CQL](ferrosa-cql/README.md) transactions use [Accord](ferrosa-cluster/src/accord/transaction_commit.rs)
-to coordinate writes across replicas. PostgreSQL autocommit sends one
+to coordinate writes across replicas. SQL autocommit sends one
 statement through Accord. An explicit transaction sends its accumulated
 changes at `COMMIT`.
 
@@ -101,9 +101,9 @@ changes at `COMMIT`.
 flowchart TD
     F["Arrow Flight"] -.->|one INSERT per row| C["Ordinary CQL insert"]
     C -.-> W["Replicated row writes"]
-    G["Cypher over Bolt or HTTP"] -.->|nodes and relationships| W
+    G["Graph over Bolt or HTTP"] -.->|nodes and relationships| W
     S["SPARQL Update over HTTP"] -.->|RDF triples| W
-    P["PostgreSQL"] -.-> T["Accord transaction"]
+    P["SQL"] -.-> T["Accord transaction"]
     Q["CQL transaction"] -.-> T
     H["Search HTTP"] -.->|mapping and documents| T
     W -.-> R["Replicas for each partition key"]
@@ -113,7 +113,7 @@ flowchart TD
 An ordinary CQL insert uses the client’s consistency level.
 [Arrow Flight](ferrosa-flight/src/service.rs) uses `ONE` for each insert,
 so earlier rows can succeed even if a later row fails.
-[Cypher](ferrosa-graph/README.md) stores nodes and relationships in graph tables.
+[Graph](ferrosa-graph/README.md) stores nodes and relationships in graph tables.
 [SPARQL](ferrosa-sparql/README.md) stores RDF triples in a separate table.
 
 ### A transaction on three nodes
@@ -184,7 +184,7 @@ older version when it rewrites the file.
   then [live routing](ferrosa-session/README.md) and [peer connections](ferrosa-net/README.md).
 - **A scan slows down the cluster.** Follow [scan admission](ferrosa-sched/README.md),
   [storage reads](ferrosa-storage/README.md) and [load generation](ferrosa-loadgen/README.md).
-- **Two clients disagree about a row.** Compare [PostgreSQL snapshots](ferrosa-postgres/README.md),
+- **Two clients disagree about a row.** Compare [SQL snapshots](ferrosa-postgres/README.md),
   [SQL execution](ferrosa-sql/README.md) and [shared decoding](ferrosa-row-bridge/README.md).
 - **A write timed out.** Start with [replica acknowledgements](ferrosa-cluster/README.md)
   and [the history checker](ferrosa-jepsen/README.md) before assuming the write failed.
@@ -286,3 +286,5 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+[Third-party trademarks](https://www.ferrosa.ai/productdocs/database/getting-started.html#trademarks)

@@ -29,7 +29,7 @@ tables are also a property graph:
 | *Behaviour* (vector ANN) | "IOCs that _behave like_ a fake bank login, whatever the words" | `vector<float, 768>` + `ORDER BY ... ANN OF`
 | *Fuzzy actor* (phonetic) | "the actor I typed as _Lazerus_" | phonetic index + `SOUNDS LIKE`
 | *Spiking* (RRD) | "indicators whose activity is _surging now_" | `consolidation.*` rollups
-| *Infrastructure* (graph) | "shared C2, reused infra, cross-actor links" | `graph.*` edges + Cypher
+| *Infrastructure* (graph) | "shared C2, reused infra, cross-actor links" | `graph.*` edges and Cypher® queries
 |===
 
 == Set up
@@ -106,7 +106,8 @@ The hunt reads the always-populated source for recent velocity: indicators 4
 while the phishing page is flat. A spike is exactly what turns a dormant IOC into
 an active incident.
 
-== Lens 5 -- Shared infrastructure (property graph, Cypher)
+[[_lens_5shared_infrastructure_property_graph_cypher]]
+== Lens 5 -- Shared infrastructure (Graph)
 
 The `indicator`, `actor`, `attributed_to`, and `communicates_with` tables were
 created with `graph.*` extensions, so the *same data* is an attack graph.

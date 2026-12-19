@@ -1,4 +1,4 @@
-= Nine SQL Examples with PostgreSQL
+= Nine SQL Examples
 :toc: left
 :toclevels: 3
 :stylesheet: ../theme/ferrosa.css
@@ -12,7 +12,7 @@ Load three sensor readings, then run these examples in order. The first seven re
 
 == Connect
 
-NOTE: Use a fresh `public` keyspace. For Docker, publish the PostgreSQL listener to the local host first.
+NOTE: Use a fresh `public` keyspace. For Docker, publish the SQL listener to the local host first.
 
 Run these commands from the link:https://github.com/ferrosadb/ferrosa/tree/main/examples/postgres[examples/postgres] directory.
 Set `PGUSER` to a Ferrosa role that can create tables and read and write rows in `public`.
@@ -196,4 +196,4 @@ The first query returns 20. The second returns 15 because the transaction discar
 
 TIP: To check the whole example on a fresh table, set your PostgreSQL connection variables and run `bash smoke-test.sh`. Supply credentials through a password file or `PGPASSWORD`.
 
-See the link:../../productdocs/database/postgres.html[PostgreSQL reference] for connection settings and compatibility limits.
+See the link:../../productdocs/database/postgres.html[SQL reference] for connection settings and compatibility limits.
