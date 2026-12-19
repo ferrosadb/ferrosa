@@ -74,8 +74,8 @@ wait_writes_ready() {
     sleep 2
     elapsed=$((elapsed + 2))
     if [ "$elapsed" -ge "$timeout" ]; then
-      echo "  WARNING: write path not ready after ${timeout}s, continuing anyway"
-      return
+      echo "  TIMEOUT: write path not ready after ${timeout}s"
+      exit 1
     fi
   done
   # Clean up probe row
@@ -145,8 +145,15 @@ echo "║  Act 1: Standalone / Development         ║"
 echo "╚══════════════════════════════════════════╝"
 echo ""
 
-echo "Building node1..."
-docker compose build node1
+# CI already built the exact revision under test.
+if [[ -n "${FERROSA_EXAMPLE_IMAGE:-}" ]]; then
+  : "${COMPOSE_PROJECT_NAME:?set a unique Compose project for prebuilt nodes}"
+  for node in node1 node2 node3; do
+    docker tag "$FERROSA_EXAMPLE_IMAGE" "$COMPOSE_PROJECT_NAME-$node:latest"
+  done
+else
+  docker compose build node1
+fi
 
 echo "Starting standalone node1..."
 docker compose up -d
@@ -204,15 +211,32 @@ docker compose $CLUSTER up -d
 wait_cql 9044
 wait_writes_ready
 
+# A listening CQL socket can still be serving the old pair topology.
+# Require the original partition through every node before the next batch.
+for port in 9042 9043 9044; do
+  ready=false
+  for _ in {1..60}; do
+    if cqlsh "$HOST" "$port" -e "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'acme' AND event_date = '2026-03-18';" 2>/dev/null | grep -Eq '^[[:space:]]*8[[:space:]]*$'; then
+      ready=true
+      break
+    fi
+    sleep 1
+  done
+  if ! $ready; then
+    echo "FAIL: node on $port never served the eight pre-transition events"
+    exit 1
+  fi
+done
+
 run_cql 05-cluster-writes.cql
 run_cql 06-cluster-ddl.cql
 
-assert_count "acme (cluster)" \
-  "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'acme' AND event_date = '2026-03-18';" \
-  10
-assert_count "initech (cluster)" \
-  "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'initech' AND event_date = '2026-03-18';" \
-  3
+for port in 9042 9043 9044; do
+  assert_count "acme (cluster $port)" \
+    "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'acme' AND event_date = '2026-03-18';" 10 "$port"
+  assert_count "initech (cluster $port)" \
+    "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'initech' AND event_date = '2026-03-18';" 3 "$port"
+done
 
 echo ""
 
@@ -227,11 +251,14 @@ echo "╚═══════════════════════�
 echo ""
 
 run_cql 07-verify.cql
+if [[ -n "${FERROSA_EXAMPLE_IMAGE:-}" ]]; then
+  run_cql ../cluster-setup/setup.cql
+fi
 
 # Confirm background writes survived topology transitions
 bg_count=$(cqlsh "$HOST" "$PORT" -e \
   "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'bg_writer' AND event_date = '2026-03-18';" \
-  2>/dev/null | grep -oP '\d+' | tail -1)
+  2>/dev/null | awk '/^[[:space:]]+[0-9]+[[:space:]]*$/ {print $1}')
 
 if [ "${bg_count:-0}" -gt 0 ]; then
   echo "  ASSERT PASS: bg_writer count = ${bg_count} (>0, writes survived transitions)"

@@ -54,7 +54,7 @@ A keyspace is like a database in the relational world -- it is a namespace that 
 
 [source,sql]
 ----
-include::schema.cql[lines=1..4]
+include::schema.cql[lines=15..17]
 ----
 
 This tells Ferrosa to keep 3 copies of every piece of data across your cluster nodes.
@@ -64,7 +64,7 @@ With a 3-node cluster, every node will have a full copy -- which means any singl
 
 [source,sql]
 ----
-include::schema.cql[lines=8..16]
+include::schema.cql[lines=21..29]
 ----
 
 Let's break this down column by column:
@@ -94,7 +94,7 @@ Instead, we create a separate table that stores only the latest reading from eac
 
 [source,sql]
 ----
-include::schema.cql[lines=18..25]
+include::schema.cql[lines=31..38]
 ----
 
 With `device_id` as the sole primary key, each device gets exactly one row.
@@ -113,7 +113,7 @@ Here, we will do it by hand so you can see the shape of the data.
 
 [source,sql]
 ----
-include::data.cql[]
+include::data.cql[lines=15..-1]
 ----
 
 That gives us 22 readings across 3 devices, spanning a morning.
@@ -242,7 +242,7 @@ The solution is *time bucketing*: include a date in the partition key so each pa
 
 [source,sql]
 ----
-include::schema.cql[lines=27..35]
+include::schema.cql[lines=40..49]
 ----
 
 Now each partition holds exactly one device's readings for one day -- about 8,640 rows.

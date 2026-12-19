@@ -32,7 +32,7 @@ Ferrosa handles both write patterns effortlessly because every write is a fast a
 
 [source,sql]
 ----
-include::schema.cql[lines=1..4]
+include::schema.cql[lines=15..17]
 ----
 
 We use `SimpleStrategy` with replication factor 3, just like the IoT tutorial.
@@ -45,7 +45,7 @@ It is the source of truth for price history.
 
 [source,sql]
 ----
-include::schema.cql[lines=8..16]
+include::schema.cql[lines=21..29]
 ----
 
 There is something new here compared to the IoT tutorial: a *composite partition key*.
@@ -85,7 +85,7 @@ Instead, your application computes them as ticks arrive and writes the results t
 
 [source,sql]
 ----
-include::schema.cql[lines=18..28]
+include::schema.cql[lines=31..42]
 ----
 
 This table uses the same composite partition key pattern as the ticks table: `(symbol, candle_date)`.
@@ -98,7 +98,7 @@ Let's also create a daily summary table for end-of-day reports:
 
 [source,sql]
 ----
-include::schema.cql[lines=30..41]
+include::schema.cql[lines=44..55]
 ----
 
 The `vwap` column stands for Volume Weighted Average Price -- a common metric traders use to assess whether they got a good fill price.
@@ -115,7 +115,7 @@ Here we will insert them manually to see the data shape.
 
 [source,sql]
 ----
-include::data.cql[]
+include::data.cql[lines=15..-1]
 ----
 
 === Insert OHLC candles

@@ -1,0 +1,94 @@
+= Load and query sensor readings with PostgreSQL
+:toc: left
+:toclevels: 3
+:stylesheet: ../theme/ferrosa.css
+:source-highlighter: rouge
+:linkcss:
+:icons: font
+:docinfo: shared
+:nofooter:
+
+Load three readings from a CSV file, correct one value and check what survives a rollback.
+
+== Connect
+
+NOTE: Use a fresh `public` keyspace. For Docker, publish the PostgreSQL listener to the local host first.
+
+Run these commands from the link:https://github.com/ferrosadb/ferrosa/tree/main/examples/postgres[examples/postgres] directory.
+Set `PGUSER` to a Ferrosa role that can create tables and read and write rows in `public`.
+The commands use the default listener on the local host.
+
+[source,bash]
+----
+export PGHOST=127.0.0.1 PGPORT=5432 PGDATABASE=ferrosa
+psql -X -v ON_ERROR_STOP=1 -f schema.sql
+----
+
+[source,sql]
+----
+include::schema.sql[]
+----
+
+== Stream the CSV file
+
+The file has no header. Each line contains an ID, a sensor name and a reading.
+
+[source,csv]
+----
+include::readings.csv[]
+----
+
+[source,bash]
+----
+psql -X -v ON_ERROR_STOP=1 -c "$(cat copy.sql)" < readings.csv
+psql -X -v ON_ERROR_STOP=1 -f query.sql
+----
+
+The client sends the file through the connection. The server needs no access to your filesystem.
+
+[source,sql]
+----
+include::copy.sql[]
+include::query.sql[]
+----
+
+Expect two samples from the east sensor and one from the west.
+
+----
+ sensor | samples | peak
+--------+---------+------
+ east   |       2 |   14
+ west   |       1 |    9
+----
+
+== Correct a reading
+
+[source,bash]
+----
+psql -X -v ON_ERROR_STOP=1 -f upsert.sql
+----
+
+[source,sql]
+----
+include::upsert.sql[]
+----
+
+The primary key already exists. The statement returns ID 2 and its new value, 15.
+
+== Check rollback
+
+[source,bash]
+----
+psql -X -v ON_ERROR_STOP=1 -f rollback.sql
+----
+
+[source,sql]
+----
+include::rollback.sql[]
+----
+
+The first query returns 20. The second returns 15 because the transaction discarded the update.
+
+TIP: To check the whole example on a fresh table, set your PostgreSQL connection variables and run `bash smoke-test.sh`. Supply credentials through a password file or `PGPASSWORD`.
+
+See the link:../../productdocs/database/postgres.html[PostgreSQL reference] for connection settings and compatibility limits.

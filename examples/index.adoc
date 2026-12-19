@@ -6,18 +6,19 @@
 :docinfo: shared
 :nofooter:
 
-Step-by-step tutorials that take you from zero to a running workload on a 3-node Ferrosa cluster. Each guide starts from `docker compose up` and ends with live queries.
-
-NOTE: *Before you begin:* Every tutorial in this collection uses the same 3-node Docker cluster. If you haven't set one up yet, start with the link:cluster-setup.html[3-Node Cluster Setup] guide. It takes about 5 minutes.
+Choose a workload and run the queries against Ferrosa. For the Docker tutorials, start with link:cluster-setup.html[3-Node Cluster Setup]. For SQL, connect directly to a PostgreSQL listener.
 
 == Getting Started
+
+link:postgres.html[*PostgreSQL: Load and Query Sensor Readings*]::
+Stream a CSV file, aggregate readings, update a row by primary key and verify a rollback.
 
 link:cluster-setup.html[*3-Node Cluster Setup*]::
 Install Docker and launch a production-like Ferrosa cluster in 5 minutes.
  The directory also includes `docker-compose.mixed-clients.yml` for deployments that need host/public CQL addresses and separate in-network/internal addresses from the same cluster.
 
 link:cluster-scaling.html[*Cluster Scaling: Development to Production*] _New!_::
-Watch Ferrosa scale from a single development node to a 3-node preview cluster while writes and schema changes continue during each transition.
+Add two nodes and verify the same event table through each connection.
 
 == Data-Intensive Workloads
 

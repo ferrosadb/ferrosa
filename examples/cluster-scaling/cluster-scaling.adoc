@@ -6,13 +6,10 @@
 :icons: font
 :source-highlighter: rouge
 
-Ferrosa is designed to grow from a single development node toward clustered deployments without changing APIs.
-Most databases force you to choose your deployment topology up front -- a single-node install that you later throw away and replace with a cluster, or a heavyweight multi-node setup that's overkill for development.
-Ferrosa aims to reduce that tradeoff: start with one node on your laptop, evaluate pair mode for standby behavior, then test Raft-backed clustering as your operational requirements grow.
+Start with one node, add a standby, then form a three-node Raft group.
+Use the same event table throughout. Verify the existing rows before writing the next batch.
 
-This tutorial walks through three stages of that journey: *standalone* (development), *pair mode* (standby evaluation), and *Raft cluster* (multi-node consensus evaluation).
-At each transition, the demo exercises writes and schema changes so you can observe behavior during topology changes.
-The data you inserted on a single node is still there after you've scaled to three -- no migrations, no re-bootstrapping, no downtime windows.
+IMPORTANT: Use disposable data. During a topology change a node can accept CQL before every node serves the same rows. This example uses one replica per partition.
 
 == Prerequisites
 
@@ -54,7 +51,7 @@ cqlsh localhost 9042
 
 [source,sql]
 ----
-include::01-standalone-schema.cql[]
+include::01-standalone-schema.cql[lines=15..-1]
 ----
 
 This creates the `app` keyspace with `replication_factor: 1` -- appropriate for a single development node -- and an `events` table partitioned by tenant and date.
@@ -63,7 +60,7 @@ This creates the `app` keyspace with `replication_factor: 1` -- appropriate for 
 
 [source,sql]
 ----
-include::02-standalone-writes.cql[]
+include::02-standalone-writes.cql[lines=15..-1]
 ----
 
 TIP: `replication_factor: 1` means every write lands on the only node that exists. No coordination overhead, no quorum delays -- ideal for rapid iteration during development.
@@ -87,7 +84,7 @@ docker compose -f docker-compose.yml -f docker-compose.pair.yml up -d
 This does two things: it restarts node1 with `FERROSA_CLUSTER_MODE=pair`, and it launches node2 as the secondary.
 Node2 connects to node1, receives the current schema and data, and begins replicating writes.
 
-IMPORTANT: Writes continue uninterrupted during this transition. Node1 accepts CQL commands throughout the mode change. If you have a background writer running (like `run-demo.sh` provides), it will not see any errors.
+Wait for the pair to accept writes on the primary. The demo attempts background writes during the transition and checks for surviving rows at the end. It does not verify every background write.
 
 Watch the pair form:
 
@@ -106,7 +103,7 @@ These writes replicate to node2 in real time:
 
 [source,sql]
 ----
-include::03-pair-writes.cql[]
+include::03-pair-writes.cql[lines=15..-1]
 ----
 
 === Schema changes replicate too
@@ -116,7 +113,7 @@ Add a new column and a secondary index -- the schema change propagates to node2 
 
 [source,sql]
 ----
-include::04-pair-ddl.cql[]
+include::04-pair-ddl.cql[lines=15..-1]
 ----
 
 Verify the schema arrived on node2 by connecting to port 9043:
@@ -128,61 +125,50 @@ cqlsh localhost 9043 -e "DESCRIBE TABLE app.events;"
 
 You should see the new `user_id` column and `events_by_user` index on both nodes.
 
-NOTE: In traditional Cassandra, schema changes propagate via gossip and can temporarily disagree across nodes. In Ferrosa pair mode, DDL is replicated synchronously -- the secondary's schema is always consistent with the primary's.
+If the table definitions differ, stop and check replication before proceeding.
 
 [[act-3]]
-== Act 3: Raft Cluster -- Full Production
+== Act 3: Form a three-node cluster
 
-When your traffic outgrows a two-node pair, add a third node to form a Raft consensus cluster.
-Three nodes give you:
-
-* *Fault tolerance* -- the cluster continues operating if any single node fails
-* *Tunable consistency* -- choose between `ONE`, `QUORUM`, or `ALL` per query
-* *Consensus-backed metadata* -- schema changes and topology updates go through Raft, guaranteeing agreement
+Raft now coordinates schema changes. Adding nodes does not increase the replication factor of the existing keyspace.
 
 === Add node3
-
-Layer all three compose files to bring up the full cluster:
 
 [source,bash]
 ----
 docker compose -f docker-compose.yml -f docker-compose.pair.yml -f docker-compose.cluster.yml up -d
 ----
 
-This transitions all three nodes to `FERROSA_CLUSTER_MODE=cluster`.
-Node3 joins, a Raft leader election completes, and the cluster stabilizes.
+=== Check the existing partition
+
+Open a fresh connection to each node. Wait until each query returns 8.
 
 [source,bash]
 ----
-docker compose logs -f node1 node2 node3
+for port in 9042 9043 9044; do
+  cqlsh 127.0.0.1 "$port" -e "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'acme' AND event_date = '2026-03-18';"
+done
 ----
-
-Watch for these log messages:
-
-. Node3 connects to node1 (the seed)
-. Raft leader election completes -- one of the three nodes becomes leader
-. All three nodes report "Cluster mode active, 3 nodes in ring"
 
 === Write through the cluster
 
-Now writes are coordinated through Raft consensus.
-Insert more events -- these are acknowledged after a quorum (2 of 3 nodes) confirms:
+Add two events for Acme and three for Initech.
 
 [source,sql]
 ----
-include::05-cluster-writes.cql[]
+include::05-cluster-writes.cql[lines=15..-1]
 ----
 
 === DDL through Raft
 
-Schema changes now go through Raft consensus, guaranteeing that all nodes agree on the schema before the DDL statement returns:
+Create the tenant directory and check its contents.
 
 [source,sql]
 ----
-include::06-cluster-ddl.cql[]
+include::06-cluster-ddl.cql[lines=15..-1]
 ----
 
-TIP: In cluster mode, DDL statements are intended to be linearizable. A `CREATE TABLE` that succeeds should become visible through the replicated schema path without Cassandra-style schema agreement polling.
+Repeat the partition check on all three ports. Expect 10 rows for `acme` and 3 for `initech`.
 
 [[verify]]
 == Verification
@@ -191,7 +177,7 @@ Confirm that all data survived every transition and that the cluster is healthy.
 
 [source,sql]
 ----
-include::07-verify.cql[]
+include::07-verify.cql[lines=15..-1]
 ----
 
 Connect to each node and check:

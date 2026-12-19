@@ -93,7 +93,7 @@ The full schema (keyspace, graph tables, and indexes):
 
 [source,sql]
 ----
-include::schema.cql[]
+include::schema.cql[lines=15..-1]
 ----
 
 == Load the Social Network
@@ -106,7 +106,7 @@ The data includes 8 people, 3 companies, 6 posts, follow relationships, likes, e
 
 [source,sql]
 ----
-include::data.cql[]
+include::data.cql[lines=15..-1]
 ----
 
 == CQL Queries with Secondary Indexes
@@ -128,7 +128,7 @@ Let's see what it can do -- and where it hits its limits.
 
 [source,sql]
 ----
-include::queries.cql[]
+include::queries.cql[lines=15..-1]
 ----
 
 === Where CQL hits a wall
@@ -320,7 +320,7 @@ A bash script is provided that runs all Cypher queries and checks HTTP status co
 
 [source,bash]
 ----
-include::cypher-queries.sh[]
+include::cypher-queries.sh[lines=16..-1]
 ----
 
 == When to Use Graph vs. CQL

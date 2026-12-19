@@ -101,7 +101,7 @@ Connect to Ferrosa and run the schema:
 
 [source,sql]
 ----
-include::schema.cql[lines=1..15]
+include::schema.cql[lines=15..29]
 ----
 
 The `sensor_id` column is the partition key, so all readings from one sensor are stored together on the same nodes.
@@ -219,7 +219,7 @@ Load the sample readings:
 
 [source,sql]
 ----
-include::data.cql[]
+include::data.cql[lines=15..-1]
 ----
 
 The data covers three sensors across a single day:
@@ -234,7 +234,7 @@ The data covers three sensors across a single day:
 
 [source,sql]
 ----
-include::queries.cql[lines=4..6]
+include::queries.cql[lines=18..20]
 ----
 
 Ferrosa calls `to_celsius(temperature)` for every row before returning the result set.
@@ -261,7 +261,7 @@ The conversion formula is `(f - 32) * 5 / 9`.
 
 [source,sql]
 ----
-include::queries.cql[lines=11..13]
+include::queries.cql[lines=24..26]
 ----
 
 For `sensor-001`, priority is never null, so `coalesce` always returns the `priority` column directly.
@@ -289,7 +289,7 @@ Rows with a null `priority` will show `2` (the `default_priority`) instead of nu
 
 [source,sql]
 ----
-include::queries.cql[lines=18..20]
+include::queries.cql[lines=29..31]
 ----
 
 Ferrosa accumulates the state tuple `(weighted_sum, weight_total)` across all seven rows for `sensor-001`, then calls `weighted_avg_final` once to divide.
@@ -311,7 +311,7 @@ The weighted average is very close here because the confidence scores are all in
 
 [source,sql]
 ----
-include::queries.cql[lines=24..27]
+include::queries.cql[lines=34..36]
 ----
 
 This query aggregates across all three sensors (all partitions).

@@ -55,7 +55,7 @@ The full schema (keyspace, tables, and index):
 
 [source,sql]
 ----
-include::schema.cql[]
+include::schema.cql[lines=15..-1]
 ----
 
 == Create User Profiles
@@ -96,7 +96,7 @@ All data (users, content, watch history, and recommendations):
 
 [source,sql]
 ----
-include::data.cql[]
+include::data.cql[lines=15..-1]
 ----
 
 == Power the Personalization Engine
@@ -141,7 +141,7 @@ All queries (selects, updates, and filters):
 
 [source,sql]
 ----
-include::queries.cql[]
+include::queries.cql[lines=15..-1]
 ----
 
 == What You Learned

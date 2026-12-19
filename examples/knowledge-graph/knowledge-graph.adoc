@@ -110,7 +110,7 @@ Ferrosa's secondary indexes are backed by local token-range scans and the graph 
 
 [source,sql]
 ----
-include::schema.cql[]
+include::schema.cql[lines=15..-1]
 ----
 
 == Loading Data
@@ -141,7 +141,7 @@ In production you would use `uuid()` to generate them.
 
 [source,sql]
 ----
-include::data.cql[]
+include::data.cql[lines=15..-1]
 ----
 
 == CQL Queries
@@ -209,7 +209,7 @@ These queries are impossible to express in a single CQL statement:
 
 [source,sql]
 ----
-include::queries.cql[]
+include::queries.cql[lines=15..-1]
 ----
 
 == Cypher Graph Queries
@@ -286,7 +286,7 @@ curl -X POST http://localhost:7474/graph/query \
 ----
 curl -X POST http://localhost:7474/graph/query \
   -H "Content-Type: application/json" \
-  -d '{"query": "MATCH (r1:Researcher)-[:AFFILIATED_WITH]->(i1:Institution), (r2:Researcher)-[:AFFILIATED_WITH]->(i2:Institution), (r1)-[:COLLABORATES]->(r2) WHERE i1.name <> i2.name RETURN r1.name, i1.name AS inst1, r2.name, i2.name AS inst2", "keyspace": "knowledge"}'
+  -d '{"query": "MATCH (i1:Institution)<-[:AFFILIATED_WITH]-(r1:Researcher)-[:COLLABORATES]->(r2:Researcher)-[:AFFILIATED_WITH]->(i2:Institution) WHERE i1.name <> i2.name RETURN r1.name, i1.name AS inst1, r2.name, i2.name AS inst2", "keyspace": "knowledge"}'
 ----
 
 *Funding chain* -- trace the full path from funder through grant to paper to topic:
@@ -295,7 +295,7 @@ curl -X POST http://localhost:7474/graph/query \
 ----
 curl -X POST http://localhost:7474/graph/query \
   -H "Content-Type: application/json" \
-  -d '{"query": "MATCH (p:Paper)-[:FUNDED_BY]->(g:Grant), (p)-[:COVERS]->(t:Topic) RETURN g.funder, g.title, p.title, t.name ORDER BY g.funder", "keyspace": "knowledge"}'
+  -d '{"query": "MATCH (g:Grant)<-[:FUNDED_BY]-(p:Paper)-[:COVERS]->(t:Topic) RETURN g.funder, g.title, p.title, t.name ORDER BY g.funder", "keyspace": "knowledge"}'
 ----
 
 === Path queries
@@ -306,7 +306,7 @@ curl -X POST http://localhost:7474/graph/query \
 ----
 curl -X POST http://localhost:7474/graph/query \
   -H "Content-Type: application/json" \
-  -d '{"query": "MATCH path = shortestPath((a:Researcher {name: \"Alice Chen\"})-[*]-(b:Researcher {name: \"Eva Schmidt\"})) RETURN path", "keyspace": "knowledge"}'
+  -d '{"query": "MATCH path = shortestPath((a:Researcher {name: \"Alice Chen\"})-[*]-(b:Researcher {name: \"Eva Schmidt\"})) RETURN [n IN nodes(path) | n.name] AS chain", "keyspace": "knowledge"}'
 ----
 
 *Shortest collaboration chain* -- restricted to COLLABORATES edges:
@@ -346,7 +346,7 @@ curl -X POST http://localhost:7474/graph/query \
 ----
 curl -X POST http://localhost:7474/graph/query \
   -H "Content-Type: application/json" \
-  -d '{"query": "MATCH (r:Researcher)-[:AFFILIATED_WITH]->(i:Institution), (r)-[:AUTHORED]->(p:Paper) RETURN i.name, COUNT(DISTINCT p) AS papers ORDER BY papers DESC", "keyspace": "knowledge"}'
+  -d '{"query": "MATCH (i:Institution)<-[:AFFILIATED_WITH]-(r:Researcher)-[:AUTHORED]->(p:Paper) RETURN i.name, COUNT(DISTINCT p) AS papers ORDER BY papers DESC", "keyspace": "knowledge"}'
 ----
 
 *Average citations per venue:*
@@ -364,7 +364,7 @@ A bash script runs every Cypher query and verifies HTTP 200 responses:
 
 [source,bash]
 ----
-include::cypher-queries.sh[]
+include::cypher-queries.sh[lines=16..-1]
 ----
 
 == Advanced Analytics
@@ -417,7 +417,7 @@ curl -X POST http://localhost:7474/graph/query \
 ----
 curl -X POST http://localhost:7474/graph/query \
   -H "Content-Type: application/json" \
-  -d '{"query": "MATCH (r1:Researcher)-[:AFFILIATED_WITH]->(i1:Institution), (r2:Researcher)-[:AFFILIATED_WITH]->(i2:Institution), (r1)-[:COLLABORATES]->(r2) WHERE i1.name < i2.name RETURN i1.name, i2.name, COUNT(*) AS collaboration_count", "keyspace": "knowledge"}'
+  -d '{"query": "MATCH (i1:Institution)<-[:AFFILIATED_WITH]-(r1:Researcher)-[:COLLABORATES]->(r2:Researcher)-[:AFFILIATED_WITH]->(i2:Institution) WHERE i1.name < i2.name RETURN i1.name, i2.name, COUNT(*) AS collaboration_count", "keyspace": "knowledge"}'
 ----
 
 *Topic-spanning researchers* -- find researchers who publish across multiple research areas:

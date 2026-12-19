@@ -41,7 +41,7 @@ That is the tradeoff -- and it is the reason Ferrosa can serve reads in single-d
 
 [source,sql]
 ----
-include::schema.cql[lines=1..4]
+include::schema.cql[lines=15..17]
 ----
 
 === The products table
@@ -51,7 +51,7 @@ You query it when a customer clicks on a product to see its detail page.
 
 [source,sql]
 ----
-include::schema.cql[lines=8..19]
+include::schema.cql[lines=21..32]
 ----
 
 Two columns here deserve special attention:
@@ -68,7 +68,7 @@ Instead, we create a second table where `category` is the partition key:
 
 [source,sql]
 ----
-include::schema.cql[lines=21..27]
+include::schema.cql[lines=34..41]
 ----
 
 This table duplicates some data from `products`, but it makes category browsing a single-partition read.
@@ -81,7 +81,7 @@ IMPORTANT: *This is denormalization.* In a relational database, you would have a
 
 [source,sql]
 ----
-include::schema.cql[lines=29..34]
+include::schema.cql[lines=43..49]
 ----
 
 Each user's cart is a single partition.
@@ -94,7 +94,7 @@ Adding, updating, or removing an item is one write.
 
 [source,sql]
 ----
-include::schema.cql[lines=36..44]
+include::schema.cql[lines=51..59]
 ----
 
 Let's break down the interesting parts:
@@ -115,7 +115,7 @@ In production, your application would generate UUIDs with `uuid()`.
 
 [source,sql]
 ----
-include::data.cql[]
+include::data.cql[lines=15..-1]
 ----
 
 == Query Patterns
