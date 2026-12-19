@@ -1227,3 +1227,172 @@ fn projection_moves_the_selected_string_storage() {
     assert_eq!(selected, json!({"keep":"a large stored value"}));
     assert_eq!(selected["keep"].as_str().unwrap().as_ptr(), ptr);
 }
+
+#[test]
+fn elastic_edge_minimum() {
+    let index = books();
+    for (query, total) in [
+        (
+            json!({"bool":{"should":{"term":{"name":"absent"}},"minimum_should_match":0}}),
+            0,
+        ),
+        (
+            json!({"bool":{"filter":{"match_all":{}},"should":{"term":{"name":"absent"}},"minimum_should_match":0}}),
+            3,
+        ),
+        (
+            json!({"bool":{"should":[{"term":{"name":"one"}},{"term":{"name":"two"}}],"minimum_should_match":"2<-25% 9<-3"}}),
+            1,
+        ),
+        (
+            json!({"match":{"name":{"query":"one two","minimum_should_match":"-25%"}}}),
+            1,
+        ),
+        (
+            json!({"match":{"name":{"query":"one two","minimum_should_match":"75%"}}}),
+            3,
+        ),
+        (
+            json!({"match":{"name":{"query":"one two","minimum_should_match":2}}}),
+            1,
+        ),
+    ] {
+        let (_, result) = index
+            .search("books", json!({"query":query}), &Params::new(), false)
+            .unwrap();
+        assert_eq!(result["hits"]["total"]["value"], total, "{query}");
+    }
+    for invalid in ["1<", "?", "9999999999999999999999", "1<2<3", "3%4"] {
+        assert!(index
+            .validate(&json!({"bool":{"should":{"match_all":{}},"minimum_should_match":invalid}}))
+            .is_err());
+    }
+}
+
+#[test]
+fn elastic_edge_patterns() {
+    let mut index = books();
+    index.meta.mapping["properties"]["name"]["type"] = json!("keyword");
+    index.docs.get_mut("0").unwrap().source = Some(json!({"name":"OnE*"}));
+    for (query, total) in [
+        (json!({"wildcard":{"name":r"OnE\*"}}), 1),
+        (
+            json!({"wildcard":{"name":{"wildcard":"ONE?","case_insensitive":true}}}),
+            1,
+        ),
+        (
+            json!({"prefix":{"name":{"value":"ON","case_insensitive":true}}}),
+            2,
+        ),
+        (
+            json!({"term":{"name":{"value":"ONE","case_insensitive":true}}}),
+            1,
+        ),
+    ] {
+        let (_, result) = index
+            .search("books", json!({"query":query}), &Params::new(), false)
+            .unwrap();
+        assert_eq!(result["hits"]["total"]["value"], total, "{query}");
+    }
+}
+
+#[test]
+fn elastic_edge_constant_scores_and_empty_tokens() {
+    let index = books();
+    for boost in [0.0, 2.5] {
+        let q = json!({"constant_score":{"filter":{"bool":{"must":{"match":{"name":"one"}},"should":{"term":{"name":"never"}}}},"boost":boost}});
+        let (_, result) = index
+            .search("books", json!({"query":q}), &Params::new(), false)
+            .unwrap();
+        assert_eq!(result["hits"]["total"]["value"], 2);
+        for hit in result["hits"]["hits"].as_array().unwrap() {
+            assert_eq!(hit["_score"].as_f64(), Some(boost));
+        }
+    }
+    for kind in ["match", "match_phrase", "match_phrase_prefix"] {
+        for (zero, total) in [("all", 3), ("none", 0)] {
+            let (_, result) = index
+                .search(
+                    "books",
+                    json!({"query":{kind:{"name":{"query":"!!!","zero_terms_query":zero}}}}),
+                    &Params::new(),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(result["hits"]["total"]["value"], total);
+        }
+    }
+}
+
+#[test]
+fn example_multivalue_text_preserves_boundaries_and_tags() {
+    let mut cat = library();
+    let p = Params::new();
+    cat.dispatch(
+        "PUT",
+        "/library/_mapping",
+        &p,
+        br#"{"properties":{"tags":{"type":"keyword"}}}"#,
+    )
+    .unwrap();
+    cat.dispatch(
+        "PUT",
+        "/library/_doc/r",
+        &p,
+        br#"{"name":["green","peas"],"tags":["vegan","quick","quick"],"steps":[null,"simmer"]}"#,
+    )
+    .unwrap();
+    let index = &cat.indexes["library"];
+    for (q, total) in [
+        (
+            json!({"match":{"name":{"query":"green peas","operator":"and"}}}),
+            1,
+        ),
+        (json!({"match_phrase":{"name":"green peas"}}), 0),
+        (json!({"term":{"tags":"vegan"}}), 1),
+        (json!({"match":{"steps":"simmer"}}), 1),
+    ] {
+        let (_, r) = index
+            .search("library", json!({"query":q}), &p, false)
+            .unwrap();
+        assert_eq!(r["hits"]["total"]["value"], total, "{q}");
+    }
+    let (_, r) = index
+        .search(
+            "library",
+            json!({"aggs":{"by_tag":{"terms":{"field":"tags"}}}}),
+            &p,
+            false,
+        )
+        .unwrap();
+    assert_eq!(r["aggregations"]["by_tag"]["buckets"][0]["doc_count"], 1);
+    assert!(index
+        .search("library", json!({"sort":[{"tags":"asc"}]}), &p, false)
+        .is_err());
+    let (_, r) = index
+        .search(
+            "library",
+            json!({"query":{"range":{"tags":{"gte":"v","lt":"w"}}}}),
+            &p,
+            false,
+        )
+        .unwrap();
+    assert_eq!(r["hits"]["total"]["value"], 1);
+    assert!(cat
+        .dispatch("PUT", "/library/_doc/r", &p, br#"{"tags":["ok",1]}"#)
+        .is_err());
+}
+
+#[test]
+fn example_log_query_disjunction_includes_either_branch() {
+    let index = books();
+    let (_, r) = index
+        .search(
+            "books",
+            json!({"query":{"query_string":{"query":"one OR name:two"}}}),
+            &Params::new(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(r["hits"]["total"]["value"], 3);
+}

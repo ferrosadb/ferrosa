@@ -1589,9 +1589,12 @@ impl AccordStateMachine {
         &self,
         max_age: std::time::Duration,
     ) -> Option<OverdueEarlyApplies> {
+        // Comparing elapsed() inside the loop adds traversal time to later
+        // entries. Use one cutoff for both eligibility and oldest selection.
+        let now = std::time::Instant::now();
         let mut overdue: Option<OverdueEarlyApplies> = None;
         for (txn_id, early) in &self.early_applies {
-            let waited = early.since.elapsed();
+            let waited = now.saturating_duration_since(early.since);
             if waited < max_age {
                 continue;
             }
@@ -1601,7 +1604,7 @@ impl AccordStateMachine {
                 waited,
             });
             report.total += 1;
-            if waited > report.waited {
+            if waited > report.waited || (waited == report.waited && *txn_id < report.oldest) {
                 report.oldest = *txn_id;
                 report.waited = waited;
             }
@@ -2437,6 +2440,33 @@ mod tests {
 
     fn txn(src: u64, micros: u64) -> TxnId {
         TxnId::new(src, ts(micros))
+    }
+
+    #[test]
+    fn overdue_report_uses_one_clock_sample_for_the_whole_map() {
+        let (mut sm, _) = make_sm(1);
+        let since = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        for i in 1..=32 {
+            sm.early_applies.insert(
+                txn(2, i),
+                EarlyApply {
+                    since,
+                    writes: vec![],
+                },
+            );
+        }
+        let report = || sm.overdue_early_applies(std::time::Duration::ZERO).unwrap();
+        // Same clock tick: break ties by transaction ID, independent of hash order.
+        assert_eq!(report().oldest, txn(2, 1));
+        // With arrivals a nanosecond apart, the first visited entry must
+        // still win even if traversing the map takes longer than that.
+        let mut expected = None;
+        for (i, (id, early)) in sm.early_applies.iter_mut().enumerate() {
+            expected.get_or_insert(*id);
+            early.since += std::time::Duration::from_nanos(i as u64);
+        }
+        let report = sm.overdue_early_applies(std::time::Duration::ZERO).unwrap();
+        assert_eq!((report.total, Some(report.oldest)), (32, expected));
     }
 
     fn make_sm(node_id: u64) -> (AccordStateMachine, Arc<MockSyncWriter>) {

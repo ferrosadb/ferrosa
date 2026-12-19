@@ -58,6 +58,39 @@ BM25 reads field statistics before scoring. [Numeric aggregations](src/aggregati
 keep one accumulator per field. Terms spill sorted counts to temporary
 files, then merge equal keys before selecting the largest buckets.
 
+## How many clauses must match?
+
+The [query compiler](src/query.rs) resolves `minimum_should_match` once
+before the scan. With five optional clauses, `75%` requires three matches.
+`-25%` permits one miss and therefore requires four. The conditional rule
+`2<-25% 9<-3` requires every clause up to two, allows a quarter of the
+clauses to miss through nine, then allows three misses.
+
+A Boolean query containing only `should` clauses still requires a match
+when the threshold is zero. Add a required `filter` and those clauses
+become optional by default. A `constant_score` filter assigns the same
+boost to every match, including when that boost is zero.
+
+For analyzed text, `zero_terms_query: "all"` matches every document when
+analysis leaves no terms. The default matches none. Term, prefix and
+wildcard queries support ASCII case folding with `case_insensitive`.
+Backslashes quote wildcard characters. The [regression workload](../bench/nmbrs/README.md#query-regressions)
+checks these rules against Elasticsearch 8.19.0.
+
+## Searching a recipe
+
+The [recipe examples](../bench/nmbrs/README.md#application-workloads)
+store each ingredient as a separate string. An `and` match for two words
+can find one in each ingredient. A phrase match requires both words in the
+same ingredient. The reader analyzes one value at a time and counts each
+term once per document for document frequency. A terms aggregation counts
+a repeated tag once per recipe.
+
+Text and keyword arrays preserve their original order and nulls in
+`_source`. An empty array or an array containing only nulls does not satisfy
+`exists`. Sorting requires a single value. Use numeric preparation time
+for recipe pagination.
+
 ## Ingest a document
 
 Register a processor chain and select it on a single write or bulk request.
@@ -412,7 +445,7 @@ Clients requiring Elasticsearch product identification can reject the server.
   into memory. [Scale checks](../bench/nmbrs/README.md#search-scale) measure
   server RSS separately for loading, counting and ranking.
 - The supported mappings are flat. Date ranges compare strings in lexical
-  order. Sort supports one field. The query-string parser handles a subset
+  order. Sort supports one field. The query-string parser supports explicit `OR` between conjunctions and handles a subset
   of the syntax. Analyzer behavior and relevance scores can differ.
 - Search owns its document data. Existing CQL and SQL tables are outside
   the search catalog.

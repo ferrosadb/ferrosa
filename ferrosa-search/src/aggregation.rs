@@ -166,7 +166,17 @@ impl<'a> Plan<'a> {
                 continue;
             }
             if r.kind == "terms" {
-                r.terms.push(v)?;
+                if let Some(values) = v.as_array() {
+                    // Bucket counts are per document. Borrow keys for this row only.
+                    let mut seen = BTreeSet::new();
+                    for item in values {
+                        if item.as_str().is_some_and(|text| seen.insert(text)) {
+                            r.terms.push(item)?;
+                        }
+                    }
+                } else {
+                    r.terms.push(v)?;
+                }
                 continue;
             }
             let x = v

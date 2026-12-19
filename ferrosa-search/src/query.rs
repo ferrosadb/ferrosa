@@ -83,6 +83,20 @@ fn clauses(v: &V) -> &[V] {
 }
 
 fn string_query(s: &str, fields: Vec<String>) -> Result<V> {
+    if s.contains(" OR ") {
+        if s.matches(" OR ").count() >= 64 {
+            return Err(bad("too many query terms"));
+        }
+        let choices = s
+            .split(" OR ")
+            .map(|part| conjunction(part, &fields))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(json!({"bool":{"should":choices}}));
+    }
+    conjunction(s, &fields)
+}
+
+fn conjunction(s: &str, fields: &[String]) -> Result<V> {
     if s.matches(" AND ").count() + s.matches(" +").count() >= 64 {
         return Err(bad("too many query terms"));
     }
@@ -107,6 +121,82 @@ fn string_query(s: &str, fields: Vec<String>) -> Result<V> {
     Ok(json!({"bool":{"must":must}}))
 }
 
+// Resolve once per query. A negative percentage subtracts the rounded-down
+// number of allowed misses, so -25% and 75% differ for five clauses.
+fn minimum_should_match(spec: Option<&V>, count: usize) -> Result<usize> {
+    let invalid = || parse("invalid minimum_should_match");
+    let Some(spec) = spec else { return Ok(0) };
+    let count = count as i64;
+    let apply = |n: i32, percent: bool| {
+        let n = i64::from(n);
+        let amount = if percent { count * n / 100 } else { n };
+        (if n < 0 { count + amount } else { amount }).max(0) as usize
+    };
+    if let Some(n) = spec.as_i64() {
+        return Ok(apply(i32::try_from(n).map_err(|_| invalid())?, false));
+    }
+    let text = required(spec)?.trim();
+    let threshold = |rule: &str| -> Result<usize> {
+        let raw = rule.strip_suffix('%');
+        let n = raw.unwrap_or(rule).parse::<i32>().map_err(|_| invalid())?;
+        Ok(apply(n, raw.is_some()))
+    };
+    if !text.contains('<') {
+        return threshold(text);
+    }
+    let mut minimum = count as usize;
+    for condition in text.split_whitespace() {
+        let (limit, rule) = condition.split_once('<').ok_or_else(invalid)?;
+        let limit = limit.parse::<u32>().map_err(|_| invalid())?;
+        let target = threshold(rule)?;
+        if count > i64::from(limit) {
+            minimum = target;
+        }
+    }
+    Ok(minimum)
+}
+
+// Translate wildcard syntax once. Backslashes quote the next character,
+// and a question mark consumes one Unicode scalar, including a newline.
+fn term_pattern(kind: &str, input: &str, insensitive: bool) -> Result<Regex> {
+    let mut pattern = String::from(r"\A");
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        let literal = match (kind, c) {
+            ("wildcard", '*') => {
+                pattern.push_str(".*");
+                continue;
+            }
+            ("wildcard", '?') => {
+                pattern.push('.');
+                continue;
+            }
+            ("wildcard", '\\') => chars.next().unwrap_or('\\'),
+            _ => c,
+        };
+        if insensitive && literal.is_ascii_alphabetic() {
+            pattern.extend([
+                '[',
+                literal.to_ascii_lowercase(),
+                literal.to_ascii_uppercase(),
+                ']',
+            ]);
+        } else {
+            if r"\.+*?()|[]{}^$".contains(literal) {
+                pattern.push('\\');
+            }
+            pattern.push(literal);
+        }
+    }
+    if kind != "prefix" {
+        pattern.push_str(r"\z");
+    }
+    regex::RegexBuilder::new(&pattern)
+        .dot_matches_new_line(true)
+        .build()
+        .map_err(|_| parse("invalid pattern"))
+}
+
 struct Compiler<'a> {
     index: &'a Index,
     highlights: BTreeMap<String, BTreeSet<String>>,
@@ -129,6 +219,25 @@ impl<'a> Compiler<'a> {
         match kind {
             "match_all" => return Ok(filter(|_, _| true)),
             "match_none" => return Ok(filter(|_, _| false)),
+            "constant_score" => {
+                if object(arg)?
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "filter" | "boost"))
+                {
+                    return Err(parse("unknown constant_score option"));
+                }
+                let boost = match arg.get("boost") {
+                    None => 1.0,
+                    Some(n) => n
+                        .as_f64()
+                        .filter(|v| *v >= 0.0 && *v <= f64::from(f32::MAX))
+                        .ok_or_else(|| parse("invalid constant_score boost"))?,
+                };
+                let predicate = self.compile(&arg["filter"])?;
+                return Ok(Box::new(move |id, source| {
+                    predicate(id, source).map(|_| boost)
+                }));
+            }
             "bool" => {
                 let mut group = |k: &str| {
                     clauses(&arg[k])
@@ -140,15 +249,9 @@ impl<'a> Compiler<'a> {
                 let filters = group("filter")?;
                 let excluded = group("must_not")?;
                 let should = group("should")?;
-                let minimum = match arg.get("minimum_should_match") {
-                    Some(x) => x
-                        .as_u64()
-                        .ok_or_else(|| bad("minimum_should_match must be a number"))?
-                        as usize,
-                    None => {
-                        usize::from(!should.is_empty() && must.is_empty() && filters.is_empty())
-                    }
-                };
+                let pure = !should.is_empty() && must.is_empty() && filters.is_empty();
+                let minimum = minimum_should_match(arg.get("minimum_should_match"), should.len())?
+                    .max(usize::from(pure));
                 for field in object(arg)?.keys() {
                     if !matches!(
                         field.as_str(),
@@ -186,7 +289,9 @@ impl<'a> Compiler<'a> {
             }
             "exists" => {
                 let f = required(&arg["field"])?.to_owned();
-                return Ok(filter(move |_, s| !s[&f].is_null()));
+                return Ok(filter(move |_, s| {
+                    clauses(&s[&f]).iter().any(|v| !v.is_null())
+                }));
             }
             "multi_match" | "query_string" | "simple_query_string" => {
                 let fields = if let Some(fields) = arg.get("fields") {
@@ -223,11 +328,19 @@ impl<'a> Compiler<'a> {
                 let text = required(value.get("query").unwrap_or(value))?;
                 if !text_field {
                     let text = text.to_owned();
-                    return Ok(filter(move |_, s| s[&field] == text));
+                    return Ok(filter(move |_, s| {
+                        clauses(&s[&field]).iter().any(|v| *v == text)
+                    }));
                 }
+                let match_empty = match value.get("zero_terms_query") {
+                    None => false,
+                    Some(v) if v == "none" => false,
+                    Some(v) if v == "all" => true,
+                    _ => return Err(parse("invalid zero_terms_query")),
+                };
                 let words = tokens(text);
                 if words.is_empty() {
-                    return Ok(filter(|_, _| false));
+                    return Ok(filter(move |_, _| match_empty));
                 }
                 if words.len() > 64 {
                     return Err(bad("too many search terms"));
@@ -243,6 +356,12 @@ impl<'a> Compiler<'a> {
                     Some("OR" | "or") | None => false,
                     _ => return Err(bad("unsupported match operator")),
                 };
+                // A single analyzed token is a term, with no optional clauses.
+                let minimum = if phrase || all || words.len() == 1 {
+                    words.len()
+                } else {
+                    minimum_should_match(value.get("minimum_should_match"), words.len())?.max(1)
+                };
                 let mut df = vec![0u64; words.len()];
                 let (mut n, mut length) = (0u64, 0usize);
                 for entry in self.index.rows() {
@@ -250,68 +369,88 @@ impl<'a> Compiler<'a> {
                     let Some(d) = entry.doc().source.as_ref() else {
                         continue;
                     };
-                    if let Some(raw) = d[&field].as_str() {
+                    // Count each term once per document regardless of how many
+                    // values contain it. The compiler caps queries at 64 tokens.
+                    let mut seen = 0u64;
+                    let mut present = false;
+                    for raw in clauses(&d[&field]).iter().filter_map(V::as_str) {
                         let terms = tokens(raw);
-                        n += 1;
+                        present = true;
                         length += terms.len();
                         for (i, w) in words.iter().enumerate() {
-                            df[i] += u64::from(terms.contains(w))
+                            let bit = 1u64 << i;
+                            if seen & bit == 0 && terms.contains(w) {
+                                df[i] += 1;
+                                seen |= bit;
+                            }
                         }
                     }
+                    n += u64::from(present);
                 }
                 let avg = length as f64 / n.max(1) as f64;
                 Ok(Box::new(move |_, s| {
-                    let terms = tokens(s[&field].as_str()?);
-                    if phrase
-                        && !terms.windows(words.len()).any(|window| {
-                            window.iter().zip(&words).enumerate().all(|(i, (v, w))| {
-                                if prefix && i + 1 == words.len() {
-                                    v.starts_with(w)
-                                } else {
-                                    v == w
-                                }
+                    let mut frequencies = [0u32; 64];
+                    let mut field_len = 0;
+                    let mut phrase_found = false;
+                    for raw in clauses(&s[&field]).iter().filter_map(V::as_str) {
+                        let terms = tokens(raw);
+                        field_len += terms.len() as u32;
+                        for (i, w) in words.iter().enumerate() {
+                            frequencies[i] += terms.iter().filter(|t| *t == w).count() as u32;
+                        }
+                        // A phrase cannot cross from one ingredient to another.
+                        if phrase
+                            && terms.windows(words.len()).any(|window| {
+                                window.iter().zip(&words).enumerate().all(|(i, (v, w))| {
+                                    if prefix && i + 1 == words.len() {
+                                        v.starts_with(w)
+                                    } else {
+                                        v == w
+                                    }
+                                })
                             })
-                        })
-                    {
+                        {
+                            phrase_found = true;
+                        }
+                    }
+                    if phrase && !phrase_found {
                         return None;
                     }
                     let mut score = 0.;
-                    for (i, w) in words.iter().enumerate() {
-                        let tf = terms.iter().filter(|t| *t == w).count() as u32;
-                        if tf == 0 && all {
-                            return None;
-                        }
-                        score += bm25_score(
-                            tf,
-                            df[i],
-                            n,
-                            terms.len() as u32,
-                            avg,
-                            &Bm25Params::default(),
-                        );
+                    let mut matched = 0;
+                    for (&tf, &frequency) in frequencies.iter().zip(&df) {
+                        matched += usize::from(tf > 0);
+                        score +=
+                            bm25_score(tf, frequency, n, field_len, avg, &Bm25Params::default());
                     }
-                    (score > 0. || phrase).then_some(score)
+                    (matched >= minimum || phrase).then_some(score)
                 }))
             }
             "term" | "terms" | "prefix" | "wildcard" => {
-                let wanted = if kind == "terms" {
+                let insensitive = value
+                    .get("case_insensitive")
+                    .map(|flag| {
+                        flag.as_bool()
+                            .ok_or_else(|| parse("case_insensitive must be boolean"))
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
+                let pattern =
+                    if matches!(kind, "wildcard" | "prefix") || (kind == "term" && insensitive) {
+                        let input = value
+                            .get("value")
+                            .or_else(|| value.get(kind))
+                            .unwrap_or(value);
+                        Some(term_pattern(kind, required(input)?, insensitive)?)
+                    } else {
+                        None
+                    };
+                let wanted = if pattern.is_some() {
+                    Vec::new()
+                } else if kind == "terms" {
                     array(value)?.clone()
                 } else {
                     vec![value.get("value").unwrap_or(value).clone()]
-                };
-                let pattern = if matches!(kind, "wildcard" | "prefix") {
-                    let s = required(&wanted[0])?;
-                    let pat = if kind == "prefix" {
-                        format!("^{}", regex::escape(s))
-                    } else {
-                        format!(
-                            "^{}$",
-                            regex::escape(s).replace(r"\*", ".*").replace(r"\?", ".")
-                        )
-                    };
-                    Some(Regex::new(&pat).map_err(|_| parse("invalid pattern"))?)
-                } else {
-                    None
                 };
                 Ok(filter(move |_, s| {
                     let v = &s[&field];
@@ -322,12 +461,14 @@ impl<'a> Compiler<'a> {
                             wanted.contains(v)
                         }
                     };
-                    if text_field {
-                        v.as_str()
-                            .is_some_and(|t| tokens(t).iter().any(|word| test(&json!(word))))
-                    } else {
-                        !v.is_null() && test(v)
-                    }
+                    clauses(v).iter().any(|v| {
+                        if text_field {
+                            v.as_str()
+                                .is_some_and(|t| tokens(t).iter().any(|word| test(&json!(word))))
+                        } else {
+                            !v.is_null() && test(v)
+                        }
+                    })
                 }))
             }
             "range" => {
@@ -339,17 +480,18 @@ impl<'a> Compiler<'a> {
                     return Err(parse("unknown range bound"));
                 }
                 Ok(filter(move |_, s| {
-                    let v = &s[&field];
-                    !v.is_null()
-                        && bounds.iter().all(|(op, b)| {
-                            let order = cmp(v, b);
-                            match op.as_str() {
-                                "lt" => order.is_lt(),
-                                "lte" => order.is_le(),
-                                "gt" => order.is_gt(),
-                                _ => order.is_ge(),
-                            }
-                        })
+                    clauses(&s[&field]).iter().any(|v| {
+                        !v.is_null()
+                            && bounds.iter().all(|(op, b)| {
+                                let order = cmp(v, b);
+                                match op.as_str() {
+                                    "lt" => order.is_lt(),
+                                    "lte" => order.is_le(),
+                                    "gt" => order.is_gt(),
+                                    _ => order.is_ge(),
+                                }
+                            })
+                    })
                 }))
             }
             _ => Err(parse("unknown query")),
@@ -561,6 +703,9 @@ impl Index {
             total += 1;
             if count {
                 continue;
+            }
+            if order.is_some_and(|(field, _)| hit.source()[field].is_array()) {
+                return Err(bad("sorting on a multi-valued field is unsupported"));
             }
             aggs.observe(hit.source())?;
             if size == 0 {
