@@ -41,6 +41,101 @@ stores each document and mapping in a separate row in
 Each index has a separate document partition. A new field and the document
 that introduced it commit together.
 
+## Ingest a document
+
+Register a processor chain and select it on a single write or bulk request.
+
+```http
+PUT /_ingest/pipeline/names
+{"processors":[{"lowercase":{"field":"name"}}]}
+
+PUT /books/_doc/42?pipeline=names
+{"name":"RIVER"}
+```
+
+[Pipeline execution](src/ingest.rs) runs before mapping validation. A bulk
+request reuses one compiled chain. The same chain handles
+`POST /_ingest/pipeline/names/_simulate` with a `docs` array of objects
+containing `_source`. The current subset supports flat fields, lowercase,
+uppercase, remove and a single named WORD or INT Grok capture. Unknown
+processors fail registration. A chain has at most 32 processors.
+
+## Connector jobs and search tasks
+
+`PUT /_connector/feed` creates a connector definition. Posting
+`{"id":"feed"}` to `/_connector/_sync_job` queues a run. An external worker
+claims it with `PUT /_connector/_sync_job/{id}/_claim` and a
+`worker_hostname`. A second claim conflicts. A cancellation request
+can cancel pending work or mark a running job as canceling. The current
+adapter accepts counters, check-ins and failure reports. It does not
+fetch remote content or autonomously finish a run.
+
+[Connector records](src/connectors.rs) and pipelines occupy a reserved
+partition. The authenticated role owns each record. Search still requires
+superuser access. The coordinator reads this partition for service requests
+and writes that specify a pipeline. A connector cannot be deleted while
+it has job records. Delete terminal jobs first.
+
+## Schedule a connector
+
+```http
+PUT /_connector/feed/_scheduling
+{"scheduling":{"full":{"enabled":true,"interval":"0 */5 * * * ?"}}}
+```
+
+Schedules require enforced authentication and a superuser login.
+The listener checks the schedule each UTC minute. The example queues a
+full sync every five minutes. The first field fixes seconds at zero.
+The [clock](../ferrosa-jobs/README.md#connector-clock) also accepts
+`*/5 * * * *`. Disable the schedule by sending the same interval with
+`enabled` set to false. Existing jobs retain their state.
+
+Each tick checks the owner's current login and superuser privileges.
+An active job suppresses overlap. After downtime, the latest elapsed
+minute produces one catch-up job. The coordinator submits the new row
+and schedule cursor together. A read-only pair member cannot enqueue it.
+
+## Query a one-off task
+
+```http
+POST /_reindex?wait_for_completion=false
+{"source":{"index":"books"},"dest":{"index":"books-copy"}}
+```
+
+The response contains a `task` ID. Pass that value to `GET /_tasks/{id}`.
+A pending task reports `completed: false`. After settlement, inspect
+`response` or `error`. `GET /_tasks` and `GET /_cat/tasks?format=json`
+list the caller’s active rows. A completed row stays queryable by ID
+until its owner deletes it with `DELETE /_tasks/{id}`.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API
+    participant Ledger
+    participant Worker
+    Client->>API: Submit background reindex
+    API->>Ledger: Store pending task
+    Ledger-->>API: Commit acknowledged
+    API-->>Client: Task ID
+    Worker->>Ledger: Read pending task and source
+    Worker->>Ledger: Submit destination and result together
+    Client->>API: Poll task by ID
+    API->>Ledger: Read owned task
+    API-->>Client: Status and result
+```
+
+[Execution](src/tasks.rs) uses the same [reindex](src/query.rs) as
+the inline request. Omitting the parameter or setting it to true runs
+inline. A listener admits four background requests. Each role can keep
+256 task rows within the shared storage budget. Cancellation can win
+before commit. A committed write cannot be undone by cancellation.
+
+A client disconnect leaves the worker running. An interrupted node may
+leave a pending row without a worker. Check the destination before
+retrying an uncertain write. Automatic recovery of unfinished tasks is
+pending. The current `_async_search` route returns a completed response.
+
 ## Batch writes and retries
 
 The [NDJSON reader](src/documents.rs) consumes one header and its payload
@@ -81,6 +176,20 @@ marks matching documents as deleted. An update writes new versions without
 running scripts. Reindexing copies live documents and mappings to a new
 index. It leaves aliases on the source.
 
+## Run a WASM batch
+
+`POST /_jobs/_run` is a Ferrosa extension. It requires enforced authentication
+and a login role with superuser privileges. Send a JSON object with `wasm`
+containing a hex-encoded core WebAssembly binary and `records` containing
+an array. Poll the returned task ID using the same role. A successful
+response contains the emitted array in `response.records`.
+
+The [guest ABI](../ferrosa-udf/README.md#one-off-job-abi) accepts at most
+256 records and 16 KiB of encoded input or output. An optional `connector`
+ID binds a single read of the caller's connector name, ID and target index.
+Guests cannot open sockets, select another connector or access credentials.
+A module that needs external side effects requires a separate host adapter.
+
 ## Request admission
 
 The listener authenticates each request. Search checks superuser status and
@@ -100,6 +209,22 @@ partition key. The [coordinator](src/cluster.rs) asks the write path for
 the replicas responsible for that token. The [response](src/discovery.rs)
 describes one logical shard. Its first copy carries the primary label.
 In a Raft deployment that label does not confer write authority.
+
+## Inspect work on one node
+
+`GET /_cat/thread_pool/*?format=json` lists registered blocking pools on
+the receiving node. Select pools by name or comma-separated patterns with
+`*`. The [pool counters](../ferrosa-common/README.md#blocking-pool-counters)
+report admission capacity as `size`, permits held as `active` and callers
+waiting for a permit as `queue`. A permit holder may still be waiting
+for a runtime thread. The response omits unavailable rejection counts.
+
+`GET /_nodes/_local/usage/rest_actions` counts authorized attempts since
+the listener started. The [action table](src/usage.rs) covers document
+operations, bulk, count, search, point-in-time open and close, and both
+local diagnostics. The counters include failed attempts and omit raw paths,
+document IDs and query strings. A request to `/_nodes/_local/usage/_all`
+returns the same supported counters.
 
 ## Page through a stable index
 
@@ -156,10 +281,14 @@ An explicit `X-Ferrosa-Consistency: ONE` on the pair primary allows a write
 without a second acknowledgement. A failure can then lose the unreplicated write.
 
 In a cluster, Raft elects the schema leader. The request coordinator takes
-an Accord snapshot, reads the partitions and stages changes. Accord checks
-the read set at commit. After a confirmed abort the coordinator waits a
-randomized interval and reads fresh versions. It returns HTTP 409 after eight conflicted attempts.
-An uncertain outcome returns HTTP 503 without an automatic retry.
+an Accord snapshot, reads the partitions and stages changes. Each write
+registers the snapshot barrier and commit marker alongside its data keys.
+A later snapshot waits for earlier writes to apply.
+
+Accord checks the read set at commit. After a confirmed abort the coordinator
+waits a randomized interval and reads fresh versions. It returns HTTP 409
+after eight conflicted attempts. An uncertain outcome returns HTTP 503
+without an automatic retry.
 
 ### Two data centers
 
@@ -254,7 +383,7 @@ Clients requiring Elasticsearch product identification can reject the server.
 
 ## Workspace connections
 
-- **Direct dependencies** · [ferrosa-cluster](../ferrosa-cluster/README.md), [ferrosa-session](../ferrosa-session/README.md), [ferrosa-common](../ferrosa-common/README.md), [ferrosa-index](../ferrosa-index/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-sstable](../ferrosa-sstable/README.md), [ferrosa-storage](../ferrosa-storage/README.md)
+- **Direct dependencies** · [ferrosa-udf](../ferrosa-udf/README.md), [ferrosa-jobs](../ferrosa-jobs/README.md), [ferrosa-cluster](../ferrosa-cluster/README.md), [ferrosa-session](../ferrosa-session/README.md), [ferrosa-common](../ferrosa-common/README.md), [ferrosa-index](../ferrosa-index/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-sstable](../ferrosa-sstable/README.md), [ferrosa-storage](../ferrosa-storage/README.md)
 - **Used by** · [ferrosa](../ferrosa/README.md)
 
 Next · [From a triple pattern to bindings](../ferrosa-sparql/README.md)

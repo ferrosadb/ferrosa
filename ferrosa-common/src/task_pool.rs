@@ -269,7 +269,8 @@ pub struct BlockingPoolStats {
 
 /// Admission counters for every blocking pool used so far, sorted by name.
 pub fn blocking_pool_stats() -> Vec<BlockingPoolStats> {
-    let mut stats: Vec<BlockingPoolStats> = lock_registry()
+    let mut stats: Vec<BlockingPoolStats> = admission_snapshot()
+        .load()
         .values()
         .map(|admission| admission.stats())
         .collect();
@@ -1007,6 +1008,12 @@ mod tests {
                 requested: 5,
             })
         );
+        let before = SNAPSHOT_VISITS.get();
         assert!(blocking_pool_stats().iter().any(|s| s.name == POOL));
+        assert_eq!(
+            SNAPSHOT_VISITS.get(),
+            before + 1,
+            "metrics must read the published map"
+        );
     }
 }

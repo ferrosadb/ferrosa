@@ -36,6 +36,13 @@ services. The web endpoint can report a failed listener while other protocols
 still accept connections. Check [supervision](src/supervisor.rs) if maintenance
 stops making progress.
 
+## Search workers
+
+The server passes the graph listener's authentication mode to
+[search](../ferrosa-search/README.md#run-a-wasm-batch). A listener that
+skips authentication cannot run WASM jobs. Background reindexing uses the
+existing search coordinator and persists its result for lookup by task ID.
+
 ## Workspace connections
 
 - **Direct dependencies** · [ferrosa-cdc](../ferrosa-cdc/README.md), [ferrosa-cluster](../ferrosa-cluster/README.md), [ferrosa-common](../ferrosa-common/README.md), [ferrosa-cql](../ferrosa-cql/README.md), [ferrosa-flight](../ferrosa-flight/README.md), [ferrosa-graph](../ferrosa-graph/README.md), [ferrosa-jsonb](../ferrosa-jsonb/README.md), [ferrosa-net](../ferrosa-net/README.md), [ferrosa-postgres](../ferrosa-postgres/README.md), [ferrosa-sched](../ferrosa-sched/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-session](../ferrosa-session/README.md), [ferrosa-sparql](../ferrosa-sparql/README.md), [ferrosa-sstable](../ferrosa-sstable/README.md), [ferrosa-storage](../ferrosa-storage/README.md), [ferrosa-udf](../ferrosa-udf/README.md), [ferrosa-search](../ferrosa-search/README.md)
