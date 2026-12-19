@@ -281,10 +281,14 @@ An explicit `X-Ferrosa-Consistency: ONE` on the pair primary allows a write
 without a second acknowledgement. A failure can then lose the unreplicated write.
 
 In a cluster, Raft elects the schema leader. The request coordinator takes
-an Accord snapshot, reads the partitions and stages changes. Accord checks
-the read set at commit. After a confirmed abort the coordinator waits a
-randomized interval and reads fresh versions. It returns HTTP 409 after eight conflicted attempts.
-An uncertain outcome returns HTTP 503 without an automatic retry.
+an Accord snapshot, reads the partitions and stages changes. Each write
+registers the snapshot barrier and commit marker alongside its data keys.
+A later snapshot waits for earlier writes to apply.
+
+Accord checks the read set at commit. After a confirmed abort the coordinator
+waits a randomized interval and reads fresh versions. It returns HTTP 409
+after eight conflicted attempts. An uncertain outcome returns HTTP 503
+without an automatic retry.
 
 ### Two data centers
 

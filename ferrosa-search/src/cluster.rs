@@ -31,6 +31,11 @@ use ferrosa_storage::{
     TableId,
 };
 
+const SNAPSHOT_KEYS: [&[u8]; 2] = [
+    ferrosa_storage::accord::conflict_index::POSTGRES_TRANSACTION_BARRIER_KEY,
+    ferrosa_storage::accord::conflict_index::POSTGRES_TRANSACTION_MARKER_KEY,
+];
+
 const KS: &str = "ferrosa_search";
 const TABLE: &str = "records_v1";
 
@@ -205,22 +210,33 @@ fn mutations(pending: store::Pending, layout: Arc<ColumnLayout>) -> Vec<Mutation
 }
 
 fn encode(batch: Vec<Mutation>) -> Result<Vec<TransactionWrite>> {
-    batch
-        .into_iter()
-        .map(|m| {
-            let mut mutation = Vec::new();
-            let layout = m
-                .layout
-                .as_ref()
-                .ok_or_else(|| internal("missing mutation layout"))?;
-            m.serialize_with_layout_into(layout, &mut mutation);
-            Ok(TransactionWrite {
-                keyspace: KS.into(),
-                key: m.key.key.into_bytes(),
-                mutation,
-            })
-        })
-        .collect()
+    if batch.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut writes = Vec::with_capacity(batch.len() + SNAPSHOT_KEYS.len());
+    for m in batch {
+        let mut mutation = Vec::new();
+        let layout = m
+            .layout
+            .as_ref()
+            .ok_or_else(|| internal("missing mutation layout"))?;
+        m.serialize_with_layout_into(layout, &mut mutation);
+        writes.push(TransactionWrite {
+            keyspace: KS.into(),
+            key: m.key.key.into_bytes(),
+            mutation,
+        });
+    }
+    // Match the staged SQL commit path. A later snapshot must wait for
+    // pending writes to apply before reading the partitions at quorum.
+    for key in SNAPSHOT_KEYS {
+        writes.push(TransactionWrite {
+            keyspace: KS.into(),
+            key: key.to_vec(),
+            mutation: Vec::new(),
+        });
+    }
+    Ok(writes)
 }
 
 // Accord validates the whole read set at commit, including the catalog
@@ -549,11 +565,9 @@ pub async fn execute(
         (Arc::clone(&path), None, nodes)
     };
     if committer.is_some() {
-        check_key(
-            &path,
-            &strategy,
-            ferrosa_storage::accord::conflict_index::POSTGRES_TRANSACTION_BARRIER_KEY,
-        )?;
+        for key in SNAPSHOT_KEYS {
+            check_key(&path, &strategy, key)?;
+        }
     }
     let special = match route.split_once('/') {
         Some((index, op))
@@ -866,6 +880,37 @@ mod tests {
         raft::{NodeInfo, NodeState},
         ring::TokenRing,
     };
+
+    #[test]
+    fn search_writes_join_snapshot_barrier() {
+        use ferrosa_storage::accord::conflict_index::{
+            POSTGRES_TRANSACTION_BARRIER_KEY, POSTGRES_TRANSACTION_MARKER_KEY,
+        };
+        let key = routing_key(Some("places"));
+        let mut mutation = Mutation::new(
+            KS.into(),
+            TABLE.into(),
+            DecoratedKey::new(PartitionKey::new(key)),
+            vec![],
+            1,
+        );
+        mutation.layout = Some(Arc::new(
+            ColumnLayout::from_schema(&table().to_storage_schema()).unwrap(),
+        ));
+        let writes = encode(vec![mutation]).unwrap();
+        assert_eq!(writes.len(), 3);
+        assert_eq!(writes[0].key, routing_key(Some("places")));
+        assert!(!writes[0].mutation.is_empty());
+        for (entry, key) in writes[1..].iter().zip([
+            POSTGRES_TRANSACTION_BARRIER_KEY,
+            POSTGRES_TRANSACTION_MARKER_KEY,
+        ]) {
+            assert_eq!(entry.keyspace, KS);
+            assert_eq!(entry.key, key);
+            assert!(entry.mutation.is_empty());
+        }
+        assert!(encode(vec![]).unwrap().is_empty());
+    }
 
     #[test]
     fn cross_dc_search_requires_the_full_placement_for_each_partition() {
