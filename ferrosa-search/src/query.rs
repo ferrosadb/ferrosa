@@ -613,10 +613,16 @@ impl Index {
                     | "highlight"
                     | "aggs"
                     | "aggregations"
+                    | "track_total_hits"
             ) {
                 return Err(bad("unsupported search option"));
             }
         }
+        let track_total = match body.get("track_total_hits") {
+            None => true,
+            Some(V::Bool(enabled)) if !count => *enabled,
+            _ => return Err(bad("track_total_hits requires a boolean on search")),
+        };
         if let Some(q) = p.get("q") {
             body["query"] = json!({"query_string":{"query":q}})
         }
@@ -700,7 +706,9 @@ impl Index {
             let Some(hit) = candidate(ordinal, row?, &predicate, order, by_doc) else {
                 continue;
             };
-            total += 1;
+            if track_total {
+                total += 1;
+            }
             if count {
                 continue;
             }
@@ -797,7 +805,10 @@ impl Index {
             charge(&mut budget, &item)?;
             items.push(item);
         }
-        result["hits"] = json!({"total":{"value":total,"relation":"eq"},"max_score":max});
+        result["hits"] = json!({"max_score":max});
+        if track_total {
+            result["hits"]["total"] = json!({"value":total,"relation":"eq"});
+        }
         result["hits"]["hits"] = V::Array(items);
         result["took"] = json!(start.elapsed().as_millis());
         ok(result)

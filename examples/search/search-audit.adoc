@@ -1,0 +1,660 @@
+= Trace sign-ins and process changes
+:icons: font
+:docinfo: shared
+:nofooter:
+:toc:
+:toclevels: 2
+
+
+Start with failed sign-ins, then look for new programs and network activity. Each section uses its own event stream.
+
+link:search.html[Set up Search] first. Use the same terminal so +$base+ stays set. curl prompts for the local administrator password.
+
+== Compare failed and successful sign-ins
+
+The first address has two failed attempts and a success. The external sign-in query excludes the fixture’s internal label. The last query checks a list of addresses across all times.
+
+// request: cef-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-cef" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "sourceAddress": {
+        "type": "keyword"
+      },
+      "categoryBehaviour": {
+        "type": "keyword"
+      },
+      "user": {
+        "type": "keyword"
+      },
+      "at": {
+        "type": "date"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: cef-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-cef/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"sourceAddress":"192.0.2.1","categoryBehaviour":"failure","user":"lee","at":"2026-01-01T11:59:00Z"}
+{"index":{"_id":"2"}}
+{"sourceAddress":"192.0.2.1","categoryBehaviour":"failure","user":"sam","at":"2026-01-01T11:59:59Z"}
+{"index":{"_id":"3"}}
+{"sourceAddress":"192.0.2.1","categoryBehaviour":"success","user":"sam","at":"2026-01-01T11:59:59Z"}
+{"index":{"_id":"4"}}
+{"sourceAddress":"internal","categoryBehaviour":"success","user":"lee","at":"2026-01-01T11:59:00Z"}
+{"index":{"_id":"5"}}
+{"sourceAddress":"192.0.2.2","categoryBehaviour":"failure","user":"kim","at":"2026-01-01T11:58:59Z"}
+'
+----
+
+HTTP 200. 5 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: cef-query-failed
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-cef/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "at": {
+              "gte": "2026-01-01T11:59:00Z",
+              "lt": "2026-01-01T12:00:00Z"
+            }
+          }
+        },
+        {
+          "term": {
+            "categoryBehaviour": "failure"
+          }
+        }
+      ]
+    }
+  },
+  "aggs": {
+    "sources": {
+      "terms": {
+        "field": "sourceAddress"
+      }
+    },
+    "users": {
+      "terms": {
+        "field": "user"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **sources** — 192.0.2.1 (2). **users** — lee (1), sam (1).
+// end request
+
+// request: cef-query-external
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-cef/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "at": {
+              "gte": "2026-01-01T11:59:00Z",
+              "lt": "2026-01-01T12:00:00Z"
+            }
+          }
+        },
+        {
+          "term": {
+            "categoryBehaviour": "success"
+          }
+        }
+      ],
+      "must_not": [
+        {
+          "term": {
+            "sourceAddress": "internal"
+          }
+        }
+      ]
+    }
+  }
+}'
+----
+
+HTTP 200. IDs 3. Total matches 1.
+// end request
+
+// request: cef-query-indicator
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-cef/_search" \
+  --json '{"query": {"terms": {"sourceAddress": ["192.0.2.2", "192.0.2.9"]}}}'
+----
+
+HTTP 200. IDs 5. Total matches 1.
+// end request
+
+== Count connections by port and domain
+
+Two connections use port 80 and one uses 443. Count them for one direction of traffic. The DNS query drops the excluded domain before counting.
+
+// request: connections-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-connections" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "source_dest": {
+        "type": "keyword"
+      },
+      "port": {
+        "type": "integer"
+      },
+      "domain": {
+        "type": "keyword"
+      },
+      "at": {
+        "type": "date"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: connections-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-connections/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"source_dest":"a-b","port":80,"domain":"one.example","at":"2026-01-01T11:59:00Z"}
+{"index":{"_id":"2"}}
+{"source_dest":"a-b","port":80,"domain":"one.example","at":"2026-01-01T11:59:59Z"}
+{"index":{"_id":"3"}}
+{"source_dest":"a-b","port":443,"domain":"two.example","at":"2026-01-01T11:59:59Z"}
+{"index":{"_id":"4"}}
+{"source_dest":"b-a","port":53,"domain":"excluded.example","at":"2026-01-01T11:59:00Z"}
+{"index":{"_id":"5"}}
+{"source_dest":"a-b","port":22,"domain":"old.example","at":"2026-01-01T11:58:59Z"}
+'
+----
+
+HTTP 200. 5 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: connections-query-ports
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-connections/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "at": {
+              "gte": "2026-01-01T11:59:00Z",
+              "lt": "2026-01-01T12:00:00Z"
+            }
+          }
+        },
+        {
+          "term": {
+            "source_dest": "a-b"
+          }
+        }
+      ]
+    }
+  },
+  "aggs": {
+    "ports": {
+      "terms": {
+        "field": "port"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **ports** — 80 (2), 443 (1).
+// end request
+
+// request: connections-query-domains
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-connections/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "at": {
+              "gte": "2026-01-01T11:59:00Z",
+              "lt": "2026-01-01T12:00:00Z"
+            }
+          }
+        }
+      ],
+      "must_not": [
+        {
+          "terms": {
+            "domain": [
+              "excluded.example"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "aggs": {
+    "hostnames": {
+      "terms": {
+        "field": "domain"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **hostnames** — one.example (2), two.example (1).
+// end request
+
+== Identify a new process
+
+Compare process names in the previous window with starts during the minute. Exclude the known reader process to isolate editor. The last two searches group a user’s hosts and account changes.
+
+// request: audit-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-audit" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "user": {
+        "type": "keyword"
+      },
+      "event_type": {
+        "type": "keyword"
+      },
+      "process": {
+        "type": "keyword"
+      },
+      "host": {
+        "type": "keyword"
+      },
+      "at": {
+        "type": "date"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: audit-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-audit/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"user":"al","event_type":"start","process":"reader","host":"one","at":"2026-01-01T11:58:59Z"}
+{"index":{"_id":"2"}}
+{"user":"al","event_type":"start","process":"reader","host":"two","at":"2026-01-01T11:59:00Z"}
+{"index":{"_id":"3"}}
+{"user":"al","event_type":"start","process":"editor","host":"one","at":"2026-01-01T11:59:59Z"}
+{"index":{"_id":"4"}}
+{"user":"bo","event_type":"add","process":null,"host":"two","at":"2026-01-01T11:59:59Z"}
+{"index":{"_id":"5"}}
+{"user":"bo","event_type":"remove","process":null,"host":"one","at":"2026-01-01T11:59:00Z"}
+'
+----
+
+HTTP 200. 5 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: audit-query-started
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-audit/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "at": {
+              "gte": "2026-01-01T11:59:00Z",
+              "lt": "2026-01-01T12:00:00Z"
+            }
+          }
+        },
+        {
+          "term": {
+            "event_type": "start"
+          }
+        }
+      ]
+    }
+  },
+  "aggs": {
+    "processes": {
+      "terms": {
+        "field": "process"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **processes** — editor (1), reader (1).
+// end request
+
+// request: audit-query-baseline
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-audit/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "range": {
+      "at": {
+        "lt": "2026-01-01T11:59:00Z"
+      }
+    }
+  },
+  "aggs": {
+    "processes": {
+      "terms": {
+        "field": "process"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **processes** — reader (1).
+// end request
+
+// request: audit-query-new
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-audit/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "at": {
+              "gte": "2026-01-01T11:59:00Z",
+              "lt": "2026-01-01T12:00:00Z"
+            }
+          }
+        },
+        {
+          "exists": {
+            "field": "process"
+          }
+        }
+      ],
+      "must_not": [
+        {
+          "term": {
+            "process": "reader"
+          }
+        }
+      ]
+    }
+  }
+}'
+----
+
+HTTP 200. IDs 3. Total matches 1.
+// end request
+
+// request: audit-query-hosts
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-audit/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "term": {
+      "user": "al"
+    }
+  },
+  "aggs": {
+    "hosts": {
+      "terms": {
+        "field": "host"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **hosts** — one (2), two (1).
+// end request
+
+// request: audit-query-accounts
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-audit/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "at": {
+              "gte": "2026-01-01T11:59:00Z",
+              "lt": "2026-01-01T12:00:00Z"
+            }
+          }
+        },
+        {
+          "terms": {
+            "event_type": [
+              "add",
+              "remove"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "aggs": {
+    "types": {
+      "terms": {
+        "field": "event_type"
+      }
+    },
+    "users": {
+      "terms": {
+        "field": "user"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **types** — add (1), remove (1). **users** — bo (2).
+// end request
+
+== Look up observed addresses and domains
+
+The same address appears just before noon and exactly at noon. Only the first observation belongs in the one-minute window. The final search orders two domain observations by time.
+
+// request: indicators-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-indicators" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "kind": {
+        "type": "keyword"
+      },
+      "value": {
+        "type": "keyword"
+      },
+      "family": {
+        "type": "keyword"
+      },
+      "at": {
+        "type": "date"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: indicators-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-indicators/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"kind":"domain","value":"first.example","family":"red","at":"2026-01-01T11:58:59Z"}
+{"index":{"_id":"2"}}
+{"kind":"domain","value":"second.example","family":"red","at":"2026-01-01T11:59:00Z"}
+{"index":{"_id":"3"}}
+{"kind":"ip","value":"198.51.100.3","family":"blue","at":"2026-01-01T11:59:59Z"}
+{"index":{"_id":"4"}}
+{"kind":"ip","value":"198.51.100.3","family":"blue","at":"2026-01-01T12:00:00Z"}
+'
+----
+
+HTTP 200. 4 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: indicators-query-observed
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-indicators/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "range": {
+      "at": {
+        "gte": "2026-01-01T11:59:00Z",
+        "lt": "2026-01-01T12:00:00Z"
+      }
+    }
+  },
+  "aggs": {
+    "families": {
+      "terms": {
+        "field": "family"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **families** — blue (1), red (1).
+// end request
+
+// request: indicators-query-recent
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-indicators/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "at": {
+              "gte": "2026-01-01T11:59:00Z",
+              "lt": "2026-01-01T12:00:00Z"
+            }
+          }
+        },
+        {
+          "term": {
+            "kind": "ip"
+          }
+        }
+      ]
+    }
+  },
+  "_source": [
+    "value",
+    "family"
+  ]
+}'
+----
+
+HTTP 200. IDs 3. Total matches 1.
+// end request
+
+// request: indicators-query-related
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-indicators/_search" \
+  --json '{
+  "query": {
+    "terms": {
+      "value": [
+        "first.example",
+        "second.example"
+      ]
+    }
+  },
+  "sort": [
+    {
+      "at": "desc"
+    }
+  ]
+}'
+----
+
+HTTP 200. IDs in order 2, 1. Total matches 2.
+// end request
+
+link:search.html[All Search examples] · link:search-dashboards.html[Build a dashboard query]

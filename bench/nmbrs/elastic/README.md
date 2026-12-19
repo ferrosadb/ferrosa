@@ -43,3 +43,20 @@ PY
 Replay each workload with the fork’s Rust checker against a fresh reference
 node before pinning the new commit. Each recorded status and selected response
 field must match.
+
+## Check the published curl commands
+
+The [Search tutorials](../../../examples/search/search.adoc) use the same
+requests and expected results as the native examples workload. From the
+repository root, set `NMBRS_SOURCE` as above and run
+
+```sh
+python3 bench/nmbrs/elastic/tutorials.py --ferrosa-bin target/debug/ferrosa
+```
+
+The runner checks each marked block against the pinned reference, starts
+a disposable authenticated node and supplies curl with a temporary password
+on stdin. It never runs documentation as a shell script. Keep each index's
+requests in fixture order. Use `tutorials.block(case)` for the code and
+result between the request markers when refreshing a case. Sync the
+AsciiDoc and regenerate the HTML in the public docs repository.

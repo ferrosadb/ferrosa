@@ -1,0 +1,684 @@
+= Explore public datasets
+:icons: font
+:docinfo: shared
+:nofooter:
+:toc:
+:toclevels: 2
+
+
+Each section uses a few invented rows. Choose one question and run its mapping, bulk import and searches in order.
+
+link:search.html[Set up Search] first. Use the same terminal so +$base+ stays set. curl prompts for the local administrator password.
+
+== Average the reported rates
+
+Two states report exercise rates. A third has a missing value. Compare the number of matched documents with the number of values in the statistics.
+
+// request: cdc-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-cdc" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "state": {
+        "type": "keyword"
+      },
+      "indicator": {
+        "type": "keyword"
+      },
+      "rate": {
+        "type": "double"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: cdc-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-cdc/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"state":"OR","indicator":"exercise","rate":21.5}
+{"index":{"_id":"2"}}
+{"state":"WA","indicator":"exercise","rate":24.5}
+{"index":{"_id":"3"}}
+{"state":"OR","indicator":"nutrition","rate":18}
+{"index":{"_id":"4"}}
+{"state":"CA","indicator":"exercise","rate":null}
+'
+----
+
+HTTP 200. 4 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: cdc-query-rates
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-cdc/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "term": {
+      "indicator": "exercise"
+    }
+  },
+  "aggs": {
+    "rates": {
+      "stats": {
+        "field": "rate"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **rates** — count 2, min 21.5, max 24.5, avg 23.0, sum 46.0.
+// end request
+
+// request: cdc-query-missing
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-cdc/_search" \
+  --json '{"query": {"bool": {"must_not": [{"exists": {"field": "rate"}}]}}}'
+----
+
+HTTP 200. IDs 4. Total matches 1.
+// end request
+
+== Count projects by subject
+
+One project lists art twice. A terms bucket counts that document once. Sum the cost of funded projects separately.
+
+// request: donorschoose-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-donorschoose" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "subjects": {
+        "type": "keyword"
+      },
+      "funded": {
+        "type": "boolean"
+      },
+      "cost": {
+        "type": "integer"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: donorschoose-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-donorschoose/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"subjects":["math","art","art"],"funded":true,"cost":110}
+{"index":{"_id":"2"}}
+{"subjects":["art"],"funded":false,"cost":300}
+{"index":{"_id":"3"}}
+{"subjects":["math"],"funded":true,"cost":90}
+'
+----
+
+HTTP 200. 3 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: donorschoose-query-subjects
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-donorschoose/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "match_all": {}
+  },
+  "aggs": {
+    "subjects": {
+      "terms": {
+        "field": "subjects"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **subjects** — art (2), math (2).
+// end request
+
+// request: donorschoose-query-funded
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-donorschoose/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "term": {
+      "funded": true
+    }
+  },
+  "aggs": {
+    "cost": {
+      "sum": {
+        "field": "cost"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **cost** — 200.0.
+// end request
+
+== Filter earthquakes by depth
+
+Magnitude 5 qualifies. A depth of exactly 50 does not. The second search ranks all three events and returns only the place and magnitude.
+
+// request: earthquakes-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-earthquakes" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "place": {
+        "type": "text"
+      },
+      "magnitude": {
+        "type": "double"
+      },
+      "depth": {
+        "type": "integer"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: earthquakes-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-earthquakes/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"place":"North ridge","magnitude":4.9,"depth":1}
+{"index":{"_id":"2"}}
+{"place":"South ridge","magnitude":5,"depth":10}
+{"index":{"_id":"3"}}
+{"place":"Sea","magnitude":6,"depth":50}
+'
+----
+
+HTTP 200. 3 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: earthquakes-query-shallow
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-earthquakes/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "magnitude": {
+              "gte": 5
+            }
+          }
+        },
+        {
+          "range": {
+            "depth": {
+              "lt": 50
+            }
+          }
+        }
+      ]
+    }
+  }
+}'
+----
+
+HTTP 200. IDs 2. Total matches 1.
+// end request
+
+// request: earthquakes-query-largest
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-earthquakes/_search" \
+  --json '{
+  "query": {
+    "match_all": {}
+  },
+  "sort": [
+    {
+      "magnitude": "desc"
+    }
+  ],
+  "size": 2,
+  "_source": [
+    "place",
+    "magnitude"
+  ]
+}'
+----
+
+HTTP 200. IDs in order 3, 2. Total matches 3.
+// end request
+
+== Find goals and shots by zone
+
+Count goals by team, then retrieve the coordinates of events on the negative side of the rink. The shot belongs in the zone results even though it was not a goal.
+
+// request: nhl-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-nhl" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "team": {
+        "type": "keyword"
+      },
+      "event": {
+        "type": "keyword"
+      },
+      "x": {
+        "type": "integer"
+      },
+      "y": {
+        "type": "integer"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: nhl-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-nhl/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"team":"home","event":"shot","x":-5,"y":2}
+{"index":{"_id":"2"}}
+{"team":"home","event":"goal","x":10,"y":1}
+{"index":{"_id":"3"}}
+{"team":"away","event":"goal","x":-12,"y":3}
+'
+----
+
+HTTP 200. 3 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: nhl-query-goals
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-nhl/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "term": {
+      "event": "goal"
+    }
+  },
+  "aggs": {
+    "teams": {
+      "terms": {
+        "field": "team"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **teams** — away (1), home (1).
+// end request
+
+// request: nhl-query-zone
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-nhl/_search" \
+  --json '{"query": {"range": {"x": {"lt": 0}}}, "_source": ["x", "y"]}'
+----
+
+HTTP 200. IDs 1, 3. Total matches 2.
+// end request
+
+== Rank inspections in Queens
+
+Filter for grade A before sorting by score. The cuisine count includes every grade in Queens. Request one bucket and check how many documents fall outside it.
+
+// request: restaurants-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-restaurants" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "borough": {
+        "type": "keyword"
+      },
+      "cuisine": {
+        "type": "keyword"
+      },
+      "grade": {
+        "type": "keyword"
+      },
+      "score": {
+        "type": "integer"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: restaurants-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-restaurants/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"borough":"Queens","cuisine":"Thai","grade":"A","score":10}
+{"index":{"_id":"2"}}
+{"borough":"Queens","cuisine":"Thai","grade":"B","score":19}
+{"index":{"_id":"3"}}
+{"borough":"Bronx","cuisine":"Thai","grade":"A","score":12}
+{"index":{"_id":"4"}}
+{"borough":"Queens","cuisine":"Greek","grade":"A","score":9}
+'
+----
+
+HTTP 200. 4 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: restaurants-query-inspections
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-restaurants/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "term": {
+            "borough": "Queens"
+          }
+        },
+        {
+          "term": {
+            "grade": "A"
+          }
+        }
+      ]
+    }
+  },
+  "sort": [
+    {
+      "score": "asc"
+    }
+  ]
+}'
+----
+
+HTTP 200. IDs in order 4, 1. Total matches 2.
+// end request
+
+// request: restaurants-query-cuisines
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-restaurants/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "term": {
+      "borough": "Queens"
+    }
+  },
+  "aggs": {
+    "popular": {
+      "terms": {
+        "field": "cuisine",
+        "size": 1
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **popular** — Thai (2), other documents (1).
+// end request
+
+== Count people injured in crashes
+
+Two crashes caused injuries. One injured two people. Compare the number of documents with the sum of the injury field.
+
+// request: traffic-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-traffic" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "borough": {
+        "type": "keyword"
+      },
+      "injured": {
+        "type": "integer"
+      },
+      "factor": {
+        "type": "keyword"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: traffic-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-traffic/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"borough":"Queens","injured":0,"factor":"visibility"}
+{"index":{"_id":"2"}}
+{"borough":"Queens","injured":1,"factor":"speed"}
+{"index":{"_id":"3"}}
+{"borough":"Bronx","injured":2,"factor":"speed"}
+'
+----
+
+HTTP 200. 3 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: traffic-query-injuries
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-traffic/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "range": {
+      "injured": {
+        "gt": 0
+      }
+    }
+  },
+  "aggs": {
+    "factors": {
+      "terms": {
+        "field": "factor"
+      }
+    },
+    "people": {
+      "sum": {
+        "field": "injured"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **factors** — speed (2). **people** — 3.0.
+// end request
+
+// request: traffic-query-none
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-traffic/_search" \
+  --json '{"query": {"range": {"injured": {"gt": 2}}}}'
+----
+
+HTTP 200. No hits on this page. Total matches 0.
+// end request
+
+== Select points inside a viewport
+
+Apply one numeric range per coordinate. The airport sits on the eastern edge. Change lte to lt to exclude it. Both filters operate on numeric fields.
+
+// request: maps-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-maps" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "feature": {
+        "type": "keyword"
+      },
+      "latitude": {
+        "type": "double"
+      },
+      "longitude": {
+        "type": "double"
+      },
+      "region": {
+        "type": "keyword"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: maps-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-maps/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"feature":"airport","latitude":42.36,"longitude":-71.0,"region":"east"}
+{"index":{"_id":"2"}}
+{"feature":"lightning","latitude":42.42,"longitude":-71.1,"region":"east"}
+{"index":{"_id":"3"}}
+{"feature":"flight","latitude":44.81,"longitude":-68.82,"region":"north"}
+'
+----
+
+HTTP 200. 3 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: maps-query-viewport
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-maps/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "latitude": {
+              "gte": 42,
+              "lt": 43
+            }
+          }
+        },
+        {
+          "range": {
+            "longitude": {
+              "gte": -72,
+              "lte": -71
+            }
+          }
+        }
+      ]
+    }
+  }
+}'
+----
+
+HTTP 200. IDs 1, 2. Total matches 2.
+// end request
+
+// request: maps-query-regions
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-maps/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "match_all": {}
+  },
+  "aggs": {
+    "regions": {
+      "terms": {
+        "field": "region"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **regions** — east (2), north (1).
+// end request
+
+link:search.html[All Search examples] · link:search-logs.html[Investigate a minute of logs]
