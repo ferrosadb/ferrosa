@@ -481,7 +481,7 @@ fn reserve_baselines(state: &mut State, relation: RelationId, group: Group<'_>) 
                     continue;
                 }
                 active
-                    .local
+                    .late
                     .entry(relation.clone())
                     .or_default()
                     .entry(Arc::clone(key))
@@ -590,6 +590,9 @@ struct ActiveSnapshot {
     started_at: Instant,
     lifetime: Arc<TransactionLifetime>,
     local: LocalRows,
+    // Before-images for physical keys first tracked after this snapshot.
+    // Keep the captured table root untouched when adding a late baseline.
+    late: LocalRows,
     cluster: ClusterRows,
     reads: RowKeys,
     relations: PersistentMap<String, uuid::Uuid>,
@@ -1102,6 +1105,7 @@ impl MvccManager {
                     lifetime: lifetime.clone(),
                     // Only one visibility domain is ever consulted. Keeping
                     // both roots would pin unrelated versions until expiry.
+                    late: LocalRows::default(),
                     local: if cluster_ts.is_none() {
                         state.local.clone()
                     } else {
@@ -1595,7 +1599,8 @@ impl MvccTableView {
         }
         // Also guard implicit absences recorded only in the live table.
         Some((
-            active.local.get(&self.table).map_or(0, PersistentMap::len),
+            active.local.get(&self.table).map_or(0, PersistentMap::len)
+                + active.late.get(&self.table).map_or(0, PersistentMap::len),
             state.local.get(&self.table).map_or(0, PersistentMap::len),
         ))
     }
@@ -1624,7 +1629,13 @@ impl MvccTableView {
             let historical = active
                 .local
                 .get(&self.table)
-                .and_then(|table| table.get(key));
+                .and_then(|table| table.get(key))
+                .or_else(|| {
+                    active
+                        .late
+                        .get(&self.table)
+                        .and_then(|table| table.get(key))
+                });
             if let Some(version) = historical {
                 // Do not expose a future row or fall back to newer physical
                 // storage if a root and its visibility horizon disagree.
@@ -1992,9 +2003,12 @@ fn history_stats(state: &State) -> MvccHistoryStats {
     };
     let mut local = HashSet::new();
     let mut cluster = HashSet::new();
-    for root in
-        std::iter::once(&state.local).chain(state.active_snapshots.values().map(|a| &a.local))
-    {
+    for root in std::iter::once(&state.local).chain(
+        state
+            .active_snapshots
+            .values()
+            .flat_map(|a| [&a.local, &a.late]),
+    ) {
         for (table, rows) in root {
             for (key, version) in rows {
                 if local.insert((table, key, version.row.as_ref().map(Arc::as_ptr))) {
@@ -3486,6 +3500,33 @@ pub(crate) mod tests {
         let (published, version) = table.get_key_value(&key.key).unwrap();
         assert!(Arc::ptr_eq(published, &key.key));
         assert!(Arc::ptr_eq(version.row.as_ref().unwrap(), &after));
+    }
+
+    #[test]
+    fn first_touch_keeps_the_original_snapshot_index_immutable() {
+        let manager = MvccManager::default();
+        let old = manager.snapshot();
+        let table: RelationId = ("public.items".into(), uuid::Uuid::nil());
+        let view = manager.table_view(&old, &table.0, table.1);
+        let writer = manager.snapshot();
+        manager
+            .commit(
+                &writer,
+                &HashSet::new(),
+                vec![change(Some(row("old")), Some(row("new")))],
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            view.row(&[Value::Int(1)]).unwrap(),
+            Some(shared_image("old"))
+        );
+        assert!(
+            !manager.state.load().active_snapshots[&old.id]
+                .local
+                .contains_key(&table),
+            "first update rewrote a reader's captured index"
+        );
     }
 
     #[test]
