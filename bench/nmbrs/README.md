@@ -44,7 +44,7 @@ python3 -m venv target/nmbrs-venv
 . target/nmbrs-venv/bin/activate
 python -m pip install PyYAML==6.0.3
 git clone --no-checkout https://github.com/ferrosadb/nmbrs.git target/nmbrs-source
-git -C target/nmbrs-source checkout --detach 6843eb6b99e91c06c5db8f4b3af20f59655283fc
+git -C target/nmbrs-source checkout --detach efcd4555e87c0924577ae491b5e4b1c926601f80
 (
   cd target/nmbrs-source
   RUSTFLAGS="-C force-frame-pointers=yes -C link-arg=-lz" cargo build --locked -p nmbrs --bin nmbrs
@@ -110,7 +110,7 @@ load runs separately from the PR gate.
 
 ## Elasticsearch v8 API inventory
 
-The [nmbrs fork](https://github.com/ferrosadb/nmbrs/tree/6843eb6b99e91c06c5db8f4b3af20f59655283fc/workloads/elasticsearch)
+The [nmbrs fork](https://github.com/ferrosadb/nmbrs/tree/efcd4555e87c0924577ae491b5e4b1c926601f80/workloads/elasticsearch)
 pairs each operation in the [v8 OpenAPI document](https://www.elastic.co/docs/api/doc/elasticsearch/v8.json)
 with a concrete request. Its reference came from a single Elasticsearch
 8.19.0 node with security and ML disabled. The 540 operations span 422 paths.
@@ -143,7 +143,8 @@ list and rerun the workload. The separate 78-case suite below must stay green.
 
 ### Query regressions
 
-The same runner replays [138 queries](https://github.com/ferrosadb/nmbrs/blob/6843eb6b99e91c06c5db8f4b3af20f59655283fc/workloads/elasticsearch/README.md#query-regressions)
+The [reference capture tools](elastic/README.md) verify that both native YAML workloads match the recorded requests.
+The same runner replays [138 queries](https://github.com/ferrosadb/nmbrs/blob/efcd4555e87c0924577ae491b5e4b1c926601f80/workloads/elasticsearch/README.md#query-regressions)
 after 14 setup requests against a separate index. It compares each total,
 the complete set of hit IDs including duplicates, and individual scores for
 constant-score queries. A different tie order is allowed. Every regression

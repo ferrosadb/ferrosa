@@ -16,6 +16,7 @@
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -39,7 +40,8 @@ def main():
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--strict", action="store_true")
     args = parser.parse_args()
-    sys.path.insert(0, str(args.source.resolve() / "workloads/elasticsearch"))
+    os.environ["NMBRS_SOURCE"] = str(args.source.resolve())
+    sys.path.insert(0, str(Path(__file__).resolve().with_name("elastic")))
     import behavior
     import contract
 
