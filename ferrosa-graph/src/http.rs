@@ -1131,7 +1131,21 @@ pub async fn start_graph_http(
     config: &GraphHttpConfig,
     state: AppState,
 ) -> crate::error::Result<()> {
+    start_graph_http_with_routes(config, state, Router::new()).await
+}
+
+/// Share authentication, TLS, panic handling and request limits with sibling APIs.
+pub async fn start_graph_http_with_routes(
+    config: &GraphHttpConfig,
+    state: AppState,
+    extra: Router,
+) -> crate::error::Result<()> {
+    let protected = extra.layer(middleware::from_fn_with_state(
+        state.clone(),
+        auth_middleware,
+    ));
     let app = build_router(state)
+        .merge(protected)
         .layer(CatchPanicLayer::new())
         .layer(RequestBodyLimitLayer::new(config.max_request_body_bytes));
     serve_graph_router(config, app, "graph HTTP server").await

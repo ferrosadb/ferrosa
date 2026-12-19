@@ -3360,6 +3360,11 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
         );
     }
 
+    let search_enabled =
+        config_val_opt("FERROSA_SEARCH_ENABLED", &file_config, "search", "enabled")
+            .map(|value| value.parse::<bool>())
+            .transpose()?
+            .unwrap_or(false);
     // Replay the commit log before reconstructing indexes, types, functions,
     // and roles from their system tables. An acknowledged ALTER ROLE may exist
     // only in the commit log after a crash; loading system_auth first would
@@ -4223,6 +4228,9 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
     // 10. Graph engine — FERROSA_GRAPH_ENABLED env var, then [graph] enabled
     // in ferrosa.toml. BUG-006: prior code only checked the env var.
     let graph_enabled = listener_tls_inputs.graph_enabled;
+    if search_enabled && !graph_enabled {
+        return Err("search requires the graph HTTP listener".into());
+    }
 
     // Create a shutdown watch channel for services that need graceful shutdown
     // notification (e.g. the Bolt server).
@@ -4398,10 +4406,17 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
             schema: schema_for_http,
             auth_disabled,
         };
+        let extra = if search_enabled {
+            ferrosa_search::router(shared_state.core.clone())
+        } else {
+            axum::Router::new()
+        };
         listener_status.mark_up("graph_http");
         let graph_http_status = listener_status.clone();
         runtimes.background.spawn(async move {
-            if let Err(e) = ferrosa_graph::http::start_graph_http(&http_config, state).await {
+            if let Err(e) =
+                ferrosa_graph::http::start_graph_http_with_routes(&http_config, state, extra).await
+            {
                 tracing::error!(%e, "graph HTTP server failed");
                 graph_http_status.mark_failed("graph_http", &e);
             }

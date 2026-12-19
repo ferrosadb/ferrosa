@@ -48,7 +48,7 @@ number of results retained at once matter separately.
 ## Workspace connections
 
 - **Direct dependencies** · [ferrosa-common](../ferrosa-common/README.md)
-- **Used by** · [ferrosa-cluster](../ferrosa-cluster/README.md), [ferrosa-cql](../ferrosa-cql/README.md), [ferrosa-graph](../ferrosa-graph/README.md), [ferrosa-index-builder](../ferrosa-index-builder/README.md), [ferrosa-postgres](../ferrosa-postgres/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-sparql](../ferrosa-sparql/README.md), [ferrosa-storage](../ferrosa-storage/README.md), [ferrosa-worker](../ferrosa-worker/README.md)
+- **Used by** · [ferrosa-cluster](../ferrosa-cluster/README.md), [ferrosa-cql](../ferrosa-cql/README.md), [ferrosa-graph](../ferrosa-graph/README.md), [ferrosa-index-builder](../ferrosa-index-builder/README.md), [ferrosa-postgres](../ferrosa-postgres/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-sparql](../ferrosa-sparql/README.md), [ferrosa-storage](../ferrosa-storage/README.md), [ferrosa-worker](../ferrosa-worker/README.md), [ferrosa-search](../ferrosa-search/README.md)
 
 [Cargo manifest](Cargo.toml) · [Source](src/)
 

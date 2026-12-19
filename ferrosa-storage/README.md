@@ -82,7 +82,7 @@ during admission. A cache miss falls back to the published SSTable.
 
 - **Direct dependencies** · [ferrosa-cdc](../ferrosa-cdc/README.md), [ferrosa-common](../ferrosa-common/README.md), [ferrosa-index](../ferrosa-index/README.md), [ferrosa-row-bridge](../ferrosa-row-bridge/README.md), [ferrosa-sched](../ferrosa-sched/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-sstable](../ferrosa-sstable/README.md)
 - **Additional test dependencies** · [ferrosa-jsonb](../ferrosa-jsonb/README.md), [ferrosa-alloc-count](../tools/alloc-count/README.md)
-- **Used by** · [ferrosa](../ferrosa/README.md), [ferrosa-cluster](../ferrosa-cluster/README.md), [ferrosa-cql](../ferrosa-cql/README.md), [ferrosa-ctl](../ferrosa-ctl/README.md), [ferrosa-graph](../ferrosa-graph/README.md), [ferrosa-index-builder](../ferrosa-index-builder/README.md), [ferrosa-loadgen](../ferrosa-loadgen/README.md), [ferrosa-postgres](../ferrosa-postgres/README.md), [ferrosa-session](../ferrosa-session/README.md), [ferrosa-sparql](../ferrosa-sparql/README.md), [ferrosa-sql](../ferrosa-sql/README.md)
+- **Used by** · [ferrosa](../ferrosa/README.md), [ferrosa-cluster](../ferrosa-cluster/README.md), [ferrosa-cql](../ferrosa-cql/README.md), [ferrosa-ctl](../ferrosa-ctl/README.md), [ferrosa-graph](../ferrosa-graph/README.md), [ferrosa-index-builder](../ferrosa-index-builder/README.md), [ferrosa-loadgen](../ferrosa-loadgen/README.md), [ferrosa-postgres](../ferrosa-postgres/README.md), [ferrosa-session](../ferrosa-session/README.md), [ferrosa-sparql](../ferrosa-sparql/README.md), [ferrosa-sql](../ferrosa-sql/README.md), [ferrosa-search](../ferrosa-search/README.md)
 
 [Cargo manifest](Cargo.toml) · [Source](src/)
 

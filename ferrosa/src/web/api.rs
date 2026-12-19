@@ -33,8 +33,11 @@ use super::WebAppState;
 // ---------------------------------------------------------------------------
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AddNodeRequest {
-    host_id: String,
+    host_id: Option<String>,
+    #[serde(default)]
+    allocate: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -433,8 +436,12 @@ pub fn admin_routes() -> Router<WebAppState> {
     Router::new().route("/membership-snapshot", get(membership_snapshot_handler))
 }
 
-async fn cluster_status(State(mc): State<Arc<ModeController>>) -> Json<Value> {
+async fn cluster_status(
+    State(mc): State<Arc<ModeController>>,
+    auth: Option<axum::Extension<ferrosa_schema::auth::role::AuthContext>>,
+) -> Json<Value> {
     Json(json!({
+        "authenticated":auth.is_some(),
         "mode": mc.mode().to_string(),
         "role": mc.role().map(|r| r.to_string()),
         "host_id": mc.host_id().to_string(),
@@ -546,27 +553,79 @@ async fn cluster_switchover(State(mc): State<Arc<ModeController>>) -> (StatusCod
 // Cluster management handlers
 // ---------------------------------------------------------------------------
 
-/// `POST /api/cluster/add-node` — pre-approve a node for cluster admission.
-///
-/// Parses the `host_id` UUID from the request body, records approval in the
-/// mode controller's local set, and proposes an `ApproveNode` Raft command
-/// if Raft is available.
+/// First pair formation elects the lower UUID. Keep the original node
+/// authoritative without editing either node's persisted identity. Randomize
+/// the leading 48 bits above the incumbent when space allows.
+fn fresh_joiner(incumbent: Uuid) -> Option<Uuid> {
+    let prefix = incumbent.as_u128() >> 80;
+    let room = (u128::MAX >> 80) - prefix;
+    let random = Uuid::new_v4().as_u128();
+    if room == 0 {
+        // The largest v4 prefix still leaves the UUIDv8 custom range above
+        // it. Accord needs a distinct upper half, not just a larger suffix.
+        let upper = incumbent.as_u128() >> 64;
+        let first = (upper + 1).max(0xffff_ffff_ffff_8000);
+        let last = 0xffff_ffff_ffff_8fff;
+        if first > last {
+            return None;
+        }
+        let higher = first + (random >> 64) % (last - first + 1);
+        return Some(Uuid::from_u128(
+            (higher << 64) | (random & u64::MAX as u128),
+        ));
+    }
+    let higher = prefix + 1 + (random >> 80) % room;
+    Some(Uuid::from_u128(
+        (higher << 80) | (random & (u128::MAX >> 48)),
+    ))
+}
+
+/// Approve an explicit identity or allocate one for a new data directory.
 async fn add_node_handler(
     State(mc): State<Arc<ModeController>>,
     Json(body): Json<AddNodeRequest>,
 ) -> (StatusCode, Json<Value>) {
-    let host_id = match body.host_id.parse::<Uuid>() {
-        Ok(id) => id,
-        Err(e) => {
+    let incumbent = mc.host_id();
+    let first = mc.mode() == ferrosa_cluster::DeploymentMode::Standalone;
+    let host_id = match (body.host_id, body.allocate) {
+        (None, true) if first => match fresh_joiner(incumbent) {
+            Some(id) => id,
+            None => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":"no higher UUID prefix is available for a fresh replica"})),
+                )
+            }
+        },
+        (None, true) => Uuid::new_v4(),
+        (Some(id), false) => match id.parse::<Uuid>() {
+            Ok(id) => id,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":format!("invalid host_id UUID: {e}")})),
+                )
+            }
+        },
+        _ => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("invalid host_id UUID: {e}") })),
-            );
+                Json(json!({"error":"specify host_id or request allocation"})),
+            )
         }
     };
-
-    // Record approval in the controller's local set.
-    mc.approve_node(host_id);
+    if host_id.is_nil()
+        || host_id.as_bytes()[..8] == incumbent.as_bytes()[..8]
+        || host_id.as_bytes()[8..] == incumbent.as_bytes()[8..]
+        || (first && host_id < incumbent)
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(
+                json!({"error":"unsafe joining identity. Run add-node without a UUID for a fresh node. Never change an existing node's identity."}),
+            ),
+        );
+    }
 
     // If Raft is initialized, also propose ApproveNode so all replicas learn.
     if let Some(raft) = mc.raft() {
@@ -582,6 +641,8 @@ async fn add_node_handler(
         }
     }
 
+    // A rejected Raft proposal must not grant local admission.
+    mc.approve_node(host_id);
     (
         StatusCode::OK,
         Json(json!({
@@ -3113,11 +3174,75 @@ mod tests {
     // Add-node with valid UUID — should succeed (no Raft, local approval only)
     // =========================================================================
 
+    #[test]
+    fn api_add_node_supports_the_largest_v4_primary() {
+        let old = Uuid::from_u128(0xffff_ffff_ffff_4fff_bfff_ffff_ffff_ffff);
+        let new = fresh_joiner(old).unwrap();
+        assert!(new > old);
+        assert_eq!(new.get_version_num(), 8);
+        assert!(fresh_joiner(Uuid::from_u128(u128::MAX)).is_none());
+    }
+
+    #[tokio::test]
+    async fn api_add_node_allocates_ordered_identity_and_rejects_unsafe_ids() {
+        let state = make_state();
+        let incumbent = state.mode_controller.host_id();
+        let app = crate::web::build_router(state);
+        for (body, status) in [
+            (json!({"allocate":true}), StatusCode::OK),
+            (json!({"host_id":incumbent}), StatusCode::CONFLICT),
+            (
+                json!({"host_id":Uuid::from_u128(incumbent.as_u128()^1)}),
+                StatusCode::CONFLICT,
+            ),
+            (
+                json!({"host_id":Uuid::from_u128(incumbent.as_u128()^(1<<127))}),
+                StatusCode::CONFLICT,
+            ),
+            (json!({"host_id":Uuid::nil()}), StatusCode::CONFLICT),
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/cluster/add-node")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            if status == StatusCode::OK {
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let id = Uuid::parse_str(data["host_id"].as_str().unwrap()).unwrap();
+                assert!(id > incumbent);
+                assert_ne!(&id.as_bytes()[..8], &incumbent.as_bytes()[..8]);
+                assert_ne!(&id.as_bytes()[8..], &incumbent.as_bytes()[8..]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn api_add_node_refuses_auth_required_client_on_open_server() {
+        let app = crate::web::build_router(make_state());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/cluster/add-node")
+            .header("content-type", "application/json")
+            .header("x-ferrosa-require-auth", "true")
+            .body(Body::from(r#"{"allocate":true}"#))
+            .unwrap();
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
     #[tokio::test]
     async fn api_add_node_valid_uuid_returns_200() {
         let state = make_state();
+        let host_id = fresh_joiner(state.mode_controller.host_id()).unwrap();
         let router = crate::web::build_router(state);
-        let host_id = uuid::Uuid::new_v4();
         let body_str = format!(r#"{{"host_id": "{}"}}"#, host_id);
         let req = Request::builder()
             .method("POST")

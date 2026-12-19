@@ -2215,6 +2215,7 @@ dependencies = [
  "ferrosa-postgres",
  "ferrosa-sched",
  "ferrosa-schema",
+ "ferrosa-search",
  "ferrosa-session",
  "ferrosa-sparql",
  "ferrosa-sstable",
@@ -2725,6 +2726,28 @@ dependencies = [
  "sha2 0.11.0",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "ferrosa-search"
+version = "0.43.3"
+dependencies = [
+ "arc-swap",
+ "axum 0.8.9",
+ "ferrosa-cluster",
+ "ferrosa-common",
+ "ferrosa-index",
+ "ferrosa-schema",
+ "ferrosa-session",
+ "ferrosa-sstable",
+ "ferrosa-storage",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 
