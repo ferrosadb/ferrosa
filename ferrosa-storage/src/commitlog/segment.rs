@@ -2209,6 +2209,20 @@ impl Segment {
         outcome
     }
 
+    /// Wait for at most the current wave. The first caller to return can
+    /// claim all queued appends in one flush. Followers still check their own
+    /// targets through the normal flush path. Never hold the file lock here.
+    pub(super) fn wait_for_current_sync(&self, target: u64) -> ferrosa_common::Result<()> {
+        let flight = self.flight.lock();
+        let through = target.min(flight.planned);
+        if self.is_durable_through(through) {
+            return Ok(());
+        }
+        let epoch = flight.epoch;
+        drop(flight);
+        self.wait_for_published(through, epoch)
+    }
+
     /// Wait until `target` is durable, or fail if a sync claimed in `epoch`
     /// failed first.
     fn wait_for_published(&self, target: u64, epoch: u64) -> ferrosa_common::Result<()> {

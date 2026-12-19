@@ -2332,6 +2332,15 @@ impl CommitLog {
         self.force_sync_through(self.sync_target())
     }
 
+    /// Let concurrent appends collect during a device sync. Capture the
+    /// caller's own segment and offset first so rotation or later appends
+    /// cannot change the durability obligation while we wait.
+    pub(crate) fn force_sync_grouped(&self) -> ferrosa_common::Result<()> {
+        let target = self.sync_target();
+        target.segment.wait_for_current_sync(target.offset)?;
+        self.force_sync_through(target)
+    }
+
     /// Health of the sync machinery, for the node supervisor and metrics.
     pub fn sync_health(&self) -> SyncHealthSnapshot {
         self.sync_strategy.health()
@@ -4148,6 +4157,98 @@ mod tests {
              each; a single flush must make the whole queue durable"
         );
         cl.shutdown().unwrap();
+    }
+
+    #[test]
+    fn grouped_sync_coalesces_followers_and_never_acks_before_publication() {
+        grouped_sync_burst(None);
+    }
+
+    #[test]
+    fn grouped_sync_failure_reaches_the_whole_waiting_group() {
+        grouped_sync_burst(Some(1));
+    }
+
+    #[test]
+    fn grouped_sync_failure_of_the_covering_flush_does_not_ack_followers() {
+        grouped_sync_burst(Some(2));
+    }
+
+    fn grouped_sync_burst(failed_wave: Option<usize>) {
+        const HANG: Duration = Duration::from_secs(10);
+        const FOLLOWERS: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let cl = Arc::new(
+            CommitLog::new(CommitLogConfig {
+                segment_size: 1024 * 1024,
+                ..CommitLogConfig::test_config(dir.path())
+            })
+            .unwrap(),
+        );
+        let faults = cl.sync_faults_for_test();
+        let segment = cl.active.load_full();
+        let hold = faults.hold_next();
+        faults.push(SyncFault {
+            delay: Duration::ZERO,
+            fail: failed_wave == Some(1),
+        });
+        let writer = || {
+            let cl = Arc::clone(&cl);
+            std::thread::spawn(move || {
+                cl.append_for_explicit_sync(&simple_mutation()).unwrap();
+                cl.force_sync_grouped()
+            })
+        };
+        let first = writer();
+        let started = hold.wait_entered(HANG);
+        let next = faults.hold_next();
+        faults.push(SyncFault {
+            delay: Duration::ZERO,
+            fail: failed_wave == Some(2),
+        });
+        let followers: Vec<_> = (0..FOLLOWERS).map(|_| writer()).collect();
+        let deadline = Instant::now() + HANG;
+        while segment.published_waits_for_test() < FOLLOWERS
+            && faults.wait_syncs_entered(1, Duration::ZERO) == 1
+            && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        let entered = faults.wait_syncs_entered(1, Duration::ZERO);
+        let waiting = segment.published_waits_for_test();
+        let early = first.is_finished() || followers.iter().any(|w| w.is_finished());
+        hold.release();
+        // Force the followers to join the covering flush before it finishes.
+        // A successful first wave alone must not acknowledge any of them.
+        let mut premature = false;
+        if failed_wave != Some(1) {
+            let deadline = Instant::now() + HANG;
+            while segment.published_waits_for_test() < FOLLOWERS * 2 - 1
+                && Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+            premature = followers.iter().any(|w| w.is_finished());
+        }
+        next.release();
+        assert_eq!(first.join().unwrap().is_err(), failed_wave == Some(1));
+        for task in followers {
+            assert_eq!(task.join().unwrap().is_err(), failed_wave.is_some());
+        }
+        assert!(!premature);
+        assert!(started && !early);
+        assert_eq!(entered, 1, "followers started additional device syncs");
+        assert_eq!(waiting, FOLLOWERS);
+        if failed_wave.is_some() {
+            assert!(!segment.is_durable_through(segment.current_position()));
+            cl.force_sync_grouped().unwrap();
+        }
+        let expected = if failed_wave == Some(2) { 3 } else { 2 };
+        assert_eq!(
+            faults.wait_syncs_entered(expected, Duration::ZERO),
+            expected
+        );
+        assert!(segment.is_durable_through(segment.current_position()));
     }
 
     /// A caller whose entries an earlier flush already made durable returns

@@ -638,11 +638,16 @@ pub(crate) const CATALOG_RELATIONS: [&str; 11] = [
     "pg_enum",
 ];
 
+#[cfg(test)]
+thread_local! {pub(crate) static PG_PARSES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}
+
 /// Parse a statement off the wire and apply PostgreSQL's implicit search path:
 /// `pg_catalog` is searched before every other schema, so an unqualified
 /// `pg_type` IS `pg_catalog.pg_type` (Postgrex's type bootstrap relies on it).
 /// A CTE of the same name still shadows the catalog relation, as in PostgreSQL.
 pub(crate) fn parse_pg(sql: &str) -> Result<ferrosa_sql::Statement, ferrosa_sql::ParseError> {
+    #[cfg(test)]
+    PG_PARSES.set(PG_PARSES.get() + 1);
     let mut stmt = ferrosa_sql::parse_statement(sql)?;
     if let ferrosa_sql::Statement::Select(select) = &mut stmt {
         rewrite_obj_description(select)?;

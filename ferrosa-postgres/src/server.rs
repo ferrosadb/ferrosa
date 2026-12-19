@@ -1077,7 +1077,7 @@ async fn execute_simple_scoped<O: ReplySink>(
     out: &mut O,
 ) -> std::io::Result<Vec<BackendMessage>> {
     session.start_statement();
-    let parsed = ferrosa_sql::parse_statement(sql);
+    let parsed = crate::catalog::parse_pg(sql);
     let is_data_statement = matches!(
         parsed,
         Ok(ferrosa_sql::Statement::Select(_)
@@ -1093,7 +1093,7 @@ async fn execute_simple_scoped<O: ReplySink>(
             | ferrosa_sql::Statement::Truncate(_))
     );
     if session.in_txn() || session.in_failed_txn() || !is_data_statement {
-        return execute_simple_inner(ctx, session, sql, out).await;
+        return execute_simple_inner(ctx, session, sql, parsed, false, out).await;
     }
     // A row-writing statement is re-executed when its commit loses a serialization
     // race (`autocommit_retry`); its replies are held until the attempt that commits.
@@ -1106,13 +1106,13 @@ async fn execute_simple_scoped<O: ReplySink>(
             | ferrosa_sql::Statement::Dml(_))
     );
     if rewritable {
-        return execute_simple_autocommit(ctx, session, sql, out).await;
+        return execute_simple_autocommit(ctx, session, sql, parsed, out).await;
     }
     if let Err(error) = begin_implicit_transaction(ctx, session).await {
         return Ok(vec![error]);
     }
 
-    let messages = execute_simple_inner(ctx, session, sql, out).await?;
+    let messages = execute_simple_inner(ctx, session, sql, parsed, true, out).await?;
     if messages
         .iter()
         .any(|message| matches!(message, BackendMessage::ErrorResponse { .. }))
@@ -1140,8 +1140,10 @@ async fn execute_simple_autocommit<O: ReplySink>(
     ctx: &QueryContext,
     session: &mut Session,
     sql: &str,
+    parsed: Result<ferrosa_sql::Statement, ferrosa_sql::ParseError>,
     out: &mut O,
 ) -> std::io::Result<Vec<BackendMessage>> {
+    let mut first = Some(parsed);
     let mut retry = crate::autocommit_retry::AutocommitRetry::new();
     loop {
         debug_assert!(
@@ -1152,7 +1154,11 @@ async fn execute_simple_autocommit<O: ReplySink>(
             return Ok(vec![error]);
         }
         let mut held: Vec<BackendMessage> = Vec::new();
-        let messages = execute_simple_inner(ctx, session, sql, &mut held).await?;
+        // Move the parsed tree through authorization and execution. Only retries need a new tree.
+        let parsed = first
+            .take()
+            .unwrap_or_else(|| crate::catalog::parse_pg(sql));
+        let messages = execute_simple_inner(ctx, session, sql, parsed, true, &mut held).await?;
         if messages
             .iter()
             .any(|message| matches!(message, BackendMessage::ErrorResponse { .. }))
@@ -1200,6 +1206,8 @@ async fn execute_simple_inner<O: ReplySink>(
     ctx: &QueryContext,
     session: &mut Session,
     sql: &str,
+    parsed: Result<ferrosa_sql::Statement, ferrosa_sql::ParseError>,
+    fresh_implicit: bool,
     out: &mut O,
 ) -> std::io::Result<Vec<BackendMessage>> {
     // D13: DO, PL/pgSQL functions and triggers, LISTEN/NOTIFY are recognised before the SQL
@@ -1222,7 +1230,7 @@ async fn execute_simple_inner<O: ReplySink>(
             }
         });
     }
-    let stmt = match crate::catalog::parse_pg(sql) {
+    let stmt = match parsed {
         Ok(s) => s,
         Err(e) => {
             session.mark_txn_failed();
@@ -1307,7 +1315,7 @@ async fn execute_simple_inner<O: ReplySink>(
         // re-parses; cheap, and keeps the executor self-contained.) In an open
         // transaction, DML is BUFFERED into the session write-set instead of
         // applied; autocommit (no open txn) applies immediately.
-        other => run_data_statement(ctx, session, sql, &other, out).await,
+        other => run_data_statement(ctx, session, fresh_implicit, other, out).await,
     }
 }
 
@@ -1570,15 +1578,15 @@ fn read_snapshot(ctx: &QueryContext, session: &Session) -> crate::mvcc::MvccSnap
 async fn run_data_statement<O: ReplySink>(
     ctx: &QueryContext,
     session: &mut Session,
-    sql: &str,
-    stmt: &ferrosa_sql::Statement,
+    fresh_implicit: bool,
+    stmt: ferrosa_sql::Statement,
     out: &mut O,
 ) -> std::io::Result<Vec<BackendMessage>> {
     if let Some(error) = expired_transaction_error(ctx, session) {
         session.mark_txn_failed();
         return Ok(vec![error]);
     }
-    let read = match stmt {
+    let read = match &stmt {
         ferrosa_sql::Statement::Select(select) => Some(std::borrow::Cow::Borrowed(&**select)),
         // A general UPDATE/DELETE reads every relation its read half reads.
         ferrosa_sql::Statement::Dml(dml) => Some(std::borrow::Cow::Owned(dml.read_select())),
@@ -1590,7 +1598,7 @@ async fn run_data_statement<O: ReplySink>(
             return Ok(vec![error]);
         }
     }
-    if let (true, ferrosa_sql::Statement::Dml(dml)) = (writes_triggered_table(ctx, stmt), stmt) {
+    if let (true, ferrosa_sql::Statement::Dml(dml)) = (writes_triggered_table(ctx, &stmt), &stmt) {
         let msgs = execute_general_dml_firing(
             ctx,
             session,
@@ -1610,9 +1618,9 @@ async fn run_data_statement<O: ReplySink>(
         }
         return Ok(msgs);
     }
-    if writes_triggered_table(ctx, stmt) {
+    if writes_triggered_table(ctx, &stmt) {
         let msgs =
-            execute_dml_firing(ctx, session, stmt, &[], query::ReturningOpts::simple(), 0).await;
+            execute_dml_firing(ctx, session, &stmt, &[], query::ReturningOpts::simple(), 0).await;
         if session.in_txn()
             && msgs
                 .iter()
@@ -1622,13 +1630,22 @@ async fn run_data_statement<O: ReplySink>(
         }
         return Ok(msgs);
     }
-    let snapshot = read_snapshot(ctx, session);
+    // A single implicit SELECT already owns its statement snapshot. Later
+    // statements in an open read-committed transaction must still refresh.
+    let snapshot = if fresh_implicit && matches!(stmt, ferrosa_sql::Statement::Select(_)) {
+        session
+            .txn_snapshot()
+            .cloned()
+            .unwrap_or_else(|| read_snapshot(ctx, session))
+    } else {
+        read_snapshot(ctx, session)
+    };
     let in_txn = session.in_txn();
     let mut env = read_env(ctx, &snapshot);
     env.timestamp_micros = session.timestamp_micros();
-    let msgs = query::execute_query_streaming(
+    let msgs = query::execute_parsed_streaming(
         env,
-        sql,
+        stmt,
         if in_txn {
             Some(session.txn_writes_mut())
         } else {
@@ -1829,16 +1846,6 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
             crate::autocommit_retry::SNAPSHOT_EXPIRED,
         )];
     }
-    let snapshot = if read_committed {
-        let mut refreshed = ctx.mvcc.snapshot();
-        // Only visibility advances. Even synchronous preparation before the
-        // apply reservation must still validate the original BEGIN lifetime.
-        refreshed.lifetime = snapshot.lifetime.clone();
-        refreshed
-    } else {
-        snapshot
-    };
-
     // An empty write-set (`BEGIN; COMMIT;` with no DML, or only reads) is a
     // no-op that commits cleanly — there is nothing to apply, so no atomicity to
     // honor. This is NOT a fake success: zero writes means zero state change.
@@ -1851,6 +1858,16 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
             tag: "COMMIT".to_string(),
         }];
     }
+    let snapshot = if read_committed {
+        let mut refreshed = ctx.mvcc.snapshot();
+        // Only visibility advances. Even synchronous preparation before the
+        // apply reservation must still validate the original BEGIN lifetime.
+        refreshed.lifetime = snapshot.lifetime.clone();
+        refreshed
+    } else {
+        snapshot
+    };
+
     if staged.is_empty() {
         if let Err(error) = ctx.mvcc.validate_commit(&snapshot, &read_tables) {
             session.end_txn();
@@ -2792,7 +2809,6 @@ pub(crate) async fn scalar_select(
 pub(crate) async fn execute_in_session(
     ctx: &QueryContext,
     session: &mut Session,
-    sql: &str,
     statement: ferrosa_sql::Statement,
     params: Vec<ferrosa_sql::Value>,
     depth: usize,
@@ -2831,7 +2847,7 @@ pub(crate) async fn execute_in_session(
         }
         other if params.is_empty() => {
             let mut sink: Vec<BackendMessage> = Vec::new();
-            match run_data_statement(ctx, session, sql, &other, &mut sink).await {
+            match run_data_statement(ctx, session, false, other, &mut sink).await {
                 Ok(mut tail) => {
                     sink.append(&mut tail);
                     sink
@@ -3285,6 +3301,59 @@ pub(crate) mod txn_atomicity_tests {
             .expect("an in-memory sink cannot fail");
         messages.extend(tail);
         messages
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn held_local_sync_keeps_the_sql_worker_available_without_acknowledging() {
+        let (_dir, ctx) = make_ctx().await;
+        let hold = ctx.engine.commit_log_sync_faults_for_test().hold_next();
+        let writer = tokio::spawn(async move {
+            let mut session = Session::new(superuser());
+            execute_simple(&ctx, &mut session, "INSERT INTO kv (k,v) VALUES ('p','v')").await
+        });
+        // The runtime's only worker is inside the synchronous commit. A second
+        // connection must still be schedulable while the device is stalled.
+        let started = hold.wait_entered(Duration::from_secs(10));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tokio::spawn(async move {
+            let _ = tx.send(());
+        });
+        let progressed = rx.recv_timeout(Duration::from_secs(3)).is_ok();
+        let early = writer.is_finished();
+        hold.release();
+        let reply = writer.await.unwrap();
+        assert!(started && !early, "commit must wait for the device");
+        assert!(progressed, "local fsync monopolized the runtime worker");
+        assert!(
+            reply
+                .iter()
+                .any(|m| matches!(m, BackendMessage::CommandComplete { .. })),
+            "{reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sql_mix_cost_simple_point_select() {
+        let (_dir, ctx) = make_ctx().await;
+        let mut session = Session::new(superuser());
+        execute_simple(&ctx, &mut session, "INSERT INTO kv (k,v) VALUES ('p','v')").await;
+        crate::mvcc::PUBLICATIONS.set(0);
+        crate::catalog::PG_PARSES.set(0);
+        let result = execute_simple(&ctx, &mut session, "SELECT v FROM kv WHERE k = 'p'").await;
+        assert!(
+            result
+                .iter()
+                .any(|msg| matches!(msg, BackendMessage::DataRow { .. })),
+            "{result:?}"
+        );
+        let counts = (
+            crate::catalog::PG_PARSES.get(),
+            crate::mvcc::PUBLICATIONS.get(),
+        );
+        assert!(
+            counts.0 == 1 && counts.1 <= 3,
+            "parses and MVCC publications: {counts:?}"
+        );
     }
 
     /// The whole reply of an unlimited `Execute`, collected.
@@ -5067,6 +5136,30 @@ pub(crate) mod txn_atomicity_tests {
         assert_eq!(row_count(&recovered_ctx, "restart-committed").await, 1);
         assert_eq!(row_count(&recovered_ctx, "restart-uncommitted").await, 0);
         recovered_ctx.engine.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_local_sync_does_not_publish_or_acknowledge_the_transaction() {
+        let (_dir, ctx) = make_ctx().await;
+        let mut session = Session::new(superuser());
+        ctx.engine
+            .commit_log_sync_faults_for_test()
+            .push(ferrosa_storage::commitlog::SyncFault {
+                delay: Duration::ZERO,
+                fail: true,
+            });
+        let reply = execute_simple(
+            &ctx,
+            &mut session,
+            "INSERT INTO kv (k,v) VALUES ('unsynced','v')",
+        )
+        .await;
+        assert!(is_error(&reply, "58000"), "{reply:?}");
+        assert!(!reply
+            .iter()
+            .any(|m| matches!(m, BackendMessage::CommandComplete { .. })));
+        assert!(!session.in_txn());
+        assert_eq!(row_count(&ctx, "unsynced").await, 0);
     }
 
     #[tokio::test]

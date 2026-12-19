@@ -29,7 +29,7 @@
 //! We resolve this with a **bounded hand-off**, not a materialization.
 //! [`load_table`] resolves the table's metadata and decode context, then returns
 //! a [`StreamingTable`] that has read no rows at all. Each call to its `scan()`
-//! spawns an async producer that drains `range_iter` and pushes decoded rows
+//! starts a producer that drains `range_iter` and pushes decoded rows
 //! into an [`mpsc`] channel of capacity [`SCAN_BUFFER_ROWS`]; the sync iterator
 //! on the other end pulls with `blocking_recv`. The channel is what supplies
 //! backpressure: the producer may run at most `SCAN_BUFFER_ROWS` rows ahead of
@@ -1047,7 +1047,7 @@ impl Iterator for ScanIter {
 
 /// A [`TableProvider`] that streams `keyspace.table` from storage on demand.
 ///
-/// Holds no rows. Each `scan()` opens a fresh bounded channel and spawns its own
+/// Holds no rows. Each `scan()` opens a fresh bounded channel and starts its own
 /// producer, so the provider is re-scannable (see the module docs on self-joins)
 /// and never accumulates.
 pub struct StreamingTable {
@@ -1062,10 +1062,27 @@ pub struct StreamingTable {
 }
 
 impl StreamingTable {
-    /// Async DML consumers share the SELECT producer and its bounded row channel.
-    pub(crate) fn rows(&self) -> mpsc::Receiver<Row> {
-        let (tx, rx) = mpsc::channel(self.scan_buffer_rows);
-        self.handle.spawn(guard_scan_producer(
+    fn scan_iter(&self) -> ScanIter {
+        // SELECT is already on a blocking executor. A local point read opens
+        // a synchronous engine iterator, so poll the normal guarded producer
+        // here first. Never wait for channel capacity on the consumer thread.
+        let rx = if self.ctx.point.is_some() && self.ctx.cluster_read.is_none() {
+            let (tx, rx) = mpsc::channel(self.scan_buffer_rows);
+            let mut producer = Box::pin(self.producer(tx));
+            if producer.as_mut().now_or_never().is_none() {
+                // A wider partition filled the channel. Resume the exact same
+                // future, including its pending row and snapshot view.
+                self.handle.spawn(producer);
+            }
+            rx
+        } else {
+            self.rows()
+        };
+        ScanIter { rx }
+    }
+
+    fn producer(&self, tx: mpsc::Sender<Row>) -> impl Future<Output = ()> + Send + 'static {
+        guard_scan_producer(
             produce_scan(
                 self.ctx.clone(),
                 tx,
@@ -1073,7 +1090,13 @@ impl StreamingTable {
                 self.mvcc_view.clone(),
             ),
             self.failure.clone(),
-        ));
+        )
+    }
+
+    /// Async DML consumers share the SELECT producer and its bounded row channel.
+    pub(crate) fn rows(&self) -> mpsc::Receiver<Row> {
+        let (tx, rx) = mpsc::channel(self.scan_buffer_rows);
+        self.handle.spawn(self.producer(tx));
         rx
     }
 
@@ -1130,7 +1153,7 @@ impl TableProvider for StreamingTable {
     }
 
     fn scan(&self) -> Box<dyn Iterator<Item = Row> + Send> {
-        Box::new(ScanIter { rx: self.rows() })
+        Box::new(self.scan_iter())
     }
 }
 
@@ -2371,6 +2394,47 @@ mod tests {
                 "corrupt stream must not finish successfully: {messages:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn local_point_scan_has_its_row_before_yielding_to_another_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(StorageEngine::new(engine_config(dir.path()), None).unwrap());
+        engine.register_table(storage_schema()).unwrap();
+        let key = DecoratedKey::new(PartitionKey::new(b"alpha".to_vec()));
+        let tid = TableId::new("ks", "t");
+        let write = |ck| {
+            engine
+                .write(&tid, &key, Arc::new(storage_row(ck, "ann", 10, 1000)), 1000)
+                .unwrap();
+        };
+        write(1);
+        let failure = ScanFailure::default();
+        let mut table = load_table(&engine, &schema_with_table(), "ks", "t", failure.clone())
+            .await
+            .unwrap()
+            .with_point_lookup(Some(PointLookup {
+                storage_key: key.clone(),
+                row_key: vec![Value::Text("alpha".into()), Value::Int(1)],
+            }));
+        table.scan_buffer_rows = 1;
+        // The current-thread runtime cannot run a spawned producer until we yield.
+        let mut iter = table.scan_iter();
+        assert_eq!(
+            iter.rx.try_recv().expect("point row ready inline").0[1],
+            Value::Int(1)
+        );
+        assert!(iter.rx.is_closed());
+
+        // A wider partition must resume at the pending send, without losing
+        // the second row, restarting the scan or blocking on a full channel.
+        write(2);
+        let mut iter = table.scan_iter();
+        assert_eq!(iter.rx.try_recv().unwrap().0[1], Value::Int(1));
+        assert_eq!(iter.rx.recv().await.unwrap().0[1], Value::Int(2));
+        assert!(iter.rx.recv().await.is_none());
+        assert!(failure.take().is_none());
+        engine.shutdown().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
