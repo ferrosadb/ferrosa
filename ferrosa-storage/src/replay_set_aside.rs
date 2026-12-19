@@ -756,10 +756,10 @@ mod tests {
             if self.fail_at == Some(index) {
                 return Err(Error::InvalidData("injected".into()));
             }
-            if self.stale.contains(&m.table) {
+            if self.stale.iter().any(|name| name == m.table.as_str()) {
                 return Ok(FrameFate::Stale);
             }
-            Ok(if self.known.contains(&m.table) {
+            Ok(if self.known.iter().any(|name| name == m.table.as_str()) {
                 FrameFate::Applied
             } else {
                 FrameFate::Keep

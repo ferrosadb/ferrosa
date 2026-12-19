@@ -59,7 +59,7 @@ fn lab_mutation(n: u32) -> Mutation {
         keyspace: "baselines".into(),
         table: "keyvalue".into(),
         key: DecoratedKey::new(PartitionKey::new(key)),
-        rows: vec![Arc::new(Row {
+        rows: smallvec::smallvec![Arc::new(Row {
             clustering: vec![],
             cells: vec![(0, CellValue::live(value, TS))],
             deletion: DeletionTime::LIVE,

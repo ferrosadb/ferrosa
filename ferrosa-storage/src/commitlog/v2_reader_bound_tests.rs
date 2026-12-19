@@ -47,7 +47,7 @@ fn big_mutation(n: u32, value_len: usize) -> Mutation {
         keyspace: "ks".into(),
         table: "t".into(),
         key: DecoratedKey::new(PartitionKey::new(format!("key{n}").into_bytes())),
-        rows: vec![Arc::new(Row {
+        rows: smallvec::smallvec![Arc::new(Row {
             clustering: vec![],
             cells: vec![(0, CellValue::live(vec![0x42; value_len], ts))],
             deletion: DeletionTime::LIVE,
@@ -58,7 +58,7 @@ fn big_mutation(n: u32, value_len: usize) -> Mutation {
 }
 
 fn append(segment: &Segment, m: &Mutation) {
-    let table = TableId::new(&m.keyspace, &m.table);
+    let table = TableId::new(m.keyspace.as_str(), m.table.as_str());
     segment
         .append_v2(&table, &MutationParts::of(m))
         .unwrap()

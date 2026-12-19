@@ -1042,7 +1042,7 @@ impl crate::replay_set_aside::SetAsideSink for EngineSetAsideSink<'_> {
                 "injected set-aside re-ingest fault before frame {index}"
             )));
         }
-        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        let table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
         if self.only.is_some_and(|only| *only != table_id) {
             return Ok(FrameFate::Keep);
         }
@@ -2133,28 +2133,45 @@ impl PinState {
 /// Every write records its position here and flush reads it, so recording must
 /// cost no allocation. An `ArcSwap<Option<_>>` once held it: each write built a
 /// new `Arc` and its store scanned every thread's debt slots, 4.7% of node CPU
-/// at the lab peak (c68a001d7, 2026-12-11). A position is two `u64`s, too wide
-/// for one atomic, so an uncontended mutex holds it; the critical section is
-/// one comparison and one copy.
+/// at the lab peak (c68a001d7, 2026-12-11).
 ///
-/// Recording keeps the maximum, so a writer that records late cannot move the
-/// position backwards. (Last-writer-wins could; that only made the checkpoint
-/// cover less.)
+/// Pack segment above offset so unsigned maximum has the same ordering as
+/// CommitLogPosition. The separate flag distinguishes a real (0,0) from
+/// empty without reserving a bit or narrowing either field.
 #[derive(Debug, Default)]
-struct PositionHighWater(parking_lot::Mutex<Option<CommitLogPosition>>);
+struct PositionHighWater {
+    position: portable_atomic::AtomicU128,
+    zero_seen: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static POSITION_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 impl PositionHighWater {
     /// Raise the recorded position to `position` if it is higher.
     fn record(&self, position: CommitLogPosition) {
-        let mut current = self.0.lock();
-        if current.is_none_or(|recorded| position > recorded) {
-            *current = Some(position);
+        #[cfg(test)]
+        POSITION_RECORDS.set(POSITION_RECORDS.get() + 1);
+        use std::sync::atomic::Ordering;
+        let packed = (u128::from(position.segment_id) << 64) | u128::from(position.offset);
+        if packed == 0 {
+            self.zero_seen.store(true, Ordering::Release);
+        } else {
+            self.position.fetch_max(packed, Ordering::AcqRel);
         }
     }
 
-    /// The highest position recorded so far, if any.
     fn get(&self) -> Option<CommitLogPosition> {
-        *self.0.lock()
+        use std::sync::atomic::Ordering;
+        // Sample the monotone zero flag first. A nonzero position always wins.
+        let zero_seen = self.zero_seen.load(Ordering::Acquire);
+        let packed = self.position.load(Ordering::Acquire);
+        (packed != 0 || zero_seen).then_some(CommitLogPosition {
+            segment_id: (packed >> 64) as u64,
+            offset: packed as u64,
+        })
     }
 }
 
@@ -2164,6 +2181,16 @@ mod position_high_water_tests {
 
     fn at(segment_id: u64, offset: u64) -> CommitLogPosition {
         CommitLogPosition { segment_id, offset }
+    }
+
+    #[test]
+    fn checkpoint_represents_zero_and_the_entire_position_range() {
+        let high = PositionHighWater::default();
+        high.record(at(0, 0));
+        assert_eq!(high.get(), Some(at(0, 0)));
+        high.record(at(u64::MAX, u64::MAX));
+        high.record(at(0, u64::MAX));
+        assert_eq!(high.get(), Some(at(u64::MAX, u64::MAX)));
     }
 
     #[test]
@@ -2515,6 +2542,27 @@ impl IntoIterator for LocalTableSchemas {
 }
 
 impl TableState {
+    /// CQL and transaction batches share one checkpoint and flush-age policy.
+    /// The high-water mark is monotone. A concurrent flush can reset the age,
+    /// so check the timestamp even after this batch published its position.
+    fn note_applied_write(&self, position: Option<CommitLogPosition>) {
+        if let Some(position) = position {
+            self.last_commit_log_position.record(position);
+        }
+        if self
+            .first_unflushed_write_at_nanos
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            let _ = self.first_unflushed_write_at_nanos.compare_exchange(
+                0,
+                now_nanos_since_reference(),
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
     /// The table's current schema. The store owns it (an `ALTER` publishes
     /// the new one at a memtable rotation; see
     /// `TableStore::flush_and_update_schema`), so this is never a second copy
@@ -5024,7 +5072,12 @@ impl StorageEngine {
             pending_replay_admission: parking_lot::Mutex::new(
                 pending_mutations
                     .iter()
-                    .map(|m| (TableId::new(&m.keyspace, &m.table), m.mutation_id))
+                    .map(|m| {
+                        (
+                            TableId::new(m.keyspace.as_str(), m.table.as_str()),
+                            m.mutation_id,
+                        )
+                    })
                     .collect(),
             ),
             set_aside_status,
@@ -5870,7 +5923,7 @@ impl StorageEngine {
         mutation: &Mutation,
         relog: &crate::commitlog::ReplayRelog<'_>,
     ) -> ferrosa_common::Result<bool> {
-        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        let table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
         let Some(state) = tables.load().get(&table_id).cloned() else {
             return Ok(false);
         };
@@ -5893,7 +5946,7 @@ impl StorageEngine {
         tables: &ArcSwap<TableMap>,
         mutation: &Mutation,
     ) -> ferrosa_common::Result<bool> {
-        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        let table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
         let tables = tables.load();
         let Some(state) = tables.get(&table_id) else {
             return Ok(false);
@@ -6021,7 +6074,8 @@ impl StorageEngine {
             let mut ready = Vec::new();
             let mut remaining = Vec::with_capacity(deferred.len());
             for mutation in deferred.drain(..) {
-                let mutation_table = TableId::new(&mutation.keyspace, &mutation.table);
+                let mutation_table =
+                    TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
                 if &mutation_table == table_id {
                     ready.push(mutation);
                 } else {
@@ -10378,7 +10432,7 @@ impl StorageEngine {
             }
         };
 
-        let target_table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        let target_table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
         let stored = self
             .check_write_admission()
             .and_then(|()| self.store_derived_mutation(&mutation));
@@ -11310,20 +11364,7 @@ impl StorageEngine {
                 let cl_pos = self.commit_log.append(&mutation)?;
                 state.store.write_to(&memtable, &mutation.key, row)?;
                 drop(memtable);
-                state.last_commit_log_position.record(cl_pos);
-                if state
-                    .first_unflushed_write_at_nanos
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    == 0
-                {
-                    let now = now_nanos_since_reference();
-                    let _ = state.first_unflushed_write_at_nanos.compare_exchange(
-                        0,
-                        now,
-                        std::sync::atomic::Ordering::Relaxed,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                }
+                state.note_applied_write(Some(cl_pos));
                 self.request_flush_if_needed(state);
             }
 
@@ -11495,7 +11536,7 @@ impl StorageEngine {
         if let Some(record) = &record {
             let mut targets = Vec::new();
             source.for_each_mutation(&mut |m| {
-                targets.push(TableId::new(&m.keyspace, &m.table));
+                targets.push(TableId::new(m.keyspace.as_str(), m.table.as_str()));
                 Ok(())
             })?;
             let position = self
@@ -11548,22 +11589,10 @@ impl StorageEngine {
                     .store
                     .write_to(&memtables[table_id], &m.key, row.clone())?;
             }
-            if let Some(&cl_pos) = positions.get(table_id) {
-                state.last_commit_log_position.record(cl_pos);
-                if state
-                    .first_unflushed_write_at_nanos
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    == 0
-                {
-                    let now = now_nanos_since_reference();
-                    let _ = state.first_unflushed_write_at_nanos.compare_exchange(
-                        0,
-                        now,
-                        std::sync::atomic::Ordering::Relaxed,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                }
-            }
+            // The append pass computed the final position of each table.
+            // Consume it on the first successful apply, including interleaved
+            // tables. Later rows must still check the flush age window.
+            state.note_applied_write(positions.remove(table_id));
             self.request_flush_if_needed(state);
             Ok(())
         })?;
@@ -19009,7 +19038,7 @@ fn batch_table<'a>(last: &'a mut Option<TableId>, m: &Mutation) -> &'a TableId {
     {
         #[cfg(test)]
         BATCH_NAME_BUILDS.set(BATCH_NAME_BUILDS.get() + 1);
-        *last = Some(TableId::new(&m.keyspace, &m.table));
+        *last = Some(TableId::new(m.keyspace.as_str(), m.table.as_str()));
     }
     last.as_ref().expect("table installed on cache miss")
 }
@@ -25558,8 +25587,8 @@ mod tests {
             out.push(Mutation {
                 layout: None,
                 mutation_id: [0x5a; 16],
-                keyspace: self.derived_table.keyspace.clone(),
-                table: self.derived_table.table.clone(),
+                keyspace: self.derived_table.keyspace.as_str().into(),
+                table: self.derived_table.table.as_str().into(),
                 key: mutation.key.clone(),
                 rows: mutation.rows.clone(),
                 timestamp: mutation.timestamp,
@@ -26241,7 +26270,7 @@ mod tests {
     fn recovery_reader_admission_requires_rejection_hook() {
         let dir = tempfile::tempdir().unwrap();
         let (schema, tid, mut mutation, survivor) = recovery_admission_fixture();
-        mutation.rows = vec![Arc::new(survivor.clone())];
+        mutation.rows = smallvec::smallvec![Arc::new(survivor.clone())];
         let config = StorageEngineConfig::test_config(dir.path());
         let position = {
             let engine =
@@ -26297,7 +26326,7 @@ mod tests {
     ) -> (std::path::PathBuf, Vec<u8>, Mutation, Mutation) {
         use crate::commitlog::{segment::Segment, transaction_record};
         let (schema, tid, mut first, survivor) = recovery_admission_fixture();
-        first.rows = vec![Arc::new(survivor)];
+        first.rows = smallvec::smallvec![Arc::new(survivor)];
         {
             let engine = StorageEngine::new(StorageEngineConfig::test_config(dir), None).unwrap();
             engine.register_table(schema).unwrap();
@@ -26372,13 +26401,13 @@ mod tests {
             if kind != "marker" {
                 assert_eq!(
                     engine.read(&table_id(), &first.key).unwrap().unwrap().rows,
-                    first.rows
+                    first.rows.as_slice()
                 );
             }
             if kind != "marker" && kind != "short_tail" {
                 assert_eq!(
                     engine.read(&table_id(), &last.key).unwrap().unwrap().rows,
-                    last.rows
+                    last.rows.as_slice()
                 );
             }
             if kind == "envelope" {
@@ -26458,7 +26487,7 @@ mod tests {
         use crate::commitlog::segment::Segment;
         let dir = tempfile::tempdir().unwrap();
         let (schema, tid, mut mutation, survivor) = recovery_admission_fixture();
-        mutation.rows = vec![Arc::new(survivor)];
+        mutation.rows = smallvec::smallvec![Arc::new(survivor)];
         recovery_admission_seed(dir.path(), &schema, &mutation);
         let config = StorageEngineConfig::test_config(dir.path());
         let segment = Segment::new(50, 65536, &config.commit_log.log_dir);
@@ -26486,7 +26515,7 @@ mod tests {
             engine.assert_table_recovery_complete(&tid).unwrap();
             assert_eq!(
                 engine.read(&tid, &mutation.key).unwrap().unwrap().rows,
-                mutation.rows
+                mutation.rows.as_slice()
             );
             engine.commit_log.shutdown().unwrap();
         }
@@ -26612,7 +26641,7 @@ mod tests {
         use crate::commitlog::{descriptor::HEADER_SIZE, segment::Segment};
         let dir = tempfile::tempdir().unwrap();
         let (schema, tid, mut mutation, survivor) = recovery_admission_fixture();
-        mutation.rows = vec![Arc::new(survivor)];
+        mutation.rows = smallvec::smallvec![Arc::new(survivor)];
         recovery_admission_seed(dir.path(), &schema, &mutation);
         let config = StorageEngineConfig::test_config(dir.path());
         for extra in 0..8 {
@@ -26680,7 +26709,7 @@ mod tests {
     fn recovery_admission_clean_recovery_and_pending_handoff() {
         let dir = tempfile::tempdir().unwrap();
         let (schema, tid, mut mutation, survivor) = recovery_admission_fixture();
-        mutation.rows = vec![Arc::new(survivor.clone())];
+        mutation.rows = smallvec::smallvec![Arc::new(survivor.clone())];
         // No schema: open returns a caller-owned pending vector.
         let log = CommitLog::new(StorageEngineConfig::test_config(dir.path()).commit_log).unwrap();
         log.append(&mutation).unwrap();
@@ -26868,7 +26897,7 @@ mod tests {
         let mut later = mutation.clone();
         later.mutation_id = [42; 16];
         later.key = make_key("later");
-        later.rows = vec![Arc::new(survivor.clone())];
+        later.rows = smallvec::smallvec![Arc::new(survivor.clone())];
         assert!(engine
             .replay_mutations(vec![mutation.clone(), later.clone()])
             .is_err());
@@ -32907,13 +32936,13 @@ mod tests {
             Mutation {
                 layout: None,
                 mutation_id: [0xA1u8; 16],
-                keyspace: "ks".to_string(),
-                table: "tbl_a".to_string(),
+                keyspace: "ks".into(),
+                table: "tbl_a".into(),
                 key: DecoratedKey {
                     token: Token(1),
                     key: PartitionKey::new(b"pk1".to_vec()),
                 },
-                rows: vec![Arc::new(Row {
+                rows: smallvec::smallvec![Arc::new(Row {
                     clustering: vec![],
                     cells: vec![(0, CellValue::live(b"val_a".to_vec(), 100))],
                     deletion: DeletionTime::LIVE,
@@ -32924,13 +32953,13 @@ mod tests {
             Mutation {
                 layout: None,
                 mutation_id: [0xA2u8; 16],
-                keyspace: "ks".to_string(),
-                table: "tbl_b".to_string(),
+                keyspace: "ks".into(),
+                table: "tbl_b".into(),
                 key: DecoratedKey {
                     token: Token(2),
                     key: PartitionKey::new(b"pk2".to_vec()),
                 },
-                rows: vec![Arc::new(Row {
+                rows: smallvec::smallvec![Arc::new(Row {
                     clustering: vec![],
                     cells: vec![(0, CellValue::live(b"val_b".to_vec(), 100))],
                     deletion: DeletionTime::LIVE,
@@ -32953,8 +32982,22 @@ mod tests {
                 self.0.for_each_mutation(visit)
             }
         }
+        // Revisit the first table after a different table. Only its final log
+        // position should be recorded, even for non-adjacent mutations.
+        let mut mutations = mutations;
+        let mut last = mutations[0].clone();
+        last.mutation_id = [0xA3; 16];
+        last.key = DecoratedKey::new(PartitionKey::new(b"pk3".to_vec()));
+        let last_key = last.key.clone();
+        mutations.push(last);
         let source = CountingSource(mutations, std::cell::Cell::new(0));
+        POSITION_RECORDS.set(0);
         engine.write_atomic_batch(&source).unwrap();
+        assert_eq!(POSITION_RECORDS.get(), 2);
+        assert!(engine
+            .read(&TableId::new("ks", "tbl_a"), &last_key)
+            .unwrap()
+            .is_some());
 
         // Both writes should be visible
         let table_a = TableId::new("ks", "tbl_a");
@@ -32972,6 +33015,15 @@ mod tests {
         };
         let result_b = engine.read(&table_b, &key_b).unwrap();
         assert!(result_b.is_some(), "mutation to tbl_b should be visible");
+        let position = |id| {
+            engine
+                .table_state(id)
+                .unwrap()
+                .last_commit_log_position
+                .get()
+                .unwrap()
+        };
+        assert!(position(&table_a) > position(&table_b));
         assert_eq!(source.1.get(), 4, "preflight, append, apply, notify");
     }
 
@@ -33005,13 +33057,13 @@ mod tests {
         Mutation {
             layout: None,
             mutation_id: [0x5Au8; 16],
-            keyspace: "ks".to_string(),
-            table: table.to_string(),
+            keyspace: "ks".into(),
+            table: table.into(),
             key: DecoratedKey {
                 token: Token(ts),
                 key: PartitionKey::new(pk.to_vec()),
             },
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: vec![],
                 cells: vec![(0, CellValue::live(value.to_vec(), ts))],
                 deletion: DeletionTime::LIVE,

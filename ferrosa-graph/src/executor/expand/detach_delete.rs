@@ -676,8 +676,8 @@ fn entry_record(
         )));
     };
     Ok(EntryRecord {
-        keyspace: entry.keyspace.clone(),
-        table: entry.table.clone(),
+        keyspace: entry.keyspace.to_string(),
+        table: entry.table.to_string(),
         key: entry.key.key.as_bytes().to_vec(),
         clustering: row.clustering.clone(),
         source_table: source.edge_table.clone(),

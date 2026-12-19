@@ -260,10 +260,10 @@ mod tests {
         let m1 = Mutation {
             layout: None,
             mutation_id: [0x30u8; 16],
-            keyspace: "ks1".to_string(),
-            table: "tbl1".to_string(),
+            keyspace: "ks1".into(),
+            table: "tbl1".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk1".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: vec![],
                 cells: vec![(0, CellValue::live(b"hello".to_vec(), 1000))],
                 deletion: DeletionTime::LIVE,
@@ -274,10 +274,10 @@ mod tests {
         let m2 = Mutation {
             layout: None,
             mutation_id: [0x31u8; 16],
-            keyspace: "ks1".to_string(),
-            table: "tbl2".to_string(),
+            keyspace: "ks1".into(),
+            table: "tbl2".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk2".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: vec![1, 2],
                 cells: vec![(0, CellValue::live(b"world".to_vec(), 2000))],
                 deletion: DeletionTime::LIVE,

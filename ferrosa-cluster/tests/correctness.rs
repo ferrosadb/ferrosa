@@ -45,13 +45,13 @@ fn test_mutation(idx: u8, ts: i64) -> Mutation {
             id[0] = idx + 1; // non-zero
             id
         },
-        keyspace: "ks".to_string(),
-        table: "tbl".to_string(),
+        keyspace: "ks".into(),
+        table: "tbl".into(),
         key: DecoratedKey {
             token: Token(ts),
             key: PartitionKey::new(vec![idx]),
         },
-        rows: vec![Arc::new(Row {
+        rows: smallvec::smallvec![Arc::new(Row {
             clustering: vec![],
             cells: vec![(0, CellValue::live(vec![idx], ts))],
             deletion: DeletionTime::LIVE,

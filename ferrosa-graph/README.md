@@ -71,3 +71,9 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+## Transaction overlay ownership
+
+When merging an overlay into a partition, the graph layer converts the mutation’s inline row
+list into the partition vector. It moves shared row handles and reuses any spilled row
+buffer.

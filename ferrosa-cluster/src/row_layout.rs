@@ -197,7 +197,7 @@ pub(crate) fn map_to_local(
     mutation: &mut Mutation,
     sender: Option<&ColumnLayout>,
 ) -> Result<(), Refusal> {
-    let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+    let table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
     let own = storage.column_layout(&table_id).map_err(Refusal::Schema)?;
     mapping(sender, Some(&own))
         .map_rows(&mut mutation.rows, UnknownColumn::Refuse)
@@ -353,7 +353,7 @@ impl LocalLayouts {
             }
             return Ok(mutation);
         }
-        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        let table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
         let own = match self.tables.entry(table_id) {
             std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
             std::collections::hash_map::Entry::Vacant(new) => {
@@ -387,7 +387,7 @@ impl LocalLayouts {
         if trailer.is_empty() {
             return Ok(mutation);
         }
-        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        let table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
         let own = self
             .tables
             .get(&table_id)
@@ -426,7 +426,7 @@ pub(crate) fn rebase_stored(storage: &StorageEngine, frame: &Bytes) -> Result<By
         note_without_layout();
         return Ok(frame.clone());
     };
-    let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+    let table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
     let own = storage
         .column_layout(&table_id)
         .map_err(|e| e.to_string())?;
@@ -577,7 +577,7 @@ mod tests {
             keyspace: "ks".into(),
             table: "t".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk".to_vec())),
-            rows: vec![Arc::new(row(&[(0, "1"), (1, "2")]))],
+            rows: smallvec::smallvec![Arc::new(row(&[(0, "1"), (1, "2")]))],
             timestamp: 1000,
         }
     }
@@ -645,7 +645,7 @@ mod tests {
                 key: mutation().key,
                 deletion: DeletionTime::LIVE,
                 static_row: None,
-                rows: mutation().rows,
+                rows: mutation().rows.into_vec(),
             })],
         }
     }

@@ -63,3 +63,9 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+## Validated text ownership
+
+A partial frame field detaches once into an exact UTF-8 owner when stored. Later SQL images
+share that owner. An exact frame can be shared immediately. This prevents a short field from
+pinning its entire input frame.

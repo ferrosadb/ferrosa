@@ -59,10 +59,10 @@ fn make_mutation(ks: &str, table: &str, key: &[u8], value: &[u8], ts: i64) -> Mu
     Mutation {
         layout: None,
         mutation_id: [0x61u8; 16],
-        keyspace: ks.to_string(),
-        table: table.to_string(),
+        keyspace: ks.into(),
+        table: table.into(),
         key: DecoratedKey::new(PartitionKey::new(key.to_vec())),
-        rows: vec![Arc::new(Row {
+        rows: smallvec::smallvec![Arc::new(Row {
             clustering: vec![0x00, 0x00, 0x00, 0x01],
             cells: vec![(0, CellValue::live(value.to_vec(), ts))],
             deletion: DeletionTime::LIVE,

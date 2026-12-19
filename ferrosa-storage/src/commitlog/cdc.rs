@@ -325,7 +325,8 @@ impl CdcReader {
                         continue;
                     }
                     if let Some(ref filter) = self.table_filter {
-                        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+                        let table_id =
+                            TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
                         if !filter.contains(&table_id) {
                             self.position = pos;
                             continue;
@@ -958,10 +959,10 @@ mod tests {
         Mutation {
             layout: None,
             mutation_id: [0x11u8; 16],
-            keyspace: ks.to_string(),
-            table: table.to_string(),
+            keyspace: ks.into(),
+            table: table.into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk1".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: vec![1, 2, 3],
                 cells: vec![(0, CellValue::live(b"v".to_vec(), 1000))],
                 deletion: DeletionTime::LIVE,

@@ -109,16 +109,17 @@ pub struct Mutation {
     /// **not** deduplicated — they are always re-applied.
     pub mutation_id: [u8; 16],
     /// Keyspace name.
-    pub keyspace: String,
+    pub keyspace: compact_str::CompactString,
     /// Table name.
-    pub table: String,
+    pub table: compact_str::CompactString,
     /// Partition key (with cached token).
     pub key: DecoratedKey,
     /// Rows to write, shared rather than copied: the same `Arc<Row>` moves
     /// from the writer into the memtable, and a mutation fanned out to several
     /// consumers (memtable, async observers, replicas) shares one allocation.
     /// Encoders serialize from `&Row`; decoders build a fresh `Arc`.
-    pub rows: Vec<Arc<Row>>,
+    /// Keep the common single handle inline. Multi-row mutations spill as needed.
+    pub rows: smallvec::SmallVec<[Arc<Row>; 1]>,
     /// Mutation timestamp (microseconds since epoch).
     pub timestamp: i64,
     /// The columns the cells of `rows` are numbered by, when the writer said
@@ -133,8 +134,8 @@ impl Mutation {
     /// Heap retained by a staged mutation, charging shared owners in full.
     /// The caller accounts for slots in the enclosing collection.
     pub fn retained_heap_bytes(&self) -> usize {
-        self.keyspace.capacity()
-            + self.table.capacity()
+        usize::from(self.keyspace.is_heap_allocated()) * self.keyspace.capacity()
+            + usize::from(self.table.is_heap_allocated()) * self.table.capacity()
             + self.key.key.retained_heap_bytes()
             + self.rows.capacity() * std::mem::size_of::<Arc<Row>>()
             + self
@@ -157,12 +158,23 @@ impl Mutation {
         rows: Vec<Arc<Row>>,
         timestamp: i64,
     ) -> Self {
+        Self::from_names(keyspace, table, key, rows, timestamp)
+    }
+
+    /// Store short identifiers inline and retain the full spelling of longer names.
+    pub fn from_names(
+        keyspace: impl Into<compact_str::CompactString>,
+        table: impl Into<compact_str::CompactString>,
+        key: DecoratedKey,
+        rows: impl Into<smallvec::SmallVec<[Arc<Row>; 1]>>,
+        timestamp: i64,
+    ) -> Self {
         Self {
             mutation_id: ferrosa_common::mutation_id::next_mutation_id(),
-            keyspace,
-            table,
+            keyspace: keyspace.into(),
+            table: table.into(),
             key,
-            rows,
+            rows: rows.into(),
             timestamp,
             layout: None,
         }
@@ -176,11 +188,11 @@ impl Mutation {
         planned: crate::column_layout::PlannedRow,
         timestamp: i64,
     ) -> Self {
-        Self::new(
-            table_id.keyspace.clone(),
-            table_id.table.clone(),
+        Self::from_names(
+            table_id.keyspace.as_str(),
+            table_id.table.as_str(),
             key,
-            vec![planned.row],
+            [planned.row],
             timestamp,
         )
         .planned_under(&planned.columns)
@@ -1031,7 +1043,7 @@ impl Mutation {
             key: PartitionKey::new(key_bytes),
         };
 
-        let mut rows = Vec::with_capacity(row_count);
+        let mut rows = smallvec::SmallVec::with_capacity(row_count);
         for _ in 0..row_count {
             rows.push(Arc::new(Self::deserialize_row(&mut r, rebind_t, legacy)?));
         }
@@ -1039,8 +1051,8 @@ impl Mutation {
         let mutation = Mutation {
             layout: None,
             mutation_id,
-            keyspace,
-            table,
+            keyspace: keyspace.into(),
+            table: table.into(),
             key,
             rows,
             timestamp,
@@ -1187,6 +1199,26 @@ mod tests {
     use ferrosa_common::{CellValue, DecoratedKey, PartitionKey};
     use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
 
+    #[test]
+    fn inline_and_long_names_round_trip_and_charge_only_retained_heap() {
+        let mut mutation = simple_mutation();
+        mutation.keyspace = "public".into();
+        mutation.table = "pgbench_accounts".into();
+        assert!(!mutation.keyspace.is_heap_allocated());
+        assert!(!mutation.table.is_heap_allocated());
+        let short = mutation.retained_heap_bytes();
+        mutation.table = "long_name_".repeat(6).into();
+        assert_eq!(
+            mutation.retained_heap_bytes(),
+            short + mutation.table.capacity()
+        );
+        let mut buf = vec![0; mutation.serialized_size()];
+        mutation.serialize_into(&mut buf);
+        let decoded = Mutation::deserialize_from(&buf).unwrap();
+        assert_eq!(decoded.keyspace, mutation.keyspace);
+        assert_eq!(decoded.table, mutation.table);
+    }
+
     /// Golden: the commit-log bytes of a partition key, pinned before the
     /// key's in-memory storage changed (t_7a1e2cc3). Segments on disk are read
     /// by later builds, so these bytes must never move.
@@ -1195,13 +1227,13 @@ mod tests {
         let m = Mutation {
             layout: None,
             mutation_id: [7u8; 16],
-            keyspace: "k".to_string(),
-            table: "t".to_string(),
+            keyspace: "k".into(),
+            table: "t".into(),
             key: DecoratedKey {
                 token: Token(0x0102_0304_0506_0708),
                 key: PartitionKey::new(vec![0xDE, 0xAD, 0x00]),
             },
-            rows: vec![],
+            rows: smallvec::smallvec![],
             timestamp: 9,
         };
         let mut buf = vec![0u8; m.serialized_size()];
@@ -1228,10 +1260,10 @@ mod tests {
         let m = Mutation {
             layout: None,
             mutation_id: [3u8; 16],
-            keyspace: "ks".to_string(),
-            table: "t".to_string(),
+            keyspace: "ks".into(),
+            table: "t".into(),
             key: DecoratedKey::new(PartitionKey::new(b"k".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: vec![0, 0, 0, 1],
                 cells: vec![
                     (0, CellValue::live(b"v".to_vec(), ns)),
@@ -1299,10 +1331,10 @@ mod tests {
         let m = Mutation {
             layout: None,
             mutation_id: [4u8; 16],
-            keyspace: "ks".to_string(),
-            table: "t".to_string(),
+            keyspace: "ks".into(),
+            table: "t".into(),
             key: DecoratedKey::new(PartitionKey::new(b"k".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: vec![],
                 cells: vec![(0, CellValue::live(b"v".to_vec(), 1_791_437_153_001_234))],
                 deletion: DeletionTime::LIVE,
@@ -1324,10 +1356,10 @@ mod tests {
         Mutation {
             layout: None,
             mutation_id: [1u8; 16],
-            keyspace: "test_ks".to_string(),
-            table: "test_table".to_string(),
+            keyspace: "test_ks".into(),
+            table: "test_table".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk1".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: vec![1, 2, 3],
                 cells: vec![(0, CellValue::live(b"hello".to_vec(), 1000))],
                 deletion: DeletionTime::LIVE,
@@ -1528,10 +1560,10 @@ mod tests {
         let m = Mutation {
             layout: None,
             mutation_id: [2u8; 16],
-            keyspace: "ks".to_string(),
-            table: "tbl".to_string(),
+            keyspace: "ks".into(),
+            table: "tbl".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: vec![10],
                 cells: vec![(0, CellValue::tombstone(5000, 1_700_000_000))],
                 deletion: DeletionTime::LIVE,
@@ -1556,10 +1588,10 @@ mod tests {
         let m = Mutation {
             layout: None,
             mutation_id: [3u8; 16],
-            keyspace: "ks".to_string(),
-            table: "tbl".to_string(),
+            keyspace: "ks".into(),
+            table: "tbl".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: vec![],
                 cells: vec![(
                     3,
@@ -1588,10 +1620,10 @@ mod tests {
         let m = Mutation {
             layout: None,
             mutation_id: [4u8; 16],
-            keyspace: "ks".to_string(),
-            table: "tbl".to_string(),
+            keyspace: "ks".into(),
+            table: "tbl".into(),
             key: DecoratedKey::new(PartitionKey::new(b"key".to_vec())),
-            rows: vec![],
+            rows: smallvec::smallvec![],
             timestamp: 100,
         };
 
@@ -1608,10 +1640,10 @@ mod tests {
         let m = Mutation {
             layout: None,
             mutation_id: [5u8; 16],
-            keyspace: "ks".to_string(),
-            table: "tbl".to_string(),
+            keyspace: "ks".into(),
+            table: "tbl".into(),
             key: DecoratedKey::new(PartitionKey::new(b"multi".to_vec())),
-            rows: vec![
+            rows: smallvec::smallvec![
                 Arc::new(Row {
                     clustering: vec![0, 0, 1],
                     cells: vec![
@@ -1755,7 +1787,7 @@ mod tests {
             keyspace: "ks".into(),
             table: "t".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: vec![],
                 cells,
                 deletion: DeletionTime::LIVE,
@@ -1912,10 +1944,10 @@ mod tests {
         Mutation {
             layout: None,
             mutation_id,
-            keyspace: "golden_ks".to_string(),
-            table: "wire_format".to_string(),
+            keyspace: "golden_ks".into(),
+            table: "wire_format".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk-golden".to_vec())),
-            rows: vec![
+            rows: smallvec::smallvec![
                 Arc::new(Row {
                     clustering: vec![0, 0, 0, 1],
                     cells: vec![
@@ -2325,8 +2357,8 @@ mod prop_tests {
                 Mutation {
                     layout: None,
                     mutation_id,
-                    keyspace,
-                    table,
+                    keyspace: keyspace.into(),
+                    table: table.into(),
                     key,
                     rows: rows.into_iter().map(Arc::new).collect(),
                     timestamp,
@@ -2391,8 +2423,8 @@ mod prop_tests {
                 Mutation {
                     layout: None,
                     mutation_id,
-                    keyspace,
-                    table,
+                    keyspace: keyspace.into(),
+                    table: table.into(),
                     key,
                     rows: rows.into_iter().map(Arc::new).collect(),
                     timestamp,

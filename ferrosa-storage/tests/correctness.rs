@@ -103,10 +103,10 @@ fn make_mutation(id: [u8; 16], key: &str, value: &[u8], ts: i64) -> Mutation {
     Mutation {
         layout: None,
         mutation_id: id,
-        keyspace: "ks".to_string(),
-        table: "tbl".to_string(),
+        keyspace: "ks".into(),
+        table: "tbl".into(),
         key: make_key(key),
-        rows: vec![Arc::new(make_row(value, ts))],
+        rows: smallvec::smallvec![Arc::new(make_row(value, ts))],
         timestamp: ts,
     }
 }

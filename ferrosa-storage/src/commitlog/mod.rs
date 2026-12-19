@@ -1468,7 +1468,8 @@ impl CommitLog {
                 }
 
                 for (pos, mutation) in entries {
-                    let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+                    let table_id =
+                        TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
                     let dominated = checkpoint.get(&table_id).is_some_and(|cp| pos <= *cp);
                     if dominated {
                         tally.dominated();
@@ -1635,7 +1636,7 @@ impl CommitLog {
             let id = match cached_table {
                 Some(id) if id.keyspace == mutation.keyspace && id.table == mutation.table => id,
                 _ => {
-                    owned = TableId::new(&mutation.keyspace, &mutation.table);
+                    owned = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
                     &owned
                 }
             };
@@ -2445,10 +2446,10 @@ mod tests {
         Mutation {
             layout: None,
             mutation_id: [0x12u8; 16],
-            keyspace: "test_ks".to_string(),
-            table: "test_table".to_string(),
+            keyspace: "test_ks".into(),
+            table: "test_table".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk1".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: vec![1, 2, 3],
                 cells: vec![(0, CellValue::live(b"hello".to_vec(), 1000))],
                 deletion: DeletionTime::LIVE,
@@ -2782,10 +2783,10 @@ mod tests {
         Mutation {
             layout: None,
             mutation_id: [0x13u8; 16],
-            keyspace: keyspace.to_string(),
-            table: table.to_string(),
+            keyspace: keyspace.into(),
+            table: table.into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk1".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: vec![1, 2, 3],
                 cells: vec![(0, CellValue::live(b"hello".to_vec(), 1000))],
                 deletion: DeletionTime::LIVE,
@@ -2812,7 +2813,7 @@ mod tests {
         assert_eq!(event.keyspace, m.keyspace);
         assert_eq!(event.table, m.table);
         assert_eq!(event.key, m.key);
-        assert_eq!(event.rows, m.rows);
+        assert_eq!(event.rows, m.rows.as_slice());
         assert_eq!(event.timestamp, m.timestamp);
         assert_eq!(event.mutation_id, m.mutation_id);
         assert!(event.accord_ts.is_none());
@@ -3037,7 +3038,7 @@ mod tests {
             .unwrap(),
         );
         let flushed = simple_mutation();
-        let flushed_table = TableId::new(&flushed.keyspace, &flushed.table);
+        let flushed_table = TableId::new(flushed.keyspace.as_str(), flushed.table.as_str());
         cl.append(&flushed).unwrap();
         let old = cl.active.load_full();
         let mut mutation = simple_mutation();
@@ -3054,7 +3055,7 @@ mod tests {
             std::thread::spawn(move || {
                 if single_row {
                     cl.append_single_row(
-                        &TableId::new(&mutation.keyspace, &mutation.table),
+                        &TableId::new(mutation.keyspace.as_str(), mutation.table.as_str()),
                         &mutation.key,
                         &mutation.rows[0],
                         mutation.timestamp,
@@ -4548,7 +4549,7 @@ mod tests {
             .read_all()
             .unwrap()
             .into_iter()
-            .map(|(_, m)| m.table)
+            .map(|(_, m)| m.table.into())
             .collect();
         assert_eq!(
             replayed, expected,
@@ -4588,7 +4589,7 @@ mod tests {
             .read_all()
             .unwrap()
             .into_iter()
-            .map(|(_, m)| m.table)
+            .map(|(_, m)| m.table.into())
             .collect();
         assert_eq!(
             replayed, expected,
@@ -4659,7 +4660,7 @@ mod tests {
             .read_all()
             .unwrap()
             .into_iter()
-            .map(|(_, m)| m.table)
+            .map(|(_, m)| m.table.into())
             .collect();
         assert_eq!(
             replayed.len(),
@@ -4752,7 +4753,7 @@ mod tests {
             .read_all()
             .unwrap()
             .into_iter()
-            .map(|(_, m)| m.table)
+            .map(|(_, m)| m.table.into())
             .collect();
         assert_eq!(
             acked,

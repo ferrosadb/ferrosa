@@ -36,6 +36,7 @@ enum Backing {
         bytes: [u8; INLINE_CAPACITY],
     },
     Owned(Vec<u8>),
+    Text(bytestring::ByteString),
 }
 
 impl Backing {
@@ -43,6 +44,7 @@ impl Backing {
         match self {
             Self::Inline { len, bytes } => &bytes[..*len],
             Self::Owned(bytes) => bytes.as_slice(),
+            Self::Text(text) => text.as_bytes(),
         }
     }
 
@@ -50,6 +52,7 @@ impl Backing {
         match self {
             Self::Inline { len, bytes } => &mut bytes[..*len],
             Self::Owned(bytes) => bytes.as_mut_slice(),
+            Self::Text(_) => unreachable!("scratch is cleared before mutation"),
         }
     }
 
@@ -57,6 +60,7 @@ impl Backing {
         match self {
             Self::Inline { .. } => INLINE_CAPACITY,
             Self::Owned(bytes) => bytes.capacity(),
+            Self::Text(text) => text.len(),
         }
     }
 
@@ -64,6 +68,7 @@ impl Backing {
         match self {
             Self::Inline { len, bytes } => bytes[..len].to_vec(),
             Self::Owned(bytes) => bytes,
+            Self::Text(text) => text.as_bytes().to_vec(),
         }
     }
 
@@ -71,6 +76,12 @@ impl Backing {
         match self {
             Self::Inline { len, .. } => *len = 0,
             Self::Owned(bytes) => bytes.clear(),
+            Self::Text(_) => {
+                *self = Self::Inline {
+                    len: 0,
+                    bytes: [0; INLINE_CAPACITY],
+                }
+            }
         }
     }
 
@@ -90,6 +101,7 @@ impl Backing {
                 *self = Self::Owned(owned);
             }
             Self::Owned(bytes) => bytes.resize(new_len, value),
+            Self::Text(_) => unreachable!("scratch is cleared before resizing"),
         }
     }
 }
@@ -135,6 +147,19 @@ impl Hash for CellBytes {
 }
 
 impl CellBytes {
+    pub(crate) fn exact_text(text: bytestring::ByteString) -> Self {
+        Self {
+            bytes: Arc::new(Backing::Text(text)),
+        }
+    }
+
+    pub(crate) fn shared_text(&self) -> Option<bytestring::ByteString> {
+        match self.bytes.as_ref() {
+            Backing::Text(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
     /// Borrow the payload without copying it.
     pub fn as_slice(&self) -> &[u8] {
         self.bytes.as_slice()
@@ -180,7 +205,7 @@ impl CellBytes {
         let owner = std::mem::size_of::<Backing>() + 2 * std::mem::size_of::<usize>();
         match self.bytes.as_ref() {
             Backing::Inline { .. } => owner,
-            Backing::Owned(_) => capacity.saturating_add(owner),
+            Backing::Owned(_) | Backing::Text(_) => capacity.saturating_add(owner),
         }
     }
 }

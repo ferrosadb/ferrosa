@@ -59,7 +59,7 @@ pub(super) async fn write_explicit_adjacency_entries(
     };
 
     for derived in derived_entries {
-        let adj_table_id = TableId::new(&derived.keyspace, &derived.table);
+        let adj_table_id = TableId::new(derived.keyspace.as_str(), derived.table.as_str());
         let strategy = graph_replication_strategy(Some(schema), &derived.keyspace)?;
         for derived_row in derived.rows {
             adjacency_write_with_retry(
@@ -133,7 +133,7 @@ pub(super) async fn restore_entries_shared_with_live_edges(
     });
     for sibling in siblings {
         for derived in derive(sibling, restore_at) {
-            let adj_table_id = TableId::new(&derived.keyspace, &derived.table);
+            let adj_table_id = TableId::new(derived.keyspace.as_str(), derived.table.as_str());
             let adj_strategy = graph_replication_strategy(Some(schema), &derived.keyspace)?;
             for entry in derived.rows {
                 let entry_id = (

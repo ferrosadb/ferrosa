@@ -1082,6 +1082,17 @@ fn partition_with_matching_clustering(
     })
 }
 
+/// The lower bound only decreases during a memtable's lifetime. Once a
+/// smaller value is observed, concurrent puts cannot make it larger.
+/// A racing lower timestamp still wins via fetch_min before publication.
+fn record_min_timestamp(min: &std::sync::atomic::AtomicI64, row: &Row) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let candidate = row_min_timestamp(row);
+    if candidate < min.load(SeqCst) {
+        min.fetch_min(candidate, SeqCst);
+    }
+}
+
 /// The smallest timestamp a row carries: its cells, primary-key liveness and
 /// deletion marker. `i64::MAX` for a row with none of them.
 pub(crate) fn row_min_timestamp(row: &Row) -> i64 {

@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+portable-atomic = "1.13"
+compact_str = "0.9.1"
 ferrosa-common = { path = "../ferrosa-common" }
 ferrosa-sched = { path = "../ferrosa-sched" }
 ferrosa-cdc = { path = "../ferrosa-cdc" }

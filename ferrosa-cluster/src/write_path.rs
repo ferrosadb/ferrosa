@@ -632,7 +632,7 @@ impl WritePath {
         }
         if let Some(storage) = self.admission_storage() {
             for mutation in &mutations {
-                let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+                let table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
                 storage.await_write_admission(&table_id).await?;
             }
         }
@@ -652,7 +652,7 @@ impl WritePath {
                 for mutation in &committed {
                     if let Some((bus, event)) = committed_cdc_event(
                         coordinator.local_storage(),
-                        &TableId::new(&mutation.keyspace, &mutation.table),
+                        &TableId::new(mutation.keyspace.as_str(), mutation.table.as_str()),
                         &mutation.key,
                         &mutation.rows,
                         mutation.timestamp,
@@ -670,7 +670,7 @@ impl WritePath {
                     .filter_map(|m| {
                         committed_cdc_event(
                             &coordinator.storage,
-                            &TableId::new(&m.keyspace, &m.table),
+                            &TableId::new(m.keyspace.as_str(), m.table.as_str()),
                             &m.key,
                             &m.rows,
                             m.timestamp,
@@ -720,7 +720,7 @@ impl WritePath {
                     .iter()
                     .any(|(keyspace, table)| *keyspace == m.keyspace && *table == m.table)
                 {
-                    tables.push((m.keyspace.clone(), m.table.clone()));
+                    tables.push((m.keyspace.to_string(), m.table.to_string()));
                 }
                 Ok(())
             })?;
@@ -744,7 +744,7 @@ impl WritePath {
                         .map_err(pair_error_to_common)?;
                     if let Some((bus, event)) = committed_cdc_event(
                         coordinator.local_storage(),
-                        &TableId::new(&mutation.keyspace, &mutation.table),
+                        &TableId::new(mutation.keyspace.as_str(), mutation.table.as_str()),
                         &mutation.key,
                         &mutation.rows,
                         mutation.timestamp,
@@ -1605,7 +1605,7 @@ impl WritePath {
         let columns = crate::row_layout::planned_columns(&marker)
             .map_err(cluster_error_to_common)?
             .clone();
-        let table_id = &TableId::new(&marker.keyspace, &marker.table);
+        let table_id = &TableId::new(marker.keyspace.as_str(), marker.table.as_str());
         let (key, rows, timestamp) = (&marker.key, marker.rows, marker.timestamp);
         match self {
             Self::Direct(engine) => {

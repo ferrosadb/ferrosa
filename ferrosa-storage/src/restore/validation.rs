@@ -92,7 +92,7 @@ pub fn filter_mutations_by_schema(
     let mut warnings = Vec::new();
 
     for m in mutations {
-        let key = (m.keyspace.clone(), m.table.clone());
+        let key = (m.keyspace.to_string(), m.table.to_string());
         if known_tables.contains(&key) {
             kept.push(m);
         } else {
@@ -120,10 +120,10 @@ mod tests {
         Mutation {
             layout: None,
             mutation_id: [0x40u8; 16],
-            keyspace: "ks".to_string(),
-            table: "t".to_string(),
+            keyspace: "ks".into(),
+            table: "t".into(),
             key: DecoratedKey::new(PartitionKey::new(b"k".to_vec())),
-            rows: vec![],
+            rows: smallvec::smallvec![],
             timestamp,
         }
     }
@@ -133,10 +133,10 @@ mod tests {
         Mutation {
             layout: None,
             mutation_id: [0x41u8; 16],
-            keyspace: keyspace.to_string(),
-            table: table.to_string(),
+            keyspace: keyspace.into(),
+            table: table.into(),
             key: DecoratedKey::new(PartitionKey::new(b"k".to_vec())),
-            rows: vec![],
+            rows: smallvec::smallvec![],
             timestamp,
         }
     }

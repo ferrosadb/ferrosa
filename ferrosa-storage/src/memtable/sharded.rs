@@ -86,7 +86,7 @@ pub struct ShardedBTreeMemtable {
     /// Number of shards.
     num_shards: usize,
     /// Approximate total memory usage in bytes. Updated on each put.
-    size: AtomicUsize,
+    size: Arc<AtomicUsize>,
     /// Number of distinct partitions stored.
     count: AtomicUsize,
     /// Number of times a shard write lock experienced contention
@@ -113,7 +113,7 @@ impl ShardedBTreeMemtable {
         Self {
             shards,
             num_shards,
-            size: AtomicUsize::new(0),
+            size: Arc::default(),
             count: AtomicUsize::new(0),
             write_contention_count: AtomicUsize::new(0),
             min_ts: AtomicI64::new(i64::MAX),
@@ -138,8 +138,8 @@ impl ShardedBTreeMemtable {
         Self::new(configured_num_shards())
     }
 
-    /// Run `read` on the partition held for `key` under its shard's read
-    /// lock, or return `None` when the memtable holds none.
+    /// Read a flat snapshot outside the lock. Clustered rows retain their
+    /// existing locking and materialization rules.
     ///
     /// A resident-only read (`read_scope`) does not wait for a writer holding
     /// the shard: it refuses with `MemtableBusy`, except off the runtime worker
@@ -151,23 +151,27 @@ impl ShardedBTreeMemtable {
         read: impl FnOnce(&MemPartition) -> R,
     ) -> Result<Option<R>> {
         let lock = &self.shards[self.shard_index(key)];
-        if !ferrosa_common::read_scope::active() {
-            return Ok(lock.read().get(key).map(read));
-        }
-        let shard = match lock.try_read() {
-            Some(shard) => shard,
-            None if ferrosa_common::read_scope::waits_for_locks() => lock.read(),
-            None => {
-                return Err(ferrosa_common::read_scope::refuse(
+        let scoped = ferrosa_common::read_scope::active();
+        let guard = if !scoped || ferrosa_common::read_scope::waits_for_locks() {
+            lock.read()
+        } else {
+            lock.try_read().ok_or_else(|| {
+                ferrosa_common::read_scope::refuse(
                     ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
-                ))
-            }
+                )
+            })?
         };
-        let Some(partition) = shard.get(key) else {
+        let Some(part) = guard.get(key) else {
             return Ok(None);
         };
-        ferrosa_common::read_scope::check_memtable_rows(partition.row_count())?;
-        Ok(Some(read(partition)))
+        if scoped {
+            ferrosa_common::read_scope::check_memtable_rows(part.row_count())?;
+        }
+        if let Some(snapshot) = part.flat_snapshot() {
+            drop(guard);
+            return Ok(Some(read(&snapshot)));
+        }
+        Ok(Some(read(part)))
     }
 
     /// Determine which shard a key belongs to.
@@ -206,7 +210,10 @@ impl ShardedBTreeMemtable {
             Some(e) => Bound::Included(e),
             None => Bound::Unbounded,
         };
-        shard.range((lo, hi)).next().map(|(_, p)| p.partition())
+        shard
+            .range((lo, hi))
+            .next()
+            .map(|(_, p)| p.partition(&self.size))
     }
 
     /// Seek one shard's next entry strictly after `after`, bounded by `end` —
@@ -229,7 +236,7 @@ impl ShardedBTreeMemtable {
         shard
             .range((Bound::Excluded(after), hi))
             .next()
-            .map(|(_, p)| p.partition())
+            .map(|(_, p)| p.partition(&self.size))
     }
 }
 
@@ -243,8 +250,7 @@ impl Memtable for ShardedBTreeMemtable {
         // Record the timestamp before the row becomes visible (SeqCst pairs with
         // `min_timestamp`), so a compaction that reads the minimum and then sees the
         // data can never have seen a higher minimum than the data holds.
-        self.min_ts
-            .fetch_min(super::row_min_timestamp(&row), Ordering::SeqCst);
+        super::record_min_timestamp(&self.min_ts, &row);
         let idx = self.shard_index(key);
         let mut shard = match self.shards[idx].try_write() {
             Some(guard) => guard,
@@ -288,7 +294,7 @@ impl Memtable for ShardedBTreeMemtable {
     }
 
     fn get(&self, key: &DecoratedKey) -> Result<Option<Arc<Partition>>> {
-        self.read_partition(key, MemPartition::partition)
+        self.read_partition(key, |p| p.partition(&self.size))
     }
 
     fn partition_deletion(&self, key: &DecoratedKey) -> Result<Option<DeletionTime>> {
@@ -528,9 +534,17 @@ pub(crate) fn estimate_row_size(row: &Row) -> usize {
 /// its cell buffer at reserved capacity, and each cell's value and path. This
 /// alone is the cost of the static row, which lives inline in the partition.
 pub(crate) fn row_heap_bytes(row: &Row) -> usize {
+    measure_heap(row, |_, _, _| {})
+}
+
+fn measure_heap(
+    row: &Row,
+    mut inspect: impl FnMut(usize, u16, &ferrosa_common::CellValue),
+) -> usize {
     let mut size = row.clustering.capacity()
         + row.cells.capacity() * std::mem::size_of::<(u16, ferrosa_common::cell::CellValue)>();
-    for (_, cell) in &row.cells {
+    for (i, (col, cell)) in row.cells.iter().enumerate() {
+        inspect(i, *col, cell);
         size += cell
             .value
             .as_ref()
@@ -540,9 +554,35 @@ pub(crate) fn row_heap_bytes(row: &Row) -> usize {
     size
 }
 
+/// Summary of exactly one retained row. Sparse or collection rows cannot
+/// prove complete coverage, so they always use ordinary reconciliation.
+#[derive(Clone, Copy, Default)]
+pub(super) struct RowFacts {
+    pub bytes: usize,
+    pub dense_max: Option<i64>,
+}
+
+impl RowFacts {
+    pub fn of(row: &Row) -> Self {
+        let mut max = Some(i64::MIN);
+        let heap = measure_heap(row, |i, col, cell| {
+            max = max
+                .filter(|_| usize::from(col) == i && cell.path.is_none())
+                .map(|ts| ts.max(cell.timestamp));
+        });
+        Self {
+            bytes: ARC_HEADER_BYTES + std::mem::size_of::<Row>() + heap,
+            dense_max: max,
+        }
+    }
+}
+
 /// Add a signed size change to a memtable's running byte estimate.
 pub(crate) fn apply_size_delta(size: &AtomicUsize, delta: isize) {
-    if delta >= 0 {
+    if delta == 0 {
+        return;
+    }
+    if delta > 0 {
         size.fetch_add(delta.unsigned_abs(), Ordering::Relaxed);
     } else {
         size.fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
@@ -598,6 +638,11 @@ pub(crate) fn merge_row_into_partition(
             // No row with this clustering key — insert at sorted position
             let added = estimate_row_size(&new_row) as isize;
             let slots_before = partition.rows.capacity();
+            // A flat table has only one clustering position. Avoid Vec's
+            // geometric first growth while keeping wide rows amortized.
+            if slots_before == 0 && schema.clustering_columns.is_empty() {
+                partition.rows.reserve_exact(1);
+            }
             partition.rows.insert(idx, new_row);
             // The buffer grows by doubling: charge the slots it reserved, not
             // one slot per row.
@@ -684,9 +729,62 @@ pub(crate) fn merge_into_stored_row(
     // Sized before the copy-on-write: a copy reserves only what it holds, and
     // the memtable stops holding the original either way.
     let before = estimate_row_size(stored) as isize;
-    let existing = Arc::make_mut(stored);
-    merge_into_existing_row(existing, Arc::unwrap_or_clone(new_row), schema)?;
-    Ok(estimate_row_size(existing) as isize - before)
+    merge_image(stored, new_row, schema, None)?;
+    Ok(estimate_row_size(stored) as isize - before)
+}
+
+/// A shared complete winner transfers ownership without making either
+/// version mutable. Unshared rows already have reusable storage.
+pub(super) fn merge_image(
+    stored: &mut Arc<Row>,
+    new_row: Arc<Row>,
+    schema: &TableSchema,
+    dense_max: Option<i64>,
+) -> Result<()> {
+    if (Arc::strong_count(stored) > 1 || Arc::strong_count(&new_row) > 1)
+        && replaces_complete_row(stored, &new_row, dense_max)
+    {
+        *stored = new_row;
+        return Ok(());
+    }
+    merge_into_existing_row(Arc::make_mut(stored), Arc::unwrap_or_clone(new_row), schema)
+}
+
+/// A replacement must give exactly the same result as the general merge.
+/// Equal liveness timestamps can have different TTLs. The identical case
+/// also covers updates that set no primary-key liveness on either side.
+fn replaces_complete_row(old: &Row, new: &Row, dense_max: Option<i64>) -> bool {
+    if old.clustering != new.clustering
+        || old.deletion != new.deletion
+        || old.cells.len() != new.cells.len()
+        || (new.primary_key_liveness.timestamp <= old.primary_key_liveness.timestamp
+            && old.primary_key_liveness != new.primary_key_liveness)
+    {
+        return false;
+    }
+    if let Some(max) = dense_max {
+        // Strict dominance avoids reading any old cell. Ties must still
+        // honor tombstones and the bytewise value tie-break below.
+        if new
+            .cells
+            .iter()
+            .enumerate()
+            .all(|(i, (col, c))| usize::from(*col) == i && c.path.is_none() && c.timestamp > max)
+        {
+            return true;
+        }
+    }
+    new.cells.windows(2).all(|pair| pair[0].0 < pair[1].0)
+        && old
+            .cells
+            .iter()
+            .zip(&new.cells)
+            .all(|((a, left), (b, right))| {
+                a == b
+                    && left.path.is_none()
+                    && right.path.is_none()
+                    && std::ptr::eq(ferrosa_common::reconcile_ref(left, right), right)
+            })
 }
 
 /// On a clustered table, move `row`'s static cells (flat ordinals
@@ -1040,6 +1138,124 @@ mod tests {
             cells: vec![(column_index, CellValue::live(value.to_vec(), timestamp))],
             deletion: DeletionTime::LIVE,
             primary_key_liveness: LivenessInfo::with_timestamp(timestamp),
+        }
+    }
+
+    #[test]
+    fn scalar_replacement_keeps_exactly_one_flat_row_slot() {
+        let table = ShardedBTreeMemtable::new(1);
+        let key = make_key("k");
+        table
+            .put(&key, Arc::new(make_row(0, b"one", 1)), &test_schema())
+            .unwrap();
+        let image = table.get(&key).unwrap().unwrap();
+        assert_eq!(image.rows.capacity(), 1);
+    }
+
+    #[test]
+    fn scalar_replacement_accounts_for_equal_size_and_late_writes() {
+        let table = crate::memtable::skiplist::SkipListMemtable::new();
+        let key = make_key("k");
+        let mut sizes = Vec::new();
+        for ts in [10, 12, 7] {
+            table
+                .put(&key, Arc::new(make_row(0, b"one", ts)), &test_schema())
+                .unwrap();
+            sizes.push(table.size_bytes());
+        }
+        assert_eq!(sizes, vec![sizes[0]; 3]);
+        assert_eq!(table.partition_count(), 1);
+        assert_eq!(table.write_epoch(), 3);
+        assert_eq!(table.min_timestamp(), 7);
+    }
+
+    #[test]
+    fn scalar_replacement_reuses_exclusive_row_storage() {
+        let mut stored = Arc::new(make_row(0, b"old", 1));
+        let ptr = Arc::as_ptr(&stored);
+        let next = Arc::new(make_row(0, b"new", 2));
+        merge_into_stored_row(&mut stored, next, &test_schema()).unwrap();
+        assert_eq!(Arc::as_ptr(&stored), ptr);
+        assert_eq!(*stored, make_row(0, b"new", 2));
+    }
+
+    #[test]
+    fn complete_image_shares_all_winners_but_preserves_a_newer_stored_cell() {
+        let mut schema = test_schema();
+        let mut col = schema.regular_columns[0].clone();
+        col.name = "other".into();
+        schema.regular_columns.push(col);
+        let mut prior = make_row(0, b"a", 10);
+        prior.cells.push((1, CellValue::live(vec![4], 12)));
+        let snapshot = Arc::new(prior);
+        for timestamp in [9, 12, 13] {
+            let mut next = make_row(0, b"b", 15);
+            next.cells.push((1, CellValue::live(vec![2], timestamp)));
+            let mut expected = (*snapshot).clone();
+            merge_into_existing_row(&mut expected, next.clone(), &schema).unwrap();
+            let mut stored = snapshot.clone();
+            let incoming = Arc::new(next);
+            merge_into_stored_row(&mut stored, incoming.clone(), &schema).unwrap();
+            assert_eq!(*stored, expected);
+            assert_eq!(Arc::ptr_eq(&stored, &incoming), timestamp > 12);
+        }
+        assert_eq!(snapshot.cells[0].1.timestamp, 10);
+    }
+
+    #[test]
+    fn scalar_replacement_retains_the_winning_arc_and_old_snapshot() {
+        let mut stored = Arc::new(make_row(0, b"old", 1));
+        let snapshot = stored.clone();
+        let incoming = Arc::new(make_row(0, b"new value", 2));
+        let expected = estimate_row_size(&incoming) as isize - estimate_row_size(&stored) as isize;
+        let delta = merge_into_stored_row(&mut stored, incoming.clone(), &test_schema()).unwrap();
+        assert_eq!(delta, expected);
+        assert!(Arc::ptr_eq(&stored, &incoming));
+        assert_eq!(*snapshot, make_row(0, b"old", 1));
+    }
+
+    #[test]
+    fn scalar_replacement_agrees_with_cell_merge_for_partial_and_stale_images() {
+        let schema = test_schema();
+        let existing = make_row(0, b"old", 3);
+        for mut next in [
+            make_row(0, b"late", 1),
+            make_row(0, b"tie", 3),
+            make_row(1, b"other", 4),
+            make_row(0, b"new", 4),
+        ] {
+            next.primary_key_liveness = LivenessInfo::with_timestamp(2);
+            let mut reference = existing.clone();
+            merge_into_existing_row(&mut reference, next.clone(), &schema).unwrap();
+            let mut actual = Arc::new(existing.clone());
+            merge_into_stored_row(&mut actual, Arc::new(next), &schema).unwrap();
+            assert_eq!(*actual, reference);
+        }
+    }
+
+    #[test]
+    fn scalar_replacement_respects_independent_timestamps_and_tombstones() {
+        let schema = test_schema();
+        for cell_ts in [2, 3, 4] {
+            for liveness_ts in [2, 3, 4] {
+                for deleted in [false, true] {
+                    let old = make_row(0, b"old", 3);
+                    let mut next = make_row(0, b"other", cell_ts);
+                    next.primary_key_liveness = LivenessInfo {
+                        timestamp: liveness_ts,
+                        ttl: 30,
+                        local_deletion_time: 100,
+                    };
+                    if deleted {
+                        next.cells[0].1 = CellValue::tombstone(cell_ts, 55);
+                    }
+                    let mut reference = old.clone();
+                    merge_into_existing_row(&mut reference, next.clone(), &schema).unwrap();
+                    let mut actual = Arc::new(old);
+                    merge_into_stored_row(&mut actual, Arc::new(next), &schema).unwrap();
+                    assert_eq!(*actual, reference);
+                }
+            }
         }
     }
 

@@ -87,3 +87,33 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+## COPY staging
+
+COPY decodes plain text directly into SQL literals in reusable frame storage.
+Row boundaries select borrowed slices for INSERT. The decoder releases frame
+owners after staging each batch of input. CSV, escapes and split rows still use
+the stateful parser. A plain INSERT encodes its partition key once for writer
+ownership, duplicate checks and the storage mutation.
+
+Point reads use a persistent set. Each local commit builds one immutable hash
+set of write keys shared by its reservation and the snapshot's read dependencies.
+A subsequent attempt on that snapshot retains the earlier dependencies.
+
+## COPY keys and snapshot history
+
+Local commits decode a scalar SQL key directly into an immutable `Arc<[Value]>`. The
+overlay, change set and version tree share this key. The private overlay fills a second
+shared slice for the typed values and publishes it directly. Scans borrow these slices
+until the executor requests an owned row. Counts only inspect presence. A pending
+Accord barrier tracks the keys whose history it pins. When the earliest
+barrier advances, those keys release superseded images while preserving the predecessor
+needed by the next barrier and any newer unresolved images. Established readers retain their
+visible version. Execution timestamps determine visibility and transaction IDs identify
+writers.
+
+For a batch of distinct new keys in one relation, the reservation masks
+uncommitted physical writes. The scan directory lists the keys immediately.
+The successful commit publishes the final versions once. A failed apply
+keeps explicit absence records so partially applied storage rows stay hidden.
+Mixed writes and existing keys still use before-images.

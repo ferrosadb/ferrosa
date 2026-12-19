@@ -214,10 +214,10 @@ impl MaterializedRollup {
                 &self.partition_key,
                 self.window_start_ts,
             ),
-            keyspace: self.target.target_table.keyspace.clone(),
-            table: self.target.target_table.table.clone(),
+            keyspace: self.target.target_table.keyspace.as_str().into(),
+            table: self.target.target_table.table.as_str().into(),
             key: DecoratedKey::new(PartitionKey::new(self.partition_key.clone())),
-            rows: vec![std::sync::Arc::new(Row {
+            rows: smallvec::smallvec![std::sync::Arc::new(Row {
                 clustering: window_start_raw.to_be_bytes().to_vec(),
                 cells,
                 deletion: DeletionTime::LIVE,

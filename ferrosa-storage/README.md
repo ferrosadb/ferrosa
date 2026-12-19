@@ -41,6 +41,26 @@ returned. [Reader pooling](src/reader_pool.rs) limits open handles. [Range
 merging](src/range_merger.rs) has to advance overlapping inputs in key order. A
 one-row aggregate can still make this path visit many partitions.
 
+## Following a memtable update
+
+Start with [the skiplist write path](src/memtable/skiplist.rs) and follow
+[the stored row merge](src/memtable/sharded.rs). When either row is shared,
+the memtable can retain the incoming row by reference if it supplies every
+scalar cell, wins reconciliation for every value, and preserves the winning
+liveness and deletion information. Partial writes and collection elements
+use the general merge. Readers holding an older image keep that version.
+
+For tables without clustering or static columns, the default
+[partition representation](src/memtable/mem_partition.rs) holds one optional
+row. Writers serialize per partition in the skiplist. A point reader takes
+a snapshot under the lock and releases it before reading the image.
+The first request for a shared full partition builds a row list and charges
+the view to the memtable. Later scans reuse that view until the image changes.
+Setting `memtable_small_partition_rows` to zero still forces trie storage.
+
+The write epoch advances even if the memory charge stays the same.
+An older write can still lower the minimum timestamp.
+
 ## Resolving equal timestamps
 
 Consider three versions of the same cell. The times below are mutation
@@ -103,3 +123,22 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+## Mutation names
+
+Mutation keyspace and table fields use `compact_str::CompactString`. Short
+names fit inside the mutation. Larger identifiers retain their full spelling
+and count toward the staging heap budget. `Mutation::new` still accepts owned
+strings. `Mutation::from_names` also accepts borrowed names. Rust callers using
+struct literals can convert names with `.into()`. The commit log still encodes
+the same length-prefixed UTF-8 bytes.
+
+
+## Mutation and skiplist ownership
+
+`Mutation::rows` stores one `Arc<Row>` inline in a `SmallVec`. Use `Mutation::from_names`
+with `[row]` to avoid a temporary vector. Existing `Mutation::new` callers can pass vectors.
+Struct literals must supply the inline container or convert with `.into()`. The commit-log
+encoding is unchanged. The default skiplist stores the partition lock inside the node.
+Enabling the point index shares the lock through an Arc between both indexes. In both modes
+readers retain immutable partition snapshots.

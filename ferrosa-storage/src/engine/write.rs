@@ -106,7 +106,7 @@ impl PendingObserverDispatch {
         } = self;
         // The mutation already owns these names. Construct the dispatch key
         // here instead of carrying a second TableId through every InlineWrite.
-        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        let table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
         engine.finish_row_write(&table_id, Some(mutation), total_start);
         drop(admitted);
     }
@@ -197,7 +197,7 @@ impl StorageEngine {
     /// Append a mutation an observer derived, then put its rows into the
     /// memtable the append was numbered for.
     pub(super) fn store_derived_mutation(&self, dm: &Mutation) -> ferrosa_common::Result<()> {
-        let table_id = TableId::new(&dm.keyspace, &dm.table);
+        let table_id = TableId::new(dm.keyspace.as_str(), dm.table.as_str());
         let tables = self.tables.load();
         let state = tables.get(&table_id).ok_or_else(|| {
             ferrosa_common::Error::InvalidFormat(format!(
@@ -590,22 +590,7 @@ impl StorageEngine {
                 );
                 return Err(e);
             }
-            state.last_commit_log_position.record(cl_pos);
-            // Set the first-unflushed timestamp via CAS — succeeds at most once
-            // per memtable epoch, no contention after the first write.
-            if state
-                .first_unflushed_write_at_nanos
-                .load(std::sync::atomic::Ordering::Relaxed)
-                == 0
-            {
-                let now = now_nanos_since_reference();
-                let _ = state.first_unflushed_write_at_nanos.compare_exchange(
-                    0,
-                    now,
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-            }
+            state.note_applied_write(Some(cl_pos));
             // Left before the observers run: one may flush this table.
             drop(memtable);
             self.request_flush_if_needed(state);

@@ -3447,6 +3447,19 @@ pub(crate) mod txn_atomicity_tests {
         (dir, ctx)
     }
 
+    // A load probe must not inherit the tiny segments and flush limits
+    // that exercise rollover in the protocol tests.
+    pub(crate) async fn make_load_ctx() -> (tempfile::TempDir, QueryContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = engine_config(dir.path());
+        config.commit_log.segment_size = CommitLogConfig::default().segment_size;
+        config.flush_threshold_bytes = ferrosa_storage::engine::DEFAULT_FLUSH_THRESHOLD_BYTES;
+        let engine = StorageEngine::new(config, None).unwrap();
+        engine.register_table(kv_storage_schema()).unwrap();
+        let ctx = ctx_with(Arc::new(engine), Arc::new(schema_with_kv()));
+        (dir, ctx)
+    }
+
     /// `make_ctx` for a table whose partition key is the synthetic `_sys_ck_` column —
     /// the shape `ddl::plan_create_table` produces for a `CREATE TABLE` with no
     /// `PRIMARY KEY`. `public.sk(_sys_ck_ uuid, v text)`, keyed on `_sys_ck_`. The key
@@ -5002,8 +5015,8 @@ pub(crate) mod txn_atomicity_tests {
             let columns = ctx
                 .engine
                 .column_layout(&ferrosa_storage::TableId::new(
-                    &mutation.keyspace,
-                    &mutation.table,
+                    mutation.keyspace.as_str(),
+                    mutation.table.as_str(),
                 ))
                 .unwrap();
             mutation.serialize_with_layout_into(&columns, &mut bytes);

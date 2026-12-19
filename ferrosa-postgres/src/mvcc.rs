@@ -257,6 +257,38 @@ pub(crate) struct RowKey {
     pub(crate) key: Arc<[Value]>,
 }
 
+// Query a reservation by borrowed SQL values, including wide text keys.
+// Keep the field order identical to RowKey's derived Hash and Eq.
+trait KeyParts {
+    fn parts(&self) -> (&str, uuid::Uuid, &[Value]);
+}
+impl KeyParts for RowKey {
+    fn parts(&self) -> (&str, uuid::Uuid, &[Value]) {
+        (&self.table, self.table_id, &self.key)
+    }
+}
+impl KeyParts for (&str, uuid::Uuid, &[Value]) {
+    fn parts(&self) -> (&str, uuid::Uuid, &[Value]) {
+        *self
+    }
+}
+impl<'a> std::borrow::Borrow<dyn KeyParts + 'a> for RowKey {
+    fn borrow(&self) -> &(dyn KeyParts + 'a) {
+        self
+    }
+}
+impl std::hash::Hash for dyn KeyParts + '_ {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.parts().hash(h);
+    }
+}
+impl PartialEq for dyn KeyParts + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+impl Eq for dyn KeyParts + '_ {}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RowChange {
     pub table: String,
@@ -270,31 +302,186 @@ pub(crate) struct RowChange {
 /// Local versions have no replication envelope. Only an immutable relation
 /// name and its incarnation are needed to locate the version tree.
 pub(crate) struct LocalChange {
-    pub table: Arc<str>,
-    pub table_id: uuid::Uuid,
-    pub key: Vec<Value>,
-    pub before: Option<Row>,
-    pub after: Option<Row>,
+    key: RowKey,
+    before: SharedRow,
+    after: SharedRow,
+}
+
+fn freeze_row(row: Row) -> Arc<[Value]> {
+    row.0.into()
+}
+
+impl LocalChange {
+    pub(crate) fn new(
+        table: Arc<str>,
+        table_id: uuid::Uuid,
+        key: impl Into<Arc<[Value]>>,
+        before: Option<Row>,
+        after: SharedRow,
+    ) -> Self {
+        Self {
+            key: RowKey {
+                table,
+                table_id,
+                key: key.into(),
+            },
+            before: before.map(freeze_row),
+            after,
+        }
+    }
 }
 
 // Immutable HAMT paths and row payloads are structurally shared. A snapshot
 // owns its root through the registry; expiry drops ownership without a sweep.
-type SharedRow = Arc<Option<Row>>;
-type RowKeys = PersistentSet<RowKey>;
+// None is a tracked absence. The outer Option returned by row() distinguishes
+// it from an untracked key that must fall through to physical storage.
+pub(crate) type SharedRow = Option<Arc<[Value]>>;
+/// Keep one focus per contiguous relation without sorting or buffering.
+fn relation_runs(changes: &[LocalChange]) -> impl Iterator<Item = (RelationId, &[LocalChange])> {
+    changes
+        .chunk_by(|a, b| a.key.table_id == b.key.table_id && a.key.table == b.key.table)
+        .map(|group| {
+            let first = &group[0].key;
+            ((Arc::clone(&first.table), first.table_id), group)
+        })
+}
+
+// Only distinct, absent keys qualify. Mixed batches, existing versions and
+// prior cluster images need the full baseline protocol.
+fn fresh_relation(state: &State, changes: &[LocalChange], distinct: usize) -> Option<RelationId> {
+    if changes.len() != distinct {
+        return None;
+    }
+    let mut runs = relation_runs(changes);
+    let (relation, rows) = runs.next()?;
+    if rows.len() != changes.len() {
+        return None;
+    }
+    let existing = state.local.get(&relation);
+    let cluster = state.cluster.get(&relation);
+    rows.iter()
+        .all(|c| {
+            c.before.is_none()
+                && c.after.is_some()
+                && !existing.is_some_and(|t| t.contains_key(&c.key.key))
+                && !cluster.is_some_and(|t| t.contains_key(&c.key.key))
+        })
+        .then_some(relation)
+}
+
+fn pending_absence(state: &State, relation: &RelationId, key: &[Value]) -> bool {
+    let probe = (relation.0.as_ref(), relation.1, key);
+    state
+        .reservations
+        .values()
+        .any(|r| r.fresh.as_ref() == Some(relation) && r.writes.contains(&probe as &dyn KeyParts))
+}
+
+/// Focus mutable paths only when first-touch baselines are actually missing.
+/// Already-versioned writes must not detach a shared snapshot just to look up keys.
+fn reserve_baselines(state: &mut State, relation: RelationId, group: &[LocalChange]) {
+    let existing = state.local.get(&relation);
+    let Some(start) = group
+        .iter()
+        .position(|change| !existing.is_some_and(|table| table.contains_key(&change.key.key)))
+    else {
+        return;
+    };
+    let cluster = state.cluster.get(&relation);
+    let table = state.local.entry(relation.clone()).or_default();
+    let keys = state.keys.entry(relation.clone()).or_default();
+    for change in &group[start..] {
+        let key = &change.key.key;
+        if table.contains_key(key) {
+            continue;
+        }
+        if !cluster.is_some_and(|rows| rows.contains_key(key)) {
+            keys.push_back(Arc::clone(key));
+        }
+        // An unrelated commit epoch must not manufacture a write conflict if
+        // physical apply fails. Older readers resolve known absence via the head.
+        let baseline = LocalVersion {
+            xmin: 0,
+            row: change.before.clone(),
+            baseline_absent: change.before.is_none(),
+        };
+        if !baseline.baseline_absent {
+            for (_, active) in state.active_snapshots.iter_mut() {
+                if active.cluster_ts.is_some() {
+                    continue;
+                }
+                active
+                    .local
+                    .entry(relation.clone())
+                    .or_default()
+                    .entry(Arc::clone(key))
+                    .or_insert_with(|| baseline.clone());
+            }
+        }
+        table.insert(Arc::clone(key), baseline);
+    }
+}
+
+/// Point reads grow persistently across statements. A reservation already knows
+/// its entire write batch, so publish that immutable set in one allocation for
+/// the buckets instead of allocating HAMT paths for every key. Never mutate
+/// published buckets, including after a failed apply or a CAS retry.
+#[derive(Clone, Default)]
+struct RowKeys {
+    points: PersistentSet<RowKey>,
+    batch: Option<Arc<HashSet<RowKey>>>,
+}
+
+impl RowKeys {
+    fn contains(&self, key: &RowKey) -> bool {
+        self.points.contains(key) || self.batch.as_ref().is_some_and(|b| b.contains(key))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &RowKey> {
+        self.points
+            .iter()
+            .chain(self.batch.iter().flat_map(|b| b.iter()))
+    }
+
+    fn include_batch(&mut self, batch: &Arc<HashSet<RowKey>>) {
+        // Reusing a snapshot after a failed commit must retain its old dependencies.
+        if let Some(previous) = self.batch.replace(batch.clone()) {
+            self.points.extend(previous.iter().cloned());
+        }
+    }
+}
 type RelationId = (Arc<str>, uuid::Uuid);
 type TableRows<V> = PersistentMap<RelationId, PersistentMap<Arc<[Value]>, V>>;
 type LocalRows = TableRows<LocalVersion>;
-type ClusterRows = TableRows<OrdMap<Timestamp, SharedRow>>;
+// Execution time orders visibility. A transaction's creation ID may sort
+// differently, so it must never serve as the cluster snapshot horizon.
+type ClusterRows = TableRows<OrdMap<Timestamp, ClusterVersion>>;
+
+#[derive(Clone)]
+struct ClusterVersion {
+    // One shared ID for every row in this publication. Before-images from
+    // physical storage predate tracking and have no known creator.
+    xmin: Option<Arc<TxnId>>,
+    row: SharedRow,
+}
 
 #[derive(Clone)]
 struct LocalVersion {
-    seq: u64,
+    /// Commit order within this manager. Zero predates local MVCC tracking.
+    /// This is not an on-disk XID or an Accord timestamp.
+    xmin: u64,
     row: SharedRow,
     /// A snapshot root missing this key predates its first admission to local
     /// MVCC, when physical storage also had no row. Preserve that fact across
     /// later head updates instead of inserting None into every older root.
     baseline_absent: bool,
 }
+impl LocalVersion {
+    fn visible_at(&self, snapshot: &MvccSnapshot) -> bool {
+        self.xmin <= snapshot.read_ts
+    }
+}
+
 /// Original snapshot lifetime, shared with local ownership and the idle session.
 /// Expiry requests cleanup only in cancellable phases; it never revokes a lease
 /// from an applying commit. Notifications occur after a successful metadata CAS.
@@ -339,7 +526,10 @@ struct ActiveSnapshot {
 }
 #[derive(Clone)]
 struct Reservation {
-    writes: RowKeys,
+    /// Every row is a new local key in this relation. The existing write
+    /// set masks physical storage until the same CAS publishes all versions.
+    fresh: Option<RelationId>,
+    writes: Arc<HashSet<RowKey>>,
     reads: RowKeys,
     tables: HashSet<RelationId>,
 }
@@ -351,18 +541,21 @@ struct State {
     local: LocalRows,
     cluster: ClusterRows,
     cluster_applied: TableRows<Timestamp>,
-    keys: TableRows<()>,
+    // Append once on first admission to either local or Accord history.
+    // A scan needs only an immutable sequence, never a second point index.
+    keys: PersistentMap<RelationId, imbl::Vector<Arc<[Value]>>>,
     reservations: PersistentMap<u64, Reservation>,
     applied_accord_txns: PersistentSet<(TxnId, Timestamp)>,
     table_epochs: PersistentMap<RelationId, u64>,
-    /// Allocated once with the manager, so implicit absence reads never allocate.
-    absent: SharedRow,
+
     /// The newest Accord timestamp applied locally (synthetic 0 before any).
     max_applied_cluster_ts: Option<Timestamp>,
     /// Floors of cluster snapshots whose Accord barrier is in flight
     /// ([`MvccManager::reserve_cluster_snapshot_floor`]): head compaction keeps, per
     /// key, the newest version at or before the lowest floor.
     snapshot_floors: PersistentMap<u64, Timestamp>,
+    // Only keys where a pending barrier has delayed head reclamation.
+    delayed: PersistentMap<RelationId, PersistentSet<Arc<[Value]>>>,
     next_floor_id: u64,
 }
 
@@ -379,7 +572,8 @@ pub struct MvccManager {
 
 #[cfg(test)]
 thread_local! {
- pub(crate) static EPOCH_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+ pub(crate) static TABLE_EDITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static EPOCH_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
  pub(crate) static DUPLICATE_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[cfg(test)]
@@ -387,6 +581,7 @@ thread_local! {
     pub(crate) static AFTER_APPLY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static BEFORE_CAS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static AFTER_LIVENESS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static CONFLICT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CAS_RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -423,7 +618,23 @@ impl Drop for ApplyReservation<'_> {
     fn drop(&mut self) {
         if self.armed {
             update(&self.manager.state, |state| {
-                state.reservations.remove(&self.id);
+                // A failed apply may have reached storage. Keep masking its
+                // physical rows even after releasing the reservation.
+                if let Some(r) = state.reservations.remove(&self.id) {
+                    if let Some(rel) = r.fresh {
+                        let table = state.local.entry(rel).or_default();
+                        for key in r.writes.iter() {
+                            table.insert(
+                                key.key.clone(),
+                                LocalVersion {
+                                    xmin: 0,
+                                    row: None,
+                                    baseline_absent: true,
+                                },
+                            );
+                        }
+                    }
+                }
             });
         }
     }
@@ -467,11 +678,75 @@ pub(crate) struct SnapshotFloor {
     state: Weak<ArcSwap<State>>,
 }
 
+/// Keep every unresolved newer image and the predecessor needed by the
+/// earliest pending barrier. Return true only when the floor pins history.
+fn trim_head(
+    versions: &mut OrdMap<Timestamp, ClusterVersion>,
+    latest: Timestamp,
+    floor: Option<Timestamp>,
+) -> bool {
+    let cutoff = floor
+        .and_then(|at| {
+            versions
+                .range(..=at.min(latest))
+                .next_back()
+                .map(|(ts, _)| *ts)
+        })
+        .unwrap_or(latest);
+    while let Some(ts) = versions
+        .iter()
+        .next()
+        .map(|(ts, _)| *ts)
+        .filter(|ts| *ts < cutoff)
+    {
+        versions.remove(&ts);
+    }
+    cutoff < latest
+}
+
+impl State {
+    fn release_floor(&mut self, id: u64) {
+        let Some(old) = self.snapshot_floors.remove(&id) else {
+            return;
+        };
+        let floor = self.snapshot_floors.values().min().copied();
+        if floor.is_some_and(|next| next <= old) {
+            return;
+        }
+        for (table, keys) in std::mem::take(&mut self.delayed) {
+            for key in keys {
+                let latest = self.cluster_applied[&table][&key];
+                let versions = self.cluster.get_mut(&table).unwrap().get_mut(&key).unwrap();
+                if trim_head(versions, latest, floor) {
+                    self.delayed.entry(table.clone()).or_default().insert(key);
+                }
+            }
+        }
+    }
+
+    /// A snapshot created during a barrier can inherit multiple versions of
+    /// touched keys. It only needs the one visible at its fixed timestamp.
+    fn cluster_root_at(&self, at: Timestamp) -> ClusterRows {
+        let mut root = self.cluster.clone();
+        for (table, keys) in &self.delayed {
+            for key in keys {
+                let versions = root.get_mut(table).unwrap().get_mut(key).unwrap();
+                *versions = versions
+                    .range(..=at)
+                    .next_back()
+                    .map(|(ts, v)| OrdMap::unit(*ts, v.clone()))
+                    .unwrap_or_default();
+            }
+        }
+        root
+    }
+}
+
 impl Drop for SnapshotFloor {
     fn drop(&mut self) {
         if let Some(state) = self.state.upgrade() {
             update(&state, |state| {
-                state.snapshot_floors.remove(&self.id);
+                state.release_floor(self.id);
             });
         }
     }
@@ -565,6 +840,7 @@ impl MvccManager {
                 state.local.remove(&relation);
                 state.cluster.remove(&relation);
                 state.cluster_applied.remove(&relation);
+                state.delayed.remove(&relation);
                 state.table_epochs.remove(&relation);
             }
             Ok(())
@@ -743,9 +1019,19 @@ impl MvccManager {
                     cluster_ts,
                     started_at,
                     lifetime: lifetime.clone(),
-                    local: state.local.clone(),
-                    cluster: state.cluster.clone(),
-                    reads: PersistentSet::new(),
+                    // Only one visibility domain is ever consulted. Keeping
+                    // both roots would pin unrelated versions until expiry.
+                    local: if cluster_ts.is_none() {
+                        state.local.clone()
+                    } else {
+                        LocalRows::default()
+                    },
+                    cluster: if let Some(at) = cluster_ts {
+                        state.cluster_root_at(at)
+                    } else {
+                        ClusterRows::default()
+                    },
+                    reads: RowKeys::default(),
                     relations: PersistentMap::new(),
                 },
             );
@@ -855,7 +1141,7 @@ impl MvccManager {
         update(&self.state, |state| {
             if let Some(active) = state.active_snapshots.get_mut(&snapshot.id) {
                 // The retry closure must retain both immutable owners.
-                active.reads.insert(RowKey {
+                active.reads.points.insert(RowKey {
                     table: Arc::clone(&row.table),
                     table_id: row.table_id,
                     key: Arc::clone(&row.key),
@@ -919,12 +1205,14 @@ impl MvccManager {
             read_tables,
             changes
                 .into_iter()
-                .map(|c| LocalChange {
-                    table: c.table.into(),
-                    table_id: c.table_id,
-                    key: c.key,
-                    before: c.before,
-                    after: c.after,
+                .map(|c| {
+                    LocalChange::new(
+                        c.table.into(),
+                        c.table_id,
+                        c.key,
+                        c.before,
+                        c.after.map(freeze_row),
+                    )
                 })
                 .collect(),
             apply,
@@ -940,51 +1228,25 @@ impl MvccManager {
         apply: impl FnOnce() -> Result<(), ferrosa_common::Error>,
     ) -> Result<u64, MvccCommitError> {
         let id = self.next_reservation.fetch_add(1, Ordering::Relaxed);
-        // Missing baselines and deletions share one immutable absence marker.
-        let absent = Arc::new(None);
-        let image = |row: Option<Row>| match row {
-            None => absent.clone(),
-            some => Arc::new(some),
-        };
-        let prepared: Vec<_> = changes
-            .into_iter()
-            .map(|change| {
-                let table = change.table;
-                let owned_key: Arc<[Value]> = change.key.into();
-                (
-                    RowKey {
-                        table,
-                        table_id: change.table_id,
-                        key: owned_key.clone(),
-                    },
-                    owned_key,
-                    image(change.before),
-                    image(change.after),
-                )
-            })
-            .collect();
         // The reservation and every CAS retry reuse the same immutable key bytes.
-        let mut relations = HashSet::new();
-        for (key, ..) in &prepared {
-            relations.insert((&key.table, key.table_id));
-        }
-        // Construct the immutable write set once outside CAS retries. A fresh
-        // autocommit snapshot can share that HAMT root for its point reads.
-        let writes: PersistentSet<_> = prepared.iter().map(|(key, ..)| key.clone()).collect();
-        if !writes.is_empty() {
-            update(&self.state, |state| {
-                if let Some(active) = state.active_snapshots.get_mut(&snapshot.id) {
-                    if active.reads.is_empty() {
-                        active.reads = writes.clone();
-                    } else {
-                        active.reads.extend(writes.iter().cloned());
-                    }
-                }
-            });
-        }
+        let writes: Arc<HashSet<RowKey>> =
+            Arc::new(changes.iter().map(|change| change.key.clone()).collect());
         update(&self.state, |state| {
+            // Attach dependencies to this candidate root before validation.
+            // A retry starts from a new root, and a failed validation retains
+            // the dependencies just like a failed physical apply.
+            if !writes.is_empty() {
+                let active = state
+                    .active_snapshots
+                    .get_mut(&snapshot.id)
+                    .ok_or(MvccCommitError::SnapshotExpired)?;
+                active.reads.include_batch(&writes);
+            }
+            // The read set now includes every write, so this is the only
+            // version check needed, including on a CAS retry.
             validate_snapshot(state, snapshot, read_tables)?;
             let request = Reservation {
+                fresh: fresh_relation(state, &changes, writes.len()),
                 writes: writes.clone(),
                 reads: state.active_snapshots[&snapshot.id].reads.clone(),
                 tables: read_tables
@@ -1001,11 +1263,6 @@ impl MvccManager {
                     })
                     .collect(),
             };
-            for (key, ..) in &prepared {
-                if row_changed(state, snapshot, key) {
-                    return Err(MvccCommitError::SerializationFailure);
-                }
-            }
             if state
                 .reservations
                 .values()
@@ -1014,62 +1271,20 @@ impl MvccManager {
                 return Err(MvccCommitError::SerializationFailure);
             }
             #[cfg(test)]
-            for (key, owned, _, _) in &prepared {
-                let owned: &Arc<[Value]> = owned;
-                if key.key.as_ptr() != owned.as_ptr() {
+            for change in &changes {
+                let reserved = writes.get(&change.key).expect("reserved key");
+                if !Arc::ptr_eq(&reserved.key, &change.key.key) {
                     DUPLICATE_KEYS.set(DUPLICATE_KEYS.get() + 1);
                 }
             }
-            for (key, owned_key, before, _) in &prepared {
-                // Existing keys already have either their snapshot version or
-                // an implicit absence marker. A mutable entry lookup here
-                // would copy shared paths even when or_insert changed nothing.
-                if state
-                    .local
-                    .get(&(key.table.clone(), key.table_id))
-                    .is_some_and(|table| table.contains_key(owned_key))
-                {
-                    continue;
+            if let Some(rel) = &request.fresh {
+                let keys = state.keys.entry(rel.clone()).or_default();
+                for change in &changes {
+                    keys.push_back(change.key.key.clone());
                 }
-                state
-                    .keys
-                    .entry((key.table.clone(), key.table_id))
-                    .or_default()
-                    .insert(owned_key.clone(), ());
-                // A first-touch baseline has never been committed by MVCC.
-                // Inheriting an unrelated global epoch would manufacture a
-                // conflict even when physical apply later fails.
-                let seq = 0;
-                state
-                    .local
-                    .entry((key.table.clone(), key.table_id))
-                    .or_default()
-                    .insert(
-                        owned_key.clone(),
-                        LocalVersion {
-                            seq,
-                            row: before.clone(),
-                            baseline_absent: before.is_none(),
-                        },
-                    );
-                if before.is_none() {
-                    // Missing older roots can resolve the same known absence
-                    // through this head. Do not build readers × inserted-keys
-                    // persistent entries for a row that never existed there.
-                    continue;
-                }
-                // Only changed paths, never unrelated row histories.
-                for (_, active) in state.active_snapshots.iter_mut() {
-                    active
-                        .local
-                        .entry((key.table.clone(), key.table_id))
-                        .or_default()
-                        .entry(owned_key.clone())
-                        .or_insert_with(|| LocalVersion {
-                            seq,
-                            row: before.clone(),
-                            baseline_absent: false,
-                        });
+            } else {
+                for (relation, group) in relation_runs(&changes) {
+                    reserve_baselines(state, relation, group);
                 }
             }
             state.reservations.insert(id, request);
@@ -1088,23 +1303,43 @@ impl MvccManager {
             }
         });
         let seq = update(&self.state, |state| {
-            if !prepared.is_empty() {
+            if !changes.is_empty() {
                 state.commit_seq = state.commit_seq.saturating_add(1);
-                for (key, owned_key, _, after) in &prepared {
-                    let version = state
-                        .local
-                        .get_mut(&(key.table.clone(), key.table_id))
-                        .and_then(|table| table.get_mut(owned_key))
-                        .expect("reservation published the local baseline");
-                    version.seq = state.commit_seq;
-                    version.row = after.clone();
-                }
-                for &(name, table_id) in &relations {
+                // Image collection groups by relation. Focus the persistent map
+                // once per run, preserving mutation order and older snapshot roots.
+                for (relation, group) in relation_runs(&changes) {
                     #[cfg(test)]
-                    EPOCH_WRITES.set(EPOCH_WRITES.get() + 1);
-                    state
-                        .table_epochs
-                        .insert((name.clone(), table_id), state.commit_seq);
+                    TABLE_EDITS.set(TABLE_EDITS.get() + 1);
+                    let fresh = state.reservations[&id].fresh.is_some();
+                    let table = state.local.entry(relation.clone()).or_default();
+                    for change in group {
+                        if fresh {
+                            table.insert(
+                                change.key.key.clone(),
+                                LocalVersion {
+                                    xmin: state.commit_seq,
+                                    row: change.after.clone(),
+                                    baseline_absent: true,
+                                },
+                            );
+                            continue;
+                        }
+                        let version = table
+                            .get_mut(&change.key.key)
+                            .expect("reservation published the local baseline");
+                        // Only the private COW path changes. A delete also gets
+                        // a new stamp, so a stale writer conflicts with it.
+                        *version = LocalVersion {
+                            xmin: state.commit_seq,
+                            row: change.after.clone(),
+                            baseline_absent: version.baseline_absent,
+                        };
+                    }
+                    if state.table_epochs.get(&relation) != Some(&state.commit_seq) {
+                        #[cfg(test)]
+                        EPOCH_WRITES.set(EPOCH_WRITES.get() + 1);
+                        state.table_epochs.insert(relation, state.commit_seq);
+                    }
                 }
             }
             state.reservations.remove(&id);
@@ -1113,7 +1348,7 @@ impl MvccManager {
         reservation.armed = false;
         drop(reservation);
         if self.profile.is_enabled() {
-            MvccProfile::add(&self.profile.versions_inserted, prepared.len() as u64);
+            MvccProfile::add(&self.profile.versions_inserted, changes.len() as u64);
         }
         Ok(seq)
     }
@@ -1124,7 +1359,7 @@ impl MvccManager {
         timestamp: Timestamp,
         changes: Vec<RowChange>,
     ) -> u64 {
-        let images = cluster_images(changes);
+        let images = cluster_images(txn_id, changes);
         let (seq, inserted) = update(&self.state, |state| {
             if images.is_empty() || state.applied_accord_txns.contains(&(txn_id, timestamp)) {
                 return (state.commit_seq, false);
@@ -1147,23 +1382,14 @@ impl MvccManager {
                     .entry(key.clone())
                     .or_insert(timestamp);
                 *applied = (*applied).max(timestamp);
-                let latest = *applied;
-                // Compact this head only; active roots own older versions. A snapshot
-                // still being established needs the newest version at or before its
-                // floor, so that one (and everything newer) survives.
                 let versions = state.cluster.get_mut(table).unwrap().get_mut(key).unwrap();
-                let keep_from = floor
-                    .and_then(|floor| {
-                        versions
-                            .range(..=floor.min(latest))
-                            .next_back()
-                            .map(|(ts, _)| *ts)
-                    })
-                    .unwrap_or(latest);
-                *versions = versions
-                    .range(keep_from..)
-                    .map(|(ts, row)| (*ts, Arc::clone(row)))
-                    .collect();
+                if trim_head(versions, *applied, floor) {
+                    state
+                        .delayed
+                        .entry(table.clone())
+                        .or_default()
+                        .insert(key.clone());
+                }
             }
             (state.commit_seq, true)
         });
@@ -1231,6 +1457,15 @@ impl MvccTableView {
         if active.cluster_ts.is_some() {
             return None;
         }
+        // The key directory includes pending inserts before their version
+        // tree exists. A length-only stamp cannot certify those counts.
+        if state
+            .reservations
+            .values()
+            .any(|r| r.fresh.as_ref() == Some(&self.table))
+        {
+            return None;
+        }
         // Also guard implicit absences recorded only in the live table.
         Some((
             active.local.get(&self.table).map_or(0, PersistentMap::len),
@@ -1254,7 +1489,7 @@ impl MvccTableView {
                 Some(versions) => versions
                     .range(..=ts)
                     .next_back()
-                    .map(|(_, row)| Some(Arc::clone(row)))
+                    .map(|(_, version)| Some(version.row.clone()))
                     .ok_or(MvccCommitError::SnapshotExpired),
                 None => Ok(None),
             }
@@ -1262,10 +1497,14 @@ impl MvccTableView {
             let historical = active
                 .local
                 .get(&self.table)
-                .and_then(|table| table.get(key))
-                .map(|version| Arc::clone(&version.row));
-            if historical.is_some() {
-                return Ok(historical);
+                .and_then(|table| table.get(key));
+            if let Some(version) = historical {
+                // Do not expose a future row or fall back to newer physical
+                // storage if a root and its visibility horizon disagree.
+                if !version.visible_at(&self.snapshot) {
+                    return Err(MvccCommitError::SnapshotExpired);
+                }
+                return Ok(Some(version.row.clone()));
             }
             // This root predates a key whose first physical image was absent.
             // Distinguish that known absence from an untracked physical row.
@@ -1274,7 +1513,7 @@ impl MvccTableView {
                 .get(&self.table)
                 .and_then(|table| table.get(key))
                 .is_some_and(|version| version.baseline_absent);
-            Ok(absent.then(|| state.absent.clone()))
+            Ok((absent || pending_absence(&state, &self.table, key)).then_some(None))
         }
     }
     /// Enumerate a persistent KEY-ONLY root. Each payload is resolved from the
@@ -1291,7 +1530,7 @@ impl MvccTableView {
             .unwrap_or_default();
         let view = self.clone();
         Ok(Box::new(keys.into_iter().filter_map(
-            move |(key, ())| match view.row(key.as_ref()) {
+            move |key| match view.row(key.as_ref()) {
                 Ok(Some(row)) => Some(Ok((key, row))),
                 Ok(None) => None,
                 Err(error) => Some(Err(error)),
@@ -1303,16 +1542,20 @@ impl MvccTableView {
 type SnapshotRows =
     Box<dyn Iterator<Item = Result<(Arc<[Value]>, SharedRow), MvccCommitError>> + Send>;
 
-type ClusterImage = (RelationId, Arc<[Value]>, SharedRow, SharedRow);
-fn cluster_images(changes: Vec<RowChange>) -> Vec<ClusterImage> {
+type ClusterImage = (RelationId, Arc<[Value]>, SharedRow, ClusterVersion);
+fn cluster_images(txn_id: TxnId, changes: Vec<RowChange>) -> Vec<ClusterImage> {
+    let creator = Arc::new(txn_id);
     changes
         .into_iter()
         .map(|c| {
             (
                 (Arc::from(c.table), c.table_id),
                 Arc::from(c.key),
-                Arc::new(c.before),
-                Arc::new(c.after),
+                c.before.map(freeze_row),
+                ClusterVersion {
+                    xmin: Some(Arc::clone(&creator)),
+                    row: c.after.map(freeze_row),
+                },
             )
         })
         .collect()
@@ -1320,28 +1563,59 @@ fn cluster_images(changes: Vec<RowChange>) -> Vec<ClusterImage> {
 fn publish_cluster_images(state: &mut State, timestamp: Timestamp, images: &[ClusterImage]) {
     let baseline = Timestamp::synthetic(0);
     for (table, key, before, after) in images {
-        state
-            .keys
-            .entry(table.clone())
-            .or_default()
-            .insert(key.clone(), ());
-        let publish = |root: &mut ClusterRows| {
+        if !state
+            .cluster
+            .get(table)
+            .is_some_and(|rows| rows.contains_key(key))
+            && !state
+                .local
+                .get(table)
+                .is_some_and(|rows| rows.contains_key(key))
+            && !pending_absence(state, table, key)
+        {
+            state
+                .keys
+                .entry(table.clone())
+                .or_default()
+                .push_back(Arc::clone(key));
+        }
+        let publish = |root: &mut ClusterRows, horizon: Option<Timestamp>| {
             let versions = root
                 .entry(table.clone())
                 .or_default()
                 .entry(key.clone())
-                .or_default();
-            if versions.is_empty() {
-                versions.insert(baseline, before.clone());
-            }
-            if !versions.contains_key(&timestamp) {
-                versions.insert(timestamp, after.clone());
+                .or_insert_with(|| {
+                    OrdMap::unit(
+                        baseline,
+                        ClusterVersion {
+                            xmin: None,
+                            row: before.clone(),
+                        },
+                    )
+                });
+            let Some(at) = horizon else {
+                if !versions.contains_key(&timestamp) {
+                    versions.insert(timestamp, after.clone());
+                }
+                return;
+            };
+            // An established reader has a fixed horizon. Keep only its best
+            // match, even when callbacks arrive out of execution order. An
+            // empty history remains tracked so a stale reader fails closed.
+            let current = versions.range(..=at).next_back();
+            if timestamp <= at && current.is_none_or(|(ts, _)| *ts < timestamp) {
+                *versions = OrdMap::unit(timestamp, after.clone());
+            } else if versions.len() > 1 || current.is_none() {
+                *versions = current
+                    .map(|(ts, version)| OrdMap::unit(*ts, version.clone()))
+                    .unwrap_or_default();
             }
         };
-        publish(&mut state.cluster);
+        // The head keeps unresolved versions and any pending barrier floor.
+        publish(&mut state.cluster, None);
         for (_, active) in state.active_snapshots.iter_mut() {
-            if active.cluster_ts.is_some() {
-                publish(&mut active.cluster);
+            if let Some(at) = active.cluster_ts {
+                publish(&mut active.cluster, Some(at));
             }
         }
     }
@@ -1393,7 +1667,7 @@ impl ferrosa_storage::accord::PostgresMvccApplyObserver for MvccManager {
             validate_replica_relations(schema, &changes)?;
         }
         let decoded = changes.len();
-        let images = cluster_images(changes);
+        let images = cluster_images(txn_id, changes);
         update(&self.state, |state| {
             if !state.applied_accord_txns.contains(&(txn_id, timestamp)) {
                 publish_cluster_images(state, timestamp, &images);
@@ -1485,11 +1759,13 @@ fn decode_row_changes(metadata: &[Vec<u8>]) -> Result<Vec<RowChange>, String> {
 }
 
 fn row_changed(state: &State, snapshot: &MvccSnapshot, row: &RowKey) -> bool {
+    #[cfg(test)]
+    CONFLICT_PROBES.set(CONFLICT_PROBES.get() + 1);
     state
         .local
         .get(&(row.table.clone(), row.table_id))
         .and_then(|table| table.get(row.key.as_ref()))
-        .is_some_and(|v| v.seq > snapshot.read_ts)
+        .is_some_and(|v| !v.visible_at(snapshot))
         || snapshot.cluster_ts.is_some_and(|ts| {
             state
                 .cluster
@@ -1577,10 +1853,6 @@ fn values_bytes(values: &[Value]) -> usize {
     std::mem::size_of_val(values) + values.iter().map(value_heap_bytes).sum::<usize>()
 }
 
-fn row_bytes(row: &Row) -> usize {
-    values_bytes(&row.0)
-}
-
 fn history_stats(state: &State) -> MvccHistoryStats {
     let mut stats = MvccHistoryStats {
         applied_accord_txns: state.applied_accord_txns.len(),
@@ -1593,10 +1865,10 @@ fn history_stats(state: &State) -> MvccHistoryStats {
     {
         for (table, rows) in root {
             for (key, version) in rows {
-                if local.insert((table, key, Arc::as_ptr(&version.row))) {
+                if local.insert((table, key, version.row.as_ref().map(Arc::as_ptr))) {
                     stats.local_versions += 1;
                     stats.local_bytes +=
-                        values_bytes(key) + version.row.as_ref().as_ref().map_or(0, row_bytes);
+                        values_bytes(key) + version.row.as_deref().map_or(0, values_bytes);
                 }
             }
         }
@@ -1606,11 +1878,18 @@ fn history_stats(state: &State) -> MvccHistoryStats {
     {
         for (table, rows) in root {
             for (key, versions) in rows {
-                for (ts, row) in versions {
-                    if cluster.insert((table, key, ts, Arc::as_ptr(row))) {
+                for (ts, version) in versions {
+                    let row = &version.row;
+                    if cluster.insert((
+                        table,
+                        key,
+                        ts,
+                        version.xmin.as_deref(),
+                        row.as_ref().map(Arc::as_ptr),
+                    )) {
                         stats.distributed_versions += 1;
                         stats.distributed_bytes +=
-                            values_bytes(key) + row.as_ref().as_ref().map_or(0, row_bytes);
+                            values_bytes(key) + row.as_deref().map_or(0, values_bytes);
                     }
                 }
             }
@@ -1646,6 +1925,25 @@ thread_local! { pub(crate) static PUBLICATIONS: std::cell::Cell<usize> = const {
 pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn reservation_batches_retain_point_reads_and_failed_attempts() {
+        let key = |n| RowKey {
+            table: "public.kv".into(),
+            table_id: uuid::Uuid::nil(),
+            key: vec![Value::Int(n)].into(),
+        };
+        let mut reads = RowKeys::default();
+        reads.points.insert(key(1));
+        let batch = Arc::new(HashSet::from([key(2)]));
+        reads.include_batch(&batch);
+        let old = reads.clone();
+        reads.include_batch(&Arc::new(HashSet::from([key(3)])));
+        assert!(old.contains(&key(1)) && old.contains(&key(2)));
+        assert!(!old.contains(&key(3)));
+        assert!((1..=3).all(|n| reads.contains(&key(n))));
+        assert_eq!(reads.iter().count(), 3);
+    }
 
     #[test]
     fn copy_cost_reservation_clone_does_not_allocate() {
@@ -1775,12 +2073,16 @@ pub(crate) mod tests {
                 .table_overlay(&retained, "public.keep")
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Arc::new(Some(row("kept"))))
+            Some(&shared_image("kept"))
         );
         assert!(
             manager.history_stats().local_versions >= 2,
             "retained snapshots still own their roots"
         );
+    }
+
+    fn shared_image(value: &str) -> SharedRow {
+        Some(freeze_row(row(value)))
     }
 
     fn row(value: &str) -> Row {
@@ -1795,7 +2097,7 @@ pub(crate) mod tests {
         expected: Option<Row>,
     ) {
         let overlay = manager.table_overlay(snapshot, table).unwrap();
-        assert_eq!(overlay.get(key).map(Arc::as_ref), Some(&expected));
+        assert_eq!(overlay.get(key), Some(&expected.map(freeze_row)));
     }
 
     fn change(before: Option<Row>, after: Option<Row>) -> RowChange {
@@ -1866,7 +2168,7 @@ pub(crate) mod tests {
             observed.is_ok(),
             "snapshot read waited for a paused storage apply"
         );
-        assert_eq!(observed.unwrap().as_deref(), Some(&Some(row("before"))));
+        assert_eq!(observed.unwrap(), Some(shared_image("before")));
     }
 
     #[test]
@@ -1999,8 +2301,8 @@ pub(crate) mod tests {
         let during = manager.snapshot();
         let view = manager.table_view(&during, "public.items", uuid::Uuid::nil());
         assert_eq!(
-            view.row(&[Value::Int(1)]).unwrap().unwrap().as_ref(),
-            &Some(row("before"))
+            view.row(&[Value::Int(1)]).unwrap().unwrap(),
+            shared_image("before")
         );
         let effects = AtomicU64::new(0);
         for kind in ["write", "point", "scan"] {
@@ -2059,15 +2361,15 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             latest.get(&vec![Value::Int(1)]),
-            Some(&Arc::new(Some(row("after"))))
+            Some(&shared_image("after"))
         );
         assert_eq!(
             latest.get(&vec![Value::Int(2)]),
-            Some(&Arc::new(Some(row("disjoint"))))
+            Some(&shared_image("disjoint"))
         );
         assert_eq!(
-            view.row(&[Value::Int(1)]).unwrap().unwrap().as_ref(),
-            &Some(row("before"))
+            view.row(&[Value::Int(1)]).unwrap().unwrap(),
+            shared_image("before")
         );
     }
 
@@ -2128,7 +2430,7 @@ pub(crate) mod tests {
                 .table_overlay(&manager.snapshot(), "public.items")
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Arc::new(Some(row("after"))))
+            Some(&shared_image("after"))
         );
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = manager.commit(
@@ -2153,7 +2455,7 @@ pub(crate) mod tests {
                 .table_overlay(&manager.snapshot(), "public.items")
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Arc::new(Some(row("retry"))))
+            Some(&shared_image("retry"))
         );
     }
 
@@ -2200,7 +2502,7 @@ pub(crate) mod tests {
                 .table_overlay(&old, "public.items")
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Arc::new(Some(row("before"))))
+            Some(&shared_image("before"))
         );
     }
 
@@ -2250,7 +2552,7 @@ pub(crate) mod tests {
                         .table_overlay(&manager.snapshot(), "public.items")
                         .unwrap()
                         .get(&vec![Value::Int(1)]),
-                    Some(&Arc::new(Some(row(value))))
+                    Some(&shared_image(value))
                 ),
                 Err(MvccCommitError::SerializationFailure) => {}
                 Err(error) => panic!("unexpected refusal: {error:?}"),
@@ -2276,7 +2578,7 @@ pub(crate) mod tests {
             .row(&[Value::Int(1)])
             .unwrap()
             .unwrap();
-        let weak = Arc::downgrade(&shared);
+        let weak = Arc::downgrade(shared.as_ref().unwrap());
         drop(shared);
         manager
             .commit(
@@ -2294,7 +2596,7 @@ pub(crate) mod tests {
                 .table_overlay(&cloned, "public.items")
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Arc::new(Some(row("v1"))))
+            Some(&shared_image("v1"))
         );
         drop(cloned);
         assert!(
@@ -2320,7 +2622,7 @@ pub(crate) mod tests {
             .unwrap();
         let view = manager.table_view(&expired, "public.items", uuid::Uuid::nil());
         let shared = view.row(&[Value::Int(1)]).unwrap().unwrap();
-        let weak = Arc::downgrade(&shared);
+        let weak = Arc::downgrade(shared.as_ref().unwrap());
         drop(shared);
         assert!(weak.upgrade().is_some());
         let mut held_iterator = view.rows().unwrap();
@@ -2375,7 +2677,7 @@ pub(crate) mod tests {
                     .table_overlay(snapshot, "public.items")
                     .unwrap()
                     .get(&vec![Value::Int(1)]),
-                Some(&Arc::new(Some(row(expected))))
+                Some(&shared_image(expected))
             );
         }
         let seq = manager.current_commit_seq();
@@ -2394,7 +2696,7 @@ pub(crate) mod tests {
                 )
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Arc::new(Some(row("v30"))))
+            Some(&shared_image("v30"))
         );
         drop(early);
         drop(middle);
@@ -2462,8 +2764,8 @@ pub(crate) mod tests {
             .row(&[Value::Int(1)])
             .expect("the history is retained, not expired");
         assert_eq!(
-            seen.as_deref(),
-            Some(&Some(row("old"))),
+            seen,
+            Some(shared_image("old")),
             "the snapshot reads the row as of its own timestamp"
         );
         // Without a floor, a later snapshot needs only the head: history is reclaimed.
@@ -2479,6 +2781,392 @@ pub(crate) mod tests {
             .on_postgres_apply(TxnId::new(2, next), next, &[metadata])
             .unwrap();
         assert_eq!(manager.history_stats().distributed_versions, 1);
+    }
+
+    fn insert_batch(start: i64, n: i64) -> Vec<LocalChange> {
+        let table: Arc<str> = "public.items".into();
+        (start..start + n)
+            .map(|k| {
+                LocalChange::new(
+                    Arc::clone(&table),
+                    uuid::Uuid::nil(),
+                    vec![Value::Int(k)],
+                    None,
+                    shared_image("v"),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dropping_last_barrier_releases_hidden_history_without_another_write() {
+        let m = MvccManager::default();
+        let floor = m.reserve_cluster_snapshot_floor();
+        let apply = |n, before, after| {
+            let ts = Timestamp::synthetic(n);
+            m.record_applied_accord_commit(
+                TxnId::new(1, ts),
+                ts,
+                vec![change(Some(row(before)), Some(row(after)))],
+            );
+        };
+        apply(10, "start", "middle");
+        let second = m.reserve_cluster_snapshot_floor();
+        apply(20, "middle", "last");
+        let relation = (Arc::<str>::from("public.items"), uuid::Uuid::nil());
+        let key = [Value::Int(1)];
+        let middle = Arc::downgrade(
+            m.state.load().cluster[&relation][key.as_slice()][&Timestamp::synthetic(10)]
+                .row
+                .as_ref()
+                .unwrap(),
+        );
+        drop(floor);
+        assert!(middle.upgrade().is_some());
+        let latest = m.snapshot_with_cluster_ts(Timestamp::synthetic(20));
+        drop(second);
+        assert!(
+            middle.upgrade().is_none(),
+            "head or newer reader pinned a hidden row"
+        );
+        assert_eq!(
+            m.table_view(&latest, "public.items", uuid::Uuid::nil())
+                .row(&key)
+                .unwrap()
+                .unwrap(),
+            shared_image("last")
+        );
+    }
+
+    #[test]
+    fn resolved_accord_versions_drop_while_unrelated_and_older_readers_stay_live() {
+        use ferrosa_storage::accord::PostgresMvccApplyObserver;
+        let m = MvccManager::default();
+        let old = m.snapshot_with_cluster_ts(Timestamp::synthetic(5));
+        let apply = |n, before, after| {
+            let ts = Timestamp::synthetic(n);
+            let id = TxnId::new(1, ts);
+            let metadata = [crate::row_change_codec::encode_partition(&[change(
+                Some(row(before)),
+                Some(row(after)),
+            )])
+            .unwrap()];
+            m.prepare_postgres_apply(id, ts, &metadata).unwrap();
+            m.on_postgres_apply(id, ts, &metadata).unwrap();
+        };
+        apply(10, "start", "middle");
+        let local = m.snapshot();
+        let key = [Value::Int(1)];
+        let at = |s: &MvccSnapshot| {
+            m.table_view(s, "public.items", uuid::Uuid::nil())
+                .row(&key)
+                .unwrap()
+                .unwrap()
+        };
+        let middle = m.snapshot_with_cluster_ts(Timestamp::synthetic(10));
+        let retired = Arc::downgrade(at(&middle).as_ref().unwrap());
+        apply(20, "middle", "latest");
+        assert_eq!(at(&old), shared_image("start"));
+        assert_eq!(at(&middle), shared_image("middle"));
+        drop(middle);
+        assert!(
+            retired.upgrade().is_none(),
+            "invisible version pinned after its last reader dropped"
+        );
+        assert!(m.snapshot_is_active(&local));
+        assert_eq!(at(&old), shared_image("start"));
+        assert_eq!(
+            at(&m.snapshot_with_cluster_ts(Timestamp::synthetic(20))),
+            shared_image("latest")
+        );
+    }
+
+    #[test]
+    fn accord_xmin_is_shared_and_execution_time_orders_versions() {
+        use ferrosa_storage::accord::PostgresMvccApplyObserver;
+        let m = MvccManager::default();
+        let first = TxnId::new(1, Timestamp::synthetic(9));
+        let second = TxnId::new(1, Timestamp::synthetic(5));
+        assert!(first > second);
+        let t1 = Timestamp::synthetic(10);
+        let t2 = Timestamp::synthetic(20);
+        let old = m.snapshot_with_cluster_ts(Timestamp::synthetic(1));
+        let middle = m.snapshot_with_cluster_ts(t1);
+        let latest = m.snapshot_with_cluster_ts(t2);
+        for (creator, ts, value) in [(first, t1, "a"), (second, t2, "b")] {
+            let left = change(None, Some(row(value)));
+            let mut right = left.clone();
+            right.key = vec![Value::Int(2)];
+            let metadata = [crate::row_change_codec::encode_partition(&[left, right]).unwrap()];
+            m.prepare_postgres_apply(creator, ts, &metadata).unwrap();
+            m.on_postgres_apply(creator, ts, &metadata).unwrap();
+            m.on_postgres_apply(creator, ts, &metadata).unwrap();
+        }
+        let relation: RelationId = ("public.items".into(), uuid::Uuid::nil());
+        let state = m.state.load();
+        for (snapshot, creator, expected) in [
+            (&old, None, None),
+            (&middle, Some(first), Some(row("a"))),
+            (&latest, Some(second), Some(row("b"))),
+        ] {
+            let versions = &state.active_snapshots[&snapshot.id].cluster[&relation];
+            let at = |n| {
+                versions
+                    .get(&[Value::Int(n)][..])
+                    .unwrap()
+                    .range(..=snapshot.cluster_ts.unwrap())
+                    .next_back()
+                    .unwrap()
+                    .1
+            };
+            assert_eq!(at(1).xmin.as_deref(), creator.as_ref());
+            if let Some(id) = &at(1).xmin {
+                assert!(Arc::ptr_eq(id, at(2).xmin.as_ref().unwrap()));
+            }
+            assert_snapshot_row(&m, snapshot, "public.items", &[Value::Int(1)], expected);
+        }
+        assert_eq!(
+            state.cluster[&relation]
+                .get(&[Value::Int(1)][..])
+                .unwrap()
+                .get_max()
+                .unwrap()
+                .1
+                .xmin
+                .as_deref(),
+            Some(&second)
+        );
+    }
+
+    #[test]
+    fn xmin_refuses_newer_versions_in_a_mismatched_root() {
+        let manager = MvccManager::default();
+        let old = manager.snapshot();
+        manager
+            .commit_local(
+                &manager.snapshot(),
+                &HashSet::new(),
+                insert_batch(1, 1),
+                || Ok(()),
+            )
+            .unwrap();
+        // Fault injection: pair a newer root with an older visibility horizon.
+        // Neither showing a future value nor falling back to physical storage is safe.
+        let mut mismatched = manager.snapshot();
+        mismatched.read_ts = old.read_ts;
+        let view = manager.table_view(&mismatched, "public.items", uuid::Uuid::nil());
+        assert!(matches!(
+            view.row(&[Value::Int(1)]),
+            Err(MvccCommitError::SnapshotExpired)
+        ));
+    }
+
+    #[test]
+    fn one_validation_per_reserved_key_and_one_atomic_reservation() {
+        let m = MvccManager::default();
+        let snap = m.snapshot();
+        CONFLICT_PROBES.set(0);
+        PUBLICATIONS.set(0);
+        m.commit_local(&snap, &HashSet::new(), insert_batch(0, 64), || Ok(()))
+            .unwrap();
+        assert_eq!((CONFLICT_PROBES.get(), PUBLICATIONS.get()), (64, 2));
+    }
+
+    #[test]
+    fn scan_keeps_one_key_across_replacement_delete_and_reinsert() {
+        let m = MvccManager::default();
+        let write = |v| {
+            m.commit(
+                &m.snapshot(),
+                &HashSet::new(),
+                vec![change(None, v)],
+                || Ok(()),
+            )
+            .unwrap()
+        };
+        write(Some(row("original")));
+        let snap = m.snapshot();
+        let view = m.table_view(&snap, "public.items", uuid::Uuid::nil());
+        let scan = view.rows().unwrap();
+        write(None);
+        let deleted = m.snapshot();
+        write(Some(row("latest")));
+        for (snapshot, expected) in [
+            (&snap, Some(row("original"))),
+            (&deleted, None),
+            (&m.snapshot(), Some(row("latest"))),
+        ] {
+            let rows = m
+                .table_view(snapshot, "public.items", uuid::Uuid::nil())
+                .rows()
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1, expected.map(freeze_row));
+        }
+        assert_eq!(
+            scan.map(|r| r.unwrap().1).collect::<Vec<_>>(),
+            vec![shared_image("original")]
+        );
+    }
+
+    #[test]
+    fn scan_index_deduplicates_local_and_accord_keys_in_either_order() {
+        for local_first in [true, false] {
+            let manager = MvccManager::default();
+            let local = || {
+                manager
+                    .commit(
+                        &manager.snapshot(),
+                        &HashSet::new(),
+                        vec![change(None, Some(row("local")))],
+                        || Ok(()),
+                    )
+                    .unwrap();
+            };
+            let images = cluster_images(
+                TxnId::new(7, Timestamp::synthetic(4)),
+                vec![change(None, Some(row("replicated")))],
+            );
+            let replicated = || {
+                update(&manager.state, |state| {
+                    publish_cluster_images(state, Timestamp::synthetic(10), &images);
+                })
+            };
+            if local_first {
+                local();
+            }
+            replicated();
+            if !local_first {
+                local();
+            }
+            replicated();
+            for (snapshot, value) in [
+                (manager.snapshot(), "local"),
+                (
+                    manager.snapshot_with_cluster_ts(Timestamp::synthetic(11)),
+                    "replicated",
+                ),
+            ] {
+                let view = manager.table_view(&snapshot, "public.items", uuid::Uuid::nil());
+                let mut scan = view.rows().unwrap();
+                assert_eq!(scan.next().unwrap().unwrap().1, shared_image(value));
+                assert!(scan.next().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_batch_masks_physical_rows_without_building_two_version_trees() {
+        let m = MvccManager::default();
+        let old = m.snapshot();
+        let rel: RelationId = ("public.items".into(), uuid::Uuid::nil());
+        let view = m.table_view(&old, &rel.0, rel.1);
+        let writer = m.snapshot();
+        m.commit_local(&writer, &HashSet::new(), insert_batch(0, 128), || {
+            assert_eq!(view.row(&[Value::Int(4)]).unwrap(), Some(None));
+            assert_eq!(view.row(&[Value::Int(129)]).unwrap(), None);
+            assert_eq!(
+                view.rows()
+                    .unwrap()
+                    .filter(|r| r.as_ref().unwrap().1.is_none())
+                    .count(),
+                128
+            );
+            assert!(
+                !m.state.load().local.contains_key(&rel),
+                "fresh keys were materialized before apply"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(view.row(&[Value::Int(4)]).unwrap(), Some(None));
+        assert_eq!(m.state.load().local[&rel].len(), 128);
+        let now = m.snapshot();
+        let failed = m.commit_local(&now, &HashSet::new(), insert_batch(128, 128), || {
+            Err(ferrosa_common::Error::InvalidData(
+                "partial physical apply".into(),
+            ))
+        });
+        assert!(matches!(failed, Err(MvccCommitError::Storage(_))));
+        let current = m.table_view(&m.snapshot(), &rel.0, rel.1);
+        assert_eq!(current.row(&[Value::Int(129)]).unwrap(), Some(None));
+        assert_eq!(current.rows().unwrap().count(), 256);
+        assert!(m.state.load().reservations.is_empty());
+    }
+
+    #[test]
+    fn paused_batch_and_failed_retry_never_publish_partial_versions() {
+        let m = MvccManager::default();
+        let writer = m.snapshot();
+        let mut held = None;
+        let result = m.commit_local(&writer, &HashSet::new(), insert_batch(0, 128), || {
+            held = Some(m.snapshot());
+            Err(ferrosa_common::Error::InvalidData("failed apply".into()))
+        });
+        assert!(matches!(result, Err(MvccCommitError::Storage(_))));
+        assert_eq!(m.current_commit_seq(), 0);
+        let held = held.unwrap();
+        let mut during = None;
+        m.commit_local(&writer, &HashSet::new(), insert_batch(0, 128), || {
+            during = Some(m.snapshot());
+            Ok(())
+        })
+        .unwrap();
+        for (snap, visible) in [
+            (writer, false),
+            (held, false),
+            (during.unwrap(), false),
+            (m.snapshot(), true),
+        ] {
+            let view = m.table_view(&snap, "public.items", uuid::Uuid::nil());
+            let mut count = 0;
+            for item in view.rows().unwrap() {
+                assert_eq!(item.unwrap().1.is_some(), visible);
+                count += 1;
+            }
+            assert_eq!(count, 128);
+        }
+    }
+
+    #[test]
+    #[ignore = "diagnostic: 100 x 1000 keys, no I/O or statement decoding"]
+    fn mvcc_commit_batch_probe() {
+        let m = MvccManager::default();
+        let old = m.snapshot();
+        let mut elapsed = Duration::ZERO;
+        let (calls, bytes) = allocation_probe::measure(|| {
+            for batch in 0..100 {
+                let data = insert_batch(batch * 1000, 1000);
+                let snapshot = m.snapshot();
+                let start = Instant::now();
+                m.commit_local(&snapshot, &HashSet::new(), data, || Ok(()))
+                    .unwrap();
+                elapsed += start.elapsed();
+            }
+        });
+        assert_eq!(m.current_commit_seq(), 100);
+        assert_eq!(
+            m.table_view(&old, "public.items", uuid::Uuid::nil())
+                .row(&[Value::Int(99999)])
+                .unwrap(),
+            Some(None)
+        );
+        assert_eq!(
+            m.table_view(&m.snapshot(), "public.items", uuid::Uuid::nil())
+                .rows()
+                .unwrap()
+                .fold(0, |n, result| {
+                    result.unwrap();
+                    n + 1
+                }),
+            100000
+        );
+        eprintln!(
+            "mvcc rows=100000 ns={} calls={calls} bytes={bytes}",
+            elapsed.as_nanos()
+        );
     }
 
     /// Fresh rows require one commit's metadata, not a row image per held reader.
@@ -2511,7 +3199,7 @@ pub(crate) mod tests {
                 for key in [0, rows - 1] {
                     let view = manager.table_view(snapshot, "public.items", uuid::Uuid::nil());
                     let visible = view.row(&[Value::Int(key as i64)]).unwrap();
-                    assert_eq!(visible.as_deref(), Some(&None));
+                    assert_eq!(visible, Some(None));
                 }
             }
             let new = manager.snapshot();
@@ -2519,7 +3207,7 @@ pub(crate) mod tests {
                 .table_view(&new, "public.items", uuid::Uuid::nil())
                 .row(&[Value::Int((rows - 1) as i64)])
                 .unwrap();
-            assert_eq!(visible.as_deref(), Some(&Some(row("inserted"))));
+            assert_eq!(visible, Some(shared_image("inserted")));
             allocations
         }
 
@@ -2546,6 +3234,29 @@ pub(crate) mod tests {
 
     /// Publish known absence before storage apply, while retaining real first-
     /// touch before-images. Both snapshots must keep that view after publication.
+    #[test]
+    fn commit_publishes_original_key_and_row_allocations() {
+        let manager = Arc::new(MvccManager::default());
+        let snapshot = manager.snapshot();
+        let change = LocalChange::new(
+            "public.items".into(),
+            uuid::Uuid::nil(),
+            vec![Value::Int(2)],
+            None,
+            shared_image("fresh"),
+        );
+        let key = change.key.clone();
+        let after = change.after.clone().unwrap();
+        manager
+            .commit_local(&snapshot, &HashSet::new(), vec![change], || Ok(()))
+            .unwrap();
+        let state = manager.state.load();
+        let table = &state.local[&(key.table, key.table_id)];
+        let (published, version) = table.get_key_value(&key.key).unwrap();
+        assert!(Arc::ptr_eq(published, &key.key));
+        assert!(Arc::ptr_eq(version.row.as_ref().unwrap(), &after));
+    }
+
     #[test]
     fn fresh_insert_reader_views_keep_known_absence_and_first_touch_before_images() {
         let manager = Arc::new(MvccManager::default());
@@ -2597,10 +3308,12 @@ pub(crate) mod tests {
                     let view =
                         reader_manager.table_view(snapshot, "public.items", uuid::Uuid::nil());
                     (
-                        view.row(&[Value::Int(2)])
-                            .map(|row| row.map(|shared| (*shared).clone())),
-                        view.row(&[Value::Int(1)])
-                            .map(|row| row.map(|shared| (*shared).clone())),
+                        view.row(&[Value::Int(2)]).map(|row| {
+                            row.map(|shared| shared.map(|values| Row::new(values.to_vec())))
+                        }),
+                        view.row(&[Value::Int(1)]).map(|row| {
+                            row.map(|shared| shared.map(|values| Row::new(values.to_vec())))
+                        }),
                     )
                 })
                 .collect();
@@ -2627,21 +3340,21 @@ pub(crate) mod tests {
         }
         for snapshot in [&old, &during] {
             let view = manager.table_view(snapshot, "public.items", uuid::Uuid::nil());
-            assert_eq!(view.row(&fresh_key).unwrap().as_deref(), Some(&None));
+            assert_eq!(view.row(&fresh_key).unwrap(), Some(None));
             assert_eq!(
-                view.row(&existing_key).unwrap().as_deref(),
-                Some(&Some(row("physical-before")))
+                view.row(&existing_key).unwrap(),
+                Some(shared_image("physical-before"))
             );
         }
         let new = manager.snapshot();
         let view = manager.table_view(&new, "public.items", uuid::Uuid::nil());
         assert_eq!(
-            view.row(&fresh_key).unwrap().as_deref(),
-            Some(&Some(row("inserted")))
+            view.row(&fresh_key).unwrap(),
+            Some(shared_image("inserted"))
         );
         assert_eq!(
-            view.row(&existing_key).unwrap().as_deref(),
-            Some(&Some(row("updated")))
+            view.row(&existing_key).unwrap(),
+            Some(shared_image("updated"))
         );
     }
 
@@ -2677,7 +3390,7 @@ pub(crate) mod tests {
                     .table_overlay(&manager.snapshot(), "public.items")
                     .unwrap()
                     .get(&vec![Value::Int(size - 1)]),
-                Some(&Arc::new(Some(row("resident"))))
+                Some(&shared_image("resident"))
             );
         }
         if let Ok(path) = env::var("FERROSA_MVCC_SCALE_EVIDENCE") {
@@ -2863,7 +3576,7 @@ pub(crate) mod tests {
                 .table_overlay(&old_snapshot, "public.items")
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Arc::new(Some(row("v1"))))
+            Some(&shared_image("v1"))
         );
         let expired = manager.expire_snapshots_before(deadline);
         assert_eq!(expired, 1);
@@ -2882,7 +3595,7 @@ pub(crate) mod tests {
                 .table_overlay(&fresh, "public.items")
                 .unwrap()
                 .get(&vec![Value::Int(1)]),
-            Some(&Arc::new(Some(row("v2"))))
+            Some(&shared_image("v2"))
         );
         assert!(manager.validate_commit(&fresh, &HashSet::new()).is_ok());
     }
@@ -2928,28 +3641,24 @@ pub(crate) mod tests {
             .unwrap();
 
         assert_eq!(
-            old_rows
-                .get(&vec![Value::Int(1)])
-                .and_then(|image| Option::as_ref(image)),
-            Some(&row("left-before"))
+            old_rows.get(&vec![Value::Int(1)]).and_then(Option::as_ref),
+            shared_image("left-before").as_ref()
         );
         assert_eq!(
-            old_rows
-                .get(&vec![Value::Int(2)])
-                .and_then(|image| Option::as_ref(image)),
-            Some(&row("right-before"))
+            old_rows.get(&vec![Value::Int(2)]).and_then(Option::as_ref),
+            shared_image("right-before").as_ref()
         );
         assert_eq!(
             committed_rows
                 .get(&vec![Value::Int(1)])
-                .and_then(|image| Option::as_ref(image)),
-            Some(&row("left-after"))
+                .and_then(Option::as_ref),
+            shared_image("left-after").as_ref()
         );
         assert_eq!(
             committed_rows
                 .get(&vec![Value::Int(2)])
-                .and_then(|image| Option::as_ref(image)),
-            Some(&row("right-after"))
+                .and_then(Option::as_ref),
+            shared_image("right-after").as_ref()
         );
     }
 }

@@ -573,10 +573,10 @@ fn pitr_includes_a_legacy_mutation_written_before_the_target() {
     let legacy = crate::Mutation {
         layout: None,
         mutation_id: [7u8; 16],
-        keyspace: KS.to_string(),
-        table: TABLE.to_string(),
+        keyspace: KS.into(),
+        table: TABLE.into(),
         key: key("k"),
-        rows: vec![Arc::new(row(b"lwt", legacy_ns(t0)))],
+        rows: smallvec::smallvec![Arc::new(row(b"lwt", legacy_ns(t0)))],
         timestamp: legacy_ns(t0),
     };
     let mut bytes = vec![0u8; legacy.serialized_size()];

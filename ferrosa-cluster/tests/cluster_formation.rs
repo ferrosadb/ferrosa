@@ -960,10 +960,10 @@ async fn hints_for_a_live_replica_are_delivered_without_a_recovery_event() {
     let mutation = Mutation {
         layout: None,
         mutation_id: [0x77u8; 16],
-        keyspace: "hint_ks".to_string(),
-        table: "hint_tbl".to_string(),
+        keyspace: "hint_ks".into(),
+        table: "hint_tbl".into(),
         key: key.clone(),
-        rows: vec![Arc::new(Row {
+        rows: smallvec::smallvec![Arc::new(Row {
             clustering: vec![],
             cells: vec![(0, CellValue::live(b"hinted".to_vec(), 1000))],
             deletion: DeletionTime::LIVE,

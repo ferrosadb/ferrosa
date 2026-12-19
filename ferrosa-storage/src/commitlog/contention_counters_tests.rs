@@ -31,7 +31,7 @@ use super::{contention_counters, render_prometheus};
 
 fn append(segment: &Segment, n: u32) {
     let m = mutation("t", n);
-    let table = TableId::new(&m.keyspace, &m.table);
+    let table = TableId::new(m.keyspace.as_str(), m.table.as_str());
     segment
         .append_v2(&table, &MutationParts::of(&m))
         .unwrap()

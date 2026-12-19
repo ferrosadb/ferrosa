@@ -39,7 +39,7 @@ fn mutation_with_value(n: u32, value_len: usize) -> Mutation {
         keyspace: "ks".into(),
         table: "t".into(),
         key: DecoratedKey::new(PartitionKey::new(format!("key{n}").into_bytes())),
-        rows: vec![Arc::new(Row {
+        rows: smallvec::smallvec![Arc::new(Row {
             clustering: vec![],
             cells: vec![(0, CellValue::live(value, ts))],
             deletion: DeletionTime::LIVE,
@@ -134,7 +134,7 @@ fn keyed_appends_replay_to_their_own_tables() {
     for n in 0..2000u32 {
         let t = (n as usize * 7) % tables.len();
         let mut m = mutation_with_value(n, (n as usize * 13) % 600);
-        m.table = tables[t].table.clone();
+        m.table = tables[t].table.as_str().into();
         if n % 3 == 0 {
             log.append(&m).unwrap();
         } else {

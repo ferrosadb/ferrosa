@@ -342,7 +342,7 @@ impl RowDecodeContext<'_> {
 fn decode_key_component(
     context: &RowDecodeContext<'_>,
     col_idx: usize,
-    bytes: Option<&Vec<u8>>,
+    bytes: Option<&[u8]>,
     output_row: &mut [Option<CqlValue>],
 ) -> Result<(), RowDecodeError> {
     let (Some(ty), Some(bytes)) = (context.column_types.get(col_idx), bytes) else {
@@ -442,13 +442,18 @@ fn decode_output_keys(
 
     // Fill PK columns.
     for (i, &col_idx) in context.pk_columns.iter().enumerate() {
-        decode_key_component(context, col_idx, context.pk_values.get(i), &mut output_row)?;
+        decode_key_component(
+            context,
+            col_idx,
+            context.pk_values.get(i).map(Vec::as_slice),
+            &mut output_row,
+        )?;
     }
 
     // Fill CK columns.
-    let ck_values = decode_clustering(&row.clustering, context.ck_columns.len());
-    for (i, &col_idx) in context.ck_columns.iter().enumerate() {
-        decode_key_component(context, col_idx, ck_values.get(i), &mut output_row)?;
+    let mut ck_values = clustering_components(&row.clustering, context.ck_columns.len());
+    for &col_idx in context.ck_columns {
+        decode_key_component(context, col_idx, ck_values.next(), &mut output_row)?;
     }
 
     Ok(output_row)
@@ -616,7 +621,7 @@ pub fn write_partition_raw_rows_with_storage_mapping<F>(
             }
         }
 
-        let ck_values = decode_clustering(&row.clustering, ck_columns.len());
+        let mut ck_values = clustering_components(&row.clustering, ck_columns.len());
         let mut output_row: Vec<Option<&[u8]>> = vec![None; column_count];
 
         // Borrowed from the key; a column past the key's components stays None.
@@ -627,9 +632,10 @@ pub fn write_partition_raw_rows_with_storage_mapping<F>(
             }
         }
 
-        for (i, &col_idx) in ck_columns.iter().enumerate() {
+        for &col_idx in ck_columns {
+            let part = ck_values.next();
             if col_idx < column_count {
-                output_row[col_idx] = ck_values.get(i).map(Vec::as_slice);
+                output_row[col_idx] = part;
             }
         }
 
@@ -724,7 +730,7 @@ pub fn write_partition_raw_rows_projected<F>(
             continue;
         }
 
-        let ck_values = decode_clustering(&row.clustering, ck_columns.len());
+        let mut ck_values = clustering_components(&row.clustering, ck_columns.len());
         let mut full: Vec<Option<&[u8]>> = vec![None; column_count];
 
         // Borrowed from the key; a column past the key's components stays None.
@@ -735,9 +741,10 @@ pub fn write_partition_raw_rows_projected<F>(
             }
         }
 
-        for (i, &col_idx) in ck_columns.iter().enumerate() {
+        for &col_idx in ck_columns {
+            let part = ck_values.next();
             if col_idx < column_count {
-                full[col_idx] = ck_values.get(i).map(Vec::as_slice);
+                full[col_idx] = part;
             }
         }
 
@@ -782,18 +789,35 @@ pub fn pk_components(dk: &DecoratedKey, num_components: usize) -> PkComponents<'
         pos: 0,
         remaining: num_components.max(1),
         single: num_components <= 1,
+        separator: true,
     }
 }
 
-/// Iterator returned by [`pk_components`].
-pub struct PkComponents<'a> {
+/// Borrow clustering components directly. Unlike partition keys these have
+/// no trailing separators, and an empty input means no clustering columns.
+pub fn clustering_components(bytes: &[u8], count: usize) -> KeyComponents<'_> {
+    KeyComponents {
+        bytes,
+        pos: 0,
+        remaining: if bytes.is_empty() { 0 } else { count },
+        single: count == 1,
+        separator: false,
+    }
+}
+
+/// Backwards-compatible partition iterator name.
+pub type PkComponents<'a> = KeyComponents<'a>;
+
+/// Iterator over the original key bytes.
+pub struct KeyComponents<'a> {
     bytes: &'a [u8],
     pos: usize,
     remaining: usize,
     single: bool,
+    separator: bool,
 }
 
-impl<'a> Iterator for PkComponents<'a> {
+impl<'a> Iterator for KeyComponents<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<&'a [u8]> {
@@ -819,7 +843,7 @@ impl<'a> Iterator for PkComponents<'a> {
             return None;
         }
         // Skip the 0x00 separator.
-        self.pos = if end < bytes.len() && bytes[end] == 0x00 {
+        self.pos = if self.separator && end < bytes.len() && bytes[end] == 0x00 {
             end + 1
         } else {
             end
@@ -836,25 +860,9 @@ impl<'a> Iterator for PkComponents<'a> {
 /// Public so offline tooling (e.g. ferrosa-ctl salvage re-ingest) can split a
 /// stored clustering key back into the per-column values for a prepared INSERT.
 pub fn decode_clustering(bytes: &[u8], num_components: usize) -> Vec<Vec<u8>> {
-    if bytes.is_empty() || num_components == 0 {
-        return vec![];
-    }
-    if num_components == 1 {
-        return vec![bytes.to_vec()];
-    }
-    let mut components = Vec::with_capacity(num_components);
-    let mut pos = 0;
-    while pos + 2 <= bytes.len() && components.len() < num_components {
-        let len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-        pos += 2;
-        let end = pos + len;
-        if end > bytes.len() {
-            break;
-        }
-        components.push(bytes[pos..end].to_vec());
-        pos = end;
-    }
-    components
+    clustering_components(bytes, num_components)
+        .map(<[u8]>::to_vec)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1125,6 +1133,7 @@ fn encode_cell_reusing(
         if let Some(hit) = previous.filter(|old| old.as_slice() == text.as_bytes()) {
             return hit.clone();
         }
+        return text.to_cell();
     }
     encode_value(val).into()
 }
@@ -1266,6 +1275,20 @@ mod tests {
     use crate::codec::encode_value;
     use crate::collection::{build_collection_cells, CollectionOp};
 
+    #[test]
+    fn distinct_text_reuses_owned_bytes_and_survives_scratch_reuse() {
+        let text = ferrosa_common::SharedText::from("unique text field");
+        let value = CqlValue::Text(text.clone());
+        let cell = encode_cell_reusing(&value, None);
+        assert_eq!(cell.as_ptr(), text.as_bytes().as_ptr());
+        let decoded = ferrosa_common::SharedText::from_cell(cell.clone()).unwrap();
+        assert_eq!(decoded.as_bytes().as_ptr(), text.as_bytes().as_ptr());
+        let mut scratch = cell.into_scratch();
+        scratch.resize(10, 0);
+        scratch.as_mut().fill(1);
+        assert_eq!(decoded.as_str(), "unique text field");
+    }
+
     /// The stack encoding a single-column key uses must be byte-identical to
     /// `encode_value`, or the same key would land on a different token.
     #[test]
@@ -1307,6 +1330,23 @@ mod tests {
             "the blob moved into the key"
         );
         assert_eq!(key.key.as_bytes(), &[9u8; 64]);
+    }
+
+    #[test]
+    fn clustering_borrows_without_consuming_a_length_byte_as_a_separator() {
+        let bytes = [0, 1, 42, 0, 2, 0, 7, 0, 5, 9];
+        let mut parts = clustering_components(&bytes, 3);
+        let first = parts.next().unwrap();
+        assert_eq!(first.as_ptr(), bytes[2..].as_ptr());
+        assert_eq!(parts.next(), Some(&bytes[5..7]));
+        assert!(parts.next().is_none());
+        assert_eq!(decode_clustering(&bytes, 3), vec![vec![42], vec![0, 7]]);
+        assert_eq!(
+            clustering_components(&bytes, 1).next(),
+            Some(bytes.as_slice())
+        );
+        assert!(clustering_components(&[], 1).next().is_none());
+        assert!(clustering_components(&bytes, 0).next().is_none());
     }
 
     #[test]

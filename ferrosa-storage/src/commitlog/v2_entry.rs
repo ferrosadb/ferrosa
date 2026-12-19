@@ -298,8 +298,8 @@ pub fn entry_to_mutation(entry: Entry, section: &Section) -> ferrosa_common::Res
     Ok(Mutation {
         layout: None,
         mutation_id: entry.mutation_id,
-        keyspace,
-        table,
+        keyspace: keyspace.into(),
+        table: table.into(),
         key: DecoratedKey::new(PartitionKey::new(entry.key)),
         rows,
         timestamp: entry.timestamp,
@@ -615,7 +615,7 @@ mod tests {
         let mut row = (*m.rows[0]).clone();
         row.cells[0].0 |= CELL_REBIND_LIST_PATH_FLAG;
         row.cells[0].1.path = Some(vec![7u8; 16]);
-        m.rows = vec![Arc::new(row)];
+        m.rows = smallvec::smallvec![Arc::new(row)];
         assert!(
             encoded_size(&m, EntryAt::inline(0), LAB_TS).is_ok(),
             "with an id it is logged"

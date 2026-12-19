@@ -88,13 +88,13 @@ fn test_mutation() -> ferrosa_storage::Mutation {
     ferrosa_storage::Mutation {
         layout: Some(Arc::new(columns)),
         mutation_id: [0x80u8; 16],
-        keyspace: "test_ks".to_string(),
-        table: "test_tbl".to_string(),
+        keyspace: "test_ks".into(),
+        table: "test_tbl".into(),
         key: DecoratedKey {
             token: Token(42),
             key: PartitionKey::new(vec![1, 2, 3]),
         },
-        rows: vec![Arc::new(Row {
+        rows: smallvec::smallvec![Arc::new(Row {
             clustering: vec![],
             cells: vec![(0, CellValue::live(b"hello".to_vec(), 1000))],
             deletion: DeletionTime::LIVE,
