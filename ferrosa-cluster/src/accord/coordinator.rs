@@ -3713,6 +3713,30 @@ impl AccordCoordinatorDriver {
         } else {
             None
         };
+        let send = move |transport: Arc<dyn AccordTransport>, peer_id, bytes| {
+            let pushed = std::time::Instant::now();
+            async move {
+                let msg = if region {
+                    Message::AccordApplyV2Region(bytes)
+                } else if capnp {
+                    Message::AccordApplyV2Capnp(bytes)
+                } else {
+                    Message::AccordApplyV2(bytes)
+                };
+                let result = transport
+                    .send_with_timeout(peer_id, msg, Lane::Data, timeout)
+                    .await;
+                if let Err(error) = &result {
+                    tracing::warn!(
+                        txn_id = ?txn_id,
+                        error = %error,
+                        peer = ?peer_id,
+                        "accord: quorum broadcast RPC failed"
+                    );
+                }
+                (peer_id, result, pushed)
+            }
+        };
         let mut frame_bytes: usize = 0;
         loop {
             // ONE bounded round over the replicas whose shard ack is still
@@ -3774,21 +3798,7 @@ impl AccordCoordinatorDriver {
                             "accord apply residency"
                         );
                     }
-                    let msg = if region {
-                        Message::AccordApplyV2Region(bytes)
-                    } else if capnp {
-                        Message::AccordApplyV2Capnp(bytes)
-                    } else {
-                        Message::AccordApplyV2(bytes)
-                    };
-                    let peers_handle = &self.peers;
-                    let pushed = std::time::Instant::now();
-                    inflight.push(async move {
-                        let result = peers_handle
-                            .send_with_timeout(peer_id, msg, Lane::Data, timeout)
-                            .await;
-                        (peer_id, result, pushed)
-                    });
+                    inflight.push(send(Arc::clone(&self.peers), peer_id, bytes));
                 }
                 let Some((peer_id, result, pushed)) = inflight.next().await else {
                     break;
@@ -3796,20 +3806,34 @@ impl AccordCoordinatorDriver {
                 if profile {
                     ack_ms.push(pushed.elapsed().as_millis() as u64);
                 }
-                if let Err(error) = &result {
-                    tracing::warn!(
-                        txn_id = ?txn_id,
-                        error = %error,
-                        peer = ?peer_id,
-                        "accord: quorum broadcast RPC failed"
-                    );
-                }
                 if is_ack(&result) {
                     peer_acks += 1;
                     acked.insert(peer_id);
                     quorum.record_node_ack(peer_id);
                     if quorum.all_reached() {
                         log_fanout(serialize_ns, &ack_ms, frame_bytes, shared.is_some());
+                        // Commit already reached these replicas. Dropping an Apply
+                        // leaves later snapshots waiting for a payload that never
+                        // arrives. Finish outstanding sends and feed the remaining
+                        // uniform replicas from the same refcounted frame.
+                        if !inflight.is_empty() || (shared.is_some() && peers.len() > 0) {
+                            let transport = Arc::clone(&self.peers);
+                            tokio::spawn(async move {
+                                if let Some(frame) = shared {
+                                    for peer in peers {
+                                        if inflight.len() == APPLY_FANOUT_WINDOW {
+                                            inflight.next().await;
+                                        }
+                                        inflight.push(send(
+                                            Arc::clone(&transport),
+                                            peer,
+                                            frame.slice(..),
+                                        ));
+                                    }
+                                }
+                                while inflight.next().await.is_some() {}
+                            });
+                        }
                         return Ok(ApplyFanout {
                             quorum_reached: true,
                             peer_acks,
@@ -5408,20 +5432,18 @@ mod tests {
             }
         }
 
-        let a = uuid::Uuid::from_u128(0xA);
-        let b = uuid::Uuid::from_u128(0xB);
-        let c = uuid::Uuid::from_u128(0xC);
+        let replicas = [1, 2, 3, 4, 5, 6].map(uuid::Uuid::from_u128);
         let probe = Arc::new(ConcurrencyProbe {
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
             sent: Mutex::new(Vec::new()),
         });
-        // External coordinator (its id is in no replica set), so all three peers
+        // External coordinator (its id is in no replica set), so all six peers
         // are remote sends.
         let clock = HybridLogicalClock::new(999_999, 0);
         let driver = AccordCoordinatorDriver::new_multi_with_transport(
             999_999,
-            vec![a, b, c],
+            replicas.to_vec(),
             probe.clone(),
             false,
             &clock,
@@ -5430,7 +5452,7 @@ mod tests {
                 (b"key-2".to_vec(), b"mutation-2".to_vec()),
             ],
         )
-        .with_per_key_replicas(Arc::new(move |_key: &[u8]| vec![a, b, c]));
+        .with_per_key_replicas(Arc::new(move |_key: &[u8]| replicas.to_vec()));
         let participant = driver.participant_set();
 
         let ok = driver
@@ -5438,7 +5460,17 @@ mod tests {
             .await
             .expect("bounded fan-out runs");
 
-        assert!(ok, "every replica acked; the per-shard quorum is reached");
+        assert!(ok, "the per-shard quorum is reached");
+        // Quorum fits in the first window. The remaining replicas still need
+        // Apply or their next snapshot waits on a committed dependency.
+        drop(driver);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while probe.sent.lock().expect("probe mutex").len() < replicas.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Apply must continue after the coordinator returns");
         let peak = probe.max_in_flight.load(Ordering::SeqCst);
         // Assert BOTH axes. Pinning only one is exactly how this regressed: the
         // memory bound was asserted while the fan-out silently became sequential,
@@ -5453,10 +5485,9 @@ mod tests {
             peak <= APPLY_FANOUT_WINDOW,
             "the bounded window must still cap how many replica payloads are resident at once"
         );
-        assert!(
-            probe.sent.lock().expect("probe mutex").len() >= 2,
-            "the fan-out still reaches a quorum of replicas"
-        );
+        let mut sent = probe.sent.lock().expect("probe mutex");
+        sent.sort_unstable();
+        assert_eq!(sent.as_slice(), replicas);
     }
 
     /// A STAGED (spilled) write-set must still fan out the REAL payloads, never the

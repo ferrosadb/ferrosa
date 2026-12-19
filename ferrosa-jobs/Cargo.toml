@@ -1,0 +1,11 @@
+[package]
+name = "ferrosa-jobs"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Job lifecycle and ordered supervision for Ferrosa"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
