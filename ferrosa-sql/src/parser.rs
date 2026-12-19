@@ -2106,6 +2106,19 @@ impl Parser {
                 "recursive CTE requires one seed and a linear UNION ALL step".into(),
             )
         };
+        // A linear step streams one row at a time. Silently ignoring a
+        // modifier here can leave an unbounded producer behind the consumer.
+        let modified = |q: &SelectStmt| {
+            !q.order_by.is_empty()
+                || q.limit.is_some()
+                || q.offset.is_some()
+                || q.limit_param.is_some()
+                || q.offset_param.is_some()
+                || q.lock.is_some()
+        };
+        if modified(query) {
+            return Err(unsupported());
+        }
         let Some(RowSource::Set { left, op, .. }) = query.from.rows.as_deref_mut() else {
             return Err(unsupported());
         };
@@ -2116,6 +2129,7 @@ impl Parser {
         let step = &step.query;
         if *op != crate::ast::SetOperation::UnionAll
             || !seed_query.from.is_no_relation()
+            || modified(step)
             || step.from.table != name
             || step.from.schema.is_some()
             || step.from.rows.is_some()
@@ -2481,6 +2495,26 @@ fn parse_numeric_literal(s: &str) -> Result<Value, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recursive_union_rejects_unsupported_modifiers_before_streaming() {
+        let prefix = "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x";
+        for clause in [
+            "ORDER BY 1",
+            "LIMIT 10 OFFSET 1",
+            "OFFSET 1",
+            "LIMIT $1",
+            "OFFSET $1",
+            "FOR UPDATE",
+        ] {
+            let sql = format!("{prefix} {clause}) SELECT * FROM x");
+            assert!(
+                matches!(parse_statement(&sql), Err(ParseError::Unsupported(_))),
+                "{clause}"
+            );
+        }
+        parse_statement(&format!("{prefix}) SELECT * FROM x LIMIT 5")).unwrap();
+    }
 
     #[test]
     fn parses_select_star_from_table() {
@@ -3946,6 +3980,27 @@ mod tests {
         assert_eq!(c.columns[1].ty, PgType::Json);
         assert_eq!(c.columns[1].ty.storage(), PgType::Jsonb);
         assert_eq!(c.columns[2].ty, PgType::Jsonb);
+    }
+
+    #[test]
+    fn numeric_type_aliases_resolve_to_existing_types() {
+        use crate::ast::PgType;
+        let c = create("CREATE TABLE t (a float, b float(1), c float(24), d float(25), e float(53), f dec(7,2))");
+        assert_eq!(c.columns[0].ty, PgType::DoublePrecision);
+        assert_eq!(c.columns[1].ty, PgType::Real);
+        assert_eq!(c.columns[2].ty, PgType::Real);
+        assert_eq!(c.columns[3].ty, PgType::DoublePrecision);
+        assert_eq!(c.columns[4].ty, PgType::DoublePrecision);
+        assert_eq!(
+            c.columns[5].ty,
+            PgType::Numeric {
+                precision: Some(7),
+                scale: Some(2),
+            }
+        );
+        for invalid in ["float(0)", "float(54)", "float(5,2)"] {
+            assert!(parse_statement(&format!("CREATE TABLE t (a {invalid})")).is_err());
+        }
     }
 
     #[test]

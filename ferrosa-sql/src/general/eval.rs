@@ -884,7 +884,10 @@ pub(crate) fn cast(v: Value, ty: ColumnType) -> R<Value> {
                 parse_timestamptz(t.as_str()).map(Value::Timestamp)
             }
             Value::Text(t) => parse_timestamp(t.as_str()).map(Value::Timestamp),
-            Value::Date(d) => Ok(Value::Timestamp(i64::from(d) * 86_400_000_000)),
+            Value::Date(d) => i64::from(d)
+                .checked_mul(86_400_000_000)
+                .map(Value::Timestamp)
+                .ok_or_else(|| ExecError::eval("22008", "date out of range for timestamp")),
             other => Err(cannot_cast(&other, ty)),
         },
         ColumnType::Array(elem) => cast_array(v, elem),
@@ -1511,6 +1514,26 @@ fn json_typeof(doc: &ferrosa_jsonb::JsonbValue) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn date_cast_reports_timestamp_overflow() {
+        let date = i32::try_from(parse_date_days("2202020-10-05").unwrap()).unwrap();
+        for ty in [ColumnType::Timestamp, ColumnType::TimestampTz] {
+            for days in [date, -date] {
+                assert!(matches!(
+                    cast(Value::Date(days), ty),
+                    Err(ExecError::Eval {
+                        sqlstate: "22008",
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(
+                cast(Value::Date(-1), ty),
+                Ok(Value::Timestamp(-86_400_000_000))
+            );
+        }
+    }
 
     #[test]
     fn timestamp_text_round_trips_through_parse() {

@@ -827,6 +827,19 @@ mod validation_tests {
 }
 
 impl ScanContext {
+    /// ADD COLUMN appends nullable fields without rewriting immutable images.
+    /// Project the visible prefix into the executor's one owned row, reserving
+    /// the final width up front. The historical image stays unchanged.
+    fn image_row(&self, values: &[Value]) -> Row {
+        let width = self.col_names.len();
+        let mut row = Vec::with_capacity(width.max(values.len()));
+        row.extend_from_slice(values);
+        if row.len() < width {
+            row.resize_with(width, || Value::Null);
+        }
+        Row::new(row)
+    }
+
     // A tracked deletion shadows both older rows and physical storage.
     fn replacement<'a>(
         &'a self,
@@ -927,7 +940,7 @@ async fn produce_scan(
             };
             let replacement = ctx.replacement(key.as_slice(), &historical);
             let row = match replacement {
-                Some(Some(values)) => Some(Row::new(values.to_vec())),
+                Some(Some(values)) => Some(ctx.image_row(values)),
                 Some(None) => None,
                 None => match decoded_row_values(cql_row) {
                     Ok(values) => Some(Row::new(values)),
@@ -967,7 +980,7 @@ async fn produce_scan(
                 }
             };
             if let Some(Some(row)) = ctx.replacement(&point.row_key, &historical) {
-                let _ = tx.send(Row::new(row.to_vec())).await;
+                let _ = tx.send(ctx.image_row(row)).await;
             }
         }
         return;
@@ -992,7 +1005,7 @@ async fn produce_scan(
             };
             if !overlay_seen.contains(key.as_ref()) && !ctx.overlay.contains_key(key.as_ref()) {
                 if let Some(row) = row.as_ref() {
-                    if tx.send(Row::new(row.to_vec())).await.is_err() {
+                    if tx.send(ctx.image_row(row)).await.is_err() {
                         return;
                     }
                 }
@@ -1002,7 +1015,7 @@ async fn produce_scan(
     for (key, row) in ctx.overlay.iter() {
         if !overlay_seen.contains(key) {
             if let Some(row) = row {
-                if tx.send(row.clone()).await.is_err() {
+                if tx.send(ctx.image_row(&row.0)).await.is_err() {
                     return;
                 }
             }
@@ -2975,6 +2988,51 @@ mod tests {
             other => panic!("expected NoSuchTable, got {other:?}"),
         }
 
+        engine.shutdown().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pre_alter_image_has_null_for_added_column_on_scan_and_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(StorageEngine::new(engine_config(dir.path()), None).unwrap());
+        engine.register_table(storage_schema()).unwrap();
+        let schema = schema_with_table();
+        let key = vec![Value::Text("alpha".into()), Value::Int(1)];
+        let old = Row::new(vec![
+            key[0].clone(),
+            Value::Int(1),
+            Value::Text("ann".into()),
+        ]);
+        let expected = Row::new(vec![
+            key[0].clone(),
+            Value::Int(1),
+            Value::Text("ann".into()),
+            Value::Null,
+        ]);
+        for point in [
+            None,
+            Some(PointLookup {
+                storage_key: DecoratedKey::new(PartitionKey::new(b"alpha".to_vec())),
+                row_key: key.clone(),
+            }),
+        ] {
+            let table = load_table_with_overlay(
+                &engine,
+                &schema,
+                "ks",
+                "t",
+                ScanFailure::default(),
+                [(key.clone(), Some(old.clone()))].into(),
+                1,
+                None,
+            )
+            .await
+            .unwrap()
+            .with_point_lookup(point);
+            let mut rows = table.rows();
+            assert_eq!(rows.recv().await.as_ref(), Some(&expected));
+            assert!(rows.recv().await.is_none());
+        }
         engine.shutdown().unwrap();
     }
 
