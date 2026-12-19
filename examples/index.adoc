@@ -6,12 +6,7 @@
 :docinfo: shared
 :nofooter:
 
-The link:search.html[Search tutorials] use one local Ferrosa node and curl. For the cluster tutorials, start with link:cluster-setup.html[3-Node Cluster Setup].
-
-== Search over HTTP
-
-link:search.html[*Search with the Elasticsearch HTTP API*]::
-Set up the listener, import sample data and check the results. Try link:search-recipes.html[recipe search], link:search-transactions.html[account history], link:search-datasets.html[public datasets], link:search-logs.html[log analysis], link:search-audit.html[audit events] or link:search-dashboards.html[dashboard queries].
+Use one local node for the Elasticsearch HTTP API examples. For distributed workloads, start with link:cluster-setup.html[3-Node Cluster Setup].
 
 == Getting Started
 
@@ -21,6 +16,30 @@ Install Docker and launch a production-like Ferrosa cluster in 5 minutes.
 
 link:cluster-scaling.html[*Cluster Scaling: Development to Production*] _New!_::
 Watch Ferrosa scale from a single development node to a 3-node preview cluster while writes and schema changes continue during each transition.
+
+[[_search_over_http]]
+== Elasticsearch HTTP API
+
+link:search.html[*Elasticsearch API Setup*] _New!_::
+Enable Search on a local node and connect with curl.
+
+link:search-recipes.html[*Recipe Search*] _New!_::
+Match ingredients, filter by cooking time and page through recipes.
+
+link:search-transactions.html[*Account History*] _New!_::
+Sort payments by date and subtract refunds from contributions.
+
+link:search-datasets.html[*Public Datasets*] _New!_::
+Calculate averages, rank inspections and filter earthquakes by depth.
+
+link:search-logs.html[*Log Analysis*] _New!_::
+Compare time windows to find a host that stopped reporting.
+
+link:search-audit.html[*Audit Events*] _New!_::
+Trace failed sign-ins and identify new processes.
+
+link:search-dashboards.html[*Dashboard Queries*] _New!_::
+Group survey topics, drink orders and tagged messages into buckets.
 
 == Data-Intensive Workloads
 
