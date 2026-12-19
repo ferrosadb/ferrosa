@@ -44,7 +44,7 @@ python3 -m venv target/nmbrs-venv
 . target/nmbrs-venv/bin/activate
 python -m pip install PyYAML==6.0.3
 git clone --no-checkout https://github.com/ferrosadb/nmbrs.git target/nmbrs-source
-git -C target/nmbrs-source checkout --detach dcd187744fa1d340898ffa3a44b5cd855a09c874
+git -C target/nmbrs-source checkout --detach 7307d602b43bf9bf3f2c03cd40aff98a259d69aa
 (
   cd target/nmbrs-source
   RUSTFLAGS="-C force-frame-pointers=yes -C link-arg=-lz" cargo build --locked -p nmbrs --bin nmbrs
@@ -87,9 +87,30 @@ and CQL IDs are compared, including generated serial IDs.
 The CQL comparison checks the non-frozen UDT field update and the entire
 row read back, including both address columns. There are no UDT exclusions.
 
+## Search scale
+
+[search_scale.py](search_scale.py) starts a disposable standalone node and
+loads two million documents by default. Use the same pinned nmbrs binary
+as the compatibility suite.
+
+```sh
+python3 bench/nmbrs/search_scale.py --ferrosa-bin target/debug/ferrosa --nmbrs-bin target/nmbrs-source/target/debug/nmbrs
+```
+
+The runner generates 25,000 documents at a time, sends 500 per bulk request
+and checks each item's ID, sequence number and status. It verifies the
+last document in each chunk, then checks the exact count, maximum and sum.
+JSON lines report elapsed seconds and sampled server RSS in KiB. RSS includes
+storage caches, memtables and compaction. Sampling can miss brief peaks.
+Set `--max-rss-kib` for a measured host budget or `--batch` to vary request size.
+
+CI uses `--rows 12000 --rewrite` to cross the former catalog limit and check
+reindex, deletion, point-in-time isolation and index recreation. The larger
+load runs separately from the PR gate.
+
 ## Elasticsearch v8 API inventory
 
-The [nmbrs fork](https://github.com/ferrosadb/nmbrs/tree/dcd187744fa1d340898ffa3a44b5cd855a09c874/workloads/elasticsearch)
+The [nmbrs fork](https://github.com/ferrosadb/nmbrs/tree/7307d602b43bf9bf3f2c03cd40aff98a259d69aa/workloads/elasticsearch)
 pairs each operation in the [v8 OpenAPI document](https://www.elastic.co/docs/api/doc/elasticsearch/v8.json)
 with a concrete request. Its reference came from a single Elasticsearch
 8.19.0 node with security and ML disabled. The 540 operations span 422 paths.
@@ -119,6 +140,24 @@ operation IDs and mismatch reasons to the report. CI publishes it as
 cycles or a change to the [58 known gaps](elastic_gaps.txt). Use `--strict`
 to fail on every mismatch. After fixing a route, remove its ID from the gap
 list and rerun the workload. The separate 78-case suite below must stay green.
+
+### Query regressions
+
+The [reference capture tools](elastic/README.md) verify that all three native YAML workloads match the recorded requests.
+The same runner replays [138 queries](https://github.com/ferrosadb/nmbrs/blob/7307d602b43bf9bf3f2c03cd40aff98a259d69aa/workloads/elasticsearch/README.md#query-regressions)
+after 14 setup requests against a separate index. It compares each total,
+the complete set of hit IDs including duplicates, and individual scores for
+constant-score queries. A different tie order is allowed. Every regression
+must pass. The API gap list applies only to the 540-operation inventory.
+The CI artifact records differences under `behavior_failures`.
+
+### Application workloads
+
+The [38 example requests](https://github.com/ferrosadb/nmbrs/blob/7307d602b43bf9bf3f2c03cd40aff98a259d69aa/workloads/elasticsearch/README.md#application-examples)
+cover recipe creation, retrieval, advanced filtering and paging, plus the
+search input of a log alert. The queries use Elasticsearch 8.19 routes
+and fixed timestamps. Each request must match the saved reference.
+The report includes these differences in `behavior_failures`.
 
 ### Python client checks
 
@@ -203,7 +242,7 @@ development endpoint must all fail.
 python bench/nmbrs/ctl_pair.py --ferrosa-bin target/debug/ferrosa --ctl-bin target/debug/ferrosa-ctl
 ```
 
-The [upgrade test](cluster_search.py) starts with one document on a single
+The [upgrade test](cluster_search.py) uses distinct listener ports below the default Linux ephemeral port range by using an offset of 2200. It starts with one document on a single
 node. It adds a read replica, checks primary-only writes, then adds a third
 node. Two coordinators race to replace the same version. Exactly one must
 succeed. It repeats the race through one coordinator and reads the winner

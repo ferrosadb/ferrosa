@@ -36,8 +36,8 @@ const SNAPSHOT_KEYS: [&[u8]; 2] = [
     ferrosa_storage::accord::conflict_index::POSTGRES_TRANSACTION_MARKER_KEY,
 ];
 
-const KS: &str = "ferrosa_search";
-const TABLE: &str = "records_v1";
+pub(super) const KS: &str = "ferrosa_search";
+pub(super) const TABLE: &str = "records_v1";
 
 pub fn routing_key(index: Option<&str>) -> Vec<u8> {
     match index {
@@ -158,8 +158,31 @@ pub(super) fn validate_placement(
     Ok(())
 }
 
-fn check_key(path: &WritePath, strategy: &ReplicationStrategy, key: &[u8]) -> Result<()> {
-    if let Some(replicas) = path.replicas_for_key(ferrosa_common::Token::from_key(key).0, strategy)
+pub(super) struct Routing {
+    strategy: ReplicationStrategy,
+    ring: Option<Arc<ferrosa_cluster::ring::TokenRing>>,
+}
+
+impl Routing {
+    pub(super) fn reads<'a>(
+        &'a self,
+        path: &'a WritePath,
+    ) -> ferrosa_cluster::write_path::ReadPath<'a> {
+        path.reads_on(&self.strategy, self.ring.as_ref())
+    }
+}
+
+impl std::ops::Deref for Routing {
+    type Target = ReplicationStrategy;
+    fn deref(&self) -> &Self::Target {
+        &self.strategy
+    }
+}
+
+pub(super) fn check_key(path: &WritePath, strategy: &Routing, key: &[u8]) -> Result<()> {
+    if let Some(replicas) = strategy
+        .reads(path)
+        .replicas_for_key(ferrosa_common::Token::from_key(key).0)
     {
         validate_placement(strategy, &replicas)?;
     }
@@ -168,15 +191,16 @@ fn check_key(path: &WritePath, strategy: &ReplicationStrategy, key: &[u8]) -> Re
 
 async fn read(
     path: &WritePath,
-    strategy: &ReplicationStrategy,
+    strategy: &Routing,
     reads: &mut Vec<TransactionRead>,
     index: Option<&str>,
 ) -> Result<Option<ferrosa_sstable::types::Partition>> {
     let key = routing_key(index);
     check_key(path, strategy, &key)?;
     let decorated = DecoratedKey::new(PartitionKey::new(key));
-    let part = path
-        .pk_read(&TableId::new(KS, TABLE), &decorated, Cl::Quorum, strategy)
+    let part = strategy
+        .reads(path)
+        .pk_read(&TableId::new(KS, TABLE), &decorated, Cl::Quorum)
         .await
         .map_err(unavailable)?;
     reads.push(TransactionRead {
@@ -185,6 +209,97 @@ async fn read(
         key: decorated.key.into_bytes(),
     });
     Ok(part)
+}
+
+// Rewrites fill an unreachable generation first. Only the final validated
+// metadata commit publishes it. A failed page can never expose a partial index.
+pub(super) struct Writer {
+    path: Arc<WritePath>,
+    strategy: Arc<Routing>,
+    layout: Arc<ColumnLayout>,
+    tx: Option<Arc<dyn ferrosa_storage::accord::TransactionCommitter>>,
+    cl: Cl,
+    writable: bool,
+    mode: Mode,
+    core: Arc<SessionCore>,
+    epoch: u64,
+}
+impl Writer {
+    pub fn staged(&self, name: Arc<str>, bucket: &str) -> store::Retired {
+        let source = Arc::new(scan::Reader::live(
+            Arc::clone(&self.path),
+            Arc::clone(&self.strategy),
+            Arc::clone(&name),
+            bucket,
+        ));
+        store::Retired {
+            name,
+            bucket: bucket.into(),
+            source,
+        }
+    }
+
+    pub fn flush(&self, pending: store::Pending) -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let controller = &self.core.mode_controller;
+        if !self.writable
+            || controller.mode() != self.mode
+            || controller
+                .recovery_admission()
+                .admits_epoch(self.epoch)
+                .is_err()
+            || !controller.accepts_cql_connections()
+            || !controller.consensus_health().is_healthy()
+            || matches!(&*self.path,WritePath::Pair(pair) if pair.role()!=PairRole::Primary)
+        {
+            return Err(unavailable("rewrite lost write admission"));
+        }
+        let batch = mutations(pending, Arc::clone(&self.layout));
+        tokio::runtime::Handle::current().block_on(async {
+            if let Some(tx) = &self.tx {
+                for m in &batch {
+                    check_key(&self.path, &self.strategy, m.key.key.as_bytes())?
+                }
+                let outcome = tx.commit(encode(batch)?).await.map_err(unavailable)?;
+                if matches!(outcome, CommitOutcome::Aborted { .. }) {
+                    return Err(unavailable("rewrite page aborted"));
+                }
+            } else {
+                self.path
+                    .write_batch(batch, self.cl, if self.mode == Mode::Pair { 2 } else { 1 })
+                    .await
+                    .map_err(unavailable)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+// Reclamation is safe only when the commit outcome identifies which
+// generation is unreachable. A timeout cannot establish this.
+struct Cleanup {
+    writer: Writer,
+    staged: Option<store::Retired>,
+    previous: Option<store::Retired>,
+    discard: bool,
+}
+impl Cleanup {
+    fn after(self, committed: bool) {
+        let retired = if committed && !self.discard {
+            self.previous
+        } else {
+            self.staged
+        };
+        if let Some(retired) = retired {
+            tokio::task::spawn_blocking(move || {
+                if let Err(err) = retired.reclaim(self.writer) {
+                    tracing::warn!(status = err.0, "search generation reclamation incomplete");
+                }
+            });
+        }
+    }
 }
 
 fn mutations(pending: store::Pending, layout: Arc<ColumnLayout>) -> Vec<Mutation> {
@@ -515,7 +630,8 @@ pub async fn execute(
                 fields.remove("pit");
             }
             let result = tokio::task::spawn_blocking(move || {
-                let index: Index = serde_json::from_slice(&view.data).map_err(internal)?;
+                let mut index: Index = serde_json::from_slice(&view.data).map_err(internal)?;
+                index.reader = view.reader.as_ref().map(Arc::clone);
                 let (_, mut result) =
                     index.search_view(&view.name, &mut input, &params, false, true)?;
                 result["pit_id"] = json!(id);
@@ -540,12 +656,12 @@ pub async fn execute(
     }
     let strategy = schema(core, writable).await?;
     let mut view = controller.token_ring();
-    let (path, committer, nodes) = if matches!(&*path, WritePath::Cluster(_)) {
+    let (ring, committer, nodes) = if matches!(&*path, WritePath::Cluster(_)) {
         if strategy.dc_replication_factors().len() > 1 {
             let placement = multidc::placement(core, &strategy)?;
             let count = placement.ring.node_count();
-            view = Some(placement.ring);
-            (placement.path, Some(placement.committer), count)
+            view = Some(Arc::clone(&placement.ring));
+            (Some(placement.ring), Some(placement.committer), count)
         } else {
             if !controller.cross_dc_registry().is_empty() {
                 return Err(unavailable(
@@ -553,7 +669,7 @@ pub async fn execute(
                 ));
             }
             (
-                Arc::clone(&path),
+                None,
                 Some(
                     core.accord_transaction_committer()
                         .ok_or_else(|| unavailable("Accord unavailable"))?,
@@ -562,13 +678,15 @@ pub async fn execute(
             )
         }
     } else {
-        (Arc::clone(&path), None, nodes)
+        (None, None, nodes)
     };
+    let strategy = Routing { strategy, ring };
     if committer.is_some() {
         for key in SNAPSHOT_KEYS {
             check_key(&path, &strategy, key)?;
         }
     }
+    let strategy = Arc::new(strategy);
     let special = match route.split_once('/') {
         Some((index, op))
             if (method == Method::POST && op == "_pit")
@@ -643,6 +761,23 @@ pub async fn execute(
                 catalog.load_services(part)?;
             }
         }
+        // Every document write advances the metadata checkpoint in the same
+        // transaction. Validating that read fences all pages without asking
+        // Accord to reconstruct the entire document partition at commit.
+        for (name, index) in &mut catalog.indexes {
+            if let Some(bucket) = &index.meta.bucket {
+                catalog
+                    .store
+                    .buckets
+                    .insert(Arc::clone(name), bucket.to_owned());
+            }
+            index.reader = Some(Arc::new(scan::Reader::live(
+                Arc::clone(&path),
+                Arc::clone(&strategy),
+                Arc::clone(name),
+                index.meta.bucket.as_deref().unwrap_or(name),
+            )));
+        }
         if let Some((target, ttl)) = &special {
             let name = catalog.resolve(target)?;
             let mut index = catalog
@@ -650,9 +785,9 @@ pub async fn execute(
                 .remove(&name)
                 .ok_or_else(|| internal("index vanished"))?;
             if ttl.is_some() {
-                if let Some(part) = read(&path, &strategy, &mut reads, Some(&name)).await? {
-                    catalog.store.include_documents(&name, &mut index, part)?;
-                }
+                index = tokio::task::spawn_blocking(move || index.freeze())
+                    .await
+                    .map_err(internal)??;
             }
             if let (Some(tx), Some(ts)) = (&committer, snapshot) {
                 let (outcome, _) = tx
@@ -664,23 +799,22 @@ pub async fn execute(
                 }
             }
             if let Some(ttl) = ttl {
-                // A compact immutable image gives the registry an exact payload charge.
-                let data = tokio::task::spawn_blocking(move || {
-                    serde_json::to_vec(&index).map(Vec::into_boxed_slice)
-                })
-                .await
-                .map_err(internal)?
-                .map_err(internal)?;
+                let data = serde_json::to_vec(&index)
+                    .map_err(internal)?
+                    .into_boxed_slice();
                 if !stable() {
                     return Err(unavailable("snapshot changed"));
                 }
-                let id = service.leases.open(scope, name, data, *ttl)?;
+                let id = service
+                    .leases
+                    .open_snapshot(scope, name, data, index.reader, *ttl)?;
                 return ok(json!({"id":id,"_shards":shards()}));
             }
             let (members, leader) = membership(core, &path, view.as_deref()).await?;
-            let key = routing_key(Some(&name));
-            let copies = if let Some(ids) =
-                path.replicas_for_key(ferrosa_common::Token::from_key(&key).0, &strategy)
+            let key = routing_key(Some(index.meta.bucket.as_deref().unwrap_or(&name)));
+            let copies = if let Some(ids) = strategy
+                .reads(&path)
+                .replicas_for_key(ferrosa_common::Token::from_key(&key).0)
             {
                 validate_placement(&strategy, &ids)?;
                 ids
@@ -694,16 +828,20 @@ pub async fn execute(
             }
             return discovery::shards(&members, &name, &copies);
         }
-        // A bulk item can override the URL index. Include every partition in
-        // the bounded catalog so the size limit covers the whole request.
-        for (name, index) in catalog.indexes.iter_mut().filter(|_| !submitting) {
-            if let Some(part) = read(&path, &strategy, &mut reads, Some(name)).await? {
-                catalog.store.include_documents(name, index, part)?;
-            }
-        }
         let layout =
             Arc::new(ColumnLayout::from_schema(&table().to_storage_schema()).map_err(internal)?);
-        let (mut reply, batch) = {
+        catalog.store.writer = Some(Writer {
+            path: Arc::clone(&path),
+            strategy: Arc::clone(&strategy),
+            layout: Arc::clone(&layout),
+            tx: committer.as_ref().map(Arc::clone),
+            cl,
+            writable,
+            mode,
+            core: Arc::clone(core),
+            epoch,
+        });
+        let (mut reply, batch, cleanup) = {
             let request = Arc::clone(&request);
             let grants = tick.map(|_| core.schema.snapshot());
             let executor = (request.4.is_some()
@@ -730,17 +868,40 @@ pub async fn execute(
                 } else {
                     catalog.dispatch(method.as_str(), uri.path(), params, body)
                 };
+                let result = result.and_then(|reply| {
+                    for (name, index) in &catalog.indexes {
+                        if index.dirty {
+                            catalog.store.save(
+                                name,
+                                vec![(
+                                    "",
+                                    Some(serde_json::to_vec(&index.meta).map_err(internal)?),
+                                )],
+                            )?;
+                        }
+                    }
+                    Ok(reply)
+                });
                 let batch = if result.is_ok() {
                     mutations(catalog.store.pending, layout)
                 } else {
                     vec![]
                 };
-                (result, batch)
+                let cleanup = catalog.store.writer.map(|writer| Cleanup {
+                    writer,
+                    staged: catalog.store.staged,
+                    previous: catalog.store.retired,
+                    discard: catalog.store.discard,
+                });
+                (result, batch, cleanup)
             })
             .await
             .map_err(internal)?
         };
         if !ready() {
+            if let Some(cleanup) = cleanup {
+                cleanup.after(false);
+            }
             return Err(unavailable("deployment changed"));
         }
         if let (Some(tx), Some(ts)) = (&committer, snapshot) {
@@ -752,6 +913,9 @@ pub async fn execute(
                 .await
                 .map_err(unavailable)?;
             if matches!(outcome, CommitOutcome::Aborted { .. }) {
+                if let Some(cleanup) = cleanup {
+                    cleanup.after(false);
+                }
                 continue;
             }
         } else if !batch.is_empty() {
@@ -765,6 +929,9 @@ pub async fn execute(
             path.write_batch(batch, cl, if mode == Mode::Pair { 2 } else { 1 })
                 .await
                 .map_err(unavailable)?;
+        }
+        if let Some(cleanup) = cleanup {
+            cleanup.after(reply.is_ok());
         }
         let route = request.1.path().trim_matches('/');
         if let Ok((200, data)) = &mut reply {

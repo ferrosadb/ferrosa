@@ -202,6 +202,7 @@ impl Catalog {
             Err(Failure(_, e)) => {
                 // Drop every staged document before persisting an operation failure.
                 self.store.pending.clear();
+                self.store.discard = true;
                 row["error"] = *e;
                 Action::Fail
             }

@@ -45,6 +45,18 @@ def verify(events, **kwargs):
 
 
 class SearchContract(unittest.TestCase):
+    def test_six_node_listeners_avoid_linux_ephemeral_ports(self):
+        import cluster_search
+        import node
+
+        ports = [
+            base + cluster_search.DEFAULT_OFFSET + i
+            for base in node.PORTS.values()
+            for i in range(6)
+        ]
+        self.assertEqual(len(ports), len(set(ports)))
+        self.assertLess(max(ports), 32768)
+
     def test_complete_and_explicit_no_refresh(self):
         events = trace()
         verify(events)

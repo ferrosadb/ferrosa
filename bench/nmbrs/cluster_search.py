@@ -29,6 +29,11 @@ import node
 import search
 
 
+# Earlier nodes open outbound connections before later listeners bind.
+# Keep all six nodes below the Linux default ephemeral range.
+DEFAULT_OFFSET = 2200
+
+
 def call(port, path, method="GET", body=None, **headers):
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}" + path,
@@ -92,6 +97,9 @@ def multi_dc(ports, hosts):
     for p in ports:
         code, data = call(p["graph"], doc)
         check(code == 200 and data["_source"]["edition"] == winner, (code, data))
+    for port in (east, west):
+        code, count = call(port, "/books/_count")
+        check(code == 200 and count["count"] == 1, (code, count))
     print(
         "Cross-DC write, version conflict, readback and quorum statistics passed",
         flush=True,
@@ -293,13 +301,18 @@ def run(args, root, servers):
             if (
                 raft["leader"] not in (None, leader)
                 and raft["term"] > stats["raft"]["term"]
+                and raft["leader_live"]
             ):
                 break
         check(time.monotonic() < deadline, (code, data))
         time.sleep(0.3)
+    code, master = call(remaining[0], "/_cat/master?format=json")
+    check(code == 200, (code, master))
+    check(master[0]["id"] != old, "stale leader")
     check(
-        call(remaining[0], "/_cat/master?format=json")[1][0]["id"] != old,
-        "stale leader",
+        master[0]["id"]
+        == next(n["host_id"] for n in ring["nodes"] if n["node_id"] == raft["leader"]),
+        "CAT returned a different leader from Raft",
     )
     check(call(remaining[0], "/_search", "POST", request)[0] == 404, "stale lease")
     result = call(remaining[0], "/places/_doc/two", "PUT", {"city": "Paris"})
@@ -321,7 +334,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--promotion", action="store_true")
     mode.add_argument("--multi-dc", action="store_true")
-    parser.add_argument("--offset", type=int, default=13200)
+    parser.add_argument("--offset", type=int, default=DEFAULT_OFFSET)
     parser.add_argument(
         "--logs", type=Path, help="new directory for local node data and logs"
     )

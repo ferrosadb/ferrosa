@@ -266,7 +266,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci/run-exactly.sh 1 cargo test -p ferrosa-net --all-features --lib -- --exact error::tests::bind_diagnostic_macos_port_7000_names_controlcenter
-          scripts/ci/run-exactly.sh 3 cargo test -p ferrosa-sstable --all-features --test index_mmap_residency
+          scripts/ci/run-exactly.sh 4 cargo test -p ferrosa-sstable --all-features --test index_mmap_residency
           scripts/ci/run-exactly.sh 1 cargo test -p ferrosa-storage --all-features --lib -- --exact commitlog::config::tests::weaker_sync_modes_say_they_do_not_survive_power_loss
           scripts/ci/run-exactly.sh 2 cargo test -p ferrosa --all-features --test port_band -- --exact port_probes_and_allocations_query_kernel_configuration_once port_band_kernel_query_probe
 
