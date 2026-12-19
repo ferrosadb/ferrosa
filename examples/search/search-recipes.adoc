@@ -1,0 +1,577 @@
+= Search a recipe collection
+:icons: font
+:docinfo: shared
+:nofooter:
+:toc:
+:toclevels: 2
+
+
+Find a four-serving meal with peas and lemon. Start with a text match, then narrow the results by preparation time, cooking time and servings.
+
+link:search.html[Set up Search] first. Use the same terminal so +$base+ stays set. curl prompts for the local administrator password.
+
+== Create the recipe index
+
+Use text fields for words and a keyword field for exact tags. Check for recipe a before indexing it. The first HEAD request should return 404.
+
+// request: recipes-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-recipes" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "title": {
+        "type": "text"
+      },
+      "description": {
+        "type": "text"
+      },
+      "ingredients": {
+        "type": "text"
+      },
+      "directions": {
+        "type": "text"
+      },
+      "tags": {
+        "type": "keyword"
+      },
+      "prep_time_min": {
+        "type": "integer"
+      },
+      "cook_time_min": {
+        "type": "integer"
+      },
+      "servings": {
+        "type": "integer"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: recipes-before
+[source,bash]
+----
+curl -sS -u ferrosa_admin -I "$base/nmbrs-recipes/_doc/a"
+----
+
+HTTP 404.
+// end request
+
+=== Index six recipes
+
+Each write uses a stable ID. Compare the ingredient lists for a and d. One contains the phrase green peas and the other stores the two words as separate values.
+
+// request: recipes-add-a
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-recipes/_doc/a" \
+  --json '{
+  "title": "Lemon soup",
+  "description": "Plant based",
+  "ingredients": [
+    "green peas",
+    "fresh lemon"
+  ],
+  "directions": [
+    "simmer",
+    "add lemon"
+  ],
+  "tags": [
+    "quick",
+    "vegan",
+    "quick"
+  ],
+  "prep_time_min": 10,
+  "cook_time_min": 20,
+  "servings": 4
+}'
+----
+
+HTTP 201.
+// end request
+
+// request: recipes-add-b
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-recipes/_doc/b" \
+  --json '{
+  "title": "Summer pasta",
+  "description": "Plant based",
+  "ingredients": [
+    "green peas",
+    "basil"
+  ],
+  "directions": [
+    "boil pasta",
+    "add peas"
+  ],
+  "tags": [
+    "vegan"
+  ],
+  "prep_time_min": 20,
+  "cook_time_min": 15,
+  "servings": 4
+}'
+----
+
+HTTP 201.
+// end request
+
+// request: recipes-add-c
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-recipes/_doc/c" \
+  --json '{
+  "title": "Lemon pasta",
+  "description": "Plant based",
+  "ingredients": [
+    "lemon zest",
+    "pasta"
+  ],
+  "directions": [
+    "boil pasta",
+    "add zest"
+  ],
+  "tags": [
+    "quick"
+  ],
+  "prep_time_min": 5,
+  "cook_time_min": 10,
+  "servings": 2
+}'
+----
+
+HTTP 201.
+// end request
+
+// request: recipes-add-d
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-recipes/_doc/d" \
+  --json '{
+  "title": "Pea salad",
+  "description": "Plant based",
+  "ingredients": [
+    "green",
+    "peas"
+  ],
+  "directions": [
+    "combine"
+  ],
+  "tags": [
+    "quick",
+    "vegan"
+  ],
+  "prep_time_min": 10,
+  "cook_time_min": 0,
+  "servings": 4
+}'
+----
+
+HTTP 201.
+// end request
+
+// request: recipes-add-e
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-recipes/_doc/e" \
+  --json '{
+  "title": "Toast",
+  "description": "Plant based",
+  "ingredients": [],
+  "directions": [
+    "toast bread"
+  ],
+  "tags": [],
+  "prep_time_min": 3,
+  "cook_time_min": 4,
+  "servings": 1
+}'
+----
+
+HTTP 201.
+// end request
+
+// request: recipes-add-f
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-recipes/_doc/f" \
+  --json '{
+  "title": "Rice",
+  "description": "Plant based",
+  "ingredients": [
+    null,
+    "brown rice"
+  ],
+  "directions": [
+    "simmer rice"
+  ],
+  "tags": [
+    null
+  ],
+  "prep_time_min": 12,
+  "cook_time_min": 25,
+  "servings": 4
+}'
+----
+
+HTTP 201.
+// end request
+
+=== Read one recipe by ID
+
+Refresh, check that a exists and fetch its stored source.
+
+// request: recipes-refresh
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_refresh"
+----
+
+HTTP 200.
+// end request
+
+// request: recipes-after
+[source,bash]
+----
+curl -sS -u ferrosa_admin -I "$base/nmbrs-recipes/_doc/a"
+----
+
+HTTP 200.
+// end request
+
+// request: recipes-view
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X GET "$base/nmbrs-recipes/_doc/a"
+----
+
+HTTP 200.
+// end request
+
+=== Match words and phrases
+
+Search individual fields, then require two words in the ingredients. A phrase must occur in order within one ingredient.
+
+// request: recipes-query-title
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{"query": {"match": {"title": "lemon"}}}'
+----
+
+HTTP 200. IDs a, c. Total matches 2.
+// end request
+
+// request: recipes-query-ingredients
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{"query": {"match": {"ingredients": "peas"}}}'
+----
+
+HTTP 200. IDs a, b, d. Total matches 3.
+// end request
+
+// request: recipes-query-directions
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{"query": {"match": {"directions": "simmer"}}}'
+----
+
+HTTP 200. IDs a, f. Total matches 2.
+// end request
+
+// request: recipes-query-both
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{"query": {"match": {"ingredients": {"query": "green lemon", "operator": "and"}}}}'
+----
+
+HTTP 200. IDs a. Total matches 1.
+// end request
+
+// request: recipes-query-phrase
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{"query": {"match_phrase": {"ingredients": "green peas"}}}'
+----
+
+HTTP 200. IDs a, b. Total matches 2.
+// end request
+
+=== Require either tag or both
+
+A terms query accepts either value. Put two term queries in must to require both quick and vegan.
+
+// request: recipes-query-tag
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{"query": {"term": {"tags": "vegan"}}}'
+----
+
+HTTP 200. IDs a, b, d. Total matches 3.
+// end request
+
+// request: recipes-query-any-tag
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{"query": {"terms": {"tags": ["quick", "vegan"]}}}'
+----
+
+HTTP 200. IDs a, b, c, d. Total matches 4.
+// end request
+
+// request: recipes-query-both-tags
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{"query": {"bool": {"must": [{"term": {"tags": "vegan"}}, {"term": {"tags": "quick"}}]}}}'
+----
+
+HTTP 200. IDs a, d. Total matches 2.
+// end request
+
+=== Check for missing ingredients
+
+An empty list has no indexed value. A list with a null and a string still has one.
+
+// request: recipes-query-exists
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{"query": {"exists": {"field": "tags"}}}'
+----
+
+HTTP 200. IDs a, b, c, d. Total matches 4.
+// end request
+
+// request: recipes-query-absent
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{"query": {"bool": {"must_not": {"exists": {"field": "ingredients"}}}}}'
+----
+
+HTTP 200. IDs e. Total matches 1.
+// end request
+
+=== Find dinner for four
+
+Require peas in the ingredients and lemon in the directions. Allow ten minutes of prep and ten to twenty minutes of cooking. Only Lemon soup qualifies.
+
+// request: recipes-query-advanced
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "must": [
+        {
+          "match": {
+            "ingredients": "peas"
+          }
+        },
+        {
+          "match": {
+            "directions": "lemon"
+          }
+        }
+      ],
+      "filter": [
+        {
+          "range": {
+            "prep_time_min": {
+              "lte": 10
+            }
+          }
+        },
+        {
+          "range": {
+            "cook_time_min": {
+              "gte": 10,
+              "lte": 20
+            }
+          }
+        },
+        {
+          "term": {
+            "servings": 4
+          }
+        }
+      ]
+    }
+  }
+}'
+----
+
+HTTP 200. IDs a. Total matches 1.
+// end request
+
+=== Use a search box
+
+Compare lemon, peas with required lemon, and rice or toast across several fields.
+
+// request: recipes-query-simple
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{
+  "query": {
+    "simple_query_string": {
+      "query": "lemon",
+      "fields": [
+        "title",
+        "ingredients",
+        "directions"
+      ]
+    }
+  }
+}'
+----
+
+HTTP 200. IDs a, c. Total matches 2.
+// end request
+
+// request: recipes-query-simple-and
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{
+  "query": {
+    "simple_query_string": {
+      "query": "peas +lemon",
+      "fields": [
+        "title",
+        "ingredients",
+        "directions"
+      ]
+    }
+  }
+}'
+----
+
+HTTP 200. IDs a. Total matches 1.
+// end request
+
+// request: recipes-query-simple-or
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{
+  "query": {
+    "simple_query_string": {
+      "query": "rice | toast",
+      "fields": [
+        "title",
+        "ingredients"
+      ]
+    }
+  }
+}'
+----
+
+HTTP 200. IDs e, f. Total matches 2.
+// end request
+
+=== Page by preparation time
+
+The pasta takes five minutes to prepare. The soup takes ten. Fetch one at a time. Offset two is past the last hit even though the total is still two.
+
+// request: recipes-page-0
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{
+  "query": {
+    "simple_query_string": {
+      "query": "lemon",
+      "fields": [
+        "title",
+        "ingredients"
+      ]
+    }
+  },
+  "sort": [
+    {
+      "prep_time_min": "asc"
+    }
+  ],
+  "size": 1,
+  "from": 0
+}'
+----
+
+HTTP 200. IDs in order c. Total matches 2.
+// end request
+
+// request: recipes-page-1
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{
+  "query": {
+    "simple_query_string": {
+      "query": "lemon",
+      "fields": [
+        "title",
+        "ingredients"
+      ]
+    }
+  },
+  "sort": [
+    {
+      "prep_time_min": "asc"
+    }
+  ],
+  "size": 1,
+  "from": 1
+}'
+----
+
+HTTP 200. IDs in order a. Total matches 2.
+// end request
+
+// request: recipes-page-2
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-recipes/_search" \
+  --json '{
+  "query": {
+    "simple_query_string": {
+      "query": "lemon",
+      "fields": [
+        "title",
+        "ingredients"
+      ]
+    }
+  },
+  "sort": [
+    {
+      "prep_time_min": "asc"
+    }
+  ],
+  "size": 1,
+  "from": 2
+}'
+----
+
+HTTP 200. No hits on this page. Total matches 2.
+// end request
+
+link:search.html[All Search examples] · link:search-transactions.html[Read an account history]

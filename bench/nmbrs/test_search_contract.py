@@ -45,17 +45,36 @@ def verify(events, **kwargs):
 
 
 class SearchContract(unittest.TestCase):
-    def test_six_node_listeners_avoid_linux_ephemeral_ports(self):
+    def test_cluster_listeners_avoid_linux_ephemeral_ports(self):
         import cluster_search
+        import ctl_pair
         import node
 
         ports = [
-            base + cluster_search.DEFAULT_OFFSET + i
+            base + offset + i
+            for offset, count in (
+                (cluster_search.DEFAULT_OFFSET, 6),
+                (ctl_pair.DEFAULT_OFFSET, 3),
+            )
             for base in node.PORTS.values()
-            for i in range(6)
+            for i in range(count)
         ]
         self.assertEqual(len(ports), len(set(ports)))
         self.assertLess(max(ports), 32768)
+
+    def test_busy_last_node_is_detected_before_starting_the_primary(self):
+        from unittest.mock import patch
+        import ctl_pair
+        import node
+
+        base = ctl_pair.DEFAULT_OFFSET
+        busy = node.PORTS["internode"] + base + 2
+        with patch.object(node, "port_free", side_effect=lambda port: port != busy):
+            self.assertEqual(node.cluster_offset(None, base, 3), base + 3)
+            self.assertEqual(node.cluster_offset(base, base, 3), base)
+        with patch.object(node, "port_free", return_value=False):
+            with self.assertRaises(node.HarnessError):
+                node.cluster_offset(None, 32768 - max(node.PORTS.values()) - 3, 3)
 
     def test_complete_and_explicit_no_refresh(self):
         events = trace()

@@ -54,6 +54,10 @@ A search starts the CQL fragment stream at the document partition and
 stops at the next key. The legacy range coordinator uses exclusive clustering
 cursors. Both paths request quorum in a cluster. A count increments one
 counter. A [ranked query](src/query.rs) keeps at most `from + size` hits.
+Search returns the exact match count by default. With `track_total_hits: false`
+the scan skips the counter and omits `hits.total`. Sorting and aggregations
+still see every matching document. Numeric thresholds are unsupported.
+
 BM25 reads field statistics before scoring. [Numeric aggregations](src/aggregation.rs)
 keep one accumulator per field. Terms spill sorted counts to temporary
 files, then merge equal keys before selecting the largest buckets.

@@ -28,6 +28,10 @@ from cluster_search import call, check
 import node
 
 
+# Reserve a separate range below Linux ephemeral ports for all three nodes.
+DEFAULT_OFFSET = 1200
+
+
 def run(args, root, servers):
     password = secrets.token_hex(24)
     auth = {
@@ -36,9 +40,10 @@ def run(args, root, servers):
     }
     base = node.PORTS.copy()
     ports = []
+    offset = node.cluster_offset(args.offset, DEFAULT_OFFSET, 3)
 
     def start(i, host, secure=True):
-        node.PORTS.update({k: v + args.offset + i for k, v in base.items()})
+        node.PORTS.update({k: v + offset + i for k, v in base.items()})
         p = node.PORTS.copy()
         ports.append(p)
         env = {
@@ -143,7 +148,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ferrosa-bin", type=Path, required=True)
     parser.add_argument("--ctl-bin", type=Path, required=True)
-    parser.add_argument("--offset", type=int, default=21100)
+    parser.add_argument("--offset", type=int)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         servers = []

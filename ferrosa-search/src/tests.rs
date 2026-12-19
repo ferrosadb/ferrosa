@@ -44,6 +44,38 @@ fn score_and_filter_use_real_documents() {
 }
 
 #[test]
+fn transaction_history_can_omit_totals_without_changing_hits_or_reductions() {
+    let idx = books();
+    for track in [false, true] {
+        let (_, reply) = idx
+            .search(
+                "books",
+                json!({
+                    "track_total_hits": track, "size": 1, "sort": [{"price":"desc"}],
+                    "aggs": {"sales":{"sum":{"field":"price"}}}
+                }),
+                &Params::new(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(reply["hits"]["hits"][0]["_source"]["price"], 100);
+        assert_eq!(reply["aggregations"]["sales"]["value"], 200.);
+        assert_eq!(reply["hits"].get("total").is_some(), track);
+        if track {
+            assert_eq!(reply["hits"]["total"], json!({"value":3,"relation":"eq"}));
+        }
+    }
+    assert!(idx
+        .search(
+            "books",
+            json!({"track_total_hits":"never"}),
+            &Params::new(),
+            false
+        )
+        .is_err());
+}
+
+#[test]
 fn page_keeps_total_and_aggregate_over_all_matches() {
     let (_,body)=books().search("books",json!({"sort":[{"price":"desc"}],"search_after":[100],"size":1,"aggs":{"s":{"sum":{"field":"price"}}}}),&Params::new(),false).unwrap();
     assert_eq!(body["hits"]["total"]["value"], 3);

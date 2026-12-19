@@ -1,0 +1,284 @@
+= Build a dashboard query
+:icons: font
+:docinfo: shared
+:nofooter:
+:toc:
+:toclevels: 2
+
+
+Group conference questions, drink orders and tagged messages into buckets. Read the counts directly from the Search response.
+
+link:search.html[Set up Search] first. Use the same terminal so +$base+ stays set. curl prompts for the local administrator password.
+
+== Count topics by group
+
+A survey response can have several topics or none. Read back all responses, then count topics for the Training group.
+
+// request: ama-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-ama" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "topics": {
+        "type": "keyword"
+      },
+      "business_group": {
+        "type": "keyword"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: ama-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-ama/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"topics":["search","logs"],"business_group":"Training"}
+{"index":{"_id":"2"}}
+{"topics":["search"],"business_group":"Engineering"}
+{"index":{"_id":"3"}}
+{"topics":[],"business_group":"Training"}
+'
+----
+
+HTTP 200. 3 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: ama-query-all
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-ama/_search" \
+  --json '{"query": {"match_all": {}}}'
+----
+
+HTTP 200. IDs 1, 2, 3. Total matches 3.
+// end request
+
+// request: ama-query-topics
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-ama/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "term": {
+      "business_group": "Training"
+    }
+  },
+  "aggs": {
+    "topics": {
+      "terms": {
+        "field": "topics"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **topics** — logs (1), search (1).
+// end request
+
+== Count hot drinks
+
+Tea appears in two beverage classes. Filter by class before grouping by drink so the cold order stays out of the hot drink count.
+
+// request: coffee-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-coffee" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "beverageClass": {
+        "type": "keyword"
+      },
+      "beverage": {
+        "type": "keyword"
+      },
+      "quadId": {
+        "type": "integer"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: coffee-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-coffee/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"beverageClass":"hot","beverage":"Mocha","quadId":1}
+{"index":{"_id":"2"}}
+{"beverageClass":"hot","beverage":"Tea","quadId":2}
+{"index":{"_id":"3"}}
+{"beverageClass":"cold","beverage":"Tea","quadId":1}
+'
+----
+
+HTTP 200. 3 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: coffee-query-all
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-coffee/_search" \
+  --json '{"query": {"match_all": {}}}'
+----
+
+HTTP 200. IDs 1, 2, 3. Total matches 3.
+// end request
+
+// request: coffee-query-hot
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-coffee/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "term": {
+      "beverageClass": "hot"
+    }
+  },
+  "aggs": {
+    "drinks": {
+      "terms": {
+        "field": "beverage"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **drinks** — Mocha (1), Tea (1).
+// end request
+
+== Count tags on recent messages
+
+Limit the text search to the last minute of the sample. The last query drops the text condition so you can see the extra message in the same interval.
+
+// request: twitter-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-twitter" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "text": {
+        "type": "text"
+      },
+      "tags": {
+        "type": "keyword"
+      },
+      "at": {
+        "type": "date"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: twitter-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-twitter/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"text":"search now","tags":["rust","db"],"at":"2026-01-01T11:59:00Z"}
+{"index":{"_id":"2"}}
+{"text":"search later","tags":["db"],"at":"2026-01-01T11:59:59Z"}
+{"index":{"_id":"3"}}
+{"text":"search today","tags":["old"],"at":"2026-01-01T11:58:59Z"}
+{"index":{"_id":"4"}}
+{"text":"news","tags":["rust"],"at":"2026-01-01T11:59:59Z"}
+'
+----
+
+HTTP 200. 4 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: twitter-query-trends
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-twitter/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "at": {
+              "gte": "2026-01-01T11:59:00Z",
+              "lt": "2026-01-01T12:00:00Z"
+            }
+          }
+        },
+        {
+          "query_string": {
+            "query": "text:search"
+          }
+        }
+      ]
+    }
+  },
+  "aggs": {
+    "tags": {
+      "terms": {
+        "field": "tags"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **tags** — db (2), rust (1).
+// end request
+
+// request: twitter-query-fresh
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-twitter/_search" \
+  --json '{
+  "query": {
+    "range": {
+      "at": {
+        "gte": "2026-01-01T11:59:00Z",
+        "lt": "2026-01-01T12:00:00Z"
+      }
+    }
+  },
+  "_source": [
+    "text"
+  ]
+}'
+----
+
+HTTP 200. IDs 1, 2, 4. Total matches 3.
+// end request
+
+link:search.html[All Search examples] · link:index.html[All tutorials]

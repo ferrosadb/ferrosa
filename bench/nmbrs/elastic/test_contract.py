@@ -32,12 +32,31 @@ class Contract(unittest.TestCase):
 
     def test_example_requests(self):
         rows = list(api.cases(examples.REFERENCE))
-        self.assertEqual(len({r["id"] for r in rows}), 38)
+        self.assertEqual(len({r["id"] for r in rows}), 124)
         for row, (op, method, uri, data) in zip(rows, examples.requests(), strict=True):
             self.assertEqual((row["id"], row["method"], row["uri"]), (op, method, uri))
             self.assertEqual(
-                row.get("body"), api.compact(data) if data is not None else None
+                row.get("body"), examples.encode(data) if data is not None else None
             )
+
+    def test_bulk_and_transaction_response_checks(self):
+        rows = {row["id"]: row for row in api.cases(examples.REFERENCE)}
+        bulk = rows["transactions-bulk"]
+        self.assertEqual(api.content_type(bulk), "application/x-ndjson")
+        self.assertTrue(bulk["body"].endswith("\n"))
+        self.assertFalse(bulk["expect"]["errors"])
+        lean = rows["transactions-query-lean"]["expect"]
+        self.assertEqual(lean["order"], ["4", "2", "1"])
+        self.assertTrue(lean["total_absent"])
+        hits = {"hits": []}
+        absent = examples.project("transactions-query-lean", {"hits": hits})
+        hits["total"] = None
+        self.assertNotEqual(
+            absent, examples.project("transactions-query-lean", {"hits": hits})
+        )
+        self.assertEqual(
+            rows["usfec-query-net"]["expect"]["aggregations"]["net"]["value"], 75.0
+        )
 
     def test_query_inventory(self):
         rows = list(api.cases(behavior.REFERENCE))
