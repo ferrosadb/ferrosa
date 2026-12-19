@@ -349,6 +349,7 @@ thread_local! {pub(crate) static PARTITION_COPIES:std::cell::Cell<usize>=const {
 /// defect" rule applied to the read path: remove the repeated allocation rather
 /// than shrink the schema.
 pub(crate) struct TableCodec {
+    private: bool,
     storage_table: TableId,
     pub(crate) table_id: uuid::Uuid,
     /// Declared column names, in declared order.
@@ -374,6 +375,28 @@ impl TableCodec {
             .tables
             .get(&(keyspace.to_string(), table.to_string()))
             .ok_or_else(|| format!("table {keyspace}.{table} is not registered"))?;
+        Self::from_meta(keyspace, table, schema, meta, false)
+    }
+
+    pub(crate) fn for_read(
+        keyspace: &str,
+        table: &str,
+        schema: &Schema,
+        private: Option<&TableMetadata>,
+    ) -> Result<Self, String> {
+        match private {
+            Some(meta) => Self::from_meta(keyspace, table, schema, meta, true),
+            None => Self::build(keyspace, table, schema),
+        }
+    }
+
+    fn from_meta(
+        keyspace: &str,
+        table: &str,
+        schema: &Schema,
+        meta: &TableMetadata,
+        private: bool,
+    ) -> Result<Self, String> {
         let names: Vec<String> = meta.columns.keys().cloned().collect();
         let types = meta
             .columns
@@ -388,6 +411,7 @@ impl TableCodec {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
         Ok(Self {
+            private,
             storage_table: TableId::new(keyspace, table),
             table_id: meta.id,
             names,
@@ -627,6 +651,7 @@ impl fmt::Debug for ScanFailure {
 /// Everything a scan producer needs, resolved once at load time so that
 /// re-scanning costs a storage pass and not a metadata pass.
 struct ScanContext {
+    private: bool,
     engine: Arc<StorageEngine>,
     table_id: TableId,
     col_names: Vec<String>,
@@ -679,6 +704,9 @@ async fn open_partition_stream(
     ctx: &Arc<ScanContext>,
     view: Option<&crate::mvcc::MvccTableView>,
 ) -> Result<ScanPartitionStream, ScanCause> {
+    if ctx.private {
+        return Ok(Box::pin(futures::stream::empty()));
+    }
     match &ctx.cluster_read {
         Some(reader) => {
             let cl = read_consistency().map_err(|error| {
@@ -1176,6 +1204,7 @@ pub async fn load_table(
         Default::default(),
         SCAN_BUFFER_ROWS,
         None,
+        None,
     )
     .await
 }
@@ -1193,14 +1222,18 @@ pub(crate) async fn load_table_with_overlay(
     overlay: std::collections::HashMap<Vec<Value>, Option<Row>>,
     scan_buffer_rows: usize,
     cluster_read: Option<Arc<dyn RangeRead>>,
+    private: Option<&TableMetadata>,
 ) -> Result<StreamingTable, LoadError> {
     let snapshot = schema.snapshot();
 
     // R15 guard: existence is decided by schema metadata, never by an empty
     // stream. A missing table errors; an existing empty table loads zero rows.
-    let meta = snapshot
-        .tables
-        .get(&(keyspace.to_string(), table.to_string()))
+    let meta = private
+        .or_else(|| {
+            snapshot
+                .tables
+                .get(&(keyspace.to_string(), table.to_string()))
+        })
         .ok_or_else(|| LoadError::NoSuchTable {
             keyspace: keyspace.to_string(),
             table: table.to_string(),
@@ -1248,7 +1281,9 @@ pub(crate) async fn load_table_with_overlay(
     Ok(StreamingTable {
         schema: rel_schema,
         ctx: Arc::new(ScanContext {
-            metadata_countable: pk_idx.len() == 1
+            private: private.is_some(),
+            metadata_countable: private.is_none()
+                && pk_idx.len() == 1
                 && ck_idx.is_empty()
                 && meta
                     .columns
@@ -1283,8 +1318,15 @@ pub(crate) fn apply_pending_writes(
     table: &str,
     overlay: &mut std::collections::HashMap<Vec<Value>, Option<Row>>,
     writes: &[crate::mvcc::PgWrite],
+    private: Option<&TableMetadata>,
 ) -> Result<(), String> {
-    let codec = TableCodec::build(keyspace, table, schema)?;
+    let codec = TableCodec::for_read(keyspace, table, schema, private)?;
+    if writes
+        .iter()
+        .any(|w| w.0.keyspace == keyspace && w.0.table == table && w.1 != codec.table_id)
+    {
+        return Err("table incarnation changed during transaction".into());
+    }
     apply_pending_writes_with_partition_keys(
         engine,
         &codec,
@@ -1306,11 +1348,12 @@ pub(crate) fn staged_overlay(
     overlay: &mut std::collections::HashMap<Vec<Value>, Option<Row>>,
     writes: &[crate::mvcc::PgWrite],
     view: Option<&crate::mvcc::MvccTableView>,
+    private: Option<&TableMetadata>,
 ) -> Result<(), crate::mvcc::MvccCommitError> {
     use crate::mvcc::MvccCommitError;
     let storage_error =
         |message: String| MvccCommitError::Storage(ferrosa_common::Error::InvalidData(message));
-    let codec = TableCodec::build(keyspace, table, schema).map_err(storage_error)?;
+    let codec = TableCodec::for_read(keyspace, table, schema, private).map_err(storage_error)?;
     if writes.iter().any(|write| {
         write.0.keyspace == keyspace && write.0.table == table && write.1 != codec.table_id
     }) {
@@ -1537,7 +1580,9 @@ where
                 Entry::Occupied(slot) => slot,
                 Entry::Vacant(slot) => {
                     let key = slot.key();
-                    let image = if let Some(cached) =
+                    let image = if codec.private {
+                        None
+                    } else if let Some(cached) =
                         before_cache.and_then(|cache| cache.get(key.as_ref()))
                     {
                         cached.clone()
@@ -2502,6 +2547,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2590,6 +2636,7 @@ mod tests {
             Some(&staged),
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2632,6 +2679,7 @@ mod tests {
             Some(&manager),
             Some(&racing_snapshot),
             Some(&staged),
+            None,
             None,
             None,
         )
@@ -2808,6 +2856,7 @@ mod tests {
                         Some(&manager),
                         Some(&snapshot),
                         writes,
+                        None,
                         None,
                         None,
                     )
@@ -3024,6 +3073,7 @@ mod tests {
                 ScanFailure::default(),
                 [(key.clone(), Some(old.clone()))].into(),
                 1,
+                None,
                 None,
             )
             .await

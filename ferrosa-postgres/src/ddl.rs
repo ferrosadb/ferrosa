@@ -62,6 +62,13 @@ pub(crate) const COMMENT_EXTENSION: &str = "pg.comment";
 /// as a message string; the caller maps it to `58000` (system error).
 #[async_trait]
 pub trait DdlExecutor: Send + Sync {
+    async fn transactional_create(
+        &self,
+        _table: &TableMetadata,
+        _phase: ferrosa_cluster::ddl_path::CreatePhase,
+    ) -> Result<(), String> {
+        Err("private CREATE requires Raft".into())
+    }
     /// Register the built-in vector extension. False means already registered.
     async fn register_vector(
         &self,
@@ -153,6 +160,16 @@ impl ClusterDdl {
 
 #[async_trait]
 impl DdlExecutor for ClusterDdl {
+    async fn transactional_create(
+        &self,
+        table: &TableMetadata,
+        phase: ferrosa_cluster::ddl_path::CreatePhase,
+    ) -> Result<(), String> {
+        settled(&self.path)
+            .await?
+            .transactional_create(Box::new(table.clone()), phase)
+            .await
+    }
     async fn register_vector(
         &self,
         entry: ferrosa_schema::registry::VectorRegistration,

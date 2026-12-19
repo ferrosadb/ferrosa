@@ -545,3 +545,49 @@ async fn a_leader_committing_steadily_never_refuses_a_queued_ddl() {
         refused.first()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transactional_create_requires_every_member_even_with_a_quorum() {
+    let p = pinned().await;
+    let lost = p.followers[0];
+    let voters = p.cluster.voters_for(p.leader);
+    let index = execute_via_raft(&p.raft, &DdlOperation::CreateKeyspace(keyspace()), &voters)
+        .await
+        .expect("committed");
+    p.cluster.isolate_by_node_id(lost);
+    p.cluster.set_lost(lost, true);
+    let result = within(
+        "strict schema confirmation",
+        ferrosa_cluster::raft::schema_applied::confirm_all_members(&voters, &p.raft, index),
+    )
+    .await;
+    assert!(result.is_err(), "a quorum cannot authorize row apply");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transactional_create_waits_for_the_last_apply() {
+    let p = pinned().await;
+    let slow = p.followers[1];
+    let voters = Arc::new(p.cluster.voters_for(p.leader));
+    let index = execute_via_raft(&p.raft, &DdlOperation::CreateKeyspace(keyspace()), &*voters)
+        .await
+        .expect("committed");
+    voters.withhold(slow, index);
+    let confirmation = {
+        let (raft, voters) = (Arc::clone(&p.raft), Arc::clone(&voters));
+        tokio::spawn(async move {
+            ferrosa_cluster::raft::schema_applied::confirm_all_members(&*voters, &raft, index).await
+        })
+    };
+    within(
+        "a repeated request for the missing ACK",
+        voters.wait_for_asks(slow, 2),
+    )
+    .await;
+    assert!(!confirmation.is_finished());
+    voters.release(slow, index);
+    within("all members confirmed", confirmation)
+        .await
+        .unwrap()
+        .unwrap();
+}

@@ -813,6 +813,19 @@ impl FerrosStateMachine {
         Arc::clone(&self.replicated_schema)
     }
 
+    fn sync_prepared_relations(&self) {
+        if let Some(schema) = &self.schema {
+            schema.replace_prepared_relations(
+                self.state
+                    .tables
+                    .values()
+                    .filter(|t| t.extensions.contains_key(crate::ddl_path::PRIVATE_CREATE))
+                    .map(|t| (t.id, format!("{}.{}", t.keyspace, t.name)))
+                    .collect(),
+            );
+        }
+    }
+
     fn publish_replicated_schema(&self) {
         self.replicated_schema.store(Arc::new((&self.state).into()));
     }
@@ -1658,6 +1671,7 @@ impl FerrosStateMachine {
                     .state
                     .tables
                     .iter()
+                    .filter(|(_, v)| !v.extensions.contains_key(crate::ddl_path::PRIVATE_CREATE))
                     .map(|(k, v)| (k.clone(), self.schema_already_held(v).unwrap_or(v).clone()))
                     .collect(),
                 roles: self
@@ -1702,6 +1716,7 @@ impl FerrosStateMachine {
                 .map_err(|e| format!("{context}: apply schema snapshot: {e}"))?;
         }
 
+        self.sync_prepared_relations();
         // Land every table's schema on the engine if present.
         //
         // `register_table` early-returns for a table the engine already knows
@@ -2262,6 +2277,32 @@ impl FerrosStateMachine {
         let mut apply_errors: Vec<ApplyError> = Vec::new();
         let mut command_rejection = None;
         let mut pending_system_writes: Vec<PendingSystemWrite> = Vec::new();
+        use crate::ddl_path::PRIVATE_CREATE;
+        let reserved = |ks: &String, name: &String| {
+            self.state
+                .tables
+                .get(&(ks.clone(), name.clone()))
+                .is_some_and(|t| t.extensions.contains_key(PRIVATE_CREATE))
+        };
+        let conflict = match &op {
+            RaftOp::DropTable { keyspace, table }
+            | RaftOp::AlterTable {
+                keyspace, table, ..
+            } => reserved(keyspace, table),
+            RaftOp::DropKeyspace(ks) => self
+                .state
+                .tables
+                .values()
+                .any(|t| &t.keyspace == ks && t.extensions.contains_key(PRIVATE_CREATE)),
+            RaftOp::CreateIndex(idx) => reserved(&idx.keyspace, &idx.table),
+            _ => false,
+        };
+        if conflict {
+            return Ok((
+                RaftResponse::Error("relation reserved by a transaction".into()),
+                vec![],
+            ));
+        }
         match op {
             // ---- DDL: Keyspaces ----------------------------------------
             RaftOp::CreateKeyspace(ks) => {
@@ -2378,12 +2419,60 @@ impl FerrosStateMachine {
             }
 
             // ---- DDL: Tables -------------------------------------------
-            RaftOp::CreateTable(table) => {
+            RaftOp::CreateTable(mut table) => {
                 let lifecycle_schema = self.schema.clone();
                 let _lifecycle = lifecycle_schema
                     .as_ref()
                     .map(|schema| schema.lifecycle_write());
                 let key = (table.keyspace.clone(), table.name.clone());
+                let prior = self.state.tables.get(&key);
+                let prepared = prior.is_some_and(|t| t.extensions.contains_key(PRIVATE_CREATE));
+                let same = prior.is_some_and(|t| t.id == table.id);
+                let reject = || {
+                    Ok((
+                        RaftResponse::Error("transactional CREATE reservation conflict".into()),
+                        vec![],
+                    ))
+                };
+                match table.extensions.get(PRIVATE_CREATE).map(String::as_str) {
+                    Some("prepare") if prior.is_none() || (same && prepared) => {
+                        if !self.state.keyspaces.contains_key(&table.keyspace) {
+                            return reject();
+                        }
+                        // Unlike ordinary DDL an engine refusal must prevent advancement
+                        // of last_applied. That index certifies a usable storage layout.
+                        if let Some(engine) = &self.engine {
+                            engine.register_table(table.to_storage_schema())?;
+                        }
+                        self.state.tables.insert(key, *table);
+                        self.sync_prepared_relations();
+                        return Ok((RaftResponse::Ok, vec![]));
+                    }
+                    Some("publish") if same && prepared => {
+                        // Only the reserved definition is authoritative.
+                        table =
+                            Box::new(self.state.tables.remove(&key).expect("checked reservation"));
+                        table.extensions.remove(PRIVATE_CREATE);
+                        self.sync_prepared_relations();
+                        if let Some(engine) = &self.engine {
+                            engine.update_table_schema(
+                                &TableId::new(&table.keyspace, &table.name),
+                                table.to_storage_schema(),
+                            )?;
+                        }
+                    }
+                    Some("publish") if same => return Ok((RaftResponse::Ok, vec![])),
+                    Some("abort") if same && prepared => {
+                        if let Some(engine) = &self.engine {
+                            engine.unregister_table(&TableId::new(&table.keyspace, &table.name))?;
+                        }
+                        self.state.tables.remove(&key);
+                        self.sync_prepared_relations();
+                        return Ok((RaftResponse::Ok, vec![]));
+                    }
+                    None if !prepared => {}
+                    _ => return reject(),
+                }
                 let inserted = if let std::collections::btree_map::Entry::Vacant(entry) =
                     self.state.tables.entry(key)
                 {
@@ -4299,6 +4388,102 @@ pub(crate) mod tests {
         assert!(matches!(results[0], RaftResponse::Ok));
         assert!(sm.state().keyspaces.contains_key("test_ks"));
         assert_eq!(sm.state().keyspaces.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn transactional_create_private_through_restore_and_id_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        engine.register_system_tables().unwrap();
+        let schema = Arc::new(test_schema_instance());
+        let mut sm = FerrosStateMachine::with_side_effects(schema.clone(), engine.clone());
+        let mut t = simple_table("ks1", "users");
+        let key = ("ks1".to_string(), "users".to_string());
+        t.extensions
+            .insert("\0ferrosa.pg.create".into(), "prepare".into());
+        sm.apply(vec![
+            make_entry(1, 1, RaftOp::CreateKeyspace(simple_keyspace("ks1"))),
+            make_entry(1, 2, RaftOp::CreateTable(Box::new(t.clone()))),
+        ])
+        .await
+        .unwrap();
+        assert!(engine.table_schema(&TableId::new("ks1", "users")).is_some());
+        assert!(!schema.snapshot().tables.contains_key(&key));
+        let cut = sm.build_snapshot().await.unwrap();
+        let replica_dir = tempfile::tempdir().unwrap();
+        let replica = test_engine(replica_dir.path());
+        replica.register_system_tables().unwrap();
+        let schema = Arc::new(test_schema_instance());
+        let mut sm = FerrosStateMachine::with_side_effects(schema.clone(), replica.clone());
+        sm.install_snapshot(&cut.meta, cut.snapshot).await.unwrap();
+        assert!(replica
+            .table_schema(&TableId::new("ks1", "users"))
+            .is_some());
+        assert!(!schema.snapshot().tables.contains_key(&key));
+        assert!(schema.prepared_relation_matches("ks1.users", t.id));
+        t.extensions
+            .insert("\0ferrosa.pg.create".into(), "publish".into());
+        let mut wrong = t.clone();
+        wrong.id = Uuid::new_v4();
+        let reply = sm
+            .apply(vec![make_entry(1, 3, RaftOp::CreateTable(Box::new(wrong)))])
+            .await
+            .unwrap();
+        assert!(matches!(reply[0], RaftResponse::Error(_)));
+        assert!(!schema.snapshot().tables.contains_key(&key));
+        let id = t.id;
+        sm.apply(vec![make_entry(1, 4, RaftOp::CreateTable(Box::new(t)))])
+            .await
+            .unwrap();
+        assert_eq!(schema.snapshot().tables[&key].id, id);
+        assert!(!schema.prepared_relation_matches("ks1.users", id));
+        assert!(!schema.snapshot().tables[&key]
+            .extensions
+            .contains_key("\0ferrosa.pg.create"));
+    }
+
+    #[tokio::test]
+    async fn transactional_create_abort_fences_late_publish_and_allows_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        engine.register_system_tables().unwrap();
+        let schema = Arc::new(test_schema_instance());
+        let mut sm = FerrosStateMachine::with_side_effects(schema.clone(), engine.clone());
+        let table = simple_table("ks1", "pending");
+        let op = |phase: &str| {
+            let mut t = table.clone();
+            t.extensions
+                .insert(crate::ddl_path::PRIVATE_CREATE.into(), phase.into());
+            RaftOp::CreateTable(Box::new(t))
+        };
+        let other = simple_table("ks1", "pending");
+        let key = ("ks1".into(), "pending".into());
+        let r = sm
+            .apply(vec![
+                make_entry(1, 1, RaftOp::CreateKeyspace(simple_keyspace("ks1"))),
+                make_entry(1, 2, op("prepare")),
+                make_entry(1, 3, RaftOp::CreateTable(Box::new(other.clone()))),
+                make_entry(1, 4, op("abort")),
+                make_entry(1, 5, op("publish")),
+            ])
+            .await
+            .unwrap();
+        assert!(matches!(r[2], RaftResponse::Error(_)));
+        assert!(matches!(r[3], RaftResponse::Ok));
+        assert!(matches!(r[4], RaftResponse::Error(_)));
+        assert!(!schema.snapshot().tables.contains_key(&key));
+        assert!(!schema.prepared_relation_matches("ks1.pending", table.id));
+        assert!(engine
+            .table_schema(&TableId::new("ks1", "pending"))
+            .is_none());
+        let id = other.id;
+        sm.apply(vec![
+            make_entry(1, 6, RaftOp::CreateTable(Box::new(other))),
+            make_entry(1, 7, op("abort")),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(schema.snapshot().tables[&key].id, id);
     }
 
     #[tokio::test]

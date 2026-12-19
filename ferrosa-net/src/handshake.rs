@@ -140,7 +140,8 @@ pub const LOCAL_CAPABILITIES: u32 = CAP_PAIR_AUTHORITY
     | CAP_CLUSTERING_ORDER_V2
     | CAP_SCHEMA_DROP_RECORD
     | CAP_ACCORD_DEADLINE
-    | CAP_SCHEMA_APPLIED;
+    | CAP_SCHEMA_APPLIED
+    | CAP_PRIVATE_CREATE;
 
 /// Can apply bounded groups and return one status byte per mutation.
 pub const CAP_MUTATION_GROUP: u32 = 1 << 14;
@@ -191,6 +192,8 @@ pub const CAP_ACCORD_DEADLINE: u32 = 1 << 18;
 /// logs that voter as "not confirmed". Bits 18 to 20 are left to other open
 /// branches (t_3c5eef9f); never renumber.
 pub const CAP_SCHEMA_APPLIED: u32 = 1 << 21;
+/// Understands private transactional CREATE entries in the Raft schema log.
+pub const CAP_PRIVATE_CREATE: u32 = 1 << 22;
 
 /// Peer metadata learned from a completed handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -594,6 +594,8 @@ async fn pg_select_consults_the_cluster_or_fails_loud() {
         }
     }
 
+    check_private_relation(&nodes, &client0).await;
+
     let want = expected_rows();
 
     // ── Invariant 1 + 3: every node returns every committed row, in order. ──
@@ -630,10 +632,29 @@ async fn pg_select_consults_the_cluster_or_fails_loud() {
 
     // ── Invariant 2: an unreachable owner is a LOUD failure, never a short ──
     // ── answer that looks complete.                                             ──
+    let interrupted = pg_connect(nodes[0].ports.pg).await;
+    interrupted
+        .batch_execute(
+            "BEGIN; CREATE TABLE offline_txn (id int); INSERT INTO offline_txn VALUES (42)",
+        )
+        .await
+        .unwrap();
     nodes[2].stop();
     // Give the peer death a moment to be observed by node 0.
     tokio::time::sleep(Duration::from_secs(2)).await;
 
+    let refused = interrupted.batch_execute("COMMIT").await.unwrap_err();
+    assert_eq!(refused.code().unwrap().code(), "40001", "{refused:?}");
+    assert_eq!(
+        client0
+            .simple_query("SELECT id FROM offline_txn")
+            .await
+            .unwrap_err()
+            .code()
+            .unwrap()
+            .code(),
+        "42P01"
+    );
     match read_rows(&client0).await {
         Ok(rows) => assert_eq!(
             rows,
@@ -651,5 +672,64 @@ async fn pg_select_consults_the_cluster_or_fails_loud() {
             // required outcome when a committed owner is unreachable.
             eprintln!("SELECT correctly failed loud once an owner was stopped: {e}");
         }
+    }
+}
+
+/// Exercise the production Raft DDL path and Accord row commit on the same
+/// three servers as the range-read test. Never publish a table at BEGIN.
+async fn check_private_relation(nodes: &[Node], writer: &Client) {
+    let reader = pg_connect(nodes[1].ports.pg).await;
+    let query = "SELECT a FROM txn_surface";
+    for finish in ["ROLLBACK", "COMMIT"] {
+        writer
+            .batch_execute(
+                "BEGIN; CREATE TABLE txn_surface (a int); INSERT INTO txn_surface VALUES (16), (18); UPDATE txn_surface SET a = 17 WHERE a = 16; DELETE FROM txn_surface WHERE a = 18",
+            )
+            .await
+            .unwrap();
+        let own = writer.simple_query(query).await.unwrap();
+        assert!(own.iter().any(
+            |m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(row) if row.get(0)==Some("17"))
+        ));
+        assert_eq!(
+            reader
+                .simple_query(query)
+                .await
+                .unwrap_err()
+                .code()
+                .unwrap()
+                .code(),
+            "42P01"
+        );
+        writer.batch_execute(finish).await.unwrap();
+        if finish == "ROLLBACK" {
+            assert_eq!(
+                writer
+                    .simple_query(query)
+                    .await
+                    .unwrap_err()
+                    .code()
+                    .unwrap()
+                    .code(),
+                "42P01"
+            );
+        }
+    }
+    for node in nodes {
+        let peer = pg_connect(node.ports.pg).await;
+        let messages = peer.simple_query(query).await.unwrap();
+        let values: Vec<_> = messages
+            .iter()
+            .filter_map(|m| match m {
+                tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            values,
+            ["17"],
+            "first read after COMMIT on {}",
+            node.host_id
+        );
     }
 }

@@ -1773,7 +1773,9 @@ impl ferrosa_storage::accord::PostgresMvccApplyObserver for MvccManager {
             .collect();
         for payload in metadata {
             let (name, id) = crate::row_change_codec::decode_table_identity(payload)?;
-            if current.get(&name) != Some(&id) {
+            if current.get(&name) != Some(&id)
+                && !(current.get(&name).is_none() && schema.prepared_relation_matches(&name, id))
+            {
                 return Err(format!(
                     "PostgreSQL table incarnation changed: {name} ({id})"
                 ));
@@ -1865,7 +1867,10 @@ fn validate_replica_relations(
         .map(|table| (format!("{}.{}", table.keyspace, table.name), table.id))
         .collect();
     for change in changes {
-        if current.get(&change.table) != Some(&change.table_id) {
+        if current.get(&change.table) != Some(&change.table_id)
+            && !(current.get(&change.table).is_none()
+                && schema.prepared_relation_matches(&change.table, change.table_id))
+        {
             return Err(format!(
                 "PostgreSQL table incarnation changed: {} ({})",
                 change.table, change.table_id

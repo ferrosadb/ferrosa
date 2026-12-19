@@ -853,13 +853,35 @@ async fn finish_extended_pipeline(ctx: &QueryContext, session: &mut Session, out
     BackendMessage::ReadyForQuery(session.txn_status()).encode(out);
 }
 
+/// A cluster member cannot silently fall back to local MVCC while the
+/// Accord write path is unavailable. Keep a single decision per boundary.
+fn transaction_committer(
+    ctx: &QueryContext,
+) -> Result<Option<Arc<dyn ferrosa_storage::accord::TransactionCommitter>>, BackendMessage> {
+    let committer = ctx.accord.committer();
+    if committer.is_none()
+        && matches!(
+            ctx.schema.deployment_mode(),
+            ferrosa_common::deployment_mode::DeploymentMode::Cluster
+                | ferrosa_common::deployment_mode::DeploymentMode::DegradedCluster
+                | ferrosa_common::deployment_mode::DeploymentMode::Forming
+        )
+    {
+        return Err(query::error_response(
+            "40001",
+            "cluster transaction requires Accord",
+        ));
+    }
+    Ok(committer)
+}
+
 pub(crate) async fn begin_implicit_transaction(
     ctx: &QueryContext,
     session: &mut Session,
 ) -> Result<(), BackendMessage> {
     // Per statement: this node may have become a cluster (or lost its write
     // path) since the listener was built.
-    let Some(committer) = ctx.accord.committer() else {
+    let Some(committer) = transaction_committer(ctx)? else {
         session.begin_txn(
             Some(ferrosa_sql::IsolationLevel::ReadCommitted),
             ctx.mvcc.snapshot(),
@@ -1317,20 +1339,23 @@ async fn begin_block(
     session: &mut Session,
     isolation: Option<ferrosa_sql::IsolationLevel>,
 ) -> Vec<BackendMessage> {
+    let committer = match transaction_committer(ctx) {
+        Ok(value) => value,
+        Err(error) => return vec![error],
+    };
     if isolation.is_some_and(|level| {
         !matches!(
             level,
             ferrosa_sql::IsolationLevel::Serializable | ferrosa_sql::IsolationLevel::ReadCommitted
         )
-    }) || (ctx.accord.committer().is_some()
-        && isolation == Some(ferrosa_sql::IsolationLevel::ReadCommitted))
+    }) || (committer.is_some() && isolation == Some(ferrosa_sql::IsolationLevel::ReadCommitted))
     {
         return vec![query::error_response(
             "0A000",
             "requested isolation requires a PostgreSQL implementation for this execution mode",
         )];
     }
-    let snapshot = if let Some(committer) = ctx.accord.committer() {
+    let snapshot = if let Some(committer) = &committer {
         // Held across the barrier: keeps the history its snapshot will need.
         let _floor = ctx.mvcc.reserve_cluster_snapshot_floor();
         match committer.begin_postgres_snapshot(&ctx.default_schema).await {
@@ -1346,7 +1371,7 @@ async fn begin_block(
         ctx.mvcc.snapshot()
     };
     session.begin_txn(isolation, snapshot);
-    if ctx.accord.committer().is_none() {
+    if committer.is_none() {
         session.txn_writes_mut().read_committed =
             session.txn_isolation() != Some(ferrosa_sql::IsolationLevel::Serializable);
     }
@@ -1706,63 +1731,177 @@ async fn commit_txn_core(ctx: &QueryContext, session: &mut Session) -> Vec<Backe
         }];
     }
 
-    // Transactional DDL first: the row writes may target a table the batch creates. A
-    // refused or partially applied batch ends the transaction with its row writes unapplied.
-    let ddl_applied = match commit_ddl(ctx, session).await {
-        Ok(applied) => applied,
+    let committer = match transaction_committer(ctx) {
+        Ok(value) => value,
         Err(error) => {
             session.end_txn();
             return vec![error];
         }
     };
-    let messages = commit_row_writes(ctx, session).await;
-    if ddl_applied > 0 {
-        return disclose_applied_ddl(messages, ddl_applied);
+    let distributed = session
+        .txn_snapshot()
+        .is_some_and(|s| s.cluster_timestamp().is_some());
+    if distributed != committer.is_some() {
+        session.end_txn();
+        return vec![query::error_response(
+            "40001",
+            "transaction ordering changed since BEGIN",
+        )];
     }
-    messages
-}
-
-/// Preflight and replay the block's buffered DDL (`ddl_txn::commit_batch`). Returns the
-/// number of schema changes applied.
-async fn commit_ddl(ctx: &QueryContext, session: &mut Session) -> Result<usize, BackendMessage> {
     let batch = session.txn_writes_mut().take_ddl_batch();
-    if batch.is_empty() {
-        return Ok(0);
+    if (distributed && batch.contains_create())
+        || (!batch.is_empty() && !session.txn_writes().is_empty())
+    {
+        return commit_private_create(ctx, session, committer, batch).await;
+    }
+    let messages = commit_row_writes(ctx, session, committer, None).await;
+    if batch.is_empty()
+        || !matches!(messages.as_slice(), [BackendMessage::CommandComplete { tag }] if tag == "COMMIT")
+    {
+        return messages;
     }
     let Some(executor) = ctx.ddl.as_deref() else {
-        return Err(query::error_response(
+        return vec![query::error_response(
             "0A000",
             "DDL is not available: this server has no schema-change path",
-        ));
+        )];
     };
-    crate::ddl_txn::commit_batch(executor, &ctx.schema, batch).await
+    match crate::ddl_txn::commit_batch(executor, &ctx.schema, batch).await {
+        Ok(_) => messages,
+        Err(error) => vec![error],
+    }
 }
 
-/// The schema changes were applied before the row writes; if the row writes then failed,
-/// say that the schema changes stay applied rather than letting the error imply a full
-/// rollback.
-fn disclose_applied_ddl(mut messages: Vec<BackendMessage>, applied: usize) -> Vec<BackendMessage> {
-    for message in &mut messages {
-        if let BackendMessage::ErrorResponse { fields } = message {
-            for (kind, text) in fields.iter_mut() {
-                if *kind == b'M' {
-                    text.push_str(&format!(
-                        " (the transaction's {applied} schema change(s) WERE applied before its \
-                         row writes failed, and are not rolled back)"
-                    ));
-                }
-            }
-            tracing::error!(
-                applied,
-                "transaction row writes failed after its DDL was applied"
-            );
+/// Only one new relation can have a single, atomic publication point.
+/// Never release a reservation on an unknown Accord outcome: a late apply
+/// must not write into another incarnation of the same relation.
+async fn commit_private_create(
+    ctx: &QueryContext,
+    session: &mut Session,
+    committer: Option<Arc<dyn ferrosa_storage::accord::TransactionCommitter>>,
+    batch: crate::ddl_txn::DdlBatch,
+) -> Vec<BackendMessage> {
+    use ferrosa_cluster::ddl_path::CreatePhase;
+    let steps = batch.into_steps();
+    let [crate::ddl_txn::DdlStep::CreateTable(table)] = steps.as_slice() else {
+        session.end_txn();
+        return vec![query::error_response(
+            "0A000",
+            "transactional CREATE requires a single new table and no other DDL",
+        )];
+    };
+    if (!session.txn_writes().is_empty() && !session.txn_writes().writes_only(table))
+        || ctx.ddl.is_none()
+    {
+        session.end_txn();
+        return vec![query::error_response(
+            "0A000",
+            "transaction writes must target only the newly created table",
+        )];
+    }
+    if let Err(error) = crate::ddl_txn::preflight(&ctx.schema, &steps) {
+        session.end_txn();
+        return vec![error];
+    }
+    let Some(crate::ddl_txn::DdlStep::CreateTable(definition)) = steps.into_iter().next() else {
+        unreachable!()
+    };
+    let table: Arc<ferrosa_schema::TableMetadata> = Arc::from(definition);
+    let Some(committer) = committer else {
+        if ctx.schema.deployment_mode()
+            != ferrosa_common::deployment_mode::DeploymentMode::Standalone
+        {
+            session.end_txn();
+            return vec![query::error_response(
+                "40001",
+                "transactional CREATE requires Accord",
+            )];
+        }
+        return commit_row_writes(ctx, session, None, Some(table)).await;
+    };
+    let executor = ctx.ddl.as_deref().expect("checked executor");
+    if let Err(error) = executor
+        .transactional_create(&table, CreatePhase::Prepare)
+        .await
+    {
+        session.end_txn();
+        // No rows have been submitted. A lost ACK may nevertheless have
+        // left a reservation in the log. Abort only this exact UUID.
+        if let Err(cleanup) = executor
+            .transactional_create(&table, CreatePhase::Abort)
+            .await
+        {
+            tracing::warn!(%cleanup, id=%table.id,"private CREATE reservation cleanup unconfirmed");
+        }
+        return vec![query::error_response(
+            "40001",
+            &format!("private table {} was not confirmed: {error}", table.id),
+        )];
+    }
+    let messages = commit_row_writes(ctx, session, Some(committer), Some(table.clone())).await;
+    if matches!(messages.as_slice(),[BackendMessage::CommandComplete{tag}] if tag=="COMMIT") {
+        if let Err(error) = executor
+            .transactional_create(&table, CreatePhase::Publish)
+            .await
+        {
+            return vec![query::error_response(
+                "40003",
+                &format!("publication of table {} is unconfirmed: {error}", table.id),
+            )];
+        }
+    } else if matches!(messages.as_slice(),[BackendMessage::ErrorResponse{fields}] if fields.iter().any(|(kind,text)|*kind==b'C' && text!="40003"))
+    {
+        if let Err(error) = executor
+            .transactional_create(&table, CreatePhase::Abort)
+            .await
+        {
+            tracing::error!(%error,id=%table.id,"private CREATE cleanup unconfirmed");
         }
     }
     messages
 }
 
+fn install_local_create(
+    ctx: &QueryContext,
+    table: &ferrosa_schema::TableMetadata,
+    staged: crate::txn_write_set::PgStagedWriteSet,
+) -> Result<u64, MvccCommitError> {
+    let _guard = ctx.schema.lifecycle_write();
+    let id = ferrosa_storage::TableId::new(&table.keyspace, &table.name);
+    if ctx.engine.table_schema(&id).is_some()
+        || ctx
+            .schema
+            .snapshot()
+            .tables
+            .contains_key(&(table.keyspace.clone(), table.name.clone()))
+    {
+        return Err(MvccCommitError::SerializationFailure);
+    }
+    ctx.engine
+        .register_table(table.to_storage_schema())
+        .map_err(MvccCommitError::Storage)?;
+    if let Err(error) = ctx.engine.write_atomic_batch(staged) {
+        ctx.engine
+            .unregister_table(&id)
+            .map_err(MvccCommitError::Storage)?;
+        return Err(MvccCommitError::Storage(error));
+    }
+    ferrosa_cluster::ddl_path::apply_direct(
+        &ferrosa_cluster::pair::ddl::DdlOperation::CreateTable(Box::new(table.clone())),
+        &ctx.schema,
+        &ctx.engine,
+    )
+    .map_err(|e| MvccCommitError::Storage(ferrosa_common::Error::InvalidData(e.to_string())))?;
+    Ok(ctx.mvcc.current_commit_seq())
+}
+
 /// Validate and commit the buffered row writes (the commit path before transactional DDL).
-async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<BackendMessage> {
+async fn commit_row_writes(
+    ctx: &QueryContext,
+    session: &mut Session,
+    committer: Option<Arc<dyn ferrosa_storage::accord::TransactionCommitter>>,
+    private: Option<Arc<ferrosa_schema::TableMetadata>>,
+) -> Vec<BackendMessage> {
     // The tables this transaction WROTE contribute a per-table WRITE WATERMARK to
     // the distributed commit, so a transaction that SCANNED one of them sees that
     // write even when the writer never read the table itself (FMEA CL-72). Read
@@ -1779,6 +1918,7 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
             )];
         }
     };
+    staged.private = private.clone();
     let read_tables = session.take_txn_read_tables();
     // The ROW-level half of the read set: the keyed reads, streamed (never materialized) out of
     // the staged set into the distributed commit. Read before the staging is consumed.
@@ -1810,7 +1950,7 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
         )];
     }
 
-    if ctx.accord.committer().is_none() && !staged.is_empty() {
+    if committer.is_none() && private.is_none() && !staged.is_empty() {
         if let Err(error) = staged.acquire_writers(&ctx.mvcc, &snapshot).await {
             session.end_txn();
             return vec![error];
@@ -1873,7 +2013,7 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
                 )],
             };
         }
-        if let Some(committer) = ctx.accord.committer() {
+        if let Some(committer) = committer {
             let Some(cluster_snapshot) = snapshot.cluster_timestamp() else {
                 session.end_txn();
                 return vec![query::error_response(
@@ -1934,7 +2074,7 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
             "pg commit residency"
         );
     }
-    let outcome = if let Some(committer) = ctx.accord.committer() {
+    let outcome = if let Some(committer) = committer {
         if let Err(error) = ctx.mvcc.validate_commit(&snapshot, &scanned_tables) {
             Err(error)
         } else {
@@ -2034,6 +2174,16 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
                 Ok(ferrosa_storage::accord::CommitOutcome::Aborted { .. }) => {
                     Err(MvccCommitError::SerializationFailure)
                 }
+                Err(error) if private.is_some() => {
+                    session.end_txn();
+                    return vec![query::error_response(
+                        "40003",
+                        &format!(
+                            "Accord outcome unconfirmed for private CREATE: {}",
+                            error.reason
+                        ),
+                    )];
+                }
                 // Accord's `CommitError` is itself only a `reason: String`,
                 // so the typed error is already gone by the time it
                 // reaches here — a THIRD erasure, in the committer trait,
@@ -2058,6 +2208,10 @@ async fn commit_row_writes(ctx: &QueryContext, session: &mut Session) -> Vec<Bac
             }
             accord_result
         }
+    } else if let Some(table) = private {
+        ctx.mvcc
+            .validate_commit(&snapshot, &scanned_tables)
+            .and_then(|()| install_local_create(ctx, &table, staged))
     } else {
         query::commit_mutations(
             &ctx.engine,
@@ -2509,7 +2663,14 @@ async fn execute_portal_scoped<O: ReplySink>(
                     | PreparedKind::Dml(_)
             )
         });
-    if session.in_txn() || ctx.accord.committer().is_none() || !is_data_statement {
+    if session.in_txn() || !is_data_statement {
+        return execute_portal_body(ctx, session, portal_name, max_rows, out).await;
+    }
+    let committer = match transaction_committer(ctx) {
+        Ok(value) => value,
+        Err(error) => return Ok(vec![session.fail(error)]),
+    };
+    if committer.is_none() {
         return execute_portal_body(ctx, session, portal_name, max_rows, out).await;
     }
     if let Err(error) = begin_implicit_transaction(ctx, session).await {
@@ -2741,6 +2902,7 @@ async fn open_portal_stream(
         *select,
         Some(pending.as_slice()),
         params,
+        Some(session.txn_writes().ddl_batch()),
     )
     .await
 }
@@ -2768,6 +2930,7 @@ pub(crate) async fn open_session_select(
         select,
         Some(pending.as_slice()),
         params,
+        Some(session.txn_writes().ddl_batch()),
     )
     .await
 }
@@ -4039,6 +4202,144 @@ pub(crate) mod txn_atomicity_tests {
         assert_eq!(error_sqlstate(&messages).as_deref(), Some("42P01"));
     }
 
+    #[tokio::test]
+    async fn surface_create_never_publishes_after_missing_ack_or_accord_rejection() {
+        use ferrosa_cluster::ddl_path::CreatePhase;
+        use ferrosa_storage::accord::{CommitOutcome, MockTransactionCommitter};
+        struct Probe {
+            missing: bool,
+            engine: Arc<StorageEngine>,
+            phases: std::sync::Mutex<Vec<CreatePhase>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::ddl::DdlExecutor for Probe {
+            async fn transactional_create(
+                &self,
+                table: &ferrosa_schema::TableMetadata,
+                phase: CreatePhase,
+            ) -> Result<(), String> {
+                self.phases.lock().unwrap().push(phase);
+                if self.missing && matches!(phase, CreatePhase::Prepare) {
+                    return Err("missing ACK".into());
+                }
+                match phase {
+                    CreatePhase::Prepare => self
+                        .engine
+                        .register_table(table.to_storage_schema())
+                        .map_err(|e| e.to_string()),
+                    CreatePhase::Abort if !self.missing => self
+                        .engine
+                        .unregister_table(&ferrosa_storage::TableId::new(
+                            &table.keyspace,
+                            &table.name,
+                        ))
+                        .map_err(|e| e.to_string()),
+                    _ => Ok(()),
+                }
+            }
+            async fn create_table(&self, _: ferrosa_schema::TableMetadata) -> Result<(), String> {
+                panic!("early publication")
+            }
+            async fn drop_table(&self, _: &str, _: &str) -> Result<(), String> {
+                panic!("public drop")
+            }
+            async fn alter_table(
+                &self,
+                _: &str,
+                _: &str,
+                _: ferrosa_schema::TableUpdates,
+            ) -> Result<(), String> {
+                unreachable!()
+            }
+            async fn create_index(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &[String],
+            ) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+        for missing in [true, false] {
+            let (_dir, mut ctx) = make_ctx().await;
+            let mut session = Session::new(superuser());
+            let probe = Arc::new(Probe {
+                missing,
+                engine: ctx.engine.clone(),
+                phases: Default::default(),
+            });
+            ctx.ddl = Some(probe.clone());
+            let committer = Arc::new(MockTransactionCommitter::with_result(Ok(
+                CommitOutcome::Aborted {
+                    reason: "snapshot stale".into(),
+                },
+            )));
+            ctx.accord = AccordAccess::fixed(committer.clone());
+            for stmt in [
+                "BEGIN",
+                "CREATE TABLE new_relation (a int)",
+                "INSERT INTO new_relation VALUES (17)",
+            ] {
+                let r = execute_simple(&ctx, &mut session, stmt).await;
+                assert!(error_sqlstate(&r).is_none(), "{stmt}: {r:?}");
+            }
+            let r = execute_simple(&ctx, &mut session, "COMMIT").await;
+            assert_eq!(error_sqlstate(&r).as_deref(), Some("40001"), "{r:?}");
+            assert_eq!(committer.committed().len(), usize::from(!missing));
+            let phases = probe.phases.lock().unwrap();
+            assert!(matches!(phases.first(), Some(CreatePhase::Prepare)));
+            assert!(!phases
+                .iter()
+                .any(|phase| matches!(phase, CreatePhase::Publish)));
+            if !missing {
+                assert!(matches!(phases.last(), Some(CreatePhase::Abort)));
+            }
+            assert!(!ctx
+                .schema
+                .snapshot()
+                .tables
+                .contains_key(&("public".into(), "new_relation".into())));
+        }
+    }
+
+    #[tokio::test]
+    async fn surface_lost_accord_never_commits_to_local_storage() {
+        let (_dir, mut ctx) = make_ctx().await;
+        let mut session = Session::new(superuser());
+        let committer = Arc::new(ferrosa_storage::accord::MockTransactionCommitter::new());
+        ctx.accord = AccordAccess::fixed(committer);
+        let begin = execute_simple(&ctx, &mut session, "BEGIN").await;
+        assert_eq!(command_tag(&begin).as_deref(), Some("BEGIN"));
+        let insert = execute_simple(
+            &ctx,
+            &mut session,
+            "INSERT INTO kv (k,v) VALUES ('lost','value')",
+        )
+        .await;
+        assert_eq!(command_tag(&insert).as_deref(), Some("INSERT 0 1"));
+        ctx.accord = AccordAccess::disabled();
+        let result = execute_simple(&ctx, &mut session, "COMMIT").await;
+        assert!(read_kv_values(&ctx, "lost").await.is_empty());
+        assert_eq!(error_sqlstate(&result).as_deref(), Some("40001"));
+        assert!(!session.in_txn());
+    }
+
+    #[tokio::test]
+    async fn surface_cluster_without_accord_refuses_transaction_start() {
+        let (_dir, ctx) = make_ctx().await;
+        let mut session = Session::new(superuser());
+        ctx.schema
+            .set_deployment_mode(ferrosa_common::deployment_mode::DeploymentMode::Cluster);
+        let begin = execute_simple(&ctx, &mut session, "BEGIN").await;
+        assert_eq!(error_sqlstate(&begin).as_deref(), Some("40001"));
+        assert!(!session.in_txn());
+        assert!(begin_implicit_transaction(&ctx, &mut session)
+            .await
+            .is_err());
+        assert!(!session.in_txn());
+    }
+
     /// In CLUSTER mode an autocommit `TRUNCATE` must be routed through the cluster
     /// commit path — NOT applied to local storage directly.
     ///
@@ -4668,16 +4969,16 @@ pub(crate) mod txn_atomicity_tests {
         // ARE dependent and exactly one of them MUST be refused. Without this, a "fix" that simply
         // never reports a conflict would turn the case below green while breaking the invariant.
         {
-            let ts = ferrosa_common::accord::Timestamp::synthetic(20);
+            // This fixture has no Accord committer. Use real local snapshots.
             let mut c = Session::new(superuser());
             let mut d = Session::new(superuser());
             c.begin_txn(
                 Some(ferrosa_sql::IsolationLevel::Serializable),
-                ctx.mvcc.snapshot_with_cluster_ts(ts),
+                ctx.mvcc.snapshot(),
             );
             d.begin_txn(
                 Some(ferrosa_sql::IsolationLevel::Serializable),
-                ctx.mvcc.snapshot_with_cluster_ts(ts),
+                ctx.mvcc.snapshot(),
             );
             execute_simple(&ctx, &mut c, "SELECT v FROM kv WHERE k = 'same'").await;
             execute_simple(&ctx, &mut d, "SELECT v FROM kv WHERE k = 'same'").await;
@@ -4702,16 +5003,15 @@ pub(crate) mod txn_atomicity_tests {
 
         // Two transactions from overlapping snapshots, each READING the table (which is what puts
         // it in the read-set) and writing its OWN key.
-        let before = ferrosa_common::accord::Timestamp::synthetic(19);
         let mut a = Session::new(superuser());
         let mut b = Session::new(superuser());
         a.begin_txn(
             Some(ferrosa_sql::IsolationLevel::Serializable),
-            ctx.mvcc.snapshot_with_cluster_ts(before),
+            ctx.mvcc.snapshot(),
         );
         b.begin_txn(
             Some(ferrosa_sql::IsolationLevel::Serializable),
-            ctx.mvcc.snapshot_with_cluster_ts(before),
+            ctx.mvcc.snapshot(),
         );
         execute_simple(&ctx, &mut a, "SELECT v FROM kv WHERE k = 'd1'").await;
         execute_simple(&ctx, &mut b, "SELECT v FROM kv WHERE k = 'd2'").await;
@@ -6836,6 +7136,7 @@ pub(crate) mod txn_atomicity_tests {
             None,
             None,
             Some((&[], &ctx.jsonb_limits)),
+            None,
         )
         .await
         .unwrap();

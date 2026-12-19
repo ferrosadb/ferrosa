@@ -29,9 +29,28 @@ pub(super) fn strict(f: Func, args: &[CExpr], env: &Env<'_>) -> R<Value> {
         return Ok(Value::Null);
     }
     match f {
-        Func::Substring | Func::Replace | Func::Position | Func::Btrim => {
-            string_function(f, values)
+        Func::OctetLength => match &values[0] {
+            Value::Text(s) => Ok(Value::Int(s.as_str().len() as i64)),
+            Value::Bytea(b) => Ok(Value::Int(b.len() as i64)),
+            other => Err(no_function("octet_length", other)),
+        },
+        Func::LikeEscapeMatch => {
+            let [Value::Text(s), Value::Text(pat), Value::Text(esc)] = values else {
+                return Err(ExecError::eval("42883", "LIKE ESCAPE requires text"));
+            };
+            let mut chars = esc.as_str().chars();
+            let escape = chars.next();
+            if chars.next().is_some() {
+                return Err(ExecError::eval("22025", "invalid escape string"));
+            }
+            like(s.as_str(), pat.as_str(), escape).map(Value::Bool)
         }
+        Func::Substring
+        | Func::Replace
+        | Func::Position
+        | Func::Btrim
+        | Func::Ltrim
+        | Func::Rtrim => string_function(f, values),
         Func::ArrayElement | Func::ArrayLength | Func::Cardinality => match values {
             [Value::Array(a)] => Ok(Value::Int(a.items.len() as i64)),
             [Value::Array(a), Value::Int(i)] if f == Func::ArrayElement => Ok(i
@@ -56,7 +75,20 @@ pub(super) fn strict(f: Func, args: &[CExpr], env: &Env<'_>) -> R<Value> {
 
 fn string_function(f: Func, values: &[Value]) -> R<Value> {
     let s = match (f, values) {
-        (Func::Btrim, [Value::Text(s)]) => s.as_str().trim_matches(' ').to_owned(),
+        (Func::Btrim | Func::Ltrim | Func::Rtrim, [Value::Text(s), tail @ ..]) => {
+            let set = match tail {
+                [] => " ",
+                [Value::Text(chars)] => chars.as_str(),
+                _ => return Err(ExecError::eval("42883", "trim characters must be text")),
+            };
+            let trim = |c: char| set.contains(c);
+            let out = match f {
+                Func::Ltrim => s.as_str().trim_start_matches(trim),
+                Func::Rtrim => s.as_str().trim_end_matches(trim),
+                _ => s.as_str().trim_matches(trim),
+            };
+            return Ok(Value::Text(out.into()));
+        }
         (Func::Replace, [Value::Text(s), Value::Text(pattern), Value::Text(replacement)]) => {
             if pattern.as_str().is_empty() {
                 s.as_str().to_owned()

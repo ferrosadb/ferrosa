@@ -197,6 +197,7 @@ pub(crate) enum CExpr {
         expr: Box<CExpr>,
         low: Box<CExpr>,
         high: Box<CExpr>,
+        symmetric: bool,
         negated: bool,
     },
     Any {
@@ -247,6 +248,10 @@ pub(crate) enum Func {
     Substring,
     Replace,
     Btrim,
+    Ltrim,
+    Rtrim,
+    OctetLength,
+    LikeEscapeMatch,
     Position,
     Concat,
     ToJsonb,
@@ -620,6 +625,15 @@ impl Compiler<'_> {
         parent: Option<&Scope<'_>>,
         ctes: &Ctes,
     ) -> Result<(SourceTable, RelSchema), ExecError> {
+        let rename = |mut schema: RelSchema| -> Result<RelSchema, ExecError> {
+            if table.column_aliases.len() > schema.width() {
+                return Err(ExecError::eval("42P10", "too many column aliases"));
+            }
+            for (column, alias) in schema.columns.iter_mut().zip(&table.column_aliases) {
+                column.name.clone_from(alias);
+            }
+            Ok(schema)
+        };
         if let Some(rows) = table.rows.as_deref() {
             return self.row_source(table.binding_name(), rows, parent, ctes);
         }
@@ -629,7 +643,7 @@ impl Compiler<'_> {
         if table.schema.is_none() {
             if let Some((_, q)) = ctes.iter().rev().find(|(n, _)| *n == table.table) {
                 let schema = RelSchema::new(q.columns.clone());
-                return Ok((SourceTable::Cte(Arc::clone(q)), schema));
+                return Ok((SourceTable::Cte(Arc::clone(q)), rename(schema)?));
             }
         }
         let schema_name = table.schema.as_deref().unwrap_or(self.default_schema);
@@ -641,7 +655,7 @@ impl Compiler<'_> {
                 table: table.table.clone(),
             })?;
         let schema = provider.schema().clone();
-        Ok((SourceTable::Table(provider), schema))
+        Ok((SourceTable::Table(provider), rename(schema)?))
     }
 
     fn row_source(
@@ -1186,6 +1200,7 @@ impl Compiler<'_> {
                 expr,
                 low,
                 high,
+                symmetric,
                 negated,
             } => {
                 let (e, et) = sub(expr, ctx)?;
@@ -1201,6 +1216,7 @@ impl Compiler<'_> {
                         expr: Box::new(e),
                         low: Box::new(lo),
                         high: Box::new(hi),
+                        symmetric: *symmetric,
                         negated: *negated,
                     },
                     Some(ColumnType::Bool),
@@ -1688,6 +1704,7 @@ fn scalar_type(name: &str) -> Option<ColumnType> {
         "timestamp" | "timestamp without time zone" => ColumnType::Timestamp,
         "timestamptz" | "timestamp with time zone" => ColumnType::TimestampTz,
         "date" => ColumnType::Date,
+        "time" => ColumnType::Time,
         "jsonb" => ColumnType::Jsonb,
         "json" => ColumnType::Json,
         "interval" => ColumnType::Interval,
@@ -2128,9 +2145,22 @@ fn function(name: &str, args: &[Ty]) -> Result<(Func, Ty), ExecError> {
             arity(3..=3)?;
             (Func::Replace, Some(ColumnType::Text))
         }
-        "btrim" => {
+        "btrim" | "ltrim" | "rtrim" => {
+            arity(1..=2)?;
+            let trim = match name {
+                "ltrim" => Func::Ltrim,
+                "rtrim" => Func::Rtrim,
+                _ => Func::Btrim,
+            };
+            (trim, Some(ColumnType::Text))
+        }
+        "octet_length" => {
             arity(1..=1)?;
-            (Func::Btrim, Some(ColumnType::Text))
+            (Func::OctetLength, Some(ColumnType::Int))
+        }
+        "\0like_escape_match" => {
+            arity(3..=3)?;
+            (Func::LikeEscapeMatch, Some(ColumnType::Bool))
         }
         "position" => {
             arity(2..=2)?;
