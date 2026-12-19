@@ -158,12 +158,31 @@ pub(super) fn validate_placement(
     Ok(())
 }
 
-pub(super) fn check_key(
-    path: &WritePath,
-    strategy: &ReplicationStrategy,
-    key: &[u8],
-) -> Result<()> {
-    if let Some(replicas) = path.replicas_for_key(ferrosa_common::Token::from_key(key).0, strategy)
+pub(super) struct Routing {
+    strategy: ReplicationStrategy,
+    ring: Option<Arc<ferrosa_cluster::ring::TokenRing>>,
+}
+
+impl Routing {
+    pub(super) fn reads<'a>(
+        &'a self,
+        path: &'a WritePath,
+    ) -> ferrosa_cluster::write_path::ReadPath<'a> {
+        path.reads_on(&self.strategy, self.ring.as_ref())
+    }
+}
+
+impl std::ops::Deref for Routing {
+    type Target = ReplicationStrategy;
+    fn deref(&self) -> &Self::Target {
+        &self.strategy
+    }
+}
+
+pub(super) fn check_key(path: &WritePath, strategy: &Routing, key: &[u8]) -> Result<()> {
+    if let Some(replicas) = strategy
+        .reads(path)
+        .replicas_for_key(ferrosa_common::Token::from_key(key).0)
     {
         validate_placement(strategy, &replicas)?;
     }
@@ -172,15 +191,16 @@ pub(super) fn check_key(
 
 async fn read(
     path: &WritePath,
-    strategy: &ReplicationStrategy,
+    strategy: &Routing,
     reads: &mut Vec<TransactionRead>,
     index: Option<&str>,
 ) -> Result<Option<ferrosa_sstable::types::Partition>> {
     let key = routing_key(index);
     check_key(path, strategy, &key)?;
     let decorated = DecoratedKey::new(PartitionKey::new(key));
-    let part = path
-        .pk_read(&TableId::new(KS, TABLE), &decorated, Cl::Quorum, strategy)
+    let part = strategy
+        .reads(path)
+        .pk_read(&TableId::new(KS, TABLE), &decorated, Cl::Quorum)
         .await
         .map_err(unavailable)?;
     reads.push(TransactionRead {
@@ -195,7 +215,7 @@ async fn read(
 // metadata commit publishes it. A failed page can never expose a partial index.
 pub(super) struct Writer {
     path: Arc<WritePath>,
-    strategy: Arc<ReplicationStrategy>,
+    strategy: Arc<Routing>,
     layout: Arc<ColumnLayout>,
     tx: Option<Arc<dyn ferrosa_storage::accord::TransactionCommitter>>,
     cl: Cl,
@@ -636,12 +656,12 @@ pub async fn execute(
     }
     let strategy = schema(core, writable).await?;
     let mut view = controller.token_ring();
-    let (path, committer, nodes) = if matches!(&*path, WritePath::Cluster(_)) {
+    let (ring, committer, nodes) = if matches!(&*path, WritePath::Cluster(_)) {
         if strategy.dc_replication_factors().len() > 1 {
             let placement = multidc::placement(core, &strategy)?;
             let count = placement.ring.node_count();
-            view = Some(placement.ring);
-            (placement.path, Some(placement.committer), count)
+            view = Some(Arc::clone(&placement.ring));
+            (Some(placement.ring), Some(placement.committer), count)
         } else {
             if !controller.cross_dc_registry().is_empty() {
                 return Err(unavailable(
@@ -649,7 +669,7 @@ pub async fn execute(
                 ));
             }
             (
-                Arc::clone(&path),
+                None,
                 Some(
                     core.accord_transaction_committer()
                         .ok_or_else(|| unavailable("Accord unavailable"))?,
@@ -658,8 +678,9 @@ pub async fn execute(
             )
         }
     } else {
-        (Arc::clone(&path), None, nodes)
+        (None, None, nodes)
     };
+    let strategy = Routing { strategy, ring };
     if committer.is_some() {
         for key in SNAPSHOT_KEYS {
             check_key(&path, &strategy, key)?;
@@ -791,8 +812,9 @@ pub async fn execute(
             }
             let (members, leader) = membership(core, &path, view.as_deref()).await?;
             let key = routing_key(Some(index.meta.bucket.as_deref().unwrap_or(&name)));
-            let copies = if let Some(ids) =
-                path.replicas_for_key(ferrosa_common::Token::from_key(&key).0, &strategy)
+            let copies = if let Some(ids) = strategy
+                .reads(&path)
+                .replicas_for_key(ferrosa_common::Token::from_key(&key).0)
             {
                 validate_placement(&strategy, &ids)?;
                 ids

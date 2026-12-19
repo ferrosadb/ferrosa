@@ -1639,17 +1639,24 @@ struct RemoteFanout {
 
 /// Immutable strategy carried by range APIs. Scalar callers retain SimpleStrategy semantics.
 #[derive(Clone, Debug)]
-pub struct RangeReadStrategy(ReplicationStrategy);
+pub struct RangeReadStrategy(ReplicationStrategy, Option<Arc<crate::ring::TokenRing>>);
+
+impl RangeReadStrategy {
+    pub(crate) fn on(mut self, ring: Option<&Arc<crate::ring::TokenRing>>) -> Self {
+        self.1 = ring.map(Arc::clone);
+        self
+    }
+}
 
 impl From<usize> for RangeReadStrategy {
     fn from(replication_factor: usize) -> Self {
-        Self(ReplicationStrategy::Simple { replication_factor })
+        Self(ReplicationStrategy::Simple { replication_factor }, None)
     }
 }
 
 impl From<&ReplicationStrategy> for RangeReadStrategy {
     fn from(strategy: &ReplicationStrategy) -> Self {
-        Self(strategy.clone())
+        Self(strategy.clone(), None)
     }
 }
 
@@ -2324,8 +2331,8 @@ impl ClusterCoordinator {
         cl: crate::consistency::ConsistencyLevel,
         replication_factor: impl Into<RangeReadStrategy>,
     ) -> RangeReadReplicas {
-        let strategy = replication_factor.into().0;
-        let ring = self.ring.load();
+        let RangeReadStrategy(strategy, placement) = replication_factor.into();
+        let ring = placement.unwrap_or_else(|| self.ring.load_full());
         let node_ids = ring.node_ids();
         let local_host = self.peer_manager.local_host_id();
         let mut seen = std::collections::HashSet::from([local_host]);

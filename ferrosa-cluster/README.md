@@ -61,6 +61,17 @@ If a client loses
 the reply, check the transaction outcome before retrying an operation such
 as an append. Applying the same append twice changes the result.
 
+## Streaming across data centers
+
+Each node has one [cluster coordinator](src/coordinator/mod.rs). Its
+network handler routes incoming stream frames by request ID. CQL and
+[Search](../ferrosa-search/src/multidc.rs) allocate IDs and receive
+replies through that same coordinator.
+
+For a fully replicated multi-DC index, Search supplies a request-specific
+[replica placement](src/write_path.rs) for point reads, cursor pages and
+range scans. The local Raft ring stays unchanged.
+
 ## When peers disagree about the schema
 
 The [failure table](verification/fmea.md) connects observed faults to regression

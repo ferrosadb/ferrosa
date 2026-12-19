@@ -335,6 +335,10 @@ host IDs from the cluster peer registry. This preview requires full replication
 at each configured site. The replica count must match the number of hosts
 in each site. Finish bootstrap and data movement before serving traffic.
 If the coordinator cannot resolve the full set, it returns HTTP 503.
+
+Search passes that placement to the node’s [CQL coordinator](../ferrosa-cluster/README.md#streaming-across-data-centers).
+Point lookups and scans use the same replicas. The local Raft ring stays
+unchanged while the coordinator routes replies from both sites.
 A global quorum does not guarantee a majority in every data center.
 
 `GET /_cluster/health` reports Raft voters, majority, leader and term under

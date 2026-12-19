@@ -32,8 +32,11 @@ use ferrosa_storage::{Mutation, TableId};
 use futures::{Stream, StreamExt};
 
 use crate::consistency::ConsistencyLevel;
-use crate::coordinator::range_read_stream::ClusterPartitionStream;
 use crate::coordinator::ClusterCoordinator;
+use crate::coordinator::{
+    range_read_stream::{ClusterPartitionStream, RangeReadStrategy},
+    read::PartitionReadSlice,
+};
 use crate::error::ClusterError;
 use crate::pair::coordinator::PairCoordinator;
 use crate::ring::strategy::ReplicationStrategy;
@@ -565,7 +568,215 @@ pub enum WritePath {
     Unavailable,
 }
 
+/// Request-scoped replica selection. The server retains ownership of the
+/// coordinator, transport, stream IDs and reply routing.
+pub struct ReadPath<'a> {
+    pub(crate) path: &'a WritePath,
+    strategy: &'a ReplicationStrategy,
+    ring: Option<&'a Arc<crate::ring::TokenRing>>,
+}
+
+impl ReadPath<'_> {
+    pub async fn pk_read(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        cl: ConsistencyLevel,
+    ) -> ferrosa_common::Result<Option<Partition>> {
+        self.pk_read_limited_rows(table_id, key, cl, 0).await
+    }
+
+    pub async fn pk_read_limited_rows(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        cl: ConsistencyLevel,
+        row_limit: usize,
+    ) -> ferrosa_common::Result<Option<Partition>> {
+        match self.path {
+            WritePath::Direct(engine) => engine.read_limited_rows(table_id, key, row_limit),
+            WritePath::Pair(coordinator) | WritePath::DegradedPair(coordinator) => coordinator
+                .local_storage()
+                .read_limited_rows(table_id, key, row_limit),
+            WritePath::Cluster(coordinator) => {
+                self.partition(
+                    coordinator,
+                    table_id,
+                    key,
+                    cl,
+                    PartitionReadSlice::prefix(row_limit),
+                )
+                .await
+            }
+            WritePath::Unavailable => Err(ferrosa_common::Error::InvalidData(
+                "pair mode: primary unavailable, reads rejected until operator promotes".into(),
+            )),
+        }
+    }
+
+    pub async fn pk_read_limited_rows_from(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        start_clustering: &[u8],
+        cl: ConsistencyLevel,
+        row_limit: usize,
+    ) -> ferrosa_common::Result<Option<Partition>> {
+        match self.path {
+            WritePath::Direct(engine) => {
+                engine.read_limited_rows_from(table_id, key, start_clustering, row_limit)
+            }
+            WritePath::Pair(coordinator) | WritePath::DegradedPair(coordinator) => coordinator
+                .local_storage()
+                .read_limited_rows_from(table_id, key, start_clustering, row_limit),
+            WritePath::Cluster(coordinator) => {
+                self.partition(
+                    coordinator,
+                    table_id,
+                    key,
+                    cl,
+                    PartitionReadSlice::after(start_clustering, row_limit),
+                )
+                .await
+            }
+            WritePath::Unavailable => Err(ferrosa_common::Error::InvalidData(
+                "pair mode: primary unavailable, reads rejected until operator promotes".into(),
+            )),
+        }
+    }
+
+    pub async fn pk_read_clustering_row(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        clustering: &[u8],
+        cl: ConsistencyLevel,
+    ) -> ferrosa_common::Result<Option<Partition>> {
+        match self.path {
+            WritePath::Direct(engine) => engine.read_clustering_row(table_id, key, clustering),
+            WritePath::Pair(coordinator) | WritePath::DegradedPair(coordinator) => coordinator
+                .local_storage()
+                .read_clustering_row(table_id, key, clustering),
+            WritePath::Cluster(coordinator) => {
+                self.partition(
+                    coordinator,
+                    table_id,
+                    key,
+                    cl,
+                    PartitionReadSlice::exact(clustering),
+                )
+                .await
+            }
+            WritePath::Unavailable => Err(ferrosa_common::Error::InvalidData(
+                "pair mode: primary unavailable, reads rejected until operator promotes".into(),
+            )),
+        }
+    }
+
+    async fn partition(
+        &self,
+        coordinator: &ClusterCoordinator,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        cl: ConsistencyLevel,
+        slice: PartitionReadSlice,
+    ) -> ferrosa_common::Result<Option<Partition>> {
+        let rows = match self.strategy {
+            ReplicationStrategy::Simple { replication_factor } => {
+                coordinator
+                    .coordinate_read_with_filter(table_id, key, cl, *replication_factor, slice)
+                    .await
+            }
+            ReplicationStrategy::NetworkTopology { .. } => {
+                coordinator
+                    .coordinate_read_nts_on(
+                        table_id,
+                        key,
+                        cl,
+                        self.strategy,
+                        slice,
+                        self.ring
+                            .map(Arc::clone)
+                            .unwrap_or_else(|| coordinator.ring.load_full()),
+                    )
+                    .await
+            }
+        }
+        .map_err(cluster_error_to_common)?;
+        Ok(rows.filter(|rows| !rows.is_empty()).map(|rows| Partition {
+            key: key.clone(),
+            deletion: ferrosa_sstable::types::DeletionTime::LIVE,
+            static_row: None,
+            rows,
+        }))
+    }
+
+    pub async fn range_read_stream_all_from(
+        &self,
+        table_id: &TableId,
+        resume: Option<&ScanResume>,
+        cl: ConsistencyLevel,
+    ) -> crate::error::Result<PartitionResultStream> {
+        let strategy = self.strategy;
+        match self.path {
+            WritePath::Direct(engine) => {
+                Ok(local_range_stream_from(engine.clone(), table_id, resume))
+            }
+            WritePath::Pair(coordinator) | WritePath::DegradedPair(coordinator) => Ok(
+                local_range_stream_from(coordinator.local_storage().clone(), table_id, resume),
+            ),
+            WritePath::Cluster(coordinator) => {
+                if !coordinator.streaming_range_reads {
+                    return Err(legacy_range_reads_refuse_streams());
+                }
+                coordinator
+                    .coordinate_range_read_stream_from(
+                        table_id,
+                        resume,
+                        cl,
+                        RangeReadStrategy::from(strategy).on(self.ring),
+                    )
+                    .await
+            }
+            WritePath::Unavailable => Err(crate::error::ClusterError::Internal(
+                "range read unavailable: write path is in degraded mode".into(),
+            )),
+        }
+    }
+
+    pub fn replicas_for_key(&self, token: crate::raft::Token) -> Option<Vec<uuid::Uuid>> {
+        let strategy = self.strategy;
+        match self.path {
+            WritePath::Cluster(coordinator) => Some(match self.ring {
+                Some(ring) => ring.replica_host_ids_for_strategy(token, strategy),
+                None => coordinator.replica_host_ids_for(token, strategy),
+            }),
+            WritePath::Direct(_)
+            | WritePath::Pair(_)
+            | WritePath::DegradedPair(_)
+            | WritePath::Unavailable => None,
+        }
+    }
+}
+
 impl WritePath {
+    /// Supply a complete NTS placement for a cross-DC request. With no
+    /// override each operation uses the live local ring.
+    pub fn reads_on<'a>(
+        &'a self,
+        strategy: &'a ReplicationStrategy,
+        ring: Option<&'a Arc<crate::ring::TokenRing>>,
+    ) -> ReadPath<'a> {
+        ReadPath {
+            path: self,
+            strategy,
+            ring: match strategy {
+                ReplicationStrategy::NetworkTopology { .. } => ring,
+                ReplicationStrategy::Simple { .. } => None,
+            },
+        }
+    }
+
     fn admission_storage(&self) -> Option<&StorageEngine> {
         match self {
             Self::Direct(engine) => Some(engine.as_ref()),
@@ -789,7 +1000,8 @@ impl WritePath {
         cl: ConsistencyLevel,
         strategy: &ReplicationStrategy,
     ) -> ferrosa_common::Result<Option<Partition>> {
-        self.pk_read_limited_rows(table_id, key, cl, strategy, 0)
+        self.reads_on(strategy, None)
+            .pk_read(table_id, key, cl)
             .await
     }
 
@@ -803,47 +1015,9 @@ impl WritePath {
         strategy: &ReplicationStrategy,
         row_limit: usize,
     ) -> ferrosa_common::Result<Option<Partition>> {
-        match self {
-            Self::Direct(engine) => engine.read_limited_rows(table_id, key, row_limit),
-            Self::Pair(coordinator) | Self::DegradedPair(coordinator) => coordinator
-                .local_storage()
-                .read_limited_rows(table_id, key, row_limit),
-            Self::Cluster(coordinator) => {
-                let rows_opt = match strategy {
-                    ReplicationStrategy::Simple { replication_factor } => {
-                        coordinator
-                            .coordinate_read_with_limited_rows(
-                                table_id,
-                                key,
-                                cl,
-                                *replication_factor,
-                                row_limit,
-                            )
-                            .await
-                    }
-                    ReplicationStrategy::NetworkTopology { .. } => {
-                        coordinator
-                            .coordinate_read_nts_limited_rows(
-                                table_id, key, cl, strategy, row_limit,
-                            )
-                            .await
-                    }
-                };
-                match rows_opt {
-                    Ok(Some(rows)) if !rows.is_empty() => Ok(Some(Partition {
-                        key: key.clone(),
-                        deletion: ferrosa_sstable::types::DeletionTime::LIVE,
-                        static_row: None,
-                        rows,
-                    })),
-                    Ok(_) => Ok(None),
-                    Err(e) => Err(cluster_error_to_common(e)),
-                }
-            }
-            Self::Unavailable => Err(ferrosa_common::Error::InvalidData(
-                "pair mode: primary unavailable, reads rejected until operator promotes".into(),
-            )),
-        }
+        self.reads_on(strategy, None)
+            .pk_read_limited_rows(table_id, key, cl, row_limit)
+            .await
     }
 
     /// Read at most `row_limit` rows from one partition strictly after an
@@ -859,61 +1033,9 @@ impl WritePath {
         strategy: &ReplicationStrategy,
         row_limit: usize,
     ) -> ferrosa_common::Result<Option<Partition>> {
-        let rows_opt = match self {
-            Self::Direct(engine) => {
-                return engine.read_limited_rows_from(table_id, key, start_clustering, row_limit);
-            }
-            Self::Pair(coordinator) | Self::DegradedPair(coordinator) => {
-                return coordinator.local_storage().read_limited_rows_from(
-                    table_id,
-                    key,
-                    start_clustering,
-                    row_limit,
-                );
-            }
-            Self::Cluster(coordinator) => match strategy {
-                ReplicationStrategy::Simple { replication_factor } => {
-                    coordinator
-                        .coordinate_read_with_limited_rows_from(
-                            table_id,
-                            key,
-                            cl,
-                            *replication_factor,
-                            row_limit,
-                            start_clustering,
-                        )
-                        .await
-                }
-                ReplicationStrategy::NetworkTopology { .. } => {
-                    coordinator
-                        .coordinate_read_nts_limited_rows_from(
-                            table_id,
-                            key,
-                            cl,
-                            strategy,
-                            row_limit,
-                            start_clustering,
-                        )
-                        .await
-                }
-            },
-            Self::Unavailable => {
-                return Err(ferrosa_common::Error::InvalidData(
-                    "pair mode: primary unavailable, reads rejected until operator promotes".into(),
-                ));
-            }
-        };
-
-        match rows_opt {
-            Ok(Some(rows)) if !rows.is_empty() => Ok(Some(Partition {
-                key: key.clone(),
-                deletion: ferrosa_sstable::types::DeletionTime::LIVE,
-                static_row: None,
-                rows,
-            })),
-            Ok(_) => Ok(None),
-            Err(e) => Err(cluster_error_to_common(e)),
-        }
+        self.reads_on(strategy, None)
+            .pk_read_limited_rows_from(table_id, key, start_clustering, cl, row_limit)
+            .await
     }
 
     /// Read exactly one clustered row by full primary key with CL enforcement.
@@ -925,47 +1047,9 @@ impl WritePath {
         cl: ConsistencyLevel,
         strategy: &ReplicationStrategy,
     ) -> ferrosa_common::Result<Option<Partition>> {
-        match self {
-            Self::Direct(engine) => engine.read_clustering_row(table_id, key, clustering),
-            Self::Pair(coordinator) | Self::DegradedPair(coordinator) => coordinator
-                .local_storage()
-                .read_clustering_row(table_id, key, clustering),
-            Self::Cluster(coordinator) => {
-                let rows_opt = match strategy {
-                    ReplicationStrategy::Simple { replication_factor } => {
-                        coordinator
-                            .coordinate_read_clustering_row(
-                                table_id,
-                                key,
-                                clustering,
-                                cl,
-                                *replication_factor,
-                            )
-                            .await
-                    }
-                    ReplicationStrategy::NetworkTopology { .. } => {
-                        coordinator
-                            .coordinate_read_nts_clustering_row(
-                                table_id, key, clustering, cl, strategy,
-                            )
-                            .await
-                    }
-                };
-                match rows_opt {
-                    Ok(Some(rows)) if !rows.is_empty() => Ok(Some(Partition {
-                        key: key.clone(),
-                        deletion: ferrosa_sstable::types::DeletionTime::LIVE,
-                        static_row: None,
-                        rows,
-                    })),
-                    Ok(_) => Ok(None),
-                    Err(e) => Err(cluster_error_to_common(e)),
-                }
-            }
-            Self::Unavailable => Err(ferrosa_common::Error::InvalidData(
-                "pair mode: primary unavailable, reads rejected until operator promotes".into(),
-            )),
-        }
+        self.reads_on(strategy, None)
+            .pk_read_clustering_row(table_id, key, clustering, cl)
+            .await
     }
 
     /// Read a single partition by key, routing to the correct replica.
@@ -1105,23 +1189,9 @@ impl WritePath {
         cl: ConsistencyLevel,
         strategy: &ReplicationStrategy,
     ) -> crate::error::Result<PartitionResultStream> {
-        match self {
-            Self::Direct(engine) => Ok(local_range_stream_from(engine.clone(), table_id, resume)),
-            Self::Pair(coordinator) | Self::DegradedPair(coordinator) => Ok(
-                local_range_stream_from(coordinator.local_storage().clone(), table_id, resume),
-            ),
-            Self::Cluster(coordinator) => {
-                if !coordinator.streaming_range_reads {
-                    return Err(legacy_range_reads_refuse_streams());
-                }
-                coordinator
-                    .coordinate_range_read_stream_from(table_id, resume, cl, strategy)
-                    .await
-            }
-            Self::Unavailable => Err(crate::error::ClusterError::Internal(
-                "range read unavailable: write path is in degraded mode".into(),
-            )),
-        }
+        self.reads_on(strategy, None)
+            .range_read_stream_all_from(table_id, resume, cl)
+            .await
     }
 
     /// Projection-aware resume-capable streaming range read. Mirrors
@@ -1535,10 +1605,7 @@ impl WritePath {
         token: crate::raft::Token,
         strategy: &crate::ring::strategy::ReplicationStrategy,
     ) -> Option<Vec<uuid::Uuid>> {
-        match self {
-            Self::Cluster(coordinator) => Some(coordinator.replica_host_ids_for(token, strategy)),
-            Self::Direct(_) | Self::Pair(_) | Self::DegradedPair(_) | Self::Unavailable => None,
-        }
+        self.reads_on(strategy, None).replicas_for_key(token)
     }
 
     /// Resolve the Accord participant replica **host ids** that own a partition

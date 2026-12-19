@@ -17,7 +17,7 @@
 use super::*;
 use cluster::{unavailable, KS, TABLE};
 use ferrosa_cluster::write_path::ScanResume;
-use ferrosa_cluster::{ring::strategy::ReplicationStrategy, ConsistencyLevel, WritePath};
+use ferrosa_cluster::{ConsistencyLevel, WritePath};
 use ferrosa_common::key::{DecoratedKey, PartitionKey};
 use ferrosa_storage::TableId;
 use futures::StreamExt;
@@ -31,7 +31,7 @@ type Pages<'a> = Box<dyn Iterator<Item = Result<Page>> + 'a>;
 pub(super) enum Reader {
     Live {
         path: Arc<WritePath>,
-        strategy: Arc<ReplicationStrategy>,
+        strategy: Arc<cluster::Routing>,
         name: Arc<str>,
         resume: ScanResume,
         table: TableId,
@@ -63,7 +63,7 @@ type Rows<'a> = Box<dyn Iterator<Item = Result<Entry<'a>>> + 'a>;
 impl Reader {
     pub fn live(
         path: Arc<WritePath>,
-        strategy: Arc<ReplicationStrategy>,
+        strategy: Arc<cluster::Routing>,
         name: Arc<str>,
         bucket: &str,
     ) -> Self {
@@ -142,7 +142,7 @@ fn snapshot_rows(file: &NamedTempFile) -> Rows<'_> {
 // the next partition so a scan cannot consume another index's documents.
 fn partition_pages<'a>(
     path: &'a WritePath,
-    strategy: &'a ReplicationStrategy,
+    strategy: &'a cluster::Routing,
     resume: &'a ScanResume,
     table: &'a TableId,
 ) -> Result<Pages<'a>> {
@@ -153,11 +153,10 @@ fn partition_pages<'a>(
     }
     let handle = tokio::runtime::Handle::current();
     let mut stream = handle
-        .block_on(path.range_read_stream_all_from(
+        .block_on(strategy.reads(path).range_read_stream_all_from(
             table,
             Some(resume),
             ConsistencyLevel::Quorum,
-            strategy,
         ))
         .map_err(unavailable)?;
     Ok(Box::new(std::iter::from_fn(move || {
@@ -173,7 +172,7 @@ fn partition_pages<'a>(
 // legacy range coordinator. Keep quorum even when streaming is disabled.
 fn legacy_pages<'a>(
     path: &'a WritePath,
-    strategy: &'a ReplicationStrategy,
+    strategy: &'a cluster::Routing,
     key: &'a DecoratedKey,
     table: &'a TableId,
 ) -> Pages<'a> {
@@ -184,19 +183,22 @@ fn legacy_pages<'a>(
         let read = handle.block_on(async {
             match &cursor {
                 None => {
-                    path.pk_read_limited_rows(table, key, ConsistencyLevel::Quorum, strategy, PAGE)
+                    strategy
+                        .reads(path)
+                        .pk_read_limited_rows(table, key, ConsistencyLevel::Quorum, PAGE)
                         .await
                 }
                 Some(row) => {
-                    path.pk_read_limited_rows_from(
-                        table,
-                        key,
-                        &row.clustering,
-                        ConsistencyLevel::Quorum,
-                        strategy,
-                        PAGE,
-                    )
-                    .await
+                    strategy
+                        .reads(path)
+                        .pk_read_limited_rows_from(
+                            table,
+                            key,
+                            &row.clustering,
+                            ConsistencyLevel::Quorum,
+                            PAGE,
+                        )
+                        .await
                 }
             }
         });
@@ -257,12 +259,11 @@ impl Index {
         cluster::check_key(path, strategy, key.key.as_bytes())?;
         let clustering = serde_json::to_vec(&(name.as_ref(), id)).map_err(internal)?;
         let part = tokio::runtime::Handle::current()
-            .block_on(path.pk_read_clustering_row(
+            .block_on(strategy.reads(path).pk_read_clustering_row(
                 table,
                 key,
                 &clustering,
                 ConsistencyLevel::Quorum,
-                strategy,
             ))
             .map_err(unavailable)?;
         part.as_ref()

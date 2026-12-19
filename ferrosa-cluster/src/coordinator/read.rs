@@ -361,28 +361,28 @@ impl std::fmt::Display for ReplicaFailure {
 }
 
 #[derive(Clone, Default)]
-struct PartitionReadSlice {
+pub(crate) struct PartitionReadSlice {
     row_limit: usize,
     clustering: Option<Vec<u8>>,
     start_clustering: Option<Vec<u8>>,
 }
 
 impl PartitionReadSlice {
-    fn prefix(row_limit: usize) -> Self {
+    pub(crate) fn prefix(row_limit: usize) -> Self {
         Self {
             row_limit,
             ..Self::default()
         }
     }
 
-    fn exact(clustering: &[u8]) -> Self {
+    pub(crate) fn exact(clustering: &[u8]) -> Self {
         Self {
             clustering: Some(clustering.to_vec()),
             ..Self::default()
         }
     }
 
-    fn after(start_clustering: &[u8], row_limit: usize) -> Self {
+    pub(crate) fn after(start_clustering: &[u8], row_limit: usize) -> Self {
         Self {
             row_limit,
             start_clustering: Some(start_clustering.to_vec()),
@@ -1558,7 +1558,7 @@ impl ClusterCoordinator {
         .await
     }
 
-    async fn coordinate_read_with_filter(
+    pub(crate) async fn coordinate_read_with_filter(
         &self,
         table_id: &TableId,
         key: &DecoratedKey,
@@ -2322,12 +2322,24 @@ impl ClusterCoordinator {
         strategy: &crate::ring::strategy::ReplicationStrategy,
         slice: PartitionReadSlice,
     ) -> crate::error::Result<Option<Vec<Arc<Row>>>> {
+        self.coordinate_read_nts_on(table_id, key, cl, strategy, slice, self.ring.load_full())
+            .await
+    }
+
+    pub(crate) async fn coordinate_read_nts_on(
+        &self,
+        table_id: &TableId,
+        key: &DecoratedKey,
+        cl: ConsistencyLevel,
+        strategy: &crate::ring::strategy::ReplicationStrategy,
+        slice: PartitionReadSlice,
+        ring: Arc<crate::ring::TokenRing>,
+    ) -> crate::error::Result<Option<Vec<Arc<Row>>>> {
         let PartitionReadSlice {
             row_limit,
             clustering,
             start_clustering,
         } = slice;
-        let ring = self.ring.load();
         let all_replicas = ring.replicas_for_strategy(key.token.0, strategy);
 
         if tracing::enabled!(tracing::Level::DEBUG) {
