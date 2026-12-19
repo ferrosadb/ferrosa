@@ -1,0 +1,400 @@
+= Read an account history
+:icons: font
+:docinfo: shared
+:nofooter:
+:toc:
+:toclevels: 2
+
+
+Two customers paid John on the same day. Restrict the search to one account before you sort, page or total the payments.
+
+link:search.html[Set up Search] first. Use the same terminal so +$base+ stays set. curl prompts for the local administrator password.
+
+== Separate accounts
+
+The first two payments belong to abc. Document 3 has the same amount, date and description as document 2 but belongs to def. Document 4 names Joan.
+
+// request: transactions-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-transactions" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "account_id": {
+        "type": "keyword"
+      },
+      "description": {
+        "type": "text"
+      },
+      "currency": {
+        "type": "keyword"
+      },
+      "amount": {
+        "type": "double"
+      },
+      "timestamp": {
+        "type": "date"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: transactions-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-transactions/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"account_id":"abc","description":"John Smith","currency":"USD","amount":10,"timestamp":"2026-01-01"}
+{"index":{"_id":"2"}}
+{"account_id":"abc","description":"John Smith","currency":"USD","amount":20,"timestamp":"2026-01-02"}
+{"index":{"_id":"3"}}
+{"account_id":"def","description":"John Smith","currency":"EUR","amount":20,"timestamp":"2026-01-02"}
+{"index":{"_id":"4"}}
+{"account_id":"abc","description":"Joan","currency":"EUR","amount":25,"timestamp":"2026-01-03"}
+'
+----
+
+HTTP 200. 4 documents created. Check that +errors+ is +false+.
+// end request
+
+=== Filter by account and date
+
+Search for John and sort the newest payment first. The next two queries apply the same date cutoff with different ways of restricting the account.
+
+// request: transactions-query-history
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-transactions/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "must": [
+        {
+          "match": {
+            "account_id": "abc"
+          }
+        },
+        {
+          "match": {
+            "description": "john"
+          }
+        }
+      ],
+      "filter": [
+        {
+          "range": {
+            "amount": {
+              "gte": 10,
+              "lte": 20
+            }
+          }
+        }
+      ]
+    }
+  },
+  "sort": [
+    {
+      "timestamp": "desc"
+    }
+  ]
+}'
+----
+
+HTTP 200. IDs in order 2, 1. Total matches 2.
+// end request
+
+// request: transactions-query-dated
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-transactions/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "must": [
+        {
+          "match": {
+            "account_id": "abc"
+          }
+        },
+        {
+          "match": {
+            "description": "john"
+          }
+        }
+      ],
+      "filter": {
+        "range": {
+          "timestamp": {
+            "gte": "2026-01-02"
+          }
+        }
+      }
+    }
+  },
+  "sort": [
+    {
+      "timestamp": {
+        "order": "desc"
+      }
+    }
+  ]
+}'
+----
+
+HTTP 200. IDs in order 2. Total matches 1.
+// end request
+
+// request: transactions-query-filtered
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-transactions/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "must": [
+        {
+          "match": {
+            "description": "john"
+          }
+        }
+      ],
+      "filter": [
+        {
+          "range": {
+            "timestamp": {
+              "gte": "2026-01-02"
+            }
+          }
+        },
+        {
+          "term": {
+            "account_id": "abc"
+          }
+        }
+      ]
+    }
+  },
+  "sort": [
+    {
+      "timestamp": "desc"
+    }
+  ]
+}'
+----
+
+HTTP 200. IDs in order 2. Total matches 1.
+// end request
+
+=== Skip the hit count
+
+Set track_total_hits to false when the client only needs the latest payments. Then ask for one hit with counting enabled. The account has three payments.
+
+// request: transactions-query-lean
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-transactions/_search" \
+  --json '{
+  "query": {
+    "term": {
+      "account_id": "abc"
+    }
+  },
+  "sort": [
+    {
+      "timestamp": "desc"
+    }
+  ],
+  "size": 10,
+  "track_total_hits": false
+}'
+----
+
+HTTP 200. IDs in order 4, 2, 1. The response omits +hits.total+.
+// end request
+
+// request: transactions-query-counted
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-transactions/_search" \
+  --json '{
+  "query": {
+    "term": {
+      "account_id": "abc"
+    }
+  },
+  "sort": [
+    {
+      "timestamp": "desc"
+    }
+  ],
+  "size": 1,
+  "track_total_hits": true
+}'
+----
+
+HTTP 200. IDs in order 4. Total matches 3.
+// end request
+
+=== Total one day in one currency
+
+Group by currency first. Use a half-open UTC date range for the USD total so a payment at midnight belongs to just one day.
+
+// request: transactions-query-currency
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-transactions/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "term": {
+      "account_id": "abc"
+    }
+  },
+  "aggs": {
+    "currencies": {
+      "terms": {
+        "field": "currency"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **currencies** — USD (2), EUR (1).
+// end request
+
+// request: transactions-query-daily
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-transactions/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "term": {
+            "account_id": "abc"
+          }
+        },
+        {
+          "term": {
+            "currency": "USD"
+          }
+        },
+        {
+          "range": {
+            "timestamp": {
+              "gte": "2026-01-01",
+              "lt": "2026-01-02"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "aggs": {
+    "volume": {
+      "sum": {
+        "field": "amount"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **volume** — 10.0.
+// end request
+
+== Subtract refunds from contributions
+
+Candidate A received 100.25 and refunded 25.25. Sum the signed amounts for A and check the negative entry separately.
+
+// request: usfec-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-usfec" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "candidate": {
+        "type": "keyword"
+      },
+      "state": {
+        "type": "keyword"
+      },
+      "amount": {
+        "type": "double"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: usfec-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-usfec/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"candidate":"A","state":"CA","amount":100.25}
+{"index":{"_id":"2"}}
+{"candidate":"A","state":"WA","amount":-25.25}
+{"index":{"_id":"3"}}
+{"candidate":"B","state":"CA","amount":200}
+'
+----
+
+HTTP 200. 3 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: usfec-query-net
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-usfec/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "term": {
+      "candidate": "A"
+    }
+  },
+  "aggs": {
+    "net": {
+      "sum": {
+        "field": "amount"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **net** — 75.0.
+// end request
+
+// request: usfec-query-refunds
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-usfec/_search" \
+  --json '{"query": {"range": {"amount": {"lt": 0}}}}'
+----
+
+HTTP 200. IDs 2. Total matches 1.
+// end request
+
+link:search.html[All Search examples] · link:search-datasets.html[Explore public datasets]

@@ -1,0 +1,604 @@
+= Investigate a minute of logs
+:icons: font
+:docinfo: shared
+:nofooter:
+:toc:
+:toclevels: 2
+
+
+Compare events around noon UTC on 1 January 2026. Changing the cutoff by one second changes which errors you see.
+
+link:search.html[Set up Search] first. Use the same terminal so +$base+ stays set. curl prompts for the local administrator password.
+
+== Check the cutoff
+
+The query accepts either the word error or the exact level ERROR. The warning at 11:59:00 qualifies because of its message. Refresh the index before querying.
+
+// request: logs-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-logs" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "message": {
+        "type": "text"
+      },
+      "loglevel": {
+        "type": "keyword"
+      },
+      "@timestamp": {
+        "type": "date"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: logs-write-0
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-logs/_doc/0" \
+  --json '{"@timestamp": "2026-01-01T11:58:59Z", "loglevel": "ERROR", "message": "expired error"}'
+----
+
+HTTP 201.
+// end request
+
+// request: logs-write-1
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-logs/_doc/1" \
+  --json '{"@timestamp": "2026-01-01T11:59:00Z", "loglevel": "WARN", "message": "disk error"}'
+----
+
+HTTP 201.
+// end request
+
+// request: logs-write-2
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-logs/_doc/2" \
+  --json '{"@timestamp": "2026-01-01T11:59:20Z", "loglevel": "INFO", "message": "ok"}'
+----
+
+HTTP 201.
+// end request
+
+// request: logs-write-3
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-logs/_doc/3" \
+  --json '{"@timestamp": "2026-01-01T11:59:40Z", "loglevel": "ERROR", "message": "offline"}'
+----
+
+HTTP 201.
+// end request
+
+// request: logs-write-4
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-logs/_doc/4" \
+  --json '{"@timestamp": "2026-01-01T11:59:58Z", "loglevel": "ERROR", "message": "write error"}'
+----
+
+HTTP 201.
+// end request
+
+// request: logs-refresh
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-logs/_refresh"
+----
+
+HTTP 200.
+// end request
+
+=== Move the lower bound
+
+Run the same query at 11:59:00, 11:59:01 and noon. The message projection keeps the other fields out of the response.
+
+// request: logs-query-0
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-logs/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "must": [
+        {
+          "query_string": {
+            "query": "error OR loglevel:ERROR"
+          }
+        },
+        {
+          "range": {
+            "@timestamp": {
+              "gte": "2026-01-01T11:59:00Z"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "_source": [
+    "message"
+  ],
+  "sort": [
+    {
+      "@timestamp": {
+        "order": "desc"
+      }
+    }
+  ]
+}'
+----
+
+HTTP 200. IDs in order 4, 3, 1. Total matches 3.
+// end request
+
+// request: logs-query-1
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-logs/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "must": [
+        {
+          "query_string": {
+            "query": "error OR loglevel:ERROR"
+          }
+        },
+        {
+          "range": {
+            "@timestamp": {
+              "gte": "2026-01-01T11:59:01Z"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "_source": [
+    "message"
+  ],
+  "sort": [
+    {
+      "@timestamp": {
+        "order": "desc"
+      }
+    }
+  ]
+}'
+----
+
+HTTP 200. IDs in order 4, 3. Total matches 2.
+// end request
+
+// request: logs-query-2
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-logs/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "must": [
+        {
+          "query_string": {
+            "query": "error OR loglevel:ERROR"
+          }
+        },
+        {
+          "range": {
+            "@timestamp": {
+              "gte": "2026-01-01T12:00:00Z"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "_source": [
+    "message"
+  ],
+  "sort": [
+    {
+      "@timestamp": {
+        "order": "desc"
+      }
+    }
+  ]
+}'
+----
+
+HTTP 200. No hits on this page. Total matches 0.
+// end request
+
+== Count HTTP errors and bytes
+
+Apache and Nginx logs use the same status, path and byte fields here. Include the start of the minute and exclude the end. The 503 at noon belongs to the next window.
+
+// request: web-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-web" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "format": {
+        "type": "keyword"
+      },
+      "status": {
+        "type": "integer"
+      },
+      "path": {
+        "type": "keyword"
+      },
+      "bytes": {
+        "type": "integer"
+      },
+      "at": {
+        "type": "date"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: web-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-web/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"format":"apache","status":404,"path":"/missing","bytes":20,"at":"2026-01-01T11:59:00Z"}
+{"index":{"_id":"2"}}
+{"format":"nginx","status":502,"path":"/api","bytes":30,"at":"2026-01-01T11:59:59Z"}
+{"index":{"_id":"3"}}
+{"format":"nginx_json","status":200,"path":"/api","bytes":40,"at":"2026-01-01T11:59:59Z"}
+{"index":{"_id":"4"}}
+{"format":"nginx_plus","status":503,"path":"/api","bytes":70,"at":"2026-01-01T12:00:00Z"}
+{"index":{"_id":"5"}}
+{"format":"apache","status":500,"path":"/api","bytes":20,"at":"2026-01-01T11:58:59Z"}
+'
+----
+
+HTTP 200. 5 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: web-query-errors
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-web/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "at": {
+              "gte": "2026-01-01T11:59:00Z",
+              "lt": "2026-01-01T12:00:00Z"
+            }
+          }
+        },
+        {
+          "range": {
+            "status": {
+              "gte": 400
+            }
+          }
+        }
+      ]
+    }
+  },
+  "aggs": {
+    "paths": {
+      "terms": {
+        "field": "path"
+      }
+    },
+    "traffic": {
+      "sum": {
+        "field": "bytes"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **paths** — /api (1), /missing (1). **traffic** — 50.0.
+// end request
+
+// request: web-query-upstream
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-web/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "terms": {
+            "format": [
+              "nginx",
+              "nginx_json",
+              "nginx_plus"
+            ]
+          }
+        },
+        {
+          "range": {
+            "status": {
+              "gte": 500
+            }
+          }
+        }
+      ]
+    }
+  }
+}'
+----
+
+HTTP 200. IDs 2, 4. Total matches 2.
+// end request
+
+// request: web-query-access
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-web/_search" \
+  --json '{
+  "query": {
+    "term": {
+      "format": "apache"
+    }
+  },
+  "sort": [
+    {
+      "at": "desc"
+    }
+  ],
+  "_source": [
+    "path",
+    "status"
+  ]
+}'
+----
+
+HTTP 200. IDs in order 1, 5. Total matches 2.
+// end request
+
+== Find the host that went quiet
+
+Compare host buckets before and during the minute. +beta+ appears only in the earlier window. A final search for beta checks the gap directly.
+
+// request: hosts-create
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X PUT "$base/nmbrs-example-hosts" \
+  --json '{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
+  "mappings": {
+    "properties": {
+      "hostname": {
+        "type": "keyword"
+      },
+      "used_p": {
+        "type": "double"
+      },
+      "iowait": {
+        "type": "integer"
+      },
+      "at": {
+        "type": "date"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200.
+// end request
+
+// request: hosts-bulk
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-hosts/_bulk?refresh=true" \
+  -H 'Content-Type: application/x-ndjson' --data-binary '{"index":{"_id":"1"}}
+{"hostname":"alpha","used_p":0.75,"iowait":2,"at":"2026-01-01T11:58:59Z"}
+{"index":{"_id":"2"}}
+{"hostname":"alpha","used_p":0.875,"iowait":5,"at":"2026-01-01T11:59:00Z"}
+{"index":{"_id":"3"}}
+{"hostname":"alpha","used_p":0.5,"iowait":12,"at":"2026-01-01T11:59:59Z"}
+{"index":{"_id":"4"}}
+{"hostname":"beta","used_p":0.25,"iowait":1,"at":"2026-01-01T11:58:59Z"}
+{"index":{"_id":"5"}}
+{"hostname":"gamma","used_p":0.125,"iowait":0,"at":"2026-01-01T11:59:59Z"}
+'
+----
+
+HTTP 200. 5 documents created. Check that +errors+ is +false+.
+// end request
+
+// request: hosts-query-filesystem
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-hosts/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "at": {
+              "gte": "2026-01-01T11:59:00Z",
+              "lt": "2026-01-01T12:00:00Z"
+            }
+          }
+        },
+        {
+          "term": {
+            "hostname": "alpha"
+          }
+        }
+      ]
+    }
+  },
+  "aggs": {
+    "disk_usage": {
+      "max": {
+        "field": "used_p"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **disk_usage** — 0.875.
+// end request
+
+// request: hosts-query-iowait
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-hosts/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "at": {
+              "gte": "2026-01-01T11:59:00Z",
+              "lt": "2026-01-01T12:00:00Z"
+            }
+          }
+        },
+        {
+          "term": {
+            "hostname": "alpha"
+          }
+        }
+      ]
+    }
+  },
+  "aggs": {
+    "cpu": {
+      "stats": {
+        "field": "iowait"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **cpu** — count 2, min 5.0, max 12.0, avg 8.5, sum 17.0.
+// end request
+
+=== Compare host names across windows
+
+Look for a host present in the history buckets but absent from the recent buckets.
+
+// request: hosts-query-history
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-hosts/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "range": {
+      "at": {
+        "lt": "2026-01-01T11:59:00Z"
+      }
+    }
+  },
+  "aggs": {
+    "hosts": {
+      "terms": {
+        "field": "hostname"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **hosts** — alpha (1), beta (1).
+// end request
+
+// request: hosts-query-recent
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-hosts/_search" \
+  --json '{
+  "size": 0,
+  "query": {
+    "range": {
+      "at": {
+        "gte": "2026-01-01T11:59:00Z",
+        "lt": "2026-01-01T12:00:00Z"
+      }
+    }
+  },
+  "aggs": {
+    "hosts": {
+      "terms": {
+        "field": "hostname"
+      }
+    }
+  }
+}'
+----
+
+HTTP 200. **hosts** — alpha (2), gamma (1).
+// end request
+
+// request: hosts-query-silent
+[source,bash]
+----
+curl -sS -u ferrosa_admin -X POST "$base/nmbrs-example-hosts/_search" \
+  --json '{
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "at": {
+              "gte": "2026-01-01T11:59:00Z",
+              "lt": "2026-01-01T12:00:00Z"
+            }
+          }
+        },
+        {
+          "term": {
+            "hostname": "beta"
+          }
+        }
+      ]
+    }
+  }
+}'
+----
+
+HTTP 200. No hits on this page. Total matches 0.
+// end request
+
+link:search.html[All Search examples] · link:search-audit.html[Trace sign-ins and process changes]

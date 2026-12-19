@@ -1,0 +1,70 @@
+= Search with the Elasticsearch HTTP API
+:icons: font
+:docinfo: shared
+:nofooter:
+
+Pick a question and run it against a local Ferrosa node. Each example creates its own index, writes a small dataset and shows which documents or counts to expect.
+
+[cols="2,3",options="header"]
+|===
+|Question |Guide
+
+|Which dinners can I make in 30 minutes?
+|link:search-recipes.html[Search a recipe collection] with phrases, tags, ranges and pagination.
+
+|Which payments belong to this account?
+|link:search-transactions.html[Read an account history], sort by date, skip the hit count and subtract refunds.
+
+|Does a missing value lower the average?
+|link:search-datasets.html[Explore public datasets] with statistics, ranked results and coordinate ranges.
+
+|Which host stopped reporting?
+|link:search-logs.html[Investigate a minute of logs] by comparing two time windows.
+
+|Which process started for the first time?
+|link:search-audit.html[Trace sign-ins and process changes] with exact matches, exclusions and time filters.
+
+|How many orders were for hot tea?
+|link:search-dashboards.html[Build a dashboard query] with terms buckets and filters.
+|===
+
+== Set up Search
+
+Use a fresh local development node with a current +ferrosa_admin+ password. These examples write to indexes whose names begin with +nmbrs-+. Use a disposable data directory so the sample documents stay separate from your data.
+
+Merge these settings into your node's +ferrosa.toml+ and restart Ferrosa. If a section exists, edit its keys in place. Remove any legacy +auth_disabled+ override. Search uses the graph HTTP listener.
+
+[source,toml]
+----
+[cql]
+auth_enabled = true
+
+[graph]
+enabled = true
+bind = "127.0.0.1:7474"
+
+[search]
+enabled = true
+----
+
+Use Bash with curl 7.82 or later for +--json+. Set the endpoint once in the terminal where you will run the examples.
+
+[source,bash]
+----
+base=http://127.0.0.1:7474
+----
+
+Each command prompts for the administrator password. Keep the listener on loopback. Use HTTPS for a remote connection.
+
+== Read the results
+
+* Start at the beginning of a dataset. Each dataset starts with a +PUT+ that creates an index. If it already exists, switch to a fresh development node before repeating the import.
+* Copy the entire bulk command, including the line with the closing quote. The last JSON record must end in a newline. Check +errors+ even when the HTTP status is 200.
+* Compare the IDs below each command with +hits.hits[]._id+. Order matters only where the guide says so. A query with +size: 0+ can return aggregation buckets without returning any documents.
+* For HTTP 401, check your credentials. For HTTP 403, check that the login has superuser privileges. If the endpoint is unavailable, check both the graph listener and the Search setting.
+
+== What the examples cover
+
+These guides adapt https://github.com/elastic/examples[Elastic examples] to v8 HTTP requests with invented data and fixed timestamps. The https://github.com/ferrosadb/nmbrs/tree/ab0af885ea6fcbc4a51ee2d8c8969efde146df7b/workloads/elasticsearch[reference workload] records the responses from Elasticsearch 8.19.0. Ferrosa CI checks the HTTP status, bulk items, document IDs, sources, ordered results and aggregation values. The guides cover the queries behind dashboards and alerts. They do not install dashboards, schedule alerts or require commercial services.
+
+link:index.html[All tutorials]

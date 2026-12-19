@@ -912,6 +912,11 @@ jobs:
           "$RUNNER_TEMP/nmbrs-venv/bin/python" bench/nmbrs/live_search.py \
             --ferrosa-bin node-bin/ferrosa --nmbrs-bin nmbrs-source/target/debug/nmbrs
 
+      - name: Run the published Search tutorials with authentication
+        env:
+          NMBRS_SOURCE: nmbrs-source
+        run: python3 bench/nmbrs/elastic/tutorials.py --ferrosa-bin node-bin/ferrosa
+
       - name: Compare the Elasticsearch v8 operation inventory
         run: |
           "$RUNNER_TEMP/nmbrs-venv/bin/python" bench/nmbrs/elastic_api.py \

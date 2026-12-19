@@ -6,9 +6,12 @@
 :docinfo: shared
 :nofooter:
 
-Step-by-step tutorials that take you from zero to a running workload on a 3-node Ferrosa cluster. Each guide starts from `docker compose up` and ends with live queries.
+The link:search.html[Search tutorials] use one local Ferrosa node and curl. For the cluster tutorials, start with link:cluster-setup.html[3-Node Cluster Setup].
 
-NOTE: *Before you begin:* Every tutorial in this collection uses the same 3-node Docker cluster. If you haven't set one up yet, start with the link:cluster-setup.html[3-Node Cluster Setup] guide. It takes about 5 minutes.
+== Search over HTTP
+
+link:search.html[*Search with the Elasticsearch HTTP API*]::
+Set up the listener, import sample data and check the results. Try link:search-recipes.html[recipe search], link:search-transactions.html[account history], link:search-datasets.html[public datasets], link:search-logs.html[log analysis], link:search-audit.html[audit events] or link:search-dashboards.html[dashboard queries].
 
 == Getting Started
 
