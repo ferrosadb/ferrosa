@@ -29,6 +29,11 @@ import node
 import search
 
 
+# Earlier nodes open outbound connections before later listeners bind.
+# Keep all six nodes below the Linux default ephemeral range.
+DEFAULT_OFFSET = 2200
+
+
 def call(port, path, method="GET", body=None, **headers):
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}" + path,
@@ -329,7 +334,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--promotion", action="store_true")
     mode.add_argument("--multi-dc", action="store_true")
-    parser.add_argument("--offset", type=int, default=13200)
+    parser.add_argument("--offset", type=int, default=DEFAULT_OFFSET)
     parser.add_argument(
         "--logs", type=Path, help="new directory for local node data and logs"
     )

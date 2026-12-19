@@ -72,6 +72,11 @@ For a fully replicated multi-DC index, Search supplies a request-specific
 [replica placement](src/write_path.rs) for point reads, cursor pages and
 range scans. The local Raft ring stays unchanged.
 
+When an Accord Apply arrives before its Commit, the replica retains the
+write set. The [overdue report](src/accord/state_machine.rs) measures all
+pending writes against one clock reading. Equal arrival times are ordered
+by transaction ID.
+
 ## When peers disagree about the schema
 
 The [failure table](verification/fmea.md) connects observed faults to regression

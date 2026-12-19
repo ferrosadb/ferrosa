@@ -242,7 +242,7 @@ development endpoint must all fail.
 python bench/nmbrs/ctl_pair.py --ferrosa-bin target/debug/ferrosa --ctl-bin target/debug/ferrosa-ctl
 ```
 
-The [upgrade test](cluster_search.py) starts with one document on a single
+The [upgrade test](cluster_search.py) uses distinct listener ports below the default Linux ephemeral port range by using an offset of 2200. It starts with one document on a single
 node. It adds a read replica, checks primary-only writes, then adds a third
 node. Two coordinators race to replace the same version. Exactly one must
 succeed. It repeats the race through one coordinator and reads the winner
