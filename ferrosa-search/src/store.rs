@@ -53,7 +53,11 @@ impl Store {
         if indexes.values().any(|i| i.meta.mapping.is_null()) {
             return Err(internal("missing index metadata"));
         }
-        Ok(Catalog { indexes, store })
+        Ok(Catalog {
+            indexes,
+            store,
+            services: Default::default(),
+        })
     }
 
     pub fn include_documents(
@@ -70,7 +74,7 @@ impl Store {
         })
     }
 
-    fn include(
+    pub(super) fn include(
         &mut self,
         part: ferrosa_sstable::types::Partition,
         expected: Option<&str>,

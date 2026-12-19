@@ -15,6 +15,7 @@
 """Run the HTTP search contract, then verify persistence across a server restart."""
 
 import argparse
+import time
 import json
 from pathlib import Path
 import tempfile
@@ -38,7 +39,7 @@ def main():
         node.PORTS[name] += args.offset
     url = f"http://127.0.0.1:{node.PORTS['graph']}"
 
-    def send(path, method="GET", body=None):
+    def send(path, method="GET", body=None, token=None):
         req = urllib.request.Request(
             url + path,
             method=method,
@@ -53,6 +54,8 @@ def main():
                 else "application/json"
             },
         )
+        if token:
+            req.add_header("Authorization", "Basic " + token)
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.load(resp)
 
@@ -73,6 +76,7 @@ def main():
         )
         try:
             server.start()
+            expect("/_jobs/_run", 403, "POST", {})
             info = send("/")
             local = send("/_nodes/_local/_all")
             if (
@@ -109,8 +113,51 @@ def main():
                 "POST",
                 {"query": {"match": {"name": "stream"}}},
             )
+            submitted = send(
+                "/_reindex?wait_for_completion=false",
+                "POST",
+                {"source": {"index": "restart"}, "dest": {"index": "async-copy"}},
+            )
+            task = "/_tasks/" + submitted["task"]
+            for _ in range(200):
+                result = send(task)
+                if result["completed"]:
+                    break
+                time.sleep(0.05)
+            if result.get("response", {}).get("created") != 1:
+                raise ValueError(f"one-off job did not finish: {result}")
+            if send("/async-copy/_doc/123")["_source"] != {"name": "river"}:
+                raise ValueError("task completed before its output was visible")
+            send("/_connector/feed", "PUT", {"index_name": "restart"})
+            expect(
+                "/_connector/feed/_scheduling",
+                403,
+                "PUT",
+                {"scheduling": {"full": {"enabled": True, "interval": "0 * * * * ?"}}},
+            )
+            queued = send("/_connector/_sync_job", "POST", {"id": "feed"})
+            job = "/_connector/_sync_job/" + queued["id"]
+            send(job + "/_claim", "PUT", {"worker_hostname": "first"})
+            send(
+                "/_ingest/pipeline/names",
+                "PUT",
+                {"processors": [{"lowercase": {"field": "name"}}]},
+            )
             server.stop()
             server.start()
+            if send(task)["response"] != result["response"]:
+                raise ValueError("lost one-off task history")
+            if send(job)["status"] != "in_progress":
+                raise ValueError("lost job claim after restart")
+            expect(job + "/_claim", 409, "PUT", {"worker_hostname": "second"})
+            expect("/_connector/feed", 409, "DELETE")
+            send(job + "/_error", "PUT", {"error": "source offline"})
+            send(job, "DELETE")
+            send("/_connector/feed", "DELETE")
+            send("/restart/_doc/sample?pipeline=names", "PUT", {"name": "RIVER"})
+            if send("/restart/_doc/sample")["_source"]["name"] != "river":
+                raise ValueError("pipeline lost after restart")
+            send("/restart/_doc/sample", "DELETE")
             restored = send("/restart/_doc/123")
             copy = send("/rivers/_doc/123")
             if copy["_source"] != {"name": "river"} or copy["_version"] != 2:
@@ -160,7 +207,23 @@ def main():
                 if not json.load(resp)["version"]["number"]:
                     raise ValueError("missing authenticated version")
             send("/graph/health")
-            print("Graph and authenticated search verified")
+            # Core Wasm fixture. alloc returns 0 and run returns its input range.
+            echo = (
+                "0061736d01000000010d0260017f017f60027f7f027f7f"
+                "03030200010503010001071803066d656d6f72790200"
+                "05616c6c6f6300000372756e00010a0d02040041000b0600200020010b"
+            )
+            submit = send(
+                "/_jobs/_run", "POST", {"wasm": echo, "records": [{"n": 42}]}, token
+            )
+            for _ in range(200):
+                completed = send("/_tasks/" + submit["task"], token=token)
+                if completed["completed"]:
+                    break
+                time.sleep(0.05)
+            if completed.get("response", {}).get("records") != [{"n": 42}]:
+                raise ValueError(f"authenticated WASM job failed: {completed}")
+            print("Graph, authenticated search and WASM job verified")
         finally:
             server.stop()
 

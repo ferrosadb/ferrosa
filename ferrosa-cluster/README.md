@@ -52,7 +52,12 @@ replicas report a timestamp and dependencies on other transactions. Watch
 | `NeedAccept` | Seek agreement on the merged time and dependencies. |
 | `SlowPathCommit` | Commit after the extra round of agreement. |
 
-A decision still has to reach [apply](src/accord/apply.rs). If a client loses
+A decision still has to reach [apply](src/accord/apply.rs). When every
+replica owns the same write set, the coordinator encodes it once. After
+quorum, a background task finishes delivery in the same bounded window.
+A replica that misses the payload can block later snapshots on that write.
+
+If a client loses
 the reply, check the transaction outcome before retrying an operation such
 as an append. Applying the same append twice changes the result.
 

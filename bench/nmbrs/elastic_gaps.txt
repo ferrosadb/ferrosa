@@ -5,20 +5,13 @@ cat-plugins
 cat-recovery
 cat-repositories
 cat-segments
-cat-tasks
 cat-templates
-cat-thread-pool
 ccr-follow-info
 cluster-get-settings
 cluster-pending-tasks
 cluster-remote-info
 cluster-state
 cluster-stats
-connector-delete
-connector-list
-connector-post
-connector-put
-connector-sync-job-list
 dangling-indices-list-dangling-indices
 enrich-get-policy
 enrich-stats
@@ -41,7 +34,6 @@ indices-simulate-index-template
 ingest-geo-ip-stats
 ingest-get-geoip-database
 ingest-get-ip-location-database
-ingest-processor-grok
 license-get
 license-get-basic-status
 license-get-trial-status
@@ -50,7 +42,6 @@ migration-get-feature-upgrade-status
 nodes-get-repositories-metering-info
 nodes-hot-threads
 nodes-reload-secure-settings
-nodes-usage
 rollup-get-jobs
 rollup-get-rollup-caps
 rollup-get-rollup-index-caps
@@ -59,8 +50,6 @@ shutdown-get-node
 slm-get-stats
 slm-get-status
 synonyms-get-synonyms-sets
-tasks-cancel
-tasks-list
 transform-get-node-stats
 transform-get-transform-stats
 watcher-get-settings

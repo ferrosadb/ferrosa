@@ -2559,6 +2559,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrosa-jobs"
+version = "0.44.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "ferrosa-jsonb"
 version = "0.44.0"
 dependencies = [
@@ -2738,17 +2745,22 @@ dependencies = [
  "ferrosa-cluster",
  "ferrosa-common",
  "ferrosa-index",
+ "ferrosa-jobs",
  "ferrosa-schema",
  "ferrosa-session",
  "ferrosa-sstable",
  "ferrosa-storage",
+ "ferrosa-udf",
+ "hex",
  "percent-encoding",
  "regex",
  "serde",
  "serde_json",
+ "time",
  "tokio",
  "tracing",
  "uuid",
+ "wat",
 ]
 
 [[package]]

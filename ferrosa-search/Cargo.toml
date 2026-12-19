@@ -8,6 +8,8 @@ repository.workspace = true
 description = "Document search HTTP API for Ferrosa"
 
 [dependencies]
+ferrosa-jobs = { path = "../ferrosa-jobs" }
+time = { version = "0.3", features = ["formatting","parsing"] }
 arc-swap = "1.7"
 axum = "0.8"
 ferrosa-cluster = { path = "../ferrosa-cluster" }
@@ -24,3 +26,8 @@ tokio = { version = "1", features = ["rt", "sync", "time"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 percent-encoding = "2"
+ferrosa-udf = { path = "../ferrosa-udf" }
+hex = "0.4"
+
+[dev-dependencies]
+wat = "~1.254.2"

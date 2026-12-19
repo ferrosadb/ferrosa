@@ -34,10 +34,25 @@ The [component adapter](src/component.rs) handles a different interface from
 [CQL’s streaming aggregate](../ferrosa-cql/src/wasm_aggregate.rs). Check the
 guest export and calling convention before investigating the query planner.
 
+## One-off job ABI
+
+[Job invocation](src/executor/job.rs) uses a fresh Wasmtime store for a
+core module. Export `memory`, `alloc(i32) -> i32` and
+`run(i32, i32) -> (i32, i32)`. The host calls alloc with the input length,
+writes the JSON batch at the returned offset and passes the offset and
+length to run. The guest returns the offset and length of the output.
+The host checks both ranges and copies the output before dropping the store.
+
+The module, input, connector data and output each have a 16 KiB limit.
+The store enforces fuel, memory and epoch limits. The only host import is
+`ferrosa.connector_read(offset, capacity) -> length`. A single call can read
+a preauthorized metadata projection. Missing grants, a second read and a
+short destination buffer trap. No WASI imports are linked.
+
 ## Workspace connections
 
 - **Direct dependencies** · [ferrosa-common](../ferrosa-common/README.md), [ferrosa-plpgsql](../ferrosa-plpgsql/README.md)
-- **Used by** · [ferrosa](../ferrosa/README.md), [ferrosa-cql](../ferrosa-cql/README.md), [ferrosa-postgres](../ferrosa-postgres/README.md), [ferrosa-session](../ferrosa-session/README.md)
+- **Used by** · [ferrosa-search](../ferrosa-search/README.md), [ferrosa](../ferrosa/README.md), [ferrosa-cql](../ferrosa-cql/README.md), [ferrosa-postgres](../ferrosa-postgres/README.md), [ferrosa-session](../ferrosa-session/README.md)
 - **Used in tests by** · [ferrosa-ctl](../ferrosa-ctl/README.md)
 
 [Cargo manifest](Cargo.toml) · [Source](src/)

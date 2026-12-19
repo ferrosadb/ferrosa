@@ -39,6 +39,14 @@ signed integer example. In two’s complement, the bytes for −1 sort after the
 bytes for 2 in unsigned byte order. A merge must respect the column’s declared
 order.
 
+## Blocking pool counters
+
+[TaskPool](src/task_pool.rs) publishes its registry when a pool first registers.
+Metrics readers borrow the published map and sample each pool’s counters.
+A snapshot includes jobs holding permits and callers waiting for a permit.
+Registration can proceed concurrently. Individual counters may change
+between samples.
+
 ## Workspace connections
 
 - **Direct dependencies** · [ferrosa-jsonb](../ferrosa-jsonb/README.md)
