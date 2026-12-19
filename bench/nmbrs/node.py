@@ -72,6 +72,23 @@ def port_free(port: int) -> bool:
             return False
 
 
+def cluster_offset(requested: int | None, preferred: int, count: int) -> int:
+    """Check every future listener before the first node opens outbound sockets."""
+    if requested is not None:
+        return requested
+    # Linux defaults to ephemeral ports 32768 and up. Keep the whole
+    # cluster below that boundary, including the last node's highest port.
+    last = 32768 - max(PORTS.values()) - count
+    for offset in range(preferred, last + 1, count):
+        if all(
+            port_free(base + offset + i)
+            for base in PORTS.values()
+            for i in range(count)
+        ):
+            return offset
+    raise HarnessError(f"no free listener range below 32768 for {count} nodes")
+
+
 def render_config(root: Path, auth: bool | None, endpoints_in_toml: bool = True) -> str:
     """The node's TOML: private binds, auth as given (None: no
     `auth_enabled` line, so the environment decides)."""

@@ -111,9 +111,10 @@ def run(args, root, servers):
     ports = []
     # On first formation CQL assigns the lower UUID to the primary.
     count = 6 if args.multi_dc else 3
+    offset = node.cluster_offset(args.offset, DEFAULT_OFFSET, count)
     hosts = sorted(str(uuid.uuid4()) for _ in range(count))
     for i in range(count):
-        node.PORTS.update({name: n + args.offset + i for name, n in base.items()})
+        node.PORTS.update({name: n + offset + i for name, n in base.items()})
         ports.append(node.PORTS.copy())
         env = {
             "FERROSA_SEARCH_ENABLED": "true",
@@ -334,7 +335,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--promotion", action="store_true")
     mode.add_argument("--multi-dc", action="store_true")
-    parser.add_argument("--offset", type=int, default=DEFAULT_OFFSET)
+    parser.add_argument("--offset", type=int)
     parser.add_argument(
         "--logs", type=Path, help="new directory for local node data and logs"
     )
