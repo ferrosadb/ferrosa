@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Opt-in document HTTP API on the live Ferrosa deployment.
+mod aggregation;
 mod api;
 mod cluster;
 mod connectors;
@@ -22,6 +23,7 @@ mod ingest;
 mod multidc;
 mod pit;
 mod query;
+mod scan;
 mod store;
 mod tasks;
 mod usage;
@@ -118,6 +120,11 @@ fn decode(data: &[u8]) -> Result<V> {
 struct Meta {
     mapping: V,
     aliases: BTreeSet<String>,
+    // Older records derive their first checkpoint from the persisted rows.
+    #[serde(default)]
+    sequence: Option<u64>,
+    #[serde(default)]
+    bucket: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Doc<T = V> {
@@ -129,7 +136,10 @@ struct Doc<T = V> {
 struct Index {
     meta: Meta,
     docs: BTreeMap<String, Doc>,
-    next: u64,
+    #[serde(skip)]
+    reader: Option<Arc<scan::Reader>>,
+    #[serde(skip)]
+    dirty: bool,
 }
 struct Catalog {
     services: connectors::Records,
@@ -474,6 +484,8 @@ impl Catalog {
                 return Err(bad("only one shard and zero replicas are supported"));
             }
             let mut meta = Meta {
+                sequence: Some(0),
+                bucket: self.store.writer.as_ref().map(|_| store::generation()),
                 mapping: json!({"properties":{}}),
                 ..Meta::default()
             };
@@ -513,7 +525,7 @@ impl Catalog {
             }
             ("POST", ["_fleet", "_fleet_search"]) => idx.search(name, body, p, false),
             ("GET", ["_fleet", "global_checkpoints"]) => {
-                ok(json!({"global_checkpoints":[idx.next as i128-1],"timed_out":false}))
+                ok(json!({"global_checkpoints":[idx.checkpoint()? as i128-1],"timed_out":false}))
             }
             ("GET", ["_stats", "_all"] | ["_stats"]) => idx.stats(name),
             ("POST", ["_rollup_search"]) => {
@@ -534,9 +546,14 @@ impl Catalog {
                 json!({name:{"mappings":idx.meta.mapping,"aliases":idx.meta.aliases.iter().map(|a|(a,json!({}))).collect::<BTreeMap<_,_>>()}}),
             ),
             ("DELETE", []) => {
-                let mut changes = vec![("", None)];
-                changes.extend(idx.docs.keys().map(|id| (id.as_str(), None)));
-                self.store.save(name, changes)?;
+                if let Some(source) = &idx.reader {
+                    self.store.retired = Some(store::Retired {
+                        name: Arc::clone(&resolved),
+                        bucket: idx.meta.bucket.as_deref().unwrap_or(name).to_owned(),
+                        source: Arc::clone(source),
+                    });
+                }
+                self.store.save(name, vec![("", None)])?;
                 self.indexes.remove(name);
                 ok(json!({"acknowledged":true}))
             }

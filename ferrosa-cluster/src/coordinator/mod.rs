@@ -730,6 +730,52 @@ mod tests {
     }
 
     #[test]
+    fn cross_dc_reads_use_the_registered_coordinator() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(dir.path());
+
+        let coordinator = ClusterCoordinator::new(
+            Arc::new(ArcSwap::from_pointee(TokenRing::new())),
+            Arc::new(PeerManager::new(
+                Arc::new(ferrosa_net::config::NetConfig::default()),
+                Uuid::new_v4(),
+                Arc::new(NoopListener),
+            )),
+            1,
+            storage,
+            1,
+            ConsistencyLevel::One,
+        );
+
+        let live = Arc::new(coordinator);
+        let path = crate::WritePath::cluster(Arc::clone(&live));
+        let placement = Arc::new(TokenRing::new());
+        let strategy = crate::ring::strategy::ReplicationStrategy::NetworkTopology {
+            dc_rf: [("east".into(), 1), ("west".into(), 1)]
+                .into_iter()
+                .collect(),
+        };
+        let reads = path.reads_on(&strategy, Some(&placement));
+        let crate::WritePath::Cluster(selected) = reads.path else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(selected, &live));
+        assert!(!Arc::ptr_eq(&placement, &live.ring.load_full()));
+        let id = selected.next_stream_request_id();
+        let mut rx = selected.stream_router().register(id, 1);
+        live.stream_router()
+            .route(
+                id,
+                Message::RangeReadStreamChunk(Bytes::from_static(b"west")),
+            )
+            .unwrap();
+        assert!(
+            matches!(rx.try_recv(), Ok(Message::RangeReadStreamChunk(chunk)) if chunk.as_ref() == b"west")
+        );
+        selected.stream_router().unregister(id);
+    }
+
+    #[test]
     fn fresh_coordinator_does_not_reuse_low_stream_request_ids_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let storage = test_storage(dir.path());

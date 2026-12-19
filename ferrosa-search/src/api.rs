@@ -62,14 +62,14 @@ impl Catalog {
         let name = self.resolve(target)?;
         let idx = &self.indexes[&name];
         let name = name.as_ref();
-        let count = idx.docs.values().filter(|d| d.source.is_some()).count();
+        let (count, deleted) = idx.counts()?;
         match kind {
             "shards" => ok(
                 json!([{"index":name,"shard":"0","prirep":"p","state":"STARTED","docs":count.to_string()}]),
             ),
             "count" => ok(json!([{"count":count.to_string()}])),
             "indices" => ok(
-                json!([{"index":name,"status":"open","pri":"1","rep":"0","docs.count":count.to_string(),"docs.deleted":(idx.docs.len()-count).to_string()}]),
+                json!([{"index":name,"status":"open","pri":"1","rep":"0","docs.count":count.to_string(),"docs.deleted":deleted.to_string()}]),
             ),
             "aliases" if idx.meta.aliases.contains(target) => ok(
                 json!([{"alias":target,"index":name,"filter":"-","routing.index":"-","routing.search":"-"}]),
@@ -129,12 +129,8 @@ impl Catalog {
 }
 impl Index {
     pub(super) fn stats(&self, name: &str) -> Reply {
-        let count = self
-            .docs
-            .values()
-            .filter(|doc| doc.source.is_some())
-            .count();
-        let docs = json!({"count":count,"deleted":self.docs.len()-count});
+        let (count, deleted) = self.counts()?;
+        let docs = json!({"count":count,"deleted":deleted});
         let stats = json!({"primaries":{"docs":docs},"total":{"docs":docs}});
         ok(json!({"_shards":shards(),"_all":stats,"indices":{name:stats}}))
     }

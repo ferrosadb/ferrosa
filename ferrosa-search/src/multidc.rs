@@ -21,12 +21,10 @@ use ferrosa_cluster::{
     accord::{AccordTransactionCommitter, EngineStorageApplier, EngineStorageReader},
     raft::{uuid_to_node_id, NodeInfo, NodeState},
     ring::{strategy::ReplicationStrategy, TokenRing},
-    ClusterCoordinator, ConsistencyLevel, WritePath,
 };
 use ferrosa_storage::accord::TransactionCommitter;
 
 pub struct Placement {
-    pub path: Arc<WritePath>,
     pub committer: Arc<dyn TransactionCommitter>,
     pub ring: Arc<TokenRing>,
 }
@@ -96,14 +94,6 @@ pub fn placement(core: &SessionCore, strategy: &ReplicationStrategy) -> Result<P
     cluster::validate_placement(strategy, &hosts)?;
     let ring = Arc::new(ring);
     let me = core.node_config.host_id;
-    let coordinator = ClusterCoordinator::new(
-        Arc::new(arc_swap::ArcSwap::new(ring.clone())),
-        peers.clone(),
-        uuid_to_node_id(me),
-        core.engine.clone(),
-        hosts.len(),
-        ConsistencyLevel::Quorum,
-    );
     let mut prefix = [0; 8];
     prefix.copy_from_slice(&me.as_bytes()[..8]);
     let tx = AccordTransactionCommitter::new(
@@ -116,7 +106,6 @@ pub fn placement(core: &SessionCore, strategy: &ReplicationStrategy) -> Result<P
     .with_local_accord_state_slot(&core.accord_state)
     .with_row_reader(Arc::new(EngineStorageReader::new(core.engine.clone())));
     Ok(Placement {
-        path: Arc::new(WritePath::cluster(Arc::new(coordinator))),
         committer: Arc::new(tx),
         ring,
     })
