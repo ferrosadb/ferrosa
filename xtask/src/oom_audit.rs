@@ -968,6 +968,11 @@ struct Auditor<'a> {
     current_fn: String,
     /// Shape facts about the fn currently being visited (see `FnState`).
     fns: FnState,
+    /// Fns in THIS file whose body reaches a `.pump(..)`, directly or through
+    /// another such fn. A `*stream*` wrapper that delegates to one of these
+    /// streams its rows through the caller's sink (see
+    /// [`same_file_pumping_fns`]).
+    pumping_fns: std::collections::HashSet<String>,
 }
 
 /// Facts about the fn currently being visited that decide whether a copy/collect
@@ -1034,12 +1039,13 @@ struct FnState {
 }
 
 impl<'a> Auditor<'a> {
-    fn new(path: &'a str) -> Self {
+    fn new(path: &'a str, pumping_fns: std::collections::HashSet<String>) -> Self {
         Self {
             path,
             findings: Vec::new(),
             current_fn: String::new(),
             fns: FnState::default(),
+            pumping_fns,
         }
     }
 
@@ -1068,7 +1074,13 @@ impl<'a> Auditor<'a> {
     fn enter_fn(&mut self, sig: &syn::Signature, block: &syn::Block) -> FnState {
         let prev = std::mem::take(&mut self.fns);
         let name = sig.ident.to_string();
-        self.fns.pumps_to_sink = block_pumps_to_sink(block);
+        // A fn that pumps to the sink itself, OR delegates (same file) to one
+        // that does, streams its rows — extracting the body into a helper is a
+        // behaviour-preserving refactor and must not turn rule (a) red.
+        self.fns.pumps_to_sink = block_pumps_to_sink(block)
+            || block_called_fn_names(block)
+                .iter()
+                .any(|callee| self.pumping_fns.contains(callee));
         self.fns.fixed_length_fn = is_fixed_length_fn(&name);
         self.fns.byte_codec_fn = is_byte_codec_fn(&name);
         self.fns.borrowed_cell_fn = fn_has_slice_param(sig);
@@ -1392,6 +1404,98 @@ fn block_pumps_to_sink(block: &syn::Block) -> bool {
     let mut f = PumpFinder { found: false };
     f.visit_block(block);
     f.found
+}
+
+/// Every fn / method name called from `block` — bare calls (`foo(..)`), path
+/// calls (`crate::x::foo(..)`), method calls (`self.foo(..)`). Used to follow a
+/// same-file delegation: the wrapper parses/authorizes and its callee opens
+/// the stream and pumps it.
+fn block_called_fn_names(block: &syn::Block) -> std::collections::HashSet<String> {
+    struct CallFinder {
+        names: std::collections::HashSet<String>,
+    }
+    impl<'ast> Visit<'ast> for CallFinder {
+        fn visit_expr_call(&mut self, n: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(p) = &*n.func {
+                if let Some(seg) = p.path.segments.last() {
+                    self.names.insert(seg.ident.to_string());
+                }
+            }
+            syn::visit::visit_expr_call(self, n);
+        }
+        fn visit_expr_method_call(&mut self, n: &'ast syn::ExprMethodCall) {
+            self.names.insert(n.method.to_string());
+            syn::visit::visit_expr_method_call(self, n);
+        }
+    }
+    let mut f = CallFinder {
+        names: std::collections::HashSet::new(),
+    };
+    f.visit_block(block);
+    f.names
+}
+
+/// Names of the fns / methods defined in THIS file whose body reaches a
+/// `.pump(..)`, directly or through another such fn (fixed point over the
+/// file's own call edges).
+///
+/// Rule (a) exempts a `*stream*` fn that pumps to a caller-supplied sink
+/// because its rows leave incrementally. Extracting the body into a same-file
+/// helper (`execute_query_streaming` -> `execute_parsed_streaming`) does not
+/// change that: rows still leave through the sink, and the returned `Vec` is
+/// the bounded command tail. Without following the call, a behaviour-preserving
+/// extraction turns the gate red on a fn that never materializes a row.
+fn same_file_pumping_fns(file: &syn::File) -> std::collections::HashSet<String> {
+    fn collect<'a>(item: &'a syn::Item, out: &mut Vec<(String, &'a syn::Block)>) {
+        match item {
+            syn::Item::Fn(f) => out.push((f.sig.ident.to_string(), &f.block)),
+            syn::Item::Impl(i) => {
+                for it in &i.items {
+                    if let syn::ImplItem::Fn(f) = it {
+                        out.push((f.sig.ident.to_string(), &f.block));
+                    }
+                }
+            }
+            syn::Item::Mod(m) => {
+                if let Some((_, items)) = &m.content {
+                    for it in items {
+                        collect(it, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut raw: Vec<(String, &syn::Block)> = Vec::new();
+    for item in &file.items {
+        collect(item, &mut raw);
+    }
+    let bodies: Vec<(String, std::collections::HashSet<String>, bool)> = raw
+        .into_iter()
+        .map(|(name, block)| {
+            (
+                name,
+                block_called_fn_names(block),
+                block_pumps_to_sink(block),
+            )
+        })
+        .collect();
+    let mut pumps: std::collections::HashSet<String> = bodies
+        .iter()
+        .filter(|(_, _, direct)| *direct)
+        .map(|(name, _, _)| name.clone())
+        .collect();
+    loop {
+        let before = pumps.len();
+        for (name, callees, _) in &bodies {
+            if !pumps.contains(name) && callees.iter().any(|c| pumps.contains(c)) {
+                pumps.insert(name.clone());
+            }
+        }
+        if pumps.len() == before {
+            return pumps;
+        }
+    }
 }
 
 /// Idents in the fn body bound from a wire length read (`let count = ..get_u32()..`).
@@ -2609,7 +2713,7 @@ pub fn audit_source(path: &str, src: &str, allow: &Allowlist) -> Vec<Finding> {
     };
     strip_test_items(&mut file);
 
-    let mut auditor = Auditor::new(path);
+    let mut auditor = Auditor::new(path, same_file_pumping_fns(&file));
     auditor.visit_file(&file);
 
     auditor
@@ -2938,6 +3042,59 @@ mod tests {
             "streaming return types must not trip rule (a): {f:?}"
         );
         assert_eq!(f.len(), 0, "no findings at all expected: {f:?}");
+    }
+
+    /// A `*stream*`-named entry point may delegate to a helper in the same
+    /// file: the wrapper parses (and authorizes), the callee opens the stream
+    /// and pumps it to the caller's sink, and the wrapper's `Vec` is the
+    /// bounded command tail. Extracting the body out of the wrapper is a
+    /// behaviour-preserving refactor, so rule (a) must follow a same-file call
+    /// into the fn that pumps — otherwise the gate turns red on a fn that
+    /// never materializes a row.
+    #[test]
+    fn rule_a_follows_same_file_delegation_to_the_pumping_fn() {
+        let src = r#"
+            async fn execute_query_streaming(env: ReadEnv<'_>, sql: &str, out: &mut O) -> Vec<BackendMessage> {
+                let stmt = parse(sql);
+                execute_parsed_streaming(env, stmt, out).await
+            }
+
+            async fn execute_parsed_streaming(env: ReadEnv<'_>, stmt: Statement, out: &mut O) -> Vec<BackendMessage> {
+                let mut stream = open_stream(env, stmt).await;
+                Ok(stream.pump(None, &[], out).await?.into_messages())
+            }
+        "#;
+        let f = audit_source("x.rs", src, &no_allow());
+        assert!(
+            !f.iter().any(|x| x.rule == rule::STREAM_RETURNS_VEC),
+            "delegating to a same-file fn that pumps rows to the sink is streaming: {f:?}"
+        );
+    }
+
+    /// The mirror control for the delegation rule: a wrapper that delegates to
+    /// a same-file fn which does NOT pump must still fire. Without this, the
+    /// exemption above could be "stop looking at helpers at all".
+    #[test]
+    fn rule_a_still_fires_when_the_same_file_callee_does_not_pump() {
+        let src = r#"
+            async fn execute_query_streaming(env: ReadEnv<'_>, sql: &str) -> Vec<BackendMessage> {
+                let stmt = parse(sql);
+                execute_parsed_streaming(env, stmt).await
+            }
+
+            async fn execute_parsed_streaming(env: ReadEnv<'_>, stmt: Statement) -> Vec<BackendMessage> {
+                let mut messages = Vec::new();
+                messages.extend(execute_statement(env, stmt).await);
+                messages
+            }
+        "#;
+        let f = audit_source("x.rs", src, &no_allow());
+        assert!(
+            f.iter().any(
+                |x| x.rule == rule::STREAM_RETURNS_VEC && x.symbol == "execute_query_streaming"
+            ),
+            "a stream fn whose callee collects instead of pumping must still fire: {f:?}"
+        );
     }
 
     /// `VirtualTable::read` returns `Vec<VirtualRow>` while `visit_rows` is the
