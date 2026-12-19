@@ -247,7 +247,7 @@ def project(op, value):
 def content_type(row):
     return (
         "application/x-ndjson"
-        if row["id"] in ("bulk", "msearch")
+        if row["id"] in ("bulk", "msearch") or row["id"].endswith("-bulk")
         else "application/json"
     )
 

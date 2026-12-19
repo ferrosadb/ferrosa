@@ -44,7 +44,7 @@ python3 -m venv target/nmbrs-venv
 . target/nmbrs-venv/bin/activate
 python -m pip install PyYAML==6.0.3
 git clone --no-checkout https://github.com/ferrosadb/nmbrs.git target/nmbrs-source
-git -C target/nmbrs-source checkout --detach 7307d602b43bf9bf3f2c03cd40aff98a259d69aa
+git -C target/nmbrs-source checkout --detach ab0af885ea6fcbc4a51ee2d8c8969efde146df7b
 (
   cd target/nmbrs-source
   RUSTFLAGS="-C force-frame-pointers=yes -C link-arg=-lz" cargo build --locked -p nmbrs --bin nmbrs
@@ -110,7 +110,7 @@ load runs separately from the PR gate.
 
 ## Elasticsearch v8 API inventory
 
-The [nmbrs fork](https://github.com/ferrosadb/nmbrs/tree/7307d602b43bf9bf3f2c03cd40aff98a259d69aa/workloads/elasticsearch)
+The [nmbrs fork](https://github.com/ferrosadb/nmbrs/tree/ab0af885ea6fcbc4a51ee2d8c8969efde146df7b/workloads/elasticsearch)
 pairs each operation in the [v8 OpenAPI document](https://www.elastic.co/docs/api/doc/elasticsearch/v8.json)
 with a concrete request. Its reference came from a single Elasticsearch
 8.19.0 node with security and ML disabled. The 540 operations span 422 paths.
@@ -144,7 +144,7 @@ list and rerun the workload. The separate 78-case suite below must stay green.
 ### Query regressions
 
 The [reference capture tools](elastic/README.md) verify that all three native YAML workloads match the recorded requests.
-The same runner replays [138 queries](https://github.com/ferrosadb/nmbrs/blob/7307d602b43bf9bf3f2c03cd40aff98a259d69aa/workloads/elasticsearch/README.md#query-regressions)
+The same runner replays [138 queries](https://github.com/ferrosadb/nmbrs/blob/ab0af885ea6fcbc4a51ee2d8c8969efde146df7b/workloads/elasticsearch/README.md#query-regressions)
 after 14 setup requests against a separate index. It compares each total,
 the complete set of hit IDs including duplicates, and individual scores for
 constant-score queries. A different tie order is allowed. Every regression
@@ -153,10 +153,12 @@ The CI artifact records differences under `behavior_failures`.
 
 ### Application workloads
 
-The [38 example requests](https://github.com/ferrosadb/nmbrs/blob/7307d602b43bf9bf3f2c03cd40aff98a259d69aa/workloads/elasticsearch/README.md#application-examples)
-cover recipe creation, retrieval, advanced filtering and paging, plus the
-search input of a log alert. The queries use Elasticsearch 8.19 routes
-and fixed timestamps. Each request must match the saved reference.
+The [124 example requests](https://github.com/ferrosadb/nmbrs/blob/ab0af885ea6fcbc4a51ee2d8c8969efde146df7b/workloads/elasticsearch/README.md#application-examples)
+cover recipe search, public datasets, transactions, log analysis and dashboard
+data. The runner checks each bulk item, document source, explicit hit order
+and aggregation against Elasticsearch 8.19. The transaction history checks
+that `track_total_hits: false` omits the total and preserves sorted results.
+Time windows use fixed timestamps.
 The report includes these differences in `behavior_failures`.
 
 ### Python client checks
