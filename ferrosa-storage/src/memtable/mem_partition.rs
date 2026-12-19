@@ -91,7 +91,7 @@ pub(crate) struct MemPartition {
 
 #[derive(Clone)]
 enum Body {
-    Flat(Arc<Flat>),
+    Flat(Flat),
     Small(Arc<Partition>),
     Large(Box<Large>),
 }
@@ -175,7 +175,7 @@ impl Flat {
             key: self.key.clone(),
             deletion: self.deletion,
             static_row: None,
-            rows: self.row.iter().cloned().collect(),
+            rows: self.row.iter().map(Arc::clone).collect(),
         }
     }
 }
@@ -214,13 +214,13 @@ impl MemPartition {
             return Self {
                 order,
                 small_rows,
-                body: Body::Flat(Arc::new(Flat {
+                body: Body::Flat(Flat {
                     key,
                     deletion: DeletionTime::LIVE,
                     row: None,
                     facts: Default::default(),
                     view: View::default(),
-                })),
+                }),
             };
         }
         Self::new(key, order, small_rows)
@@ -232,23 +232,35 @@ impl MemPartition {
     /// One set of rules for both representations. Returns the change in
     /// [`Self::heap_bytes`].
     pub(crate) fn upsert(&mut self, row: Arc<Row>, schema: &TableSchema) -> Result<isize> {
-        let delta = match &mut self.body {
-            Body::Flat(flat) => return Arc::make_mut(flat).put(row, schema),
-            Body::Small(partition) => upsert_small(partition, row, schema)?,
-            Body::Large(large) => {
-                match merge_partition_level(
-                    &mut large.deletion,
-                    &mut large.static_row,
-                    row,
-                    schema,
-                )? {
-                    Placement::Absorbed(delta) => delta,
-                    Placement::Clustered { row, static_delta } => {
-                        static_delta + large.rows.upsert(row, &self.order, schema)?
+        // Legacy/raw storage clients can supply clustering bytes even with
+        // no declared clustering columns. Promote before merging, preserving
+        // the empty clustering position, deletion marker and held readers.
+        let mut promotion = 0;
+        if !row.clustering.is_empty() {
+            if let Body::Flat(flat) = &self.body {
+                let before = self.heap_bytes();
+                self.body = Body::Small(Arc::new(flat.materialize()));
+                promotion = self.heap_bytes() as isize - before as isize;
+            }
+        }
+        let delta = promotion
+            + match &mut self.body {
+                Body::Flat(flat) => return flat.put(row, schema),
+                Body::Small(partition) => upsert_small(partition, row, schema)?,
+                Body::Large(large) => {
+                    match merge_partition_level(
+                        &mut large.deletion,
+                        &mut large.static_row,
+                        row,
+                        schema,
+                    )? {
+                        Placement::Absorbed(delta) => delta,
+                        Placement::Clustered { row, static_delta } => {
+                            static_delta + large.rows.upsert(row, &self.order, schema)?
+                        }
                     }
                 }
-            }
-        };
+            };
         if self.row_count() > self.small_rows {
             if let Body::Small(_) = self.body {
                 return Ok(delta + self.convert_to_trie(schema)?);
@@ -321,10 +333,25 @@ impl MemPartition {
         }
     }
 
-    /// The flat image is immutable while shared. Take a handle under the
+    /// Copy only the inline metadata and immutable key and row handles under the
     /// index lock so the caller can release it before running a reader.
     pub(super) fn flat_snapshot(&self) -> Option<Self> {
         matches!(self.body, Body::Flat(_)).then(|| self.clone())
+    }
+
+    #[cfg(feature = "skiplist-memtable")]
+    pub(super) fn flat_scan_view(&self) -> Option<Arc<Partition>> {
+        match &self.body {
+            // A scan may borrow an existing point-read view, but retaining a
+            // new one for every visited key makes a streaming scan O(table).
+            Body::Flat(flat) => Some(
+                flat.view
+                    .0
+                    .get()
+                    .map_or_else(|| Arc::new(flat.materialize()), |v| Arc::clone(&v.image)),
+            ),
+            _ => None,
+        }
     }
 
     /// Whether the partition holds no clustered row.
@@ -429,7 +456,7 @@ impl MemPartition {
                         .after
                         .is_none_or(|after| self.order.compare(&row.clustering, after).is_gt())
                     {
-                        rows.push(row.clone());
+                        rows.push(Arc::clone(row));
                     }
                 }
             }
@@ -535,12 +562,7 @@ impl MemPartition {
     /// being built, never per write into an existing one.
     pub(crate) fn heap_bytes(&self) -> usize {
         match &self.body {
-            Body::Flat(flat) => {
-                super::sharded::ARC_HEADER_BYTES
-                    + std::mem::size_of::<Flat>()
-                    + flat.key.key.retained_heap_bytes()
-                    + flat.facts.bytes
-            }
+            Body::Flat(flat) => flat.key.key.retained_heap_bytes() + flat.facts.bytes,
             Body::Small(partition) => estimate_partition_size(partition),
             Body::Large(large) => {
                 std::mem::size_of::<Large>()

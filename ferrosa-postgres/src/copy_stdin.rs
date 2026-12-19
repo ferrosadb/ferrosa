@@ -295,12 +295,17 @@ where
                 break;
             }
             Ok(None) => {
-                let n = stream.read(read_buf).await?;
+                // Read into the same backing storage that take_frame splits.
+                // Bound each poll to the connection's normal receive window.
+                let window = read_buf.len().max(1);
+                if frames.capacity() == frames.len() {
+                    frames.reserve(window);
+                }
+                let n = (&mut *stream).take(window as u64).read_buf(frames).await?;
                 if n == 0 {
                     // The peer vanished mid-COPY. There is nobody left to report to.
                     return Ok(());
                 }
-                frames.extend_from_slice(&read_buf[..n]);
             }
             Err(e) => {
                 failure = Some(query::error_response(
@@ -641,6 +646,10 @@ mod tests {
             .await
             .expect("drive returns");
 
+        assert!(
+            read_buf.iter().all(|&b| b == 0),
+            "COPY used a second socket buffer"
+        );
         // Close our end of the pipe so the read below can reach EOF instead of blocking forever.
         // `drive` has already returned, so everything the server will ever write is buffered.
         drop(server);
@@ -758,7 +767,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "local COPY diagnostic with no client network"]
     fn copy_account_load_probe() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1046,6 +1054,11 @@ mod tests {
                 assert!(total < 65_000, "COPY request-thread allocations: {total}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn copy_cost_fresh_overlay_avoids_per_key_wrappers() {
+        assert_eq!(copy_counts(&crate::mvcc::LOCAL_WRAPPERS).await, [0, 0, 0]);
     }
 
     #[tokio::test]

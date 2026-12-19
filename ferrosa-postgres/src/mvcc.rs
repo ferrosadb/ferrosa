@@ -319,6 +319,8 @@ impl LocalChange {
         before: Option<Row>,
         after: SharedRow,
     ) -> Self {
+        #[cfg(test)]
+        LOCAL_WRAPPERS.set(LOCAL_WRAPPERS.get() + 1);
         Self {
             key: RowKey {
                 table,
@@ -336,35 +338,103 @@ impl LocalChange {
 // None is a tracked absence. The outer Option returned by row() distinguishes
 // it from an untracked key that must fall through to physical storage.
 pub(crate) type SharedRow = Option<Arc<[Value]>>;
-/// Keep one focus per contiguous relation without sorting or buffering.
-fn relation_runs(changes: &[LocalChange]) -> impl Iterator<Item = (RelationId, &[LocalChange])> {
-    changes
-        .chunk_by(|a, b| a.key.table_id == b.key.table_id && a.key.table == b.key.table)
-        .map(|group| {
-            let first = &group[0].key;
-            ((Arc::clone(&first.table), first.table_id), group)
-        })
+
+/// A single-table insert overlay already owns the distinct keys and final
+/// images. Keep it intact for CAS retries. General batches preserve order.
+pub(crate) enum LocalBatch {
+    Ordered(Vec<LocalChange>),
+    Overlay(RelationId, HashMap<Arc<[Value]>, SharedRow>),
 }
 
-// Only distinct, absent keys qualify. Mixed batches, existing versions and
-// prior cluster images need the full baseline protocol.
-fn fresh_relation(state: &State, changes: &[LocalChange], distinct: usize) -> Option<RelationId> {
+#[derive(Clone, Copy)]
+enum Group<'a> {
+    Ordered(&'a [LocalChange]),
+    Overlay(&'a HashMap<Arc<[Value]>, SharedRow>),
+}
+
+struct Image<'a> {
+    key: &'a Arc<[Value]>,
+    before: Option<&'a Arc<[Value]>>,
+    after: &'a SharedRow,
+}
+
+impl<'a> Group<'a> {
+    fn rows(self) -> impl Iterator<Item = Image<'a>> + Clone {
+        let (ordered, overlay) = match self {
+            Self::Ordered(rows) => (rows, None),
+            Self::Overlay(map) => (&[][..], Some(map)),
+        };
+        ordered
+            .iter()
+            .map(|c| Image {
+                key: &c.key.key,
+                before: c.before.as_ref(),
+                after: &c.after,
+            })
+            .chain(overlay.into_iter().flatten().map(|(key, after)| Image {
+                key,
+                before: None,
+                after,
+            }))
+    }
+}
+impl LocalBatch {
+    fn len(&self) -> usize {
+        match self {
+            Self::Ordered(v) => v.len(),
+            Self::Overlay(_, map) => map.len(),
+        }
+    }
+
+    fn groups(&self) -> impl Iterator<Item = (RelationId, Group<'_>)> {
+        let (ordered, overlay) = match self {
+            Self::Ordered(v) => (v.as_slice(), None),
+            Self::Overlay(rel, map) => (&[][..], Some((rel.clone(), Group::Overlay(map)))),
+        };
+        ordered
+            .chunk_by(|a, b| a.key.table_id == b.key.table_id && a.key.table == b.key.table)
+            .map(|g| {
+                let k = &g[0].key;
+                ((k.table.clone(), k.table_id), Group::Ordered(g))
+            })
+            .chain(overlay)
+    }
+
+    fn write_keys(&self) -> HashSet<RowKey> {
+        let mut keys = HashSet::with_capacity(self.len());
+        for ((table, table_id), group) in self.groups() {
+            keys.extend(group.rows().map(|r| RowKey {
+                table: table.clone(),
+                table_id,
+                key: r.key.clone(),
+            }));
+        }
+        keys
+    }
+}
+
+// Absence from BOTH version trees proves that this batch has no newer
+// versions. The proof belongs to this candidate root and is repeated on CAS.
+fn fresh_relation(state: &State, changes: &LocalBatch, distinct: usize) -> Option<RelationId> {
     if changes.len() != distinct {
         return None;
     }
-    let mut runs = relation_runs(changes);
-    let (relation, rows) = runs.next()?;
-    if rows.len() != changes.len() {
+    let mut runs = changes.groups();
+    let (relation, group) = runs.next()?;
+    if runs.next().is_some() {
         return None;
     }
     let existing = state.local.get(&relation);
     let cluster = state.cluster.get(&relation);
-    rows.iter()
+    group
+        .rows()
         .all(|c| {
+            #[cfg(test)]
+            CONFLICT_PROBES.set(CONFLICT_PROBES.get() + 1);
             c.before.is_none()
                 && c.after.is_some()
-                && !existing.is_some_and(|t| t.contains_key(&c.key.key))
-                && !cluster.is_some_and(|t| t.contains_key(&c.key.key))
+                && !existing.is_some_and(|t| t.contains_key(c.key))
+                && !cluster.is_some_and(|t| t.contains_key(c.key))
         })
         .then_some(relation)
 }
@@ -379,19 +449,19 @@ fn pending_absence(state: &State, relation: &RelationId, key: &[Value]) -> bool 
 
 /// Focus mutable paths only when first-touch baselines are actually missing.
 /// Already-versioned writes must not detach a shared snapshot just to look up keys.
-fn reserve_baselines(state: &mut State, relation: RelationId, group: &[LocalChange]) {
+fn reserve_baselines(state: &mut State, relation: RelationId, group: Group<'_>) {
     let existing = state.local.get(&relation);
     let Some(start) = group
-        .iter()
-        .position(|change| !existing.is_some_and(|table| table.contains_key(&change.key.key)))
+        .rows()
+        .position(|change| !existing.is_some_and(|table| table.contains_key(change.key)))
     else {
         return;
     };
     let cluster = state.cluster.get(&relation);
     let table = state.local.entry(relation.clone()).or_default();
     let keys = state.keys.entry(relation.clone()).or_default();
-    for change in &group[start..] {
-        let key = &change.key.key;
+    for change in group.rows().skip(start) {
+        let key = change.key;
         if table.contains_key(key) {
             continue;
         }
@@ -402,7 +472,7 @@ fn reserve_baselines(state: &mut State, relation: RelationId, group: &[LocalChan
         // physical apply fails. Older readers resolve known absence via the head.
         let baseline = LocalVersion {
             xmin: 0,
-            row: change.before.clone(),
+            row: change.before.cloned(),
             baseline_absent: change.before.is_none(),
         };
         if !baseline.baseline_absent {
@@ -581,6 +651,7 @@ thread_local! {
     pub(crate) static AFTER_APPLY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static BEFORE_CAS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static AFTER_LIVENESS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static LOCAL_WRAPPERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CONFLICT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CAS_RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1059,7 +1130,7 @@ impl MvccManager {
         read_tables: &HashSet<String>,
     ) -> Result<(), MvccCommitError> {
         let state = self.state.load();
-        validate_snapshot(&state, snapshot, read_tables)
+        validate_snapshot(&state, snapshot, read_tables, false)
     }
 
     /// An index over physical storage can narrow a statement snapshot only if
@@ -1220,6 +1291,7 @@ impl MvccManager {
     }
 
     /// Reserve scopes and publish before-images before the single storage effect.
+    #[cfg(test)]
     pub(crate) fn commit_local(
         &self,
         snapshot: &MvccSnapshot,
@@ -1227,10 +1299,20 @@ impl MvccManager {
         changes: Vec<LocalChange>,
         apply: impl FnOnce() -> Result<(), ferrosa_common::Error>,
     ) -> Result<u64, MvccCommitError> {
+        self.commit_batch(snapshot, read_tables, LocalBatch::Ordered(changes), apply)
+    }
+
+    /// Reserve scopes and publish before-images before the single storage effect.
+    pub(crate) fn commit_batch(
+        &self,
+        snapshot: &MvccSnapshot,
+        read_tables: &HashSet<String>,
+        changes: LocalBatch,
+        apply: impl FnOnce() -> Result<(), ferrosa_common::Error>,
+    ) -> Result<u64, MvccCommitError> {
         let id = self.next_reservation.fetch_add(1, Ordering::Relaxed);
         // The reservation and every CAS retry reuse the same immutable key bytes.
-        let writes: Arc<HashSet<RowKey>> =
-            Arc::new(changes.iter().map(|change| change.key.clone()).collect());
+        let writes: Arc<HashSet<RowKey>> = Arc::new(changes.write_keys());
         update(&self.state, |state| {
             // Attach dependencies to this candidate root before validation.
             // A retry starts from a new root, and a failed validation retains
@@ -1244,9 +1326,10 @@ impl MvccManager {
             }
             // The read set now includes every write, so this is the only
             // version check needed, including on a CAS retry.
-            validate_snapshot(state, snapshot, read_tables)?;
+            let fresh = fresh_relation(state, &changes, writes.len());
+            validate_snapshot(state, snapshot, read_tables, fresh.is_some())?;
             let request = Reservation {
-                fresh: fresh_relation(state, &changes, writes.len()),
+                fresh,
                 writes: writes.clone(),
                 reads: state.active_snapshots[&snapshot.id].reads.clone(),
                 tables: read_tables
@@ -1271,19 +1354,23 @@ impl MvccManager {
                 return Err(MvccCommitError::SerializationFailure);
             }
             #[cfg(test)]
-            for change in &changes {
-                let reserved = writes.get(&change.key).expect("reserved key");
-                if !Arc::ptr_eq(&reserved.key, &change.key.key) {
-                    DUPLICATE_KEYS.set(DUPLICATE_KEYS.get() + 1);
+            if let LocalBatch::Ordered(changes) = &changes {
+                for change in changes {
+                    let reserved = writes.get(&change.key).expect("reserved key");
+                    if !Arc::ptr_eq(&reserved.key, &change.key.key) {
+                        DUPLICATE_KEYS.set(DUPLICATE_KEYS.get() + 1);
+                    }
                 }
             }
             if let Some(rel) = &request.fresh {
                 let keys = state.keys.entry(rel.clone()).or_default();
-                for change in &changes {
-                    keys.push_back(change.key.key.clone());
+                for (_, group) in changes.groups() {
+                    for change in group.rows() {
+                        keys.push_back(change.key.clone());
+                    }
                 }
             } else {
-                for (relation, group) in relation_runs(&changes) {
+                for (relation, group) in changes.groups() {
                     reserve_baselines(state, relation, group);
                 }
             }
@@ -1303,19 +1390,19 @@ impl MvccManager {
             }
         });
         let seq = update(&self.state, |state| {
-            if !changes.is_empty() {
+            if changes.len() != 0 {
                 state.commit_seq = state.commit_seq.saturating_add(1);
                 // Image collection groups by relation. Focus the persistent map
                 // once per run, preserving mutation order and older snapshot roots.
-                for (relation, group) in relation_runs(&changes) {
+                for (relation, group) in changes.groups() {
                     #[cfg(test)]
                     TABLE_EDITS.set(TABLE_EDITS.get() + 1);
                     let fresh = state.reservations[&id].fresh.is_some();
                     let table = state.local.entry(relation.clone()).or_default();
-                    for change in group {
+                    for change in group.rows() {
                         if fresh {
                             table.insert(
-                                change.key.key.clone(),
+                                change.key.clone(),
                                 LocalVersion {
                                     xmin: state.commit_seq,
                                     row: change.after.clone(),
@@ -1325,7 +1412,7 @@ impl MvccManager {
                             continue;
                         }
                         let version = table
-                            .get_mut(&change.key.key)
+                            .get_mut(change.key)
                             .expect("reservation published the local baseline");
                         // Only the private COW path changes. A delete also gets
                         // a new stamp, so a stale writer conflicts with it.
@@ -1489,7 +1576,7 @@ impl MvccTableView {
                 Some(versions) => versions
                     .range(..=ts)
                     .next_back()
-                    .map(|(_, version)| Some(version.row.clone()))
+                    .map(|(_, version)| Some(version.row.as_ref().map(Arc::clone)))
                     .ok_or(MvccCommitError::SnapshotExpired),
                 None => Ok(None),
             }
@@ -1504,7 +1591,7 @@ impl MvccTableView {
                 if !version.visible_at(&self.snapshot) {
                     return Err(MvccCommitError::SnapshotExpired);
                 }
-                return Ok(Some(version.row.clone()));
+                return Ok(Some(version.row.as_ref().map(Arc::clone)));
             }
             // This root predates a key whose first physical image was absent.
             // Distinguish that known absence from an untracked physical row.
@@ -1779,6 +1866,7 @@ fn validate_snapshot(
     state: &State,
     snapshot: &MvccSnapshot,
     tables: &HashSet<String>,
+    batch_proven_absent: bool,
 ) -> Result<(), MvccCommitError> {
     if snapshot.lifetime.is_expired() {
         return Err(MvccCommitError::SnapshotExpired);
@@ -1787,32 +1875,36 @@ fn validate_snapshot(
         .active_snapshots
         .get(&snapshot.id)
         .ok_or(MvccCommitError::SnapshotExpired)?;
-    if active
-        .reads
-        .iter()
-        .any(|row| row_changed(state, snapshot, row))
-        || tables.iter().any(|table| {
-            state
-                .table_epochs
-                .get(&(
-                    Arc::from(table.as_str()),
-                    active.relations.get(table).copied().unwrap_or_default(),
-                ))
-                .is_some_and(|epoch| *epoch > snapshot.read_ts)
+    // Prior failed batches were moved to points. They, relation reads and
+    // concurrent reservations must still be validated even for fresh inserts.
+    if (if batch_proven_absent {
+        active
+            .reads
+            .points
+            .iter()
+            .any(|r| row_changed(state, snapshot, r))
+    } else {
+        active.reads.iter().any(|r| row_changed(state, snapshot, r))
+    }) || tables.iter().any(|table| {
+        state
+            .table_epochs
+            .get(&(
+                Arc::from(table.as_str()),
+                active.relations.get(table).copied().unwrap_or_default(),
+            ))
+            .is_some_and(|epoch| *epoch > snapshot.read_ts)
+    }) || state.reservations.values().any(|other| {
+        other.writes.iter().any(|row| {
+            active.reads.contains(row)
+                || (tables.contains(row.table.as_ref())
+                    && active
+                        .relations
+                        .get(row.table.as_ref())
+                        .copied()
+                        .unwrap_or_default()
+                        == row.table_id)
         })
-        || state.reservations.values().any(|other| {
-            other.writes.iter().any(|row| {
-                active.reads.contains(row)
-                    || (tables.contains(row.table.as_ref())
-                        && active
-                            .relations
-                            .get(row.table.as_ref())
-                            .copied()
-                            .unwrap_or_default()
-                            == row.table_id)
-            })
-        })
-    {
+    }) {
         return Err(MvccCommitError::SerializationFailure);
     }
     Ok(())
@@ -2961,6 +3053,64 @@ pub(crate) mod tests {
         ));
     }
 
+    fn overlay_for(key: i64) -> LocalBatch {
+        LocalBatch::Overlay(
+            (Arc::from("public.items"), uuid::Uuid::nil()),
+            HashMap::from([(Arc::<[Value]>::from([Value::Int(key)]), shared_image("new"))]),
+        )
+    }
+
+    #[test]
+    fn fresh_overlay_still_checks_prior_point_reads_and_failed_batches() {
+        for failed_apply in [false, true] {
+            let m = MvccManager::default();
+            let stale = m.snapshot();
+            if failed_apply {
+                let result = m.commit_batch(&stale, &HashSet::new(), overlay_for(1), || {
+                    Err(ferrosa_common::Error::InvalidData("injected".into()))
+                });
+                assert!(matches!(result, Err(MvccCommitError::Storage(_))));
+            } else {
+                m.record_point_read(
+                    &stale,
+                    RowKey {
+                        table: Arc::from("public.items"),
+                        table_id: uuid::Uuid::nil(),
+                        key: Arc::from([Value::Int(1)]),
+                    },
+                );
+            }
+            m.commit_batch(&m.snapshot(), &HashSet::new(), overlay_for(1), || Ok(()))
+                .unwrap();
+            let result = m.commit_batch(&stale, &HashSet::new(), overlay_for(2), || {
+                panic!("stale writer reached apply")
+            });
+            assert!(matches!(result, Err(MvccCommitError::SerializationFailure)));
+        }
+    }
+
+    #[test]
+    fn fresh_overlay_hides_inflight_inserts_and_refuses_competing_writer() {
+        let m = MvccManager::default();
+        let old = m.snapshot();
+        let observe = |snap: &MvccSnapshot| {
+            m.table_view(snap, "public.items", uuid::Uuid::nil())
+                .row(&[Value::Int(7)])
+                .unwrap()
+        };
+        m.commit_batch(&m.snapshot(), &HashSet::new(), overlay_for(7), || {
+            assert_eq!(observe(&old), Some(None));
+            let other = m.commit_batch(&m.snapshot(), &HashSet::new(), overlay_for(7), || {
+                panic!("duplicate writer reached apply")
+            });
+            assert!(matches!(other, Err(MvccCommitError::SerializationFailure)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(observe(&old), Some(None));
+        assert_eq!(observe(&m.snapshot()), Some(shared_image("new")));
+    }
+
     #[test]
     fn one_validation_per_reserved_key_and_one_atomic_reservation() {
         let m = MvccManager::default();
@@ -3131,7 +3281,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "diagnostic: 100 x 1000 keys, no I/O or statement decoding"]
     fn mvcc_commit_batch_probe() {
         let m = MvccManager::default();
         let old = m.snapshot();

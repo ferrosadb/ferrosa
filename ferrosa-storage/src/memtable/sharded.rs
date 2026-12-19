@@ -150,6 +150,17 @@ impl ShardedBTreeMemtable {
         key: &DecoratedKey,
         read: impl FnOnce(&MemPartition) -> R,
     ) -> Result<Option<R>> {
+        self.read_slot(key, true, read)
+    }
+
+    // A whole-partition get must publish its lazy image on the resident
+    // slot. Other flat reads can release the guard before invoking the reader.
+    fn read_slot<R>(
+        &self,
+        key: &DecoratedKey,
+        snapshot: bool,
+        read: impl FnOnce(&MemPartition) -> R,
+    ) -> Result<Option<R>> {
         let lock = &self.shards[self.shard_index(key)];
         let scoped = ferrosa_common::read_scope::active();
         let guard = if !scoped || ferrosa_common::read_scope::waits_for_locks() {
@@ -167,7 +178,7 @@ impl ShardedBTreeMemtable {
         if scoped {
             ferrosa_common::read_scope::check_memtable_rows(part.row_count())?;
         }
-        if let Some(snapshot) = part.flat_snapshot() {
+        if let Some(snapshot) = snapshot.then(|| part.flat_snapshot()).flatten() {
             drop(guard);
             return Ok(Some(read(&snapshot)));
         }
@@ -294,7 +305,7 @@ impl Memtable for ShardedBTreeMemtable {
     }
 
     fn get(&self, key: &DecoratedKey) -> Result<Option<Arc<Partition>>> {
-        self.read_partition(key, |p| p.partition(&self.size))
+        self.read_slot(key, false, |p| p.partition(&self.size))
     }
 
     fn partition_deletion(&self, key: &DecoratedKey) -> Result<Option<DeletionTime>> {

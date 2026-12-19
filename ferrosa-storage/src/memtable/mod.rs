@@ -24,6 +24,8 @@ pub mod mem_index;
 mod mem_partition;
 pub use mem_partition::{DEFAULT_SMALL_PARTITION_ROWS, SMALL_PARTITION_ROWS_RANGE};
 #[cfg(feature = "skiplist-memtable")]
+mod partition_trie;
+#[cfg(feature = "skiplist-memtable")]
 mod point_index;
 mod row_trie;
 pub mod sharded;

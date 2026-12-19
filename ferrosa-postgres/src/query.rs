@@ -2739,6 +2739,20 @@ fn commit_checked<S: crate::txn_write_set::PgWriteSource, E: From<MvccCommitErro
     mvcc.validate_relations(schema, snapshot)?;
     let tables = collect_images(engine, schema, &source, false)?;
     validate(&tables)?;
+    let batch = local_batch(mvcc, snapshot, tables)?;
+    Ok(mvcc.commit_batch(snapshot, read_tables, batch, || {
+        engine.write_atomic_batch(source)
+    })?)
+}
+
+/// Preserve the row map across validation and publication when there are
+/// no before-images. Existing rows still need the ordered baseline protocol.
+fn local_batch(
+    mvcc: &crate::mvcc::MvccManager,
+    snapshot: &crate::mvcc::MvccSnapshot,
+    tables: std::collections::HashMap<TableKey, LocalImages>,
+) -> Result<crate::mvcc::LocalBatch, MvccCommitError> {
+    let single = tables.len() == 1;
     let mut changes = Vec::new();
     for ((keyspace, table), mut images) in tables {
         if images.after.is_empty() {
@@ -2747,6 +2761,9 @@ fn commit_checked<S: crate::txn_write_set::PgWriteSource, E: From<MvccCommitErro
         let name: Arc<str> = format!("{keyspace}.{table}").into();
         let id = images.codec.table_id;
         mvcc.bind_relation(snapshot, &name, id)?;
+        if single && images.before.is_empty() {
+            return Ok(crate::mvcc::LocalBatch::Overlay((name, id), images.after));
+        }
         changes.reserve(images.after.len());
         for (key, after) in images.after {
             let before = images.before.remove(&key);
@@ -2759,14 +2776,7 @@ fn commit_checked<S: crate::txn_write_set::PgWriteSource, E: From<MvccCommitErro
             ));
         }
     }
-    Ok(mvcc.commit_local(snapshot, read_tables, changes, || {
-        // The durable apply reads the write-set as a STREAM: a staged, spilled
-        // write-set is decoded one mutation at a time, so the apply never
-        // re-materializes the whole set. The source's residency is its own
-        // tunable staging buffer.
-        engine.write_atomic_batch(source)?;
-        Ok(())
-    })?)
+    Ok(crate::mvcc::LocalBatch::Ordered(changes))
 }
 
 #[cfg(test)]
