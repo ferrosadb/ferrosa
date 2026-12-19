@@ -30,8 +30,12 @@ tutorials=( */*.adoc )
 (( ${#tutorials[@]} > 0 )) || exit 1
 for guide in "${tutorials[@]}"; do
   dir=${guide%/*}
-  [[ "$guide" == "$dir/$dir.adoc" ]] || { echo "::error::No runner for $guide"; exit 1; }
   name=$(basename "$dir")
+  # Search is seven guides in one directory, driven by the nmbrs job
+  # (`bench/nmbrs/elastic/tutorials.py`), which starts its own node and needs
+  # no CQL fixture here.
+  [ "$name" = "search" ] && continue
+  [[ "$guide" == "$dir/$dir.adoc" ]] || { echo "::error::No runner for $guide"; exit 1; }
   [ "$name" = "theme" ] && continue
   [ "$name" = "cluster-setup" ] && continue
   [ "$name" = "cluster-scaling" ] && continue
