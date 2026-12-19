@@ -1470,6 +1470,7 @@ jobs:
                 # The image ships Flight off; the examples include one for it.
                 FERROSA_GRAPH_BIND: "0.0.0.0:7474"
                 FERROSA_POSTGRES_BIND: "0.0.0.0:5432"
+                FERROSA_SEARCH_ENABLED: "true"
                 FERROSA_FLIGHT_BIND: "0.0.0.0:8815"
                 FERROSA_FLIGHT_ENABLED: "true"
                 FERROSA_HOST_ID: "11111111-1111-1111-1111-111111111111"

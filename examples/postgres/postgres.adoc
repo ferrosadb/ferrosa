@@ -1,4 +1,4 @@
-= Load and query sensor readings with PostgreSQL
+= Nine SQL Examples with PostgreSQL
 :toc: left
 :toclevels: 3
 :stylesheet: ../theme/ferrosa.css
@@ -8,7 +8,7 @@
 :docinfo: shared
 :nofooter:
 
-Load three readings from a CSV file, correct one value and check what survives a rollback.
+Load three sensor readings, then run these examples in order. The first seven read the same data. The last two change it.
 
 == Connect
 
@@ -41,7 +41,6 @@ include::readings.csv[]
 [source,bash]
 ----
 psql -X -v ON_ERROR_STOP=1 -c "$(cat copy.sql)" < readings.csv
-psql -X -v ON_ERROR_STOP=1 -f query.sql
 ----
 
 The client sends the file through the connection. The server needs no access to your filesystem.
@@ -49,6 +48,20 @@ The client sends the file through the connection. The server needs no access to 
 [source,sql]
 ----
 include::copy.sql[]
+----
+
+[[aggregate]]
+== 1. Count samples and find the peak
+
+Group readings by sensor. Each sensor contributes one result row.
+
+[source,bash]
+----
+psql -X -v ON_ERROR_STOP=1 -f query.sql
+----
+
+[source,sql]
+----
 include::query.sql[]
 ----
 
@@ -61,7 +74,98 @@ Expect two samples from the east sensor and one from the west.
  west   |       1 |    9
 ----
 
-== Correct a reading
+[[filter]]
+== 2. Filter a range
+
+Both ends of `BETWEEN` are inclusive. Readings 1 and 2 match because their values are 10 and 14.
+
+[source,bash]
+----
+psql -X -v ON_ERROR_STOP=1 -f filter.sql
+----
+
+[source,sql]
+----
+include::filter.sql[]
+----
+
+[[top]]
+== 3. Find the two highest readings
+
+Sort by value first. The ID breaks ties. The two highest values are 14 and 10, both from the east sensor.
+
+[source,bash]
+----
+psql -X -v ON_ERROR_STOP=1 -f top.sql
+----
+
+[source,sql]
+----
+include::top.sql[]
+----
+
+[[band]]
+== 4. Label readings with CASE
+
+Use a threshold of 14 to flag a high reading. Only reading 2 qualifies.
+
+[source,bash]
+----
+psql -X -v ON_ERROR_STOP=1 -f band.sql
+----
+
+[source,sql]
+----
+include::band.sql[]
+----
+
+[[groups]]
+== 5. Filter groups with HAVING
+
+`WHERE` filters input rows. `HAVING` filters groups after counting. Only the east sensor has more than one sample.
+
+[source,bash]
+----
+psql -X -v ON_ERROR_STOP=1 -f groups.sql
+----
+
+[source,sql]
+----
+include::groups.sql[]
+----
+
+[[average]]
+== 6. Find readings above the average
+
+The subquery computes the average across all three readings. Only reading 2 exceeds it.
+
+[source,bash]
+----
+psql -X -v ON_ERROR_STOP=1 -f average.sql
+----
+
+[source,sql]
+----
+include::average.sql[]
+----
+
+[[join]]
+== 7. Join readings to stations
+
+Look up each sensor in a second table. Readings 1 and 2 come from Boston. Reading 3 comes from Reno.
+
+[source,bash]
+----
+psql -X -v ON_ERROR_STOP=1 -f join.sql
+----
+
+[source,sql]
+----
+include::join.sql[]
+----
+
+[[upsert]]
+== 8. Correct a reading with ON CONFLICT
 
 [source,bash]
 ----
@@ -75,7 +179,8 @@ include::upsert.sql[]
 
 The primary key already exists. The statement returns ID 2 and its new value, 15.
 
-== Check rollback
+[[rollback]]
+== 9. Check rollback
 
 [source,bash]
 ----

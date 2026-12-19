@@ -27,5 +27,11 @@ check_rows() {
   fi
 }
 check_rows query.sql $'east|2|14\nwest|1|9'
+check_rows filter.sql $'1|east\n2|east'
+check_rows top.sql $'east|14\neast|10'
+check_rows band.sql $'1|normal\n2|high\n3|normal'
+check_rows groups.sql 'east|2'
+check_rows average.sql '2|14'
+check_rows join.sql $'1|Boston\n2|Boston\n3|Reno'
 check_rows upsert.sql '2|15'
 check_rows rollback.sql $'20\n15'

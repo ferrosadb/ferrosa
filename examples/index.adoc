@@ -10,15 +10,20 @@ Choose a workload and run the queries against Ferrosa. For the Docker tutorials,
 
 == Getting Started
 
-link:postgres.html[*PostgreSQL: Load and Query Sensor Readings*]::
-Stream a CSV file, aggregate readings, update a row by primary key and verify a rollback.
-
 link:cluster-setup.html[*3-Node Cluster Setup*]::
 Install Docker and launch a production-like Ferrosa cluster in 5 minutes.
  The directory also includes `docker-compose.mixed-clients.yml` for deployments that need host/public CQL addresses and separate in-network/internal addresses from the same cluster.
 
 link:cluster-scaling.html[*Cluster Scaling: Development to Production*] _New!_::
 Add two nodes and verify the same event table through each connection.
+
+== PostgreSQL
+
+link:postgres.html[*Nine SQL Examples*]::
+Load a CSV file, filter and rank rows, group samples, join tables, run a subquery and check how an update rolls back.
+
+link:sql-cql-search.html[*One Reading Across SQL, CQL and Search*]::
+Insert a row through PostgreSQL, read it through CQL and index it for an Elasticsearch HTTP query.
 
 == Data-Intensive Workloads
 

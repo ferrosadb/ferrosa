@@ -38,7 +38,7 @@ for guide in "${tutorials[@]}"; do
   echo ""
   echo "=== $name ==="
 
-  [[ -s "$dir/schema.cql" || ( "$name" = postgres && -s "$dir/smoke-test.sh" ) ]] || { echo "::error::No executable fixture for $guide"; exit 1; }
+  [[ -s "$dir/schema.cql" || ( ("$name" = postgres || "$name" = sql-cql-search) && -s "$dir/smoke-test.sh" ) ]] || { echo "::error::No executable fixture for $guide"; exit 1; }
   ok=true
   for f in schema.cql data.cql queries.cql; do
     if [ -f "$dir/$f" ]; then
@@ -51,11 +51,11 @@ for guide in "${tutorials[@]}"; do
     fi
   done
 
-  if [ "$name" = postgres ]; then
+  if [[ "$name" = postgres || "$name" = sql-cql-search ]]; then
     PGPASSWORD=$(openssl rand -hex 24)
     if [[ -n "${GITHUB_ACTIONS:-}" ]]; then echo "::add-mask::$PGPASSWORD"; fi
-    export PGUSER=example_writer PGHOST=127.0.0.1 PGPORT="$pgport" PGDATABASE=ferrosa PGPASSWORD
-    cqlsh 127.0.0.1 "$port" -e "CREATE ROLE example_writer WITH PASSWORD = '$PGPASSWORD' AND LOGIN = true; GRANT ALL PERMISSIONS ON KEYSPACE public TO example_writer" || ok=false
+    export PGUSER="example_${name//-/_}" PGHOST=127.0.0.1 PGPORT="$pgport" PGDATABASE=ferrosa PGPASSWORD
+    cqlsh 127.0.0.1 "$port" -e "CREATE ROLE $PGUSER WITH PASSWORD = '$PGPASSWORD' AND LOGIN = true; GRANT ALL PERMISSIONS ON KEYSPACE public TO $PGUSER" || ok=false
   fi
   if [ -f "$dir/cypher-queries.sh" ]; then
     FERROSA_GRAPH_HOST=127.0.0.1 bash "$dir/cypher-queries.sh" || ok=false
