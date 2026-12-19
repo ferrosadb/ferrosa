@@ -5510,8 +5510,7 @@ impl CandidateContext<'_> {
         crate::storage_provider::staged_overlay(
             self.engine,
             self.schema,
-            self.ks,
-            self.table,
+            (self.ks, self.table),
             &mut overlay,
             &pending,
             view.as_ref(),
@@ -7659,8 +7658,7 @@ pub(crate) async fn load_catalog_with_mvcc(
             crate::storage_provider::staged_overlay(
                 engine,
                 schema,
-                keyspace,
-                &table_ref.table,
+                (keyspace, &table_ref.table),
                 &mut overlay,
                 writes,
                 view.as_ref(),

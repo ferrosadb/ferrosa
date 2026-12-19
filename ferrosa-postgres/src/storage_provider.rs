@@ -1343,8 +1343,7 @@ pub(crate) fn apply_pending_writes(
 pub(crate) fn staged_overlay(
     engine: &StorageEngine,
     schema: &Schema,
-    keyspace: &str,
-    table: &str,
+    (keyspace, table): (&str, &str),
     overlay: &mut std::collections::HashMap<Vec<Value>, Option<Row>>,
     writes: &[crate::mvcc::PgWrite],
     view: Option<&crate::mvcc::MvccTableView>,
