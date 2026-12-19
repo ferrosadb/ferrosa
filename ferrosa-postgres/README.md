@@ -34,6 +34,14 @@ appropriate value. In cluster mode [Accord access](src/accord_access.rs) handles
 distributed ordering. Keeping a local version readable and deciding where a
 commit fits among other commits are separate parts of the transaction.
 
+A driver that prepares statements server-side closes them with `DEALLOCATE
+<name>` or `DEALLOCATE ALL` (psycopg 3 does this on older libpq). Follow the
+[prepared-statement store](src/extended.rs) `Session::on_deallocate`: one name
+answers the `DEALLOCATE` tag, an unregistered name is `26000`
+`invalid_sql_statement_name` (and aborts the transaction block if one is open),
+and `ALL` clears the connection's registry. It is session state, so it is
+allowed inside a transaction block and is not undone by `ROLLBACK`.
+
 ## Why a bulk load needs disk space before commit
 
 A client sends rows with `COPY FROM STDIN`. Parsing a row cannot make it

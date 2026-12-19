@@ -65,6 +65,9 @@ pub enum Statement {
     Show { name: String },
     /// `RESET <name>` (`RESET ALL` carries name `ALL`).
     Reset { name: String },
+    /// `DEALLOCATE [PREPARE] { <name> | ALL }`. `None` is `ALL`: every prepared
+    /// statement on this connection.
+    Deallocate { name: Option<String> },
     /// `INSERT INTO t [(cols)] VALUES (...)`. Boxed for size parity with `Select`.
     Insert(Box<InsertStmt>),
     /// `UPDATE t SET ... WHERE ...`. Boxed for size parity with `Select`.

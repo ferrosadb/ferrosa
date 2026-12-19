@@ -1281,6 +1281,17 @@ async fn execute_simple_inner<O: ReplySink>(
                 tag: "ROLLBACK".to_string(),
             }])
         }
+        // DEALLOCATE is session state: it drops prepared statements from this
+        // connection's registry, so no storage or permission check applies. A
+        // missing name is an error that aborts the transaction block, exactly
+        // as it would in PostgreSQL.
+        ferrosa_sql::Statement::Deallocate { name } => {
+            let message = session.on_deallocate(name.as_deref());
+            if matches!(message, BackendMessage::ErrorResponse { .. }) {
+                session.mark_txn_failed();
+            }
+            Ok(vec![message])
+        }
         // Advisory locks belong to the session, not the transaction.
         ferrosa_sql::Statement::AdvisoryLock(call) => {
             let msgs = crate::advisory::execute(ctx, session, &call, &[], &[], true).await;

@@ -2142,7 +2142,8 @@ pub(crate) fn is_utility(stmt: &Statement) -> bool {
         | Statement::CopyFromStdin(_)
         | Statement::Truncate(_)
         | Statement::Vacuum(_)
-        | Statement::Analyze(_) => false,
+        | Statement::Analyze(_)
+        | Statement::Deallocate { .. } => false,
     }
 }
 
@@ -2235,6 +2236,12 @@ async fn execute_statement(
                 "session settings require a connection",
             )]
         }
+        // DEALLOCATE drops prepared statements from the connection's registry,
+        // which exists only on the session path.
+        Statement::Deallocate { .. } => vec![error_response(
+            "0A000",
+            "DEALLOCATE requires a session; this path has no prepared-statement registry",
+        )],
         // DDL (T-132a): through the same schema-change path CQL DDL uses — applied now in
         // autocommit, buffered until COMMIT inside a transaction block (`ddl_txn`).
         stmt @ (Statement::CreateTable(_)
