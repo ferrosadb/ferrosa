@@ -1115,6 +1115,27 @@ async fn disk_fail_no_phantom_commits() {
     // applied this transaction) must each hold exactly one committed txn for the
     // key, and that txn must have reached the Applied phase (durable write).
     let healed_txn = driver2.txn_id();
+    // The coordinator counts itself plus one remote at RF=3. Require that
+    // remote immediately. The other Apply RPC continues after quorum returns.
+    let applied = || {
+        [&node_b, &node_c]
+            .into_iter()
+            .filter(|node| {
+                node.accord_state
+                    .lock()
+                    .get_state(&healed_txn)
+                    .is_some_and(|state| state.phase == TxnPhase::Applied)
+            })
+            .count()
+    };
+    assert!(applied() >= 1, "no durable remote apply at quorum return");
+    tokio::time::timeout(TXN_TIMEOUT, async {
+        while applied() != 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("both healed replicas must converge to Applied");
     for (name, node) in [("b", &node_b), ("c", &node_c)] {
         let sm = node.accord_state.lock();
         assert_eq!(

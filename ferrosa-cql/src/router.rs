@@ -698,6 +698,17 @@ fn safe_partition_key_filter_row_limit(
     table_meta: &TableMetadata,
     count_only_select: bool,
 ) -> Option<usize> {
+    if s.ann_of.is_some() {
+        return None;
+    }
+    partition_prefix_limit(s, table_meta, count_only_select)
+}
+
+fn partition_prefix_limit(
+    s: &SelectStatement,
+    table_meta: &TableMetadata,
+    count_only_select: bool,
+) -> Option<usize> {
     if count_only_select || !s.order_by.is_empty() {
         return None;
     }
@@ -893,6 +904,84 @@ struct BoundedPartitionReadContext<'a> {
     paging: &'a crate::paging::PagingParams,
     consistency: ConsistencyLevel,
     strategy: &'a ferrosa_cluster::ring::strategy::ReplicationStrategy,
+}
+
+// Stable page-wise top-k. A pruning step may discard a row only after
+// comparing its distance. Equal scores retain the original clustering order.
+async fn ranked_partition(
+    read: BoundedPartitionReadContext<'_>,
+    layout: PartitionRowContext<'_>,
+    select: &SelectStatement,
+    metric: ferrosa_index::DistanceMetric,
+    limit: usize,
+) -> Result<Vec<Vec<Option<CqlValue>>>, CqlError> {
+    let (col, query) = select
+        .ann_of
+        .as_ref()
+        .ok_or_else(|| CqlError::Invalid("expected ANN ordering".into()))?;
+    let mut best = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    let width = limit.max(128);
+    loop {
+        let page = match &after {
+            None => {
+                read.write_path
+                    .pk_read_limited_rows(
+                        read.table_id,
+                        read.key,
+                        read.consistency,
+                        read.strategy,
+                        width,
+                    )
+                    .await?
+            }
+            Some(cursor) => {
+                read.write_path
+                    .pk_read_limited_rows_from(
+                        read.table_id,
+                        read.key,
+                        cursor,
+                        read.consistency,
+                        read.strategy,
+                        width,
+                    )
+                    .await?
+            }
+        };
+        let Some(partition) = page else { break };
+        let Some(last) = partition.rows.last() else {
+            break;
+        };
+        if after.as_ref().is_some_and(|prev| prev == &last.clustering) {
+            return Err(CqlError::ServerError(
+                "ANN partition cursor did not advance".into(),
+            ));
+        }
+        after = Some(last.clustering.clone());
+        best.extend(decode_keyed_rows(
+            &partition,
+            &select.columns,
+            layout.all_col_names,
+            layout.all_col_types,
+            layout.pk_indices,
+            layout.ck_indices,
+            layout.storage_to_table,
+        )?);
+        apply_ann_of_ordering(
+            metric,
+            &mut best,
+            col,
+            query,
+            layout.all_col_names,
+            layout.all_col_types,
+        )?;
+        best.truncate(limit);
+        if partition.rows.len() < width {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(best)
 }
 
 /// Read one page from a single partition using its token replica set and an
@@ -8496,9 +8585,51 @@ async fn route_select_user_table_inner(
             extract_clustering_key_values(&s.where_clauses, table_meta, ks, &state.schema)?
                 .map(|values| bridge::build_clustering_key(&values))
         };
-        let partitions: Vec<ferrosa_sstable::types::Partition> = if let Some(clustering) =
-            exact_clustering
-        {
+        let mut pk_rows = Vec::new();
+        let ranked_limit = s
+            .ann_of
+            .as_ref()
+            .and_then(|_| partition_prefix_limit(s, table_meta, count_only_select))
+            .filter(|_| {
+                !s.distinct
+                    && s.geo_predicates.is_empty()
+                    && s.geo_nearest.is_none()
+                    && !table_meta.clustering_key.is_empty()
+                    && !table_meta
+                        .columns
+                        .values()
+                        .any(|c| c.kind == ColumnKind::Static)
+                    && s.columns
+                        .iter()
+                        .all(|c| matches!(c, SelectColumn::Column(_) | SelectColumn::Star))
+            });
+        let partitions: Vec<ferrosa_sstable::types::Partition> = if let Some(limit) = ranked_limit {
+            let write_path = state.write_path.load();
+            pk_rows = ranked_partition(
+                BoundedPartitionReadContext {
+                    write_path: &write_path,
+                    table_id: &table_id,
+                    key: &decorated_key,
+                    paging: &ctx.paging,
+                    consistency: ctx.consistency,
+                    strategy: &read_strategy,
+                },
+                PartitionRowContext {
+                    all_col_names: &all_col_names,
+                    all_col_types: &all_col_types,
+                    pk_indices: &pk_indices,
+                    ck_indices: &ck_indices,
+                    storage_to_table: &storage_to_table,
+                    clustering_order: &clustering_order,
+                },
+                s,
+                ann_index.map_or(ferrosa_index::DistanceMetric::L2, |(_, m)| m),
+                limit,
+            )
+            .await?;
+            order_by_already_sorted = true;
+            Vec::new()
+        } else if let Some(clustering) = exact_clustering {
             state
                 .write_path
                 .load()
@@ -8616,7 +8747,6 @@ async fn route_select_user_table_inner(
         };
         let mut partitions = partitions;
         clustering_order.order_partitions(&mut partitions);
-        let mut pk_rows = Vec::new();
         for partition in &partitions {
             pk_rows.extend(decode_keyed_rows(
                 partition,
@@ -37276,6 +37406,50 @@ mod tests {
             "ANN scoped to tenant-a/session-1 must return its own row (id 1), not the closer \
              cross-partition row (id 2): got {ids:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn ann_limit_ranks_beyond_first_clustering_row() {
+        let (state, _dir) = setup();
+        let ctx = RequestContext {
+            auth: &dev_auth(),
+            current_keyspace: &None,
+            consistency: ConsistencyLevel::One,
+            serial_consistency: None,
+            paging: crate::paging::PagingParams::default(),
+            client_address: String::new(),
+            protocol_version: 4,
+        };
+
+        for cql in [
+            "CREATE KEYSPACE annscope WITH REPLICATION = {'class': 'SimpleStrategy', 'replication_factor': '1'}",
+            "CREATE TABLE annscope.entities (tenant text, session text, id int, embedding vector<float, 3>, PRIMARY KEY ((tenant, session), id))",
+            "INSERT INTO annscope.entities (tenant, session, id, embedding) VALUES ('tenant-a', 'session-1', 3, [0.95, 0.05, 0.0])",
+            "INSERT INTO annscope.entities (tenant, session, id, embedding) VALUES ('tenant-a', 'session-1', 1, [0.0, 1.0, 0.0])",
+            "INSERT INTO annscope.entities (tenant, session, id, embedding) VALUES ('tenant-b', 'session-1', 2, [1.0, 0.0, 0.0])",
+        ] {
+            route(&state, &ctx, crate::parser::parse(cql).unwrap())
+                .await
+                .unwrap_or_else(|e| panic!("{cql}: {e:?}"));
+        }
+
+        for i in 4..=134 {
+            let cql=format!("INSERT INTO annscope.entities (tenant, session, id, embedding) VALUES ('tenant-a', 'session-1', {i}, [0.0, 0.0, 1.0])");
+            route(&state, &ctx, crate::parser::parse(&cql).unwrap())
+                .await
+                .unwrap();
+        }
+        route(&state,&ctx,crate::parser::parse("INSERT INTO annscope.entities (tenant, session, id, embedding) VALUES ('tenant-a', 'session-1', 135, [1.0, 0.0, 0.0])").unwrap()).await.unwrap();
+        let stmt = crate::parser::parse(
+            "SELECT id FROM annscope.entities WHERE tenant = 'tenant-a' AND session = 'session-1' \
+             ORDER BY embedding ANN OF [1.0, 0.0, 0.0] LIMIT 2",
+        )
+        .unwrap();
+        let ids = match route(&state, &ctx, stmt).await.unwrap() {
+            RouteResult::Result(b) => extract_int_column_values(&b, "id"),
+            _ => panic!("expected Result"),
+        };
+        assert_eq!(ids, vec![135, 3]);
     }
 
     // ── CREATE INDEX … USING 'vector' WITH OPTIONS={'method': …} ──────
