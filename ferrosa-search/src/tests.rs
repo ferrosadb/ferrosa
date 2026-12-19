@@ -1323,3 +1323,76 @@ fn elastic_edge_constant_scores_and_empty_tokens() {
         }
     }
 }
+
+#[test]
+fn example_multivalue_text_preserves_boundaries_and_tags() {
+    let mut cat = library();
+    let p = Params::new();
+    cat.dispatch(
+        "PUT",
+        "/library/_mapping",
+        &p,
+        br#"{"properties":{"tags":{"type":"keyword"}}}"#,
+    )
+    .unwrap();
+    cat.dispatch(
+        "PUT",
+        "/library/_doc/r",
+        &p,
+        br#"{"name":["green","peas"],"tags":["vegan","quick","quick"],"steps":[null,"simmer"]}"#,
+    )
+    .unwrap();
+    let index = &cat.indexes["library"];
+    for (q, total) in [
+        (
+            json!({"match":{"name":{"query":"green peas","operator":"and"}}}),
+            1,
+        ),
+        (json!({"match_phrase":{"name":"green peas"}}), 0),
+        (json!({"term":{"tags":"vegan"}}), 1),
+        (json!({"match":{"steps":"simmer"}}), 1),
+    ] {
+        let (_, r) = index
+            .search("library", json!({"query":q}), &p, false)
+            .unwrap();
+        assert_eq!(r["hits"]["total"]["value"], total, "{q}");
+    }
+    let (_, r) = index
+        .search(
+            "library",
+            json!({"aggs":{"by_tag":{"terms":{"field":"tags"}}}}),
+            &p,
+            false,
+        )
+        .unwrap();
+    assert_eq!(r["aggregations"]["by_tag"]["buckets"][0]["doc_count"], 1);
+    assert!(index
+        .search("library", json!({"sort":[{"tags":"asc"}]}), &p, false)
+        .is_err());
+    let (_, r) = index
+        .search(
+            "library",
+            json!({"query":{"range":{"tags":{"gte":"v","lt":"w"}}}}),
+            &p,
+            false,
+        )
+        .unwrap();
+    assert_eq!(r["hits"]["total"]["value"], 1);
+    assert!(cat
+        .dispatch("PUT", "/library/_doc/r", &p, br#"{"tags":["ok",1]}"#)
+        .is_err());
+}
+
+#[test]
+fn example_log_query_disjunction_includes_either_branch() {
+    let index = books();
+    let (_, r) = index
+        .search(
+            "books",
+            json!({"query":{"query_string":{"query":"one OR name:two"}}}),
+            &Params::new(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(r["hits"]["total"]["value"], 3);
+}

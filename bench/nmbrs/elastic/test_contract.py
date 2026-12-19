@@ -15,6 +15,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+import examples
 import behavior
 import contract as api
 
@@ -22,12 +23,21 @@ import contract as api
 class Contract(unittest.TestCase):
     def test_native_workloads(self):
         with tempfile.TemporaryDirectory() as directory:
-            for reference in (api.REFERENCE, behavior.REFERENCE):
+            for reference in (api.REFERENCE, behavior.REFERENCE, examples.REFERENCE):
                 path = Path(directory) / reference.with_suffix(".yaml").name
                 api.workload(path, f"{reference.stem}-results.jsonl", 19219, reference)
                 self.assertEqual(
                     path.read_bytes(), reference.with_suffix(".yaml").read_bytes()
                 )
+
+    def test_example_requests(self):
+        rows = list(api.cases(examples.REFERENCE))
+        self.assertEqual(len({r["id"] for r in rows}), 38)
+        for row, (op, method, uri, data) in zip(rows, examples.requests(), strict=True):
+            self.assertEqual((row["id"], row["method"], row["uri"]), (op, method, uri))
+            self.assertEqual(
+                row.get("body"), api.compact(data) if data is not None else None
+            )
 
     def test_query_inventory(self):
         rows = list(api.cases(behavior.REFERENCE))

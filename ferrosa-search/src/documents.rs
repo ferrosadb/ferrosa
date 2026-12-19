@@ -69,9 +69,22 @@ impl Meta {
     fn additions<'a>(&self, source: &'a V) -> Result<Vec<(&'a str, &'static str)>> {
         let mut additions = Vec::new();
         for (field, value) in object(source)? {
-            if value.is_null() {
+            let value = if let Some(items) = value.as_array() {
+                let mut values = items.iter().filter(|v| !v.is_null());
+                let Some(first) = values.next() else { continue };
+                if !first.is_string() || values.any(|v| !v.is_string()) {
+                    return Err(error(
+                        400,
+                        "document_parsing_exception",
+                        "expected an array of strings",
+                    ));
+                }
+                first
+            } else if value.is_null() {
                 continue;
-            }
+            } else {
+                value
+            };
             let mapped = self.mapping["properties"][field]["type"].as_str();
             if mapped.is_none() {
                 if self.mapping["dynamic"] == "strict" {

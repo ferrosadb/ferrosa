@@ -77,6 +77,20 @@ wildcard queries support ASCII case folding with `case_insensitive`.
 Backslashes quote wildcard characters. The [regression workload](../bench/nmbrs/README.md#query-regressions)
 checks these rules against Elasticsearch 8.19.0.
 
+## Searching a recipe
+
+The [recipe examples](../bench/nmbrs/README.md#application-workloads)
+store each ingredient as a separate string. An `and` match for two words
+can find one in each ingredient. A phrase match requires both words in the
+same ingredient. The reader analyzes one value at a time and counts each
+term once per document for document frequency. A terms aggregation counts
+a repeated tag once per recipe.
+
+Text and keyword arrays preserve their original order and nulls in
+`_source`. An empty array or an array containing only nulls does not satisfy
+`exists`. Sorting requires a single value. Use numeric preparation time
+for recipe pagination.
+
 ## Ingest a document
 
 Register a processor chain and select it on a single write or bulk request.
@@ -431,7 +445,7 @@ Clients requiring Elasticsearch product identification can reject the server.
   into memory. [Scale checks](../bench/nmbrs/README.md#search-scale) measure
   server RSS separately for loading, counting and ranking.
 - The supported mappings are flat. Date ranges compare strings in lexical
-  order. Sort supports one field. The query-string parser handles a subset
+  order. Sort supports one field. The query-string parser supports explicit `OR` between conjunctions and handles a subset
   of the syntax. Analyzer behavior and relevance scores can differ.
 - Search owns its document data. Existing CQL and SQL tables are outside
   the search catalog.

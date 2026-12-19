@@ -83,6 +83,20 @@ fn clauses(v: &V) -> &[V] {
 }
 
 fn string_query(s: &str, fields: Vec<String>) -> Result<V> {
+    if s.contains(" OR ") {
+        if s.matches(" OR ").count() >= 64 {
+            return Err(bad("too many query terms"));
+        }
+        let choices = s
+            .split(" OR ")
+            .map(|part| conjunction(part, &fields))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(json!({"bool":{"should":choices}}));
+    }
+    conjunction(s, &fields)
+}
+
+fn conjunction(s: &str, fields: &[String]) -> Result<V> {
     if s.matches(" AND ").count() + s.matches(" +").count() >= 64 {
         return Err(bad("too many query terms"));
     }
@@ -275,7 +289,9 @@ impl<'a> Compiler<'a> {
             }
             "exists" => {
                 let f = required(&arg["field"])?.to_owned();
-                return Ok(filter(move |_, s| !s[&f].is_null()));
+                return Ok(filter(move |_, s| {
+                    clauses(&s[&f]).iter().any(|v| !v.is_null())
+                }));
             }
             "multi_match" | "query_string" | "simple_query_string" => {
                 let fields = if let Some(fields) = arg.get("fields") {
@@ -312,7 +328,9 @@ impl<'a> Compiler<'a> {
                 let text = required(value.get("query").unwrap_or(value))?;
                 if !text_field {
                     let text = text.to_owned();
-                    return Ok(filter(move |_, s| s[&field] == text));
+                    return Ok(filter(move |_, s| {
+                        clauses(&s[&field]).iter().any(|v| *v == text)
+                    }));
                 }
                 let match_empty = match value.get("zero_terms_query") {
                     None => false,
@@ -351,44 +369,59 @@ impl<'a> Compiler<'a> {
                     let Some(d) = entry.doc().source.as_ref() else {
                         continue;
                     };
-                    if let Some(raw) = d[&field].as_str() {
+                    // Count each term once per document regardless of how many
+                    // values contain it. The compiler caps queries at 64 tokens.
+                    let mut seen = 0u64;
+                    let mut present = false;
+                    for raw in clauses(&d[&field]).iter().filter_map(V::as_str) {
                         let terms = tokens(raw);
-                        n += 1;
+                        present = true;
                         length += terms.len();
                         for (i, w) in words.iter().enumerate() {
-                            df[i] += u64::from(terms.contains(w))
+                            let bit = 1u64 << i;
+                            if seen & bit == 0 && terms.contains(w) {
+                                df[i] += 1;
+                                seen |= bit;
+                            }
                         }
                     }
+                    n += u64::from(present);
                 }
                 let avg = length as f64 / n.max(1) as f64;
                 Ok(Box::new(move |_, s| {
-                    let terms = tokens(s[&field].as_str()?);
-                    if phrase
-                        && !terms.windows(words.len()).any(|window| {
-                            window.iter().zip(&words).enumerate().all(|(i, (v, w))| {
-                                if prefix && i + 1 == words.len() {
-                                    v.starts_with(w)
-                                } else {
-                                    v == w
-                                }
+                    let mut frequencies = [0u32; 64];
+                    let mut field_len = 0;
+                    let mut phrase_found = false;
+                    for raw in clauses(&s[&field]).iter().filter_map(V::as_str) {
+                        let terms = tokens(raw);
+                        field_len += terms.len() as u32;
+                        for (i, w) in words.iter().enumerate() {
+                            frequencies[i] += terms.iter().filter(|t| *t == w).count() as u32;
+                        }
+                        // A phrase cannot cross from one ingredient to another.
+                        if phrase
+                            && terms.windows(words.len()).any(|window| {
+                                window.iter().zip(&words).enumerate().all(|(i, (v, w))| {
+                                    if prefix && i + 1 == words.len() {
+                                        v.starts_with(w)
+                                    } else {
+                                        v == w
+                                    }
+                                })
                             })
-                        })
-                    {
+                        {
+                            phrase_found = true;
+                        }
+                    }
+                    if phrase && !phrase_found {
                         return None;
                     }
                     let mut score = 0.;
                     let mut matched = 0;
-                    for (i, w) in words.iter().enumerate() {
-                        let tf = terms.iter().filter(|t| *t == w).count() as u32;
+                    for (&tf, &frequency) in frequencies.iter().zip(&df) {
                         matched += usize::from(tf > 0);
-                        score += bm25_score(
-                            tf,
-                            df[i],
-                            n,
-                            terms.len() as u32,
-                            avg,
-                            &Bm25Params::default(),
-                        );
+                        score +=
+                            bm25_score(tf, frequency, n, field_len, avg, &Bm25Params::default());
                     }
                     (matched >= minimum || phrase).then_some(score)
                 }))
@@ -428,12 +461,14 @@ impl<'a> Compiler<'a> {
                             wanted.contains(v)
                         }
                     };
-                    if text_field {
-                        v.as_str()
-                            .is_some_and(|t| tokens(t).iter().any(|word| test(&json!(word))))
-                    } else {
-                        !v.is_null() && test(v)
-                    }
+                    clauses(v).iter().any(|v| {
+                        if text_field {
+                            v.as_str()
+                                .is_some_and(|t| tokens(t).iter().any(|word| test(&json!(word))))
+                        } else {
+                            !v.is_null() && test(v)
+                        }
+                    })
                 }))
             }
             "range" => {
@@ -445,17 +480,18 @@ impl<'a> Compiler<'a> {
                     return Err(parse("unknown range bound"));
                 }
                 Ok(filter(move |_, s| {
-                    let v = &s[&field];
-                    !v.is_null()
-                        && bounds.iter().all(|(op, b)| {
-                            let order = cmp(v, b);
-                            match op.as_str() {
-                                "lt" => order.is_lt(),
-                                "lte" => order.is_le(),
-                                "gt" => order.is_gt(),
-                                _ => order.is_ge(),
-                            }
-                        })
+                    clauses(&s[&field]).iter().any(|v| {
+                        !v.is_null()
+                            && bounds.iter().all(|(op, b)| {
+                                let order = cmp(v, b);
+                                match op.as_str() {
+                                    "lt" => order.is_lt(),
+                                    "lte" => order.is_le(),
+                                    "gt" => order.is_gt(),
+                                    _ => order.is_ge(),
+                                }
+                            })
+                    })
                 }))
             }
             _ => Err(parse("unknown query")),
@@ -667,6 +703,9 @@ impl Index {
             total += 1;
             if count {
                 continue;
+            }
+            if order.is_some_and(|(field, _)| hit.source()[field].is_array()) {
+                return Err(bad("sorting on a multi-valued field is unsupported"));
             }
             aggs.observe(hit.source())?;
             if size == 0 {

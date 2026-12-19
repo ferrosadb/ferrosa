@@ -187,6 +187,13 @@ def project(op, value):
     if op == "transform-get-node-stats":
         return {"total": "total" in value, "nodes": len(value) - 1}
     result = {"keys": sorted(value)}
+    duration = value.get("last_run_duration_in_millis")
+    if (
+        op == "indices-get-data-lifecycle-stats"
+        and type(duration) is int
+        and duration >= 0
+    ):
+        result["keys"].remove("last_run_duration_in_millis")
     for field in [
         "acknowledged",
         "found",

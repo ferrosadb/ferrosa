@@ -44,6 +44,7 @@ def main():
     sys.path.insert(0, str(Path(__file__).resolve().with_name("elastic")))
     import behavior
     import contract
+    import examples
 
     for key in node.PORTS:
         node.PORTS[key] += args.offset
@@ -60,6 +61,14 @@ def main():
                 node.PORTS["graph"],
                 behavior.REFERENCE,
                 behavior.project,
+            )
+            regressions.update(
+                contract.replay(
+                    args.nmbrs_bin,
+                    node.PORTS["graph"],
+                    examples.REFERENCE,
+                    examples.project,
+                )
             )
             failures = contract.replay(args.nmbrs_bin, node.PORTS["graph"])
         finally:
