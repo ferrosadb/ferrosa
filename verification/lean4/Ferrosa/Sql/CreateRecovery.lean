@@ -1,7 +1,47 @@
+-- Copyright (C) 2026, Ferrosa, Inc.
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     https://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+/-
+  Ferrosa formal specification — recovery of a private PostgreSQL CREATE.
+  =========================================================================
+
+  A `CREATE TABLE` on the PostgreSQL front end runs as a private reservation
+  before the table is public: one fixed table UUID and one Accord identity.
+  Applied means durable acknowledgement of the exact frozen assignment; a crash
+  loses volatile state only.
+
+  The reservation moves through five phases — `reserved`, `bound`, `canceled`,
+  `sealed`, `visible` — and every later attempt to finish or undo it must
+  respect what those phases already decided:
+
+  * a sealed decision is never cancelled (`decisionFenced`);
+  * a visible table is fully applied, and an applied assignment implies the
+    decision was sealed (`Safe`, kept by `preserve` and `noPartial` across any
+    finite sequence of recovery steps);
+  * acknowledging the same participant twice records the assignment once
+    (`replay`);
+  * once every participant has acknowledged, a sealed table can be published
+    (`canPublish`).
+
+  The implementation is `ferrosa-postgres/src/create_recovery.rs` (the
+  leader's `finish` and timer) and `ferrosa-cluster/src/ddl_path.rs`
+  (`CreatePhase`, `PRIVATE_CREATE`). A reservation is recovered by whichever
+  member is the current Raft leader; the timeout only schedules a conditional
+  action, and Raft serializes it against the writer.
+-/
 import Std
 
-/- One fixed table UUID and Accord ID. Applied means durable acknowledgement
-   of the exact frozen assignment. A crash loses volatile state only. -/
 namespace Ferrosa.Sql.CreateRecovery
 
 inductive Phase where
