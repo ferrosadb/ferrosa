@@ -2666,9 +2666,15 @@ pub(crate) fn commit_mutations<S: crate::txn_write_set::PgWriteSource>(
     read_tables: &std::collections::HashSet<String>,
     source: S,
 ) -> Result<u64, MvccCommitError> {
-    commit_checked(engine, schema, mvcc, snapshot, read_tables, source, |_| {
-        Ok(())
-    })
+    commit_checked(
+        engine,
+        schema,
+        mvcc,
+        std::borrow::Cow::Borrowed(snapshot),
+        read_tables,
+        source,
+        |_| Ok(()),
+    )
 }
 
 /// Validate insert-only COPY against the same committed images used for
@@ -2692,7 +2698,7 @@ pub(crate) fn commit_copy(
         engine,
         schema,
         mvcc,
-        &mvcc.snapshot(),
+        std::borrow::Cow::Owned(mvcc.snapshot()),
         &std::collections::HashSet::new(),
         source,
         |tables| {
@@ -2726,7 +2732,7 @@ fn commit_checked<S: crate::txn_write_set::PgWriteSource, E: From<MvccCommitErro
     engine: &StorageEngine,
     schema: &Schema,
     mvcc: &MvccManager,
-    snapshot: &MvccSnapshot,
+    snapshot: std::borrow::Cow<'_, MvccSnapshot>,
     read_tables: &std::collections::HashSet<String>,
     source: S,
     validate: impl FnOnce(&std::collections::HashMap<TableKey, LocalImages>) -> Result<(), E>,
@@ -2736,10 +2742,10 @@ fn commit_checked<S: crate::txn_write_set::PgWriteSource, E: From<MvccCommitErro
     }
     let _lifecycle = schema.lifecycle_read();
     source.validate_incarnations(schema)?;
-    mvcc.validate_relations(schema, snapshot)?;
+    mvcc.validate_relations(schema, &snapshot)?;
     let tables = collect_images(engine, schema, &source, false)?;
     validate(&tables)?;
-    let batch = local_batch(mvcc, snapshot, tables)?;
+    let batch = local_batch(mvcc, &snapshot, tables)?;
     Ok(mvcc.commit_batch(snapshot, read_tables, batch, || {
         engine.write_atomic_batch(source)
     })?)

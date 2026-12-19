@@ -1082,6 +1082,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copy_cost_exclusive_insert_uses_storage_as_current_image() {
+        let (_dir, ctx) = make_ctx().await;
+        let initial = ctx.mvcc.history_stats().local_keys;
+        for key in ["alpha", "beta"] {
+            let payload = format!("{key}\n");
+            let messages = [copy_data(payload.as_bytes()), frame(b'c', &[])];
+            let (_, text) = run_copy(&ctx, "COPY kv (k) FROM STDIN", &messages).await;
+            assert!(text.contains("COPY 1"), "{text:?}");
+            assert_eq!(row_count(&ctx, key).await, 1);
+            assert_eq!(ctx.mvcc.history_stats().local_keys, initial);
+            let (_, duplicate) = run_copy(&ctx, "COPY kv (k) FROM STDIN", &messages).await;
+            assert!(duplicate.contains("23505"), "{duplicate:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn copy_cost_fresh_keys_need_no_before_entries() {
         assert_eq!(copy_counts(&crate::query::BEFORE_ENTRIES).await, [0, 0, 0]);
     }
@@ -1157,7 +1173,8 @@ mod tests {
 
     #[tokio::test]
     async fn copy_cost_one_epoch_per_relation_and_shared_reservation_keys() {
-        assert_eq!(copy_counts(&crate::mvcc::TABLE_EDITS).await, [1, 1, 1]);
+        // No persistent version tree is edited for an exclusive fresh COPY.
+        assert_eq!(copy_counts(&crate::mvcc::TABLE_EDITS).await, [0, 0, 0]);
         crate::mvcc::DUPLICATE_KEYS.set(0);
         let counts = copy_counts(&crate::mvcc::EPOCH_WRITES).await;
         assert_eq!(

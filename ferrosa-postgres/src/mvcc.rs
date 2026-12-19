@@ -629,6 +629,16 @@ struct State {
     next_floor_id: u64,
 }
 
+impl State {
+    fn publish_epoch(&mut self, relation: RelationId) {
+        if self.table_epochs.get(&relation) != Some(&self.commit_seq) {
+            #[cfg(test)]
+            EPOCH_WRITES.set(EPOCH_WRITES.get() + 1);
+            self.table_epochs.insert(relation, self.commit_seq);
+        }
+    }
+}
+
 /// Atomic persistent metadata publication. Physical storage/WAL work remains
 /// external, with no metadata mutex or global pending owner held across it.
 pub struct MvccManager {
@@ -1299,17 +1309,23 @@ impl MvccManager {
         changes: Vec<LocalChange>,
         apply: impl FnOnce() -> Result<(), ferrosa_common::Error>,
     ) -> Result<u64, MvccCommitError> {
-        self.commit_batch(snapshot, read_tables, LocalBatch::Ordered(changes), apply)
+        self.commit_batch(
+            std::borrow::Cow::Borrowed(snapshot),
+            read_tables,
+            LocalBatch::Ordered(changes),
+            apply,
+        )
     }
 
     /// Reserve scopes and publish before-images before the single storage effect.
     pub(crate) fn commit_batch(
         &self,
-        snapshot: &MvccSnapshot,
+        lease: std::borrow::Cow<'_, MvccSnapshot>,
         read_tables: &HashSet<String>,
         changes: LocalBatch,
         apply: impl FnOnce() -> Result<(), ferrosa_common::Error>,
     ) -> Result<u64, MvccCommitError> {
+        let snapshot = lease.as_ref();
         let id = self.next_reservation.fetch_add(1, Ordering::Relaxed);
         // The reservation and every CAS retry reuse the same immutable key bytes.
         let writes: Arc<HashSet<RowKey>> = Arc::new(changes.write_keys());
@@ -1389,7 +1405,35 @@ impl MvccManager {
                 hook();
             }
         });
-        let seq = update(&self.state, |state| {
+        let (seq, retained) = update(&self.state, |state| {
+            // Only COPY hands over its private, single-use snapshot. The
+            // reservation has masked the physical inserts throughout apply.
+            // Once storage succeeds and no snapshot can see the old state,
+            // the storage image suffices, just as after a restart. Recheck
+            // inside the CAS loop: a reader may arrive during the write.
+            if let Some(rel) = state.reservations[&id].fresh.as_ref() {
+                if matches!(lease, std::borrow::Cow::Owned(_))
+                    && Arc::strong_count(&snapshot._lease) == 1
+                    && snapshot.cluster_ts.is_none()
+                    && state.active_snapshots.len() == 1
+                    && state.active_snapshots.contains_key(&snapshot.id)
+                    && state.snapshot_floors.is_empty()
+                    && state.reservations.len() == 1
+                    && !state.local.contains_key(rel)
+                    && !state.cluster.contains_key(rel)
+                    && state
+                        .keys
+                        .get(rel)
+                        .is_some_and(|keys| keys.len() == changes.len())
+                {
+                    state.commit_seq = state.commit_seq.saturating_add(1);
+                    state.keys.remove(rel);
+                    state.publish_epoch(rel.clone());
+                    state.active_snapshots.remove(&snapshot.id);
+                    state.reservations.remove(&id);
+                    return (state.commit_seq, 0);
+                }
+            }
             if changes.len() != 0 {
                 state.commit_seq = state.commit_seq.saturating_add(1);
                 // Image collection groups by relation. Focus the persistent map
@@ -1422,20 +1466,16 @@ impl MvccManager {
                             baseline_absent: version.baseline_absent,
                         };
                     }
-                    if state.table_epochs.get(&relation) != Some(&state.commit_seq) {
-                        #[cfg(test)]
-                        EPOCH_WRITES.set(EPOCH_WRITES.get() + 1);
-                        state.table_epochs.insert(relation, state.commit_seq);
-                    }
+                    state.publish_epoch(relation);
                 }
             }
             state.reservations.remove(&id);
-            state.commit_seq
+            (state.commit_seq, changes.len() as u64)
         });
         reservation.armed = false;
         drop(reservation);
         if self.profile.is_enabled() {
-            MvccProfile::add(&self.profile.versions_inserted, changes.len() as u64);
+            MvccProfile::add(&self.profile.versions_inserted, retained);
         }
         Ok(seq)
     }
@@ -3066,9 +3106,12 @@ pub(crate) mod tests {
             let m = MvccManager::default();
             let stale = m.snapshot();
             if failed_apply {
-                let result = m.commit_batch(&stale, &HashSet::new(), overlay_for(1), || {
-                    Err(ferrosa_common::Error::InvalidData("injected".into()))
-                });
+                let result = m.commit_batch(
+                    std::borrow::Cow::Borrowed(&stale),
+                    &HashSet::new(),
+                    overlay_for(1),
+                    || Err(ferrosa_common::Error::InvalidData("injected".into())),
+                );
                 assert!(matches!(result, Err(MvccCommitError::Storage(_))));
             } else {
                 m.record_point_read(
@@ -3080,13 +3123,44 @@ pub(crate) mod tests {
                     },
                 );
             }
-            m.commit_batch(&m.snapshot(), &HashSet::new(), overlay_for(1), || Ok(()))
-                .unwrap();
-            let result = m.commit_batch(&stale, &HashSet::new(), overlay_for(2), || {
-                panic!("stale writer reached apply")
-            });
+            m.commit_batch(
+                std::borrow::Cow::Borrowed(&m.snapshot()),
+                &HashSet::new(),
+                overlay_for(1),
+                || Ok(()),
+            )
+            .unwrap();
+            let result = m.commit_batch(
+                std::borrow::Cow::Borrowed(&stale),
+                &HashSet::new(),
+                overlay_for(2),
+                || panic!("stale writer reached apply"),
+            );
             assert!(matches!(result, Err(MvccCommitError::SerializationFailure)));
         }
+    }
+
+    #[test]
+    fn copy_preserves_history_for_snapshot_arriving_during_apply() {
+        let m = MvccManager::default();
+        let mut reader = None;
+        m.commit_batch(
+            std::borrow::Cow::Owned(m.snapshot()),
+            &HashSet::new(),
+            overlay_for(7),
+            || {
+                reader = Some(m.snapshot());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let observe = |snap: &MvccSnapshot| {
+            m.table_view(snap, "public.items", uuid::Uuid::nil())
+                .row(&[Value::Int(7)])
+                .unwrap()
+        };
+        assert_eq!(observe(&reader.unwrap()), Some(None));
+        assert_eq!(observe(&m.snapshot()), Some(shared_image("new")));
     }
 
     #[test]
@@ -3098,14 +3172,22 @@ pub(crate) mod tests {
                 .row(&[Value::Int(7)])
                 .unwrap()
         };
-        m.commit_batch(&m.snapshot(), &HashSet::new(), overlay_for(7), || {
-            assert_eq!(observe(&old), Some(None));
-            let other = m.commit_batch(&m.snapshot(), &HashSet::new(), overlay_for(7), || {
-                panic!("duplicate writer reached apply")
-            });
-            assert!(matches!(other, Err(MvccCommitError::SerializationFailure)));
-            Ok(())
-        })
+        m.commit_batch(
+            std::borrow::Cow::Borrowed(&m.snapshot()),
+            &HashSet::new(),
+            overlay_for(7),
+            || {
+                assert_eq!(observe(&old), Some(None));
+                let other = m.commit_batch(
+                    std::borrow::Cow::Borrowed(&m.snapshot()),
+                    &HashSet::new(),
+                    overlay_for(7),
+                    || panic!("duplicate writer reached apply"),
+                );
+                assert!(matches!(other, Err(MvccCommitError::SerializationFailure)));
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(observe(&old), Some(None));
         assert_eq!(observe(&m.snapshot()), Some(shared_image("new")));
