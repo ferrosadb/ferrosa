@@ -20,14 +20,11 @@
 //! `Vec<PgWrite>` makes front-end memory grow with the row count — a bulk load
 //! under `BEGIN; COPY ...; COMMIT` OOMs the node (FMEA PG-12).
 //!
-//! [`TxnWriteSet`] keeps autocommit COPY mutations in memory up to the staging budget.
-//! On overflow it streams the prefix and subsequent rows in order to disk.
-//! Explicit transactions continue to serialize each row to one
-//! [`Mutation`](ferrosa_storage::Mutation) frame and handed to a
-//! [`WriteSetStage`], which keeps a bounded, tunable resident prefix and SPILLS
-//! the rest to a private staging file. Front-end residency is therefore the
-//! staging buffer (default 8 MiB, `FERROSA_WRITE_SET_SPILL_THRESHOLD_BYTES`),
-//! never the load.
+//! Autocommit COPY and local read-committed transactions keep the original
+//! mutations up to the staging budget. On overflow they stream the prefix
+//! and subsequent rows in order to disk. Other transactions serialize each
+//! mutation directly into [`WriteSetStage`]. Both paths use the same budget
+//! (default 8 MiB, `FERROSA_WRITE_SET_SPILL_THRESHOLD_BYTES`).
 //!
 //! There is deliberately NO capacity refusal here. A transaction larger than the
 //! buffer spills; it is never rejected for being large, so the old
@@ -156,9 +153,9 @@ impl TxnWriteSet {
             .is_none_or(|tokens| tokens.contains(&token))
     }
 
-    /// Stage one buffered write. The mutation is serialized to a frame and handed
-    /// to the stage; past the buffer the frame goes to disk, so residency never
-    /// tracks [`Self::len`].
+    /// Keep local read-committed writes and COPY in their original immutable
+    /// representation while the staging budget permits. On overflow, stream
+    /// the resident prefix before appending the rest as frames.
     ///
     /// # Errors
     ///
@@ -204,8 +201,8 @@ impl TxnWriteSet {
                 .insert(format!("{}.{}", mutation.keyspace, mutation.table));
         }
         let token = mutation.key.token.0;
-        if self.copy_tokens.is_some() && !self.stage.spilled_to_disk() {
-            self.stage_copy(mutation)?;
+        if (self.copy_tokens.is_some() || self.read_committed) && !self.stage.spilled_to_disk() {
+            self.stage_resident(mutation)?;
         } else {
             Self::encode(&mut self.stage, &mutation)?;
         }
@@ -222,7 +219,7 @@ impl TxnWriteSet {
         stage.append(&frame)
     }
 
-    fn stage_copy(&mut self, mutation: Mutation) -> Result<()> {
+    fn stage_resident(&mut self, mutation: Mutation) -> Result<()> {
         let heap = self.heap.saturating_add(mutation.retained_heap_bytes());
         let slots = self.resident.capacity();
         let next = if slots == self.resident.len() {
@@ -477,6 +474,20 @@ mod ownership_tests {
             )
         };
         let dir = tempfile::tempdir().unwrap();
+        let mut local = TxnWriteSet::new(dir.path());
+        local.read_committed = true;
+        local.push(write(1)).unwrap();
+        local
+            .into_staged()
+            .unwrap()
+            .for_each_mutation(&mut |m| {
+                assert!(
+                    Arc::ptr_eq(&row, &m.rows[0]),
+                    "local commit rebuilt a resident row"
+                );
+                Ok(())
+            })
+            .unwrap();
         let mut batch = TxnWriteSet::copy_batch();
         batch.stage = WriteSetStage::with_threshold(dir.path(), 8192);
         batch.push(write(1)).unwrap();
@@ -496,32 +507,35 @@ mod ownership_tests {
                 .unwrap();
         }
         assert_eq!(visits, 6);
-        let mut batch = TxnWriteSet::copy_batch();
-        batch.stage = WriteSetStage::with_threshold(dir.path(), 8192);
-        for ts in 1..=200 {
-            batch.push(write(ts)).unwrap();
-        }
-        assert!(batch.stage.spilled_to_disk());
-        let expected: Vec<_> = (1..=200).map(|ts| write(ts).0.timestamp).collect();
-        assert_eq!(
+        let mut local = TxnWriteSet::new(dir.path());
+        local.read_committed = true;
+        for mut batch in [TxnWriteSet::copy_batch(), local] {
+            batch.stage = WriteSetStage::with_threshold(dir.path(), 8192);
+            for ts in 1..=200 {
+                batch.push(write(ts)).unwrap();
+            }
+            assert!(batch.stage.spilled_to_disk());
+            let expected: Vec<_> = (1..=200).map(|ts| write(ts).0.timestamp).collect();
+            assert_eq!(
+                batch
+                    .pending_writes()
+                    .unwrap()
+                    .iter()
+                    .map(|w| w.0.timestamp)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let mut seen = Vec::new();
             batch
-                .pending_writes()
+                .into_staged()
                 .unwrap()
-                .iter()
-                .map(|w| w.0.timestamp)
-                .collect::<Vec<_>>(),
-            expected
-        );
-        let mut seen = Vec::new();
-        batch
-            .into_staged()
-            .unwrap()
-            .for_each_mutation(&mut |m| {
-                seen.push(m.timestamp);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(seen, expected);
+                .for_each_mutation(&mut |m| {
+                    seen.push(m.timestamp);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(seen, expected);
+        }
     }
 
     use crate::mvcc::{MvccManager, RowChange};

@@ -356,10 +356,9 @@ impl Served<'_> {
             .map_err(|e| SqlError::new(crate::query::parse_error_sqlstate(&e), e.to_string()))?;
         authorize(self.ctx, session, &statement)?;
         let params = decode_params(self.ctx, params)?;
-        let messages = crate::server::execute_in_session(
-            self.ctx, session, &sql, statement, params, self.depth,
-        )
-        .await;
+        let messages =
+            crate::server::execute_in_session(self.ctx, session, statement, params, self.depth)
+                .await;
         match first_error(&messages) {
             Some(error) => Err(error),
             None => Ok(tag_count(&messages)),

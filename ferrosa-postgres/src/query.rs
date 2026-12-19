@@ -1301,7 +1301,7 @@ pub(crate) async fn execute_query_with_mvcc(
 pub(crate) async fn execute_query_streaming<O: ReplySink>(
     env: ReadEnv<'_>,
     sql: &str,
-    mut txn: Option<&mut TxnWriteSet>,
+    txn: Option<&mut TxnWriteSet>,
     out: &mut O,
 ) -> std::io::Result<Vec<BackendMessage>> {
     let stmt = match crate::catalog::parse_pg(sql) {
@@ -1313,6 +1313,16 @@ pub(crate) async fn execute_query_streaming<O: ReplySink>(
             )])
         }
     };
+    execute_parsed_streaming(env, stmt, txn, out).await
+}
+
+/// Consume the same catalog-resolved tree that passed authorization.
+pub(crate) async fn execute_parsed_streaming<O: ReplySink>(
+    env: ReadEnv<'_>,
+    stmt: Statement,
+    mut txn: Option<&mut TxnWriteSet>,
+    out: &mut O,
+) -> std::io::Result<Vec<BackendMessage>> {
     if let Statement::Dml(dml) = stmt {
         // A triggered table's DML is routed to `server::execute_general_dml_firing` before
         // reaching here, so this path records no trigger events.
