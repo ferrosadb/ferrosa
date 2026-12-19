@@ -87,6 +87,27 @@ and CQL IDs are compared, including generated serial IDs.
 The CQL comparison checks the non-frozen UDT field update and the entire
 row read back, including both address columns. There are no UDT exclusions.
 
+## Search scale
+
+[search_scale.py](search_scale.py) starts a disposable standalone node and
+loads two million documents by default. Use the same pinned nmbrs binary
+as the compatibility suite.
+
+```sh
+python3 bench/nmbrs/search_scale.py --ferrosa-bin target/debug/ferrosa --nmbrs-bin target/nmbrs-source/target/debug/nmbrs
+```
+
+The runner generates 25,000 documents at a time, sends 500 per bulk request
+and checks each item's ID, sequence number and status. It verifies the
+last document in each chunk, then checks the exact count, maximum and sum.
+JSON lines report elapsed seconds and sampled server RSS in KiB. RSS includes
+storage caches, memtables and compaction. Sampling can miss brief peaks.
+Set `--max-rss-kib` for a measured host budget or `--batch` to vary request size.
+
+CI uses `--rows 12000 --rewrite` to cross the former catalog limit and check
+reindex, deletion, point-in-time isolation and index recreation. The larger
+load runs separately from the PR gate.
+
 ## Elasticsearch v8 API inventory
 
 The [nmbrs fork](https://github.com/ferrosadb/nmbrs/tree/dcd187744fa1d340898ffa3a44b5cd855a09c874/workloads/elasticsearch)

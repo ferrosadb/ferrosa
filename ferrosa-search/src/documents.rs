@@ -114,7 +114,7 @@ impl Meta {
 }
 
 // Serialize a partial update directly into its storage cell. The catalog
-// is changed only after the item and its inferred mapping pass the size limit.
+// changes only after staging the item and its inferred mapping.
 struct Patch<'a> {
     current: &'a V,
     changes: &'a V,
@@ -156,25 +156,59 @@ pub fn project(source: &V, fields: &V) -> Result<V> {
     Ok(result)
 }
 
+// The storage reader transfers ownership. Only an in-request overlay
+// has to preserve its source for another operation.
+pub(super) fn project_owned(mut source: V, fields: &V) -> Result<V> {
+    let Some(fields) = fields.as_array() else {
+        if !fields.is_null() && !fields.is_boolean() {
+            return Err(bad("unsupported source filter"));
+        }
+        return Ok(source);
+    };
+    let mut out = json!({});
+    for field in fields {
+        let key = required(field)?;
+        if let Some((name, value)) = source.as_object_mut().and_then(|map| map.remove_entry(key)) {
+            out.as_object_mut()
+                .expect("projection object")
+                .insert(name, value);
+        }
+    }
+    Ok(out)
+}
+
 impl Index {
     pub fn get(&self, name: &str, id: &str, p: &Params, source_only: bool) -> Reply {
-        let Some(doc) = self.docs.get(id).filter(|d| d.source.is_some()) else {
+        let loaded = self.fetch(id)?;
+        let Some(doc) = self
+            .docs
+            .get(id)
+            .or(loaded.as_ref())
+            .filter(|d| d.source.is_some())
+        else {
             return Ok((404, json!({"_index":name,"_id":id,"found":false})));
         };
         let fields = p
             .get("_source_includes")
             .map(|s| json!(s.split(',').collect::<Vec<_>>()))
             .unwrap_or_default();
-        let source = project(
-            doc.source
-                .as_ref()
-                .ok_or_else(|| internal("missing source"))?,
-            &fields,
-        )?;
+        let (version, seq) = (doc.version, doc.seq);
+        let source = match loaded {
+            Some(doc) => project_owned(
+                doc.source.ok_or_else(|| internal("missing source"))?,
+                &fields,
+            )?,
+            None => project(
+                doc.source
+                    .as_ref()
+                    .ok_or_else(|| internal("missing source"))?,
+                &fields,
+            )?,
+        };
         if source_only {
             return ok(source);
         }
-        let mut out = json!({"_index":name,"_id":id,"found":true,"_version":doc.version,"_seq_no":doc.seq,"_primary_term":1});
+        let mut out = json!({"_index":name,"_id":id,"found":true,"_version":version,"_seq_no":seq,"_primary_term":1});
         if !p.get("_source").is_some_and(|v| v == "false") {
             out["_source"] = source
         }
@@ -210,6 +244,12 @@ impl Catalog {
             .indexes
             .get_mut(name)
             .ok_or_else(|| bad("index missing"))?;
+        if idx.meta.sequence.is_none() {
+            idx.meta.sequence = Some(idx.checkpoint()?);
+        }
+        if let Some(doc) = idx.fetch(id)? {
+            idx.docs.insert(id.into(), doc);
+        }
         let old = idx.docs.get(id);
         let live = old.and_then(|d| d.source.as_ref());
         let conflict = || {
@@ -283,7 +323,7 @@ impl Catalog {
         let seq = if noop {
             old.map_or(0, |d| d.seq)
         } else {
-            idx.next
+            idx.meta.sequence.expect("checkpoint loaded")
         };
         if !noop {
             let patch = action == "update" && live.is_some();
@@ -346,7 +386,8 @@ impl Catalog {
                     },
                 );
             }
-            idx.next += 1;
+            idx.meta.sequence = Some(seq + 1);
+            idx.dirty = true;
         }
         let mut out = json!({"_index":name,"_id":id,"_version":version,"_seq_no":seq,"_primary_term":1,"result":result,"_shards":shards()});
         if noop {
@@ -382,7 +423,9 @@ impl Catalog {
             charge(&mut budget, &doc)?;
             docs.push(doc);
         }
-        ok(json!({"docs":docs}))
+        let mut result = json!({});
+        result["docs"] = V::Array(docs);
+        ok(result)
     }
 
     pub fn bulk(&mut self, default: Option<&str>, p: &Params, data: &[u8]) -> Reply {

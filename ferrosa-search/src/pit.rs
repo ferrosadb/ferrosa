@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Process-local point-in-time leases.
-// A lease owns an immutable encoded index. Its random ID is valid only on
+// A lease owns encoded metadata and an immutable document file. Its random ID is valid only on
 // this process for one principal, admission epoch and Raft term. Retained
 // bytes remain charged until the final reader releases the view.
 use super::*;
@@ -36,6 +36,7 @@ pub(super) struct Scope<'a> {
 pub(super) struct View {
     pub name: Arc<str>,
     pub data: Box<[u8]>,
+    pub reader: Option<Arc<scan::Reader>>,
     id: Uuid,
     role: Box<str>,
     epoch: u64,
@@ -95,11 +96,22 @@ impl Registry {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn open(
         &self,
         scope: Scope<'_>,
         name: Arc<str>,
         data: Box<[u8]>,
+        ttl: Duration,
+    ) -> Result<Uuid> {
+        self.open_snapshot(scope, name, data, None, ttl)
+    }
+    pub(super) fn open_snapshot(
+        &self,
+        scope: Scope<'_>,
+        name: Arc<str>,
+        data: Box<[u8]>,
+        reader: Option<Arc<scan::Reader>>,
         ttl: Duration,
     ) -> Result<Uuid> {
         let now = self.now();
@@ -118,6 +130,7 @@ impl Registry {
             id,
             name,
             data,
+            reader,
             role,
             epoch: scope.epoch,
             term: scope.term,

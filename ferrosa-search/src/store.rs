@@ -12,16 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Native commit-log and SSTable backing for the bounded search catalog.
+//! Native commit-log and SSTable backing for search.
 //! One row per document or mapping. Stage changes until the deployment coordinator accepts the batch.
 
 use super::*;
 use ferrosa_common::CellValue;
 use ferrosa_sstable::types::{DeletionTime, Row};
-const LIMIT: usize = 10000;
-const MAX_BYTES: usize = 64 * 1024 * 1024;
 
-// Index the existing clustering bytes. The Arc keeps them alive for both maps.
+// The pending map borrows clustering bytes through the same immutable row.
 struct RowKey(Arc<Row>);
 impl AsRef<[u8]> for RowKey {
     fn as_ref(&self) -> &[u8] {
@@ -34,9 +32,14 @@ pub type Pending = BTreeMap<Vec<u8>, BTreeMap<Bytes, Arc<Row>>>;
 #[derive(Default)]
 pub struct Store {
     pub pending: Pending,
-    sizes: BTreeMap<Bytes, usize>,
-    bytes: usize,
+    pub buckets: BTreeMap<Arc<str>, String>,
     last: i64,
+    pub writer: Option<cluster::Writer>,
+    pub retired: Option<Retired>,
+    pub staged: Option<Retired>,
+    pub discard: bool,
+    buffered: usize,
+    payload: usize,
 }
 
 impl Store {
@@ -60,20 +63,6 @@ impl Store {
         })
     }
 
-    pub fn include_documents(
-        &mut self,
-        name: &str,
-        idx: &mut Index,
-        part: ferrosa_sstable::types::Partition,
-    ) -> Result<()> {
-        self.include(part, Some(name), |_, id, bytes| {
-            let doc: Doc = serde_json::from_slice(bytes).map_err(internal)?;
-            idx.next = idx.next.max(doc.seq + 1);
-            idx.docs.insert(id, doc);
-            Ok(())
-        })
-    }
-
     pub(super) fn include(
         &mut self,
         part: ferrosa_sstable::types::Partition,
@@ -91,13 +80,7 @@ impl Store {
             if (!id.is_empty()).then_some(name.as_str()) != expected {
                 return Err(internal("unexpected search record in partition"));
             }
-            self.bytes += bytes.as_slice().len();
-            if self.sizes.len() >= LIMIT || self.bytes > MAX_BYTES {
-                return Err(internal("search catalog exceeds size limit"));
-            }
             apply(name, id, bytes.as_slice())?;
-            let len = bytes.as_slice().len();
-            self.sizes.insert(Bytes::from_owner(RowKey(row)), len);
         }
         Ok(())
     }
@@ -109,55 +92,84 @@ impl Store {
             .map_err(internal)?
             .as_micros() as i64;
         let ts = now.max(self.last + 1);
-        let mut rows = Vec::new();
-        let mut bytes = self.bytes;
-        let mut count = self.sizes.len();
         for (id, value) in changes {
             let key = serde_json::to_vec(&(name, id)).map_err(internal)?;
-            if let Some(old) = self.sizes.get(key.as_slice()) {
-                bytes -= old;
-                count -= 1;
-            }
-            let size = value.as_ref().map(Vec::len);
+            self.buffered += 1;
             let cell = if let Some(data) = value {
-                bytes += data.len();
-                count += 1;
+                self.payload += data.len();
                 CellValue::live(data, ts)
             } else {
                 CellValue::tombstone(ts, (ts / 1000000) as i32)
             };
-            rows.push((
-                id.is_empty(),
-                size,
-                Arc::new(Row {
-                    clustering: key,
-                    cells: vec![(0, cell)],
-                    deletion: DeletionTime::LIVE,
-                    primary_key_liveness: Default::default(),
-                }),
-            ));
-        }
-        if count > LIMIT || bytes > MAX_BYTES {
-            return Err(error(
-                413,
-                "content_too_long_exception",
-                "search request exceeds the catalog limit",
-            ));
-        }
-        self.last = ts;
-        for (metadata, size, row) in rows {
+            let row = Arc::new(Row {
+                clustering: key,
+                cells: vec![(0, cell)],
+                deletion: DeletionTime::LIVE,
+                primary_key_liveness: Default::default(),
+            });
             let key = Bytes::from_owner(RowKey(Arc::clone(&row)));
-            if let Some(n) = size {
-                self.sizes.insert(key.slice(..), n);
-            } else {
-                self.sizes.remove(&key);
-            }
+            let bucket = self.buckets.get(name).map_or(name, String::as_str);
             self.pending
-                .entry(cluster::routing_key((!metadata).then_some(name)))
+                .entry(cluster::routing_key((!id.is_empty()).then_some(bucket)))
                 .or_default()
                 .insert(key, row);
         }
-        self.bytes = bytes;
+        self.last = ts;
+        Ok(())
+    }
+}
+
+pub(super) fn generation() -> String {
+    format!("_generation_{}", uuid::Uuid::new_v4().simple())
+}
+
+pub(super) struct Retired {
+    pub name: Arc<str>,
+    pub bucket: String,
+    pub source: Arc<scan::Reader>,
+}
+
+impl Retired {
+    pub fn reclaim(self, writer: cluster::Writer) -> Result<()> {
+        let mut store = Store::default();
+        store.buckets.insert(Arc::clone(&self.name), self.bucket);
+        for row in self.source.iter() {
+            store.save(&self.name, vec![(row?.id(), None)])?;
+            if store.buffered >= 256 {
+                store.drain(&writer)?;
+            }
+        }
+        store.drain(&writer)
+    }
+}
+impl Store {
+    fn drain(&mut self, writer: &cluster::Writer) -> Result<()> {
+        writer.flush(std::mem::take(&mut self.pending))?;
+        self.buffered = 0;
+        self.payload = 0;
+        Ok(())
+    }
+    pub fn begin_generation(&mut self, name: &str) -> Option<String> {
+        let writer = self.writer.as_ref()?;
+        let key = generation();
+        let name: Arc<str> = name.into();
+        self.staged = Some(writer.staged(Arc::clone(&name), &key));
+        self.buckets.insert(name, key.to_owned());
+        Some(key)
+    }
+    pub fn finish_generation(&mut self) -> Result<()> {
+        if let Some(writer) = self.writer.as_ref() {
+            writer.flush(std::mem::take(&mut self.pending))?;
+            self.buffered = 0;
+            self.payload = 0;
+        }
+        Ok(())
+    }
+    pub fn stage(&mut self, name: &str, id: &str, doc: Vec<u8>) -> Result<()> {
+        self.save(name, vec![(id, Some(doc))])?;
+        if self.buffered >= 256 || self.payload >= 1024 * 1024 {
+            self.finish_generation()?;
+        }
         Ok(())
     }
 }

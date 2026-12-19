@@ -1185,3 +1185,45 @@ fn cron_submission_coalesces_and_respects_existing_claims() {
         2
     );
 }
+
+#[test]
+fn large_terms_are_merged_before_top_k_and_point_in_time_is_stable() {
+    let mut index = Index::default();
+    for i in 0..16400 {
+        index.docs.insert(
+            format!("{i:05}"),
+            Doc {
+                source: Some(json!({"n":if i % 4096 == 0 {0} else {i}})),
+                version: 1,
+                seq: i,
+            },
+        );
+    }
+    let view = index.freeze().unwrap();
+    assert!(view.docs.is_empty(), "PIT retained live sources");
+    let mut body = json!({"size":2,"sort":[{"n":"desc"}],"aggs":{"terms":{"terms":{"field":"n","size":1}},"stats":{"stats":{"field":"n"}}}});
+    let result = view
+        .search_view("idx", &mut body, &Params::new(), false, true)
+        .unwrap()
+        .1;
+    assert_eq!(result["hits"]["hits"][0]["_source"]["n"], 16399);
+    assert_eq!(result["aggregations"]["stats"]["count"], 16400);
+    assert_eq!(
+        result["aggregations"]["terms"]["buckets"],
+        json!([{"key":0,"doc_count":5}])
+    );
+    assert_eq!(
+        result["aggregations"]["terms"]["sum_other_doc_count"],
+        16395
+    );
+    assert_eq!(view.checkpoint().unwrap(), 16400);
+}
+
+#[test]
+fn projection_moves_the_selected_string_storage() {
+    let doc = json!({"keep":"a large stored value","omit":42});
+    let ptr = doc["keep"].as_str().unwrap().as_ptr();
+    let selected = documents::project_owned(doc, &json!(["keep", "keep", "missing"])).unwrap();
+    assert_eq!(selected, json!({"keep":"a large stored value"}));
+    assert_eq!(selected["keep"].as_str().unwrap().as_ptr(), ptr);
+}

@@ -8,6 +8,8 @@ repository.workspace = true
 description = "Document search HTTP API for Ferrosa"
 
 [dependencies]
+tempfile = "3"
+futures = "0.3"
 ferrosa-jobs = { path = "../ferrosa-jobs" }
 time = { version = "0.3", features = ["formatting","parsing"] }
 arc-swap = "1.7"

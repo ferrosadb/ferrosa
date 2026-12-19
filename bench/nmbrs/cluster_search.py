@@ -92,6 +92,9 @@ def multi_dc(ports, hosts):
     for p in ports:
         code, data = call(p["graph"], doc)
         check(code == 200 and data["_source"]["edition"] == winner, (code, data))
+    for port in (east, west):
+        code, count = call(port, "/books/_count")
+        check(code == 200 and count["count"] == 1, (code, count))
     print(
         "Cross-DC write, version conflict, readback and quorum statistics passed",
         flush=True,
@@ -293,13 +296,18 @@ def run(args, root, servers):
             if (
                 raft["leader"] not in (None, leader)
                 and raft["term"] > stats["raft"]["term"]
+                and raft["leader_live"]
             ):
                 break
         check(time.monotonic() < deadline, (code, data))
         time.sleep(0.3)
+    code, master = call(remaining[0], "/_cat/master?format=json")
+    check(code == 200, (code, master))
+    check(master[0]["id"] != old, "stale leader")
     check(
-        call(remaining[0], "/_cat/master?format=json")[1][0]["id"] != old,
-        "stale leader",
+        master[0]["id"]
+        == next(n["host_id"] for n in ring["nodes"] if n["node_id"] == raft["leader"]),
+        "CAT returned a different leader from Raft",
     )
     check(call(remaining[0], "/_search", "POST", request)[0] == 404, "stale lease")
     result = call(remaining[0], "/places/_doc/two", "PUT", {"city": "Paris"})

@@ -54,7 +54,7 @@ pub fn analyze(body: &V) -> Reply {
     ok(json!({"tokens":out}))
 }
 
-fn cmp(a: &V, b: &V) -> Ordering {
+pub(super) fn cmp(a: &V, b: &V) -> Ordering {
     if a.is_null() || b.is_null() {
         return a.is_null().cmp(&b.is_null());
     }
@@ -245,7 +245,11 @@ impl<'a> Compiler<'a> {
                 };
                 let mut df = vec![0u64; words.len()];
                 let (mut n, mut length) = (0u64, 0usize);
-                for d in self.index.docs.values().filter_map(|d| d.source.as_ref()) {
+                for entry in self.index.rows() {
+                    let entry = entry?;
+                    let Some(d) = entry.doc().source.as_ref() else {
+                        continue;
+                    };
                     if let Some(raw) = d[&field].as_str() {
                         let terms = tokens(raw);
                         n += 1;
@@ -359,63 +363,47 @@ impl Index {
     }
 }
 
+// The heap root is the worst retained candidate. A cursor uses the same
+// comparison as admission, including the tie breaker for equal sort values.
 struct Hit<'a> {
     ordinal: usize,
-    id: &'a str,
-    source: &'a V,
+    row: scan::Entry<'a>,
     score: f64,
+    sort: Option<(&'a str, bool)>,
+    by_doc: Option<bool>,
 }
-
-fn aggregate(specs: &V, docs: &[Hit<'_>]) -> Result<V> {
-    let mut out = json!({});
-    for (name, spec) in object(specs)? {
-        let (kind, opts) = single(spec)?;
-        let field = required(&opts["field"])?;
-        let mut values = docs
-            .iter()
-            .filter_map(|d| d.source.get(field))
-            .filter(|v| !v.is_null());
-        out[name] = match kind {
-            "terms" => {
-                let mut counts = BTreeMap::new();
-                for v in values {
-                    counts.entry(v.to_string()).or_insert((v, 0usize)).1 += 1
-                }
-                let mut buckets = counts.into_values().collect::<Vec<_>>();
-                buckets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| cmp(a.0, b.0)));
-                let size = opts["size"].as_u64().unwrap_or(10) as usize;
-                let other: usize = buckets.iter().skip(size).map(|x| x.1).sum();
-                let items = buckets
-                    .into_iter()
-                    .take(size)
-                    .map(|(v, n)| json!({"key":v,"doc_count":n}))
-                    .collect::<Vec<_>>();
-                json!({"buckets":items,"doc_count_error_upper_bound":0,"sum_other_doc_count":other})
-            }
-            "avg" | "stats" | "min" | "max" | "sum" => {
-                let mut sum = 0.;
-                let mut count = 0;
-                let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
-                for v in values.by_ref() {
-                    let x = v
-                        .as_f64()
-                        .ok_or_else(|| bad("expected numeric aggregation field"))?;
-                    min = min.min(x);
-                    max = max.max(x);
-                    count += 1;
-                    sum += x;
-                }
-                let avg = sum / count as f64;
-                if kind == "stats" {
-                    json!({"count":count,"min":min,"max":max,"sum":sum,"avg":avg})
-                } else {
-                    json!({"value":match kind{"min"=>min,"max"=>max,"sum"=>sum,_=>avg}})
-                }
-            }
-            _ => return Err(bad("unsupported aggregation")),
-        }
+impl Hit<'_> {
+    fn source(&self) -> &V {
+        self.row.doc().source.as_ref().expect("live hit")
     }
-    Ok(out)
+}
+impl PartialEq for Hit<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Hit<'_> {}
+impl PartialOrd for Hit<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Hit<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if let Some(desc) = self.by_doc {
+            return if desc {
+                other.ordinal.cmp(&self.ordinal)
+            } else {
+                self.ordinal.cmp(&other.ordinal)
+            };
+        }
+        match self.sort {
+            Some((field, true)) => cmp(&other.source()[field], &self.source()[field]),
+            Some((field, false)) => cmp(&self.source()[field], &other.source()[field]),
+            None => other.score.total_cmp(&self.score),
+        }
+        .then_with(|| self.row.id().cmp(other.row.id()))
+    }
 }
 
 fn sort_field(spec: &V) -> Result<Option<(String, bool)>> {
@@ -495,83 +483,124 @@ impl Index {
         }
         let mut compiler = Compiler::new(self);
         let predicate = compiler.compile(body.get("query").unwrap_or(&json!({"match_all":{}})))?;
-        let mut hits = Vec::new();
-        for (ordinal, (id, doc)) in self.docs.iter().enumerate() {
-            let Some(source) = &doc.source else { continue };
-            if let Some(score) = predicate(id, source) {
-                hits.push(Hit {
-                    ordinal,
-                    id,
-                    source,
-                    score,
-                })
+        let mut sort = sort_field(&body["sort"])?;
+        let by_doc = if pinned
+            && sort
+                .as_ref()
+                .is_some_and(|(field, _)| field == "_shard_doc")
+        {
+            sort.take().map(|(_, desc)| desc)
+        } else {
+            None
+        };
+        let from = page(body, "from", p, 0)?;
+        let size = page(body, "size", p, 10)?;
+        let window = from.saturating_add(size);
+        if window > 10000 {
+            return Err(bad("result window exceeds 10000"));
+        }
+        let order = sort.as_ref().map(|(field, desc)| (field.as_str(), *desc));
+        fn candidate<'a>(
+            ordinal: usize,
+            row: scan::Entry<'a>,
+            predicate: &Predicate,
+            sort: Option<(&'a str, bool)>,
+            by_doc: Option<bool>,
+        ) -> Option<Hit<'a>> {
+            let score = predicate(row.id(), row.doc().source.as_ref()?)?;
+            Some(Hit {
+                ordinal,
+                row,
+                score,
+                sort,
+                by_doc,
+            })
+        }
+        let after = body.get("search_after").map(array).transpose()?;
+        let boundary = if let Some(values) = after {
+            if from != 0 {
+                return Err(bad("search_after with offset"));
+            }
+            if pinned {
+                if values.len() != 1 + usize::from(sort.is_some()) {
+                    return Err(bad("invalid point-in-time cursor"));
+                }
+                let ordinal = values
+                    .last()
+                    .and_then(V::as_u64)
+                    .ok_or_else(|| bad("missing shard document"))?;
+                let mut cursor = None;
+                for (i, row) in self.rows().enumerate() {
+                    let row = row?;
+                    if i as u64 == ordinal {
+                        cursor = candidate(i, row, &predicate, order, by_doc).filter(|h| {
+                            order.is_none_or(|(field, _)| h.source()[field] == values[0])
+                        });
+                        break;
+                    }
+                }
+                Some(cursor.ok_or_else(|| bad("cursor outside this result"))?)
+            } else {
+                if values.len() != 1 || sort.is_none() {
+                    return Err(bad("expected one search_after value and a sort field"));
+                }
+                None
+            }
+        } else {
+            None
+        };
+        let mut aggs =
+            aggregation::Plan::compile(body.get("aggs").or_else(|| body.get("aggregations")))?;
+        let mut total = 0_u64;
+        let mut hits = std::collections::BinaryHeap::new();
+        let mut peak = None::<f64>;
+        for (ordinal, row) in self.rows().enumerate() {
+            let Some(hit) = candidate(ordinal, row?, &predicate, order, by_doc) else {
+                continue;
+            };
+            total += 1;
+            if count {
+                continue;
+            }
+            aggs.observe(hit.source())?;
+            if size == 0 {
+                continue;
+            }
+            peak = Some(peak.map_or(hit.score, |s| s.max(hit.score)));
+            if boundary.as_ref().is_some_and(|b| hit <= *b) {
+                continue;
+            }
+            if let (false, Some(values), Some((field, desc))) = (pinned, after, order) {
+                let ord = cmp(&hit.source()[field], &values[0]);
+                if !(if desc { ord.is_lt() } else { ord.is_gt() }) {
+                    continue;
+                }
+            }
+            if hits.len() < window {
+                hits.push(hit)
+            } else if let Some(mut last) = hits.peek_mut() {
+                if hit < *last {
+                    *last = hit
+                }
             }
         }
-        let total = hits.len();
         let mut shards = shards();
         shards["skipped"] = json!(0);
         if count {
             return ok(json!({"count":total,"_shards":shards}));
         }
         let mut result = json!({"_shards":shards,"timed_out":false});
-        if let Some(spec) = body.get("aggs").or_else(|| body.get("aggregations")) {
-            result["aggregations"] = aggregate(spec, &hits)?
+        if let Some(values) = aggs.finish()? {
+            result["aggregations"] = values;
         }
-        let mut sort = sort_field(&body["sort"])?;
-        let by_doc = pinned
-            && sort
-                .as_ref()
-                .is_some_and(|(field, _)| field == "_shard_doc");
-        if by_doc && sort.take().is_some_and(|(_, desc)| desc) {
-            hits.reverse();
-        }
-        let from = page(body, "from", p, 0)?;
-        let size = page(body, "size", p, 10)?;
-        if from.saturating_add(size) > 10000 {
-            return Err(bad("result window exceeds 10000"));
-        }
-        if let Some((field, desc)) = &sort {
-            let compare = |a: &V, b: &V| if *desc { cmp(b, a) } else { cmp(a, b) };
-            hits.sort_by(|a, b| compare(&a.source[field], &b.source[field]).then(a.id.cmp(b.id)));
-            if let Some(after) = body.get("search_after").filter(|_| !pinned) {
-                if array(after)?.len() != 1 || from != 0 {
-                    return Err(bad("expected one search_after value and no offset"));
-                }
-                hits.retain(|h| compare(&h.source[field], &after[0]).is_gt());
-            }
-        } else if !by_doc {
-            if !pinned && body.get("search_after").is_some() {
-                return Err(bad("search_after requires a sort field"));
-            }
-            hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(b.id)));
-        }
-        // The BTreeMap ordinal is stable only inside this immutable snapshot.
-        // It disambiguates equal sort keys without copying document IDs.
-        let mut skip = from;
-        if let Some(after) = body.get("search_after").filter(|_| pinned) {
-            let values = array(after)?;
-            if from != 0 || values.len() != 1 + usize::from(sort.is_some()) {
-                return Err(bad("invalid point-in-time cursor"));
-            }
-            let ordinal = values
-                .last()
-                .and_then(V::as_u64)
-                .ok_or_else(|| bad("missing shard document"))?;
-            skip = hits
-                .iter()
-                .position(|h| {
-                    h.ordinal as u64 == ordinal
-                        && sort
-                            .as_ref()
-                            .is_none_or(|(field, _)| h.source[field] == values[0])
-                })
-                .ok_or_else(|| bad("cursor outside this result"))?
-                + 1;
-        }
-        let max = if sort.is_some() || size == 0 {
+        let hits = hits.into_sorted_vec();
+        let skip = from;
+        let max = if sort.is_some() {
             V::Null
-        } else {
+        } else if by_doc.is_some() {
             json!(hits.first().map(|h| h.score))
+        } else {
+            json!(peak)
         };
         let mut highlights = BTreeMap::new();
         if let Some(spec) = body.get("highlight") {
@@ -591,9 +620,9 @@ impl Index {
         let mut items = Vec::new();
         let mut budget = REPLY_LIMIT;
         for hit in hits.into_iter().skip(skip).take(size) {
-            let mut item = json!({"_index":name,"_id":hit.id,"_score":null});
+            let mut item = json!({"_index":name,"_id":hit.row.id(),"_score":null});
             if let Some((field, _)) = &sort {
-                item["sort"] = json!([hit.source[field]])
+                item["sort"] = json!([hit.source()[field]])
             } else {
                 item["_score"] = json!(hit.score)
             }
@@ -604,19 +633,27 @@ impl Index {
                     item["sort"] = json!([hit.ordinal]);
                 }
             }
-            if body["_source"] != false {
-                item["_source"] = documents::project(hit.source, &body["_source"])?
-            }
             for (field, re) in &highlights {
-                if let Some(raw) = hit.source[*field].as_str().filter(|s| re.is_match(s)) {
+                if let Some(raw) = hit.source()[*field].as_str().filter(|s| re.is_match(s)) {
                     item["highlight"][*field] = json!([re.replace_all(raw, "<em>$1</em>")]);
                 }
+            }
+            if body["_source"] != false {
+                item["_source"] = match hit.row {
+                    scan::Entry::Stored(_, doc) => {
+                        documents::project_owned(doc.source.expect("live hit"), &body["_source"])?
+                    }
+                    scan::Entry::Local(_, doc) => documents::project(
+                        doc.source.as_ref().expect("live hit"),
+                        &body["_source"],
+                    )?,
+                };
             }
             charge(&mut budget, &item)?;
             items.push(item);
         }
-        result["hits"] =
-            json!({"total":{"value":total,"relation":"eq"},"max_score":max,"hits":items});
+        result["hits"] = json!({"total":{"value":total,"relation":"eq"},"max_score":max});
+        result["hits"]["hits"] = V::Array(items);
         result["took"] = json!(start.elapsed().as_millis());
         ok(result)
     }
@@ -625,9 +662,11 @@ impl Index {
 impl Index {
     pub(super) fn explain(&self, name: &str, id: &str, query: &V) -> Reply {
         let predicate = Compiler::new(self).compile(query)?;
+        let loaded = self.fetch(id)?;
         let doc = self
             .docs
             .get(id)
+            .or(loaded.as_ref())
             .and_then(|doc| doc.source.as_ref())
             .ok_or_else(|| error(404, "document_missing_exception", "document missing"))?;
         let score = predicate(id, doc);
@@ -664,17 +703,14 @@ impl Catalog {
         struct Destination<'a> {
             mapping: &'a V,
             aliases: [String; 0],
+            sequence: u64,
+            bucket: Option<String>,
         }
-        let mapping = Destination {
-            mapping: &idx.meta.mapping,
-            aliases: [],
-        };
-        self.store.save(
-            dest,
-            vec![("", Some(serde_json::to_vec(&mapping).map_err(internal)?))],
-        )?;
+        let bucket = self.store.begin_generation(dest);
         let mut n = 0;
-        for (id, row) in &idx.docs {
+        for entry in idx.rows() {
+            let entry = entry?;
+            let (id, row) = (entry.id(), entry.doc());
             let Some(src) = row.source.as_ref() else {
                 continue;
             };
@@ -683,12 +719,21 @@ impl Catalog {
                 version: 1,
                 seq: n,
             };
-            self.store.save(
-                dest,
-                vec![(id, Some(serde_json::to_vec(&doc).map_err(internal)?))],
-            )?;
+            self.store
+                .stage(dest, id, serde_json::to_vec(&doc).map_err(internal)?)?;
             n += 1;
         }
+        self.store.finish_generation()?;
+        let mapping = Destination {
+            mapping: &idx.meta.mapping,
+            aliases: [],
+            sequence: n,
+            bucket,
+        };
+        self.store.save(
+            dest,
+            vec![("", Some(serde_json::to_vec(&mapping).map_err(internal)?))],
+        )?;
         let mut result = batch_stats(start, n, false);
         result["created"] = n.into();
         ok(result)
@@ -706,6 +751,40 @@ impl Catalog {
             .ok_or_else(|| bad("index missing"))?;
         let matches = Compiler::new(idx).compile(query)?;
         let mut n = 0;
+        let mut next = idx.checkpoint()?;
+        if let Some(source) = &idx.reader {
+            let bucket = self.store.begin_generation(name);
+
+            for entry in source.iter() {
+                let scan::Entry::Stored(id, mut row) = entry? else {
+                    unreachable!()
+                };
+                if row
+                    .source
+                    .as_ref()
+                    .is_some_and(|v| matches(&id, v).is_some())
+                {
+                    if delete {
+                        row.source = None;
+                    }
+                    row.version += 1;
+                    row.seq = next;
+                    next += 1;
+
+                    n += 1;
+                }
+                self.store
+                    .stage(name, &id, serde_json::to_vec(&row).map_err(internal)?)?;
+            }
+            self.store.finish_generation()?;
+            let old = idx.meta.bucket.take().unwrap_or_else(|| name.into());
+            self.store.retired = Some(store::Retired {
+                name: name.into(),
+                bucket: old,
+                source: Arc::clone(source),
+            });
+            idx.meta.bucket = bucket;
+        }
         for (id, row) in &mut idx.docs {
             let Some(source) = row.source.as_ref() else {
                 continue;
@@ -717,14 +796,16 @@ impl Catalog {
                 row.source = None;
             }
             row.version += 1;
-            row.seq = idx.next;
-            idx.next += 1;
+            row.seq = next;
+            next += 1;
             self.store.save(
                 name,
                 vec![(id, Some(serde_json::to_vec(row).map_err(internal)?))],
             )?;
             n += 1;
         }
+        idx.meta.sequence = Some(next);
+        idx.dirty = n > 0 || idx.reader.is_some();
         let mut result = batch_stats(start, n, delete);
         if !delete {
             result["updated"] = n.into();
@@ -774,13 +855,19 @@ impl Index {
             .unwrap_or(10) as usize;
         let mut terms = BTreeSet::default();
         if self.meta.mapping["properties"][field]["type"] == "keyword" {
-            for value in self
-                .docs
-                .values()
-                .filter_map(|d| d.source.as_ref()?.get(field)?.as_str())
-            {
+            for row in self.rows() {
+                let row = row?;
+                let Some(value) = row
+                    .doc()
+                    .source
+                    .as_ref()
+                    .and_then(|v| v.get(field))
+                    .and_then(V::as_str)
+                else {
+                    continue;
+                };
                 if value.starts_with(prefix) {
-                    terms.insert(value);
+                    terms.insert(value.to_owned());
                     if terms.len() > limit {
                         terms.pop_last();
                     }
@@ -793,7 +880,13 @@ impl Index {
     pub(super) fn vectors(&self, name: &str, id: &str) -> Reply {
         let start = Instant::now();
         let mut result = json!({"_index":name,"_id":id,"found":false});
-        if let Some(doc) = self.docs.get(id).filter(|d| d.source.is_some()) {
+        let loaded = self.fetch(id)?;
+        if let Some(doc) = self
+            .docs
+            .get(id)
+            .or(loaded.as_ref())
+            .filter(|d| d.source.is_some())
+        {
             let mut fields = json!({});
             let mut budget = REPLY_LIMIT;
             for (field, value) in object(doc.source.as_ref().expect("live document"))? {
