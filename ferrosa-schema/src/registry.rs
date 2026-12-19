@@ -164,7 +164,7 @@ pub struct SchemaConfig {
 pub struct Schema {
     // Derived only from this Raft group's private CREATE reservations. Never
     // enumerate these via the client schema snapshot or system tables.
-    prepared_relations: ArcSwap<HashMap<Uuid, String>>,
+    prepared_relations: ArcSwap<HashMap<Uuid, (String, TableMetadata)>>,
     /// Lock-free swappable snapshot, wrapped in Arc so virtual tables can share it.
     inner: Arc<ArcSwap<SchemaSnapshot>>,
     /// Serializes writes (clone → mutate → store).
@@ -338,9 +338,14 @@ impl Schema {
 
     /// Raft apply and snapshot restore own the lifecycle write lease.
     /// This projection carries no rows and grants no query/catalog visibility.
-    pub fn replace_prepared_relations(&self, tables: HashMap<Uuid, String>) {
+    pub fn replace_prepared_relations(&self, tables: HashMap<Uuid, (String, TableMetadata)>) {
         let _guard = self.lifecycle_write();
         self.prepared_relations.store(Arc::new(tables));
+    }
+
+    /// Internal Raft recovery projection. Never used by user-facing catalogs.
+    pub fn private_creates(&self) -> Arc<HashMap<Uuid, (String, TableMetadata)>> {
+        self.prepared_relations.load_full()
     }
 
     /// Validate a replica apply against the exact reserved relation UUID.
@@ -348,7 +353,7 @@ impl Schema {
         self.prepared_relations
             .load()
             .get(&id)
-            .is_some_and(|registered| registered == name)
+            .is_some_and(|(registered, _)| registered == name)
     }
 
     /// Return a lock-free snapshot of the current schema state.

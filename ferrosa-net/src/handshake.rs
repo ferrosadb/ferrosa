@@ -141,7 +141,8 @@ pub const LOCAL_CAPABILITIES: u32 = CAP_PAIR_AUTHORITY
     | CAP_SCHEMA_DROP_RECORD
     | CAP_ACCORD_DEADLINE
     | CAP_SCHEMA_APPLIED
-    | CAP_PRIVATE_CREATE;
+    | CAP_PRIVATE_CREATE
+    | CAP_CREATE_RECOVERY;
 
 /// Can apply bounded groups and return one status byte per mutation.
 pub const CAP_MUTATION_GROUP: u32 = 1 << 14;
@@ -194,6 +195,8 @@ pub const CAP_ACCORD_DEADLINE: u32 = 1 << 18;
 pub const CAP_SCHEMA_APPLIED: u32 = 1 << 21;
 /// Understands private transactional CREATE entries in the Raft schema log.
 pub const CAP_PRIVATE_CREATE: u32 = 1 << 22;
+/// Understands the fenced recovery phases on transactional CREATE.
+pub const CAP_CREATE_RECOVERY: u32 = 1 << 23;
 
 /// Peer metadata learned from a completed handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]

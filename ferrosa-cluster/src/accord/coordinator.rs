@@ -1748,6 +1748,15 @@ impl AccordCoordinatorDriver {
     pub async fn run_transaction(
         &mut self,
     ) -> Result<(Timestamp, HashSet<TxnId>), AccordDriverError> {
+        self.run_journaled(None).await
+    }
+
+    pub(crate) async fn run_journaled(
+        &mut self,
+        journal: Option<
+            Arc<dyn ferrosa_storage::accord::transaction_committer::PrivateCreateJournal>,
+        >,
+    ) -> Result<(Timestamp, HashSet<TxnId>), AccordDriverError> {
         use tracing::Instrument;
         if self.detached_placeholder {
             return Err(AccordDriverError::Network(format!(
@@ -1760,7 +1769,7 @@ impl AccordCoordinatorDriver {
         let mut driver = std::mem::replace(self, placeholder);
         let protocol = tokio::spawn(
             async move {
-                let outcome = driver.run_transaction_to_outcome().await;
+                let outcome = driver.run_transaction_to_outcome(journal.as_deref()).await;
                 (driver, outcome)
             }
             .instrument(tracing::Span::current()),
@@ -1820,6 +1829,7 @@ impl AccordCoordinatorDriver {
     /// The body of [`Self::run_transaction`], run on the detached task.
     async fn run_transaction_to_outcome(
         &mut self,
+        journal: Option<&dyn ferrosa_storage::accord::transaction_committer::PrivateCreateJournal>,
     ) -> Result<(Timestamp, HashSet<TxnId>), AccordDriverError> {
         let profile = std::env::var_os("FERROSA_PG_COMMIT_PROFILE").is_some();
         let write_set_len = self.write_set.len();
@@ -1827,7 +1837,19 @@ impl AccordCoordinatorDriver {
         self.check_deadline_support().await?;
         self.check_deadline(&self.coordinator.t0)?;
         let t_order = profile.then(std::time::Instant::now);
-        let (commit_t, commit_deps) = match self.order_and_gate().await {
+        let identity = if let Some(j) = journal {
+            let data = bincode::serialize(&(
+                self.coordinator.txn_id,
+                self.coordinator.t0,
+                &self.replica_ids,
+            ))
+            .map_err(|e| AccordDriverError::Codec(e.to_string()))?;
+            j.bind(&data).await.map_err(AccordDriverError::Network)?;
+            data
+        } else {
+            Vec::new()
+        };
+        let (commit_t, commit_deps) = match self.order_and_gate(journal).await {
             Ok(ordered) => ordered,
             Err(e) => {
                 // ConditionNotMet has already been finalized where it was decided.
@@ -1856,6 +1878,15 @@ impl AccordCoordinatorDriver {
         };
         let order_ns = t_order.map(|t| t.elapsed().as_nanos() as u64);
         let t_apply = profile.then(std::time::Instant::now);
+        if let Some(j) = journal {
+            // Ordering alone cannot authorize an Apply. Raft fences the exact
+            // post-validation payload against a concurrent recovery abort.
+            let frozen = self.freeze_private_create(commit_t, &commit_deps)?;
+            j.seal(&identity, &frozen)
+                .await
+                .map_err(AccordDriverError::Network)?;
+            return Ok((commit_t, commit_deps));
+        }
         let apply_result = self.apply_phase(commit_t, commit_deps).await;
         if let (Some(t_apply), Some(order_ns)) = (t_apply, order_ns) {
             tracing::info!(
@@ -1868,10 +1899,61 @@ impl AccordCoordinatorDriver {
         apply_result
     }
 
+    /// Bounded record of one private CREATE. Borrow staged frames from
+    /// their mapping and encode them once, with the original replica assignments.
+    fn freeze_private_create(
+        &self,
+        t: Timestamp,
+        deps: &HashSet<TxnId>,
+    ) -> Result<Vec<u8>, AccordDriverError> {
+        use crate::accord::wire::CommitPayload;
+        use bincode::Options;
+        let commit = CommitPayload {
+            txn_id: self.coordinator.txn_id,
+            t0: self.coordinator.t0,
+            t,
+            deps: deps.iter().copied().collect(),
+        };
+        let mut buf = Vec::new();
+        let encode_error = |e: bincode::Error| AccordDriverError::Codec(e.to_string());
+        let limit = crate::accord::transaction_commit::CREATE_LIMIT;
+        let options = || {
+            bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .with_limit(limit)
+        };
+        options()
+            .serialize_into(&mut buf, &commit)
+            .map_err(encode_error)?;
+        for (i, entry) in self.write_set.iter().enumerate() {
+            let owners: Vec<_> = self
+                .replica_ids
+                .iter()
+                .copied()
+                .filter(|p| self.replica_owns_index(*p, i))
+                .collect();
+            let payload = self.write_set_payload(i)?;
+            let row = (owners, entry.key.as_slice(), payload);
+            let size = options().serialized_size(&row).map_err(encode_error)?;
+            if size + buf.len() as u64 > limit {
+                return Err(AccordDriverError::Codec(
+                    "private CREATE exceeds the recovery record budget".into(),
+                ));
+            }
+            options()
+                .serialize_into(&mut buf, &row)
+                .map_err(encode_error)?;
+        }
+        Ok(buf)
+    }
+
     /// Phases 1-4 of [`Self::run_transaction`]: order the transaction
     /// (PreAccept, Accept, Commit) and gate it on its IF condition (read-vote).
     /// Returns the committed `(t, deps)` once the transaction may apply.
-    async fn order_and_gate(&mut self) -> Result<(Timestamp, HashSet<TxnId>), AccordDriverError> {
+    async fn order_and_gate(
+        &mut self,
+        journal: Option<&dyn ferrosa_storage::accord::transaction_committer::PrivateCreateJournal>,
+    ) -> Result<(Timestamp, HashSet<TxnId>), AccordDriverError> {
         use crate::accord::wire::{
             AcceptOkPayload, AcceptPayload, CommitOkPayload, CommitPayload, LegacyAcceptOkPayload,
             PreAcceptOkPayload, PreAcceptPayload, PreAcceptV2PayloadBorrowed, ReadVoteOkPayload,
@@ -2363,6 +2445,9 @@ impl AccordCoordinatorDriver {
         residency!("order.preaccept_decided");
 
         // ------------------------------------------------------------------
+        if let Some(j) = journal {
+            j.checkpoint("agreement").await;
+        }
         // Phase 2: Accept fanout (slow path only)
         // ------------------------------------------------------------------
 

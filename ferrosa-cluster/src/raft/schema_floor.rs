@@ -138,7 +138,7 @@ fn fold(tables: &mut BTreeMap<TableName, TableMetadata>, op: RaftOp) -> Option<T
                 .remove(crate::ddl_path::PRIVATE_CREATE)
                 .as_deref()
             {
-                Some("prepare") => return None,
+                Some("prepare" | "open") => return None,
                 Some("abort") => {
                     if tables.get(&name).is_some_and(|t| {
                         t.id == table.id
@@ -153,7 +153,8 @@ fn fold(tables: &mut BTreeMap<TableName, TableMetadata>, op: RaftOp) -> Option<T
                         held.extensions.remove(crate::ddl_path::PRIVATE_CREATE);
                     }
                 }
-                _ => {}
+                Some(_) => return None,
+                None => {}
             }
             tables.entry(name.clone()).or_insert(*table);
             Some(name)

@@ -62,6 +62,9 @@ pub(crate) const COMMENT_EXTENSION: &str = "pg.comment";
 /// as a message string; the caller maps it to `58000` (system error).
 #[async_trait]
 pub trait DdlExecutor: Send + Sync {
+    fn recovery_leader(&self) -> bool {
+        false
+    }
     async fn transactional_create(
         &self,
         _table: &TableMetadata,
@@ -160,6 +163,9 @@ impl ClusterDdl {
 
 #[async_trait]
 impl DdlExecutor for ClusterDdl {
+    fn recovery_leader(&self) -> bool {
+        self.path.load().private_recovery_leader()
+    }
     async fn transactional_create(
         &self,
         table: &TableMetadata,

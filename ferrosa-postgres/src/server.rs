@@ -1838,8 +1838,19 @@ async fn commit_private_create(
             &format!("private table {} was not confirmed: {error}", table.id),
         )];
     }
+    crate::create_recovery::checkpoint("prepared").await;
+    let empty = session.txn_writes().is_empty();
     let messages = commit_row_writes(ctx, session, Some(committer), Some(table.clone())).await;
     if matches!(messages.as_slice(),[BackendMessage::CommandComplete{tag}] if tag=="COMMIT") {
+        if empty {
+            if let Err(e) = executor
+                .transactional_create(&table, CreatePhase::Record("empty".into()))
+                .await
+            {
+                return vec![query::error_response("40003", &e)];
+            }
+        }
+        crate::create_recovery::checkpoint("applied").await;
         if let Err(error) = executor
             .transactional_create(&table, CreatePhase::Publish)
             .await
@@ -1849,6 +1860,7 @@ async fn commit_private_create(
                 &format!("publication of table {} is unconfirmed: {error}", table.id),
             )];
         }
+        crate::create_recovery::checkpoint("published").await;
     } else if matches!(messages.as_slice(),[BackendMessage::ErrorResponse{fields}] if fields.iter().any(|(kind,text)|*kind==b'C' && text!="40003"))
     {
         if let Err(error) = executor
@@ -2124,7 +2136,7 @@ async fn commit_row_writes(
                     )];
                 }
             };
-            let accord_writes = match staged_writes.finish() {
+            let mut accord_writes = match staged_writes.finish() {
                 Ok(set) => set,
                 Err(error) => {
                     session.end_txn();
@@ -2158,6 +2170,13 @@ async fn commit_row_writes(
             );
             let written = written_tables.clone();
             let accord_started = std::time::Instant::now();
+            if let Some(table) = &private {
+                accord_writes.private_create = Some(Arc::new(crate::create_recovery::Journal {
+                    ddl: ctx.ddl.clone().expect("checked executor"),
+                    table: table.clone(),
+                    committer: committer.clone(),
+                }));
+            }
             let accord_result = match committer
                 .commit_postgres(
                     &ctx.default_schema,
@@ -3388,6 +3407,7 @@ where
     ctx.accord
         .register_observer(ctx.mvcc.clone())
         .map_err(std::io::Error::other)?;
+    crate::create_recovery::start(Arc::downgrade(&ctx));
     loop {
         let (stream, peer) = listener.accept().await?;
         // Disable Nagle. A PostgreSQL front end answers one statement with
@@ -4218,7 +4238,7 @@ pub(crate) mod txn_atomicity_tests {
                 table: &ferrosa_schema::TableMetadata,
                 phase: CreatePhase,
             ) -> Result<(), String> {
-                self.phases.lock().unwrap().push(phase);
+                self.phases.lock().unwrap().push(phase.clone());
                 if self.missing && matches!(phase, CreatePhase::Prepare) {
                     return Err("missing ACK".into());
                 }

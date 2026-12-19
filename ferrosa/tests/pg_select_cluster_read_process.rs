@@ -195,6 +195,8 @@ fn spawn_child(
     let stderr = log.try_clone().expect("clone log handle");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrosa"));
+    #[cfg(feature = "pg-recovery-test")]
+    cmd.env("FERROSA_CREATE_FAULT_DIR", data_dir);
     cmd.env("RUST_MIN_STACK", "33554432") // debug-profile worker stack
         .env("RUST_LOG", "info")
         .env("FERROSA_AUTH_ENABLED", "true")
@@ -504,7 +506,17 @@ fn expected_rows() -> Vec<(i32, String)> {
 /// `> 99.999%` — and (2) fails because the subset arrives as `Ok`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_select_consults_the_cluster_or_fails_loud() {
-    let cluster_name = format!("pgread-proc-{}", std::process::id());
+    exercise_cluster(false).await;
+}
+
+#[cfg(feature = "pg-recovery-test")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_create_recovers_after_coordinator_death() {
+    exercise_cluster(true).await;
+}
+
+async fn exercise_cluster(crash: bool) {
+    let cluster_name = format!("pgread-proc-{crash}-{}", std::process::id());
     let mut alloc = PortAllocator::new();
 
     let mut nodes: Vec<Node> = Vec::new();
@@ -596,6 +608,22 @@ async fn pg_select_consults_the_cluster_or_fails_loud() {
 
     check_private_relation(&nodes, &client0).await;
 
+    #[cfg(feature = "pg-recovery-test")]
+    if crash {
+        for point in [
+            "prepared",
+            "agreement",
+            "decided",
+            "partial",
+            "applied",
+            "published",
+        ] {
+            crash_create(&mut nodes, &cluster_name, point).await;
+        }
+        return;
+    }
+
+    run_postgres_tutorial(&client0).await;
     let want = expected_rows();
 
     // ── Invariant 1 + 3: every node returns every committed row, in order. ──
@@ -731,5 +759,178 @@ async fn check_private_relation(nodes: &[Node], writer: &Client) {
             "first read after COMMIT on {}",
             node.host_id
         );
+    }
+}
+
+/// Kill the coordinator at a deterministic protocol boundary. Reuse its
+/// original identity, disks and addresses. The client never retries the INSERT.
+#[cfg(feature = "pg-recovery-test")]
+async fn crash_create(nodes: &mut [Node], cluster: &str, point: &str) {
+    let table = format!("death_{point}");
+    let writer = if point == "partial" { 0 } else { 1 };
+    let reader = if writer == 0 { 1 } else { 0 };
+    let seed = format!("127.0.0.1:{}", nodes[reader].ports.internode);
+    let client = pg_connect(nodes[writer].ports.pg).await;
+    let stage=format!("BEGIN; CREATE TABLE {table}(k int PRIMARY KEY, v int); INSERT INTO {table} VALUES (1,11),(2,22),(3,33)");
+    client.batch_execute(&stage).await.unwrap();
+    let dir = nodes[writer].data_dir.clone();
+    std::fs::write(dir.join("arm"), point).unwrap();
+    let commit = tokio::spawn(async move { client.batch_execute("COMMIT").await });
+    let until = Instant::now() + Duration::from_secs(45);
+    // Creation precedes the checkpoint bytes. Wait for the exact marker.
+    while std::fs::read_to_string(dir.join("paused")).ok().as_deref() != Some(point) {
+        if commit.is_finished() {
+            panic!("{point} missed checkpoint: {:?}", commit.await);
+        }
+        assert!(Instant::now() < until, "{point}: no checkpoint");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    nodes[writer].stop();
+    let completed = || {
+        nodes
+            .iter()
+            .map(|node| node.log().matches("resolved transactional CREATE").count())
+            .sum::<usize>()
+    };
+    let before = completed();
+    if point == "decided" {
+        // Keep one member offline past the leader's recovery grace period.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let c = pg_connect(nodes[reader].ports.pg).await;
+        let err = c
+            .simple_query(&format!("SELECT k FROM {table}"))
+            .await
+            .unwrap_err();
+        // A snapshot can fail before name resolution on an isolated owner.
+        let db = err.as_db_error().unwrap();
+        assert!(
+            db.code().code() == "42P01"
+                || (db.code().code() == "58000"
+                    && db.message().contains("Accord quorum unavailable")),
+            "{}",
+            describe(&err)
+        );
+        assert_eq!(completed(), before, "resolved despite missing member");
+    }
+    assert!(commit.await.unwrap().is_err());
+    for file in ["arm", "paused"] {
+        std::fs::remove_file(dir.join(file)).unwrap();
+    }
+    let node = &mut nodes[writer];
+    node.child = spawn_child(&dir, node.ports, &node.host_id, cluster, Some(&seed));
+    assert!(
+        wait_ready(node, Duration::from_secs(90)).is_ok(),
+        "restart {point}: {}",
+        tail(&node.log(), 12)
+    );
+    wait_cluster_ddl_ready(nodes, Duration::from_secs(100)).await;
+    let published = !matches!(point, "prepared" | "agreement");
+    let observer = pg_connect(nodes[reader].ports.pg).await;
+    let query = format!("SELECT k,v FROM {table} ORDER BY k");
+    let until = Instant::now() + Duration::from_secs(70);
+    loop {
+        let r = observer.simple_query(&query).await;
+        match &r {
+            Ok(rows) => {
+                assert!(published, "{point}: prematurely visible");
+                assert_rows(rows);
+                break;
+            }
+            Err(e) if e.code().is_some_and(|code| code.code() == "42P01") && !published => {
+                // A hidden zombie would still occupy this name.
+                if observer
+                    .batch_execute(&format!("CREATE TABLE {table} (k int PRIMARY KEY,v int)"))
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+            Err(_) => {}
+        }
+        assert!(
+            Instant::now() < until,
+            "{point} unresolved: {r:?}{}",
+            dump_all_logs(nodes, 14)
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    for n in nodes.iter() {
+        let c = pg_connect(n.ports.pg).await;
+        let rows = c.simple_query(&query).await.unwrap();
+        if published {
+            assert_rows(&rows);
+        } else {
+            assert!(!rows
+                .iter()
+                .any(|m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(_))));
+        }
+    }
+    eprintln!("verified coordinator death {point}");
+}
+#[cfg(feature = "pg-recovery-test")]
+fn assert_rows(rows: &[tokio_postgres::SimpleQueryMessage]) {
+    let rows: Vec<_> = rows
+        .iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => {
+                Some((r.get(0).unwrap(), r.get(1).unwrap()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows, [("1", "11"), ("2", "22"), ("3", "33")]);
+}
+
+// The same files are included verbatim by the published tutorial.
+async fn run_postgres_tutorial(c: &Client) {
+    use futures::SinkExt;
+    use tokio_postgres::SimpleQueryMessage::Row;
+    c.batch_execute(include_str!("../../examples/postgres/schema.sql"))
+        .await
+        .unwrap();
+    let mut sink = Box::pin(
+        c.copy_in(include_str!("../../examples/postgres/copy.sql"))
+            .await
+            .unwrap(),
+    );
+    sink.send(&include_bytes!("../../examples/postgres/readings.csv")[..])
+        .await
+        .unwrap();
+    assert_eq!(sink.as_mut().finish().await.unwrap(), 3);
+    for (sql, expected) in [
+        (
+            include_str!("../../examples/postgres/query.sql"),
+            &["east,2,14", "west,1,9"][..],
+        ),
+        (
+            include_str!("../../examples/postgres/upsert.sql"),
+            &["2,15"][..],
+        ),
+        (
+            include_str!("../../examples/postgres/rollback.sql"),
+            &["20", "15"][..],
+        ),
+    ] {
+        let result = c
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let actual = result
+            .iter()
+            .filter_map(|m| {
+                if let Row(r) = m {
+                    Some(
+                        (0..r.len())
+                            .map(|i| r.get(i).unwrap())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    )
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{sql}");
     }
 }

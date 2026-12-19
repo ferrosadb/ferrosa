@@ -70,6 +70,15 @@ promise identical SQL behavior.
 
 [Cargo manifest](Cargo.toml) · [Source](src/)
 
+## Transactional CREATE recovery
+
+A transaction that creates one table and writes its initial rows requires all members of a
+single Raft group online. The table stays private while Accord orders the writes. The leader
+can cancel an undecided reservation or replay a sealed decision after the coordinator dies.
+A lost commit reply leaves the client uncertain. Check the table before retrying. The binary
+recovery record is limited to 4 MiB before base64 encoding. Load larger batches after
+creating the table.
+
 ---
 
 Previous · [Subscription connections](../drivers/README.md)

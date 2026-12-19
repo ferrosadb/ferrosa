@@ -103,6 +103,7 @@ tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_support
 tikv-jemalloc-sys = "=0.7.1"
 
 [features]
+pg-recovery-test = ["ferrosa-postgres/pg-recovery-test"]
 default = []
 # Arrow Flight (gRPC) query endpoint on port 8815 (see ferrosa-flight).
 flight = ["dep:ferrosa-flight"]

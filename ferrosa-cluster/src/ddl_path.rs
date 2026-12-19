@@ -233,16 +233,26 @@ pub enum DdlPath {
 
 /// Reserved control field on authenticated Raft CREATE commands. Never
 /// accept it from a client DDL operation or publish it in user metadata.
-pub(crate) const PRIVATE_CREATE: &str = "\0ferrosa.pg.create";
+pub const PRIVATE_CREATE: &str = "\0ferrosa.pg.create";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub enum CreatePhase {
+    Record(String),
     Prepare,
     Publish,
     Abort,
 }
 
 impl DdlPath {
+    pub fn private_recovery_leader(&self) -> bool {
+        let Self::Cluster { raft, .. } = self else {
+            return false;
+        };
+        let rx = raft.metrics();
+        let state = rx.borrow();
+        state.current_leader == Some(state.id)
+    }
+
     /// Stable lowercase name of the live path, for status endpoints.
     ///
     /// `Cluster` is the only path on which DDL is Raft-replicated. A node
@@ -297,7 +307,8 @@ impl DdlPath {
                 .peer_capabilities(host)
                 .await
                 .unwrap_or_default();
-            let needed = ferrosa_net::handshake::CAP_PRIVATE_CREATE
+            let needed = ferrosa_net::handshake::CAP_CREATE_RECOVERY
+                | ferrosa_net::handshake::CAP_PRIVATE_CREATE
                 | ferrosa_net::handshake::CAP_SCHEMA_APPLIED;
             if caps & needed != needed || !voters.reachable(*id).await {
                 return Err(format!(
@@ -306,13 +317,14 @@ impl DdlPath {
             }
         }
         let action = match phase {
-            CreatePhase::Prepare => "prepare",
-            CreatePhase::Publish => "publish",
-            CreatePhase::Abort => "abort",
+            CreatePhase::Prepare => "open".to_owned(),
+            CreatePhase::Record(value) => value,
+            CreatePhase::Publish => "publish".to_owned(),
+            CreatePhase::Abort => "abort".to_owned(),
         };
         if table
             .extensions
-            .insert(PRIVATE_CREATE.into(), action.into())
+            .insert(PRIVATE_CREATE.into(), action)
             .is_some()
         {
             return Err("reserved schema field".into());
