@@ -54,14 +54,15 @@
 
 use bytes::BytesMut;
 use ferrosa_common::timeuuid::is_reserved_column_name;
-use ferrosa_sql::{CopyFormatKind, CopyFromStdinStmt, InsertStmt, ScalarValue, Value};
+use ferrosa_sql::{CopyFormatKind, CopyFromStdinStmt, InsertStmt};
+#[cfg(test)]
+use ferrosa_sql::{ScalarValue, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::codec;
-use crate::copy_decode::{CopyDecoder, CopyOptions, TextRow};
+use crate::copy_decode::{CopyDecoder, CopyOptions, FrameRows};
 use crate::extended::Session;
 use crate::messages::{BackendMessage, FrontendMessage};
-use crate::mvcc::MvccCommitError;
 use crate::query::{self, ReturningOpts};
 use crate::server::{dml_context, QueryContext};
 use crate::TxnWriteSet;
@@ -78,8 +79,8 @@ const FLUSH_EVERY: usize = 1000;
 
 /// Everything resolved before the client is told to send.
 struct CopyPlan {
-    /// The columns the payload's fields map to, in order.
-    columns: Vec<String>,
+    /// Reuse one insert shape across every frame.
+    insert: InsertStmt,
     options: CopyOptions,
     /// The wire format code for `CopyInResponse`: 0 text, 1 binary. Binary is refused at parse.
     format_code: u8,
@@ -205,7 +206,8 @@ where
     // `PQendcopy failed`, both of them reading our stale ack as "start copying again".
     out.clear();
 
-    let mut decoder = CopyDecoder::new(plan.options.clone());
+    let mut rows = FrameRows::default();
+    let mut decoder = CopyDecoder::new(plan.options);
     let mut inserted: u64 = 0;
     let mut failure: Option<BackendMessage> = None;
     // Autocommit staging buffer. Unused inside a transaction: there the rows go into the session's
@@ -217,20 +219,20 @@ where
         let message = match codec::take_frame(frames) {
             Ok(Some((b'd', frame))) => {
                 if failure.is_none() {
-                    match decoder.push_frame(frame.freeze(), capacity) {
-                        Ok(rows) => {
+                    match decoder.push_frame(frame.freeze(), capacity, &mut rows) {
+                        Ok(()) => {
                             failure = stage_rows(
                                 ctx,
                                 session,
-                                stmt,
-                                &plan.columns,
+                                &plan.insert,
                                 in_txn,
                                 &mut buffer,
-                                rows,
+                                &rows,
                                 &mut inserted,
                             )
                             .await
                             .err();
+                            rows.clear();
                         }
                         Err(e) => {
                             failure = Some(bad_payload(&format!("invalid COPY payload: {e}")))
@@ -246,20 +248,17 @@ where
         match message {
             Ok(Some(FrontendMessage::CopyDone)) => {
                 if failure.is_none() {
-                    match decoder.finish().map(|rows| {
-                        rows.into_iter()
-                            .map(crate::copy_decode::owned_text)
-                            .collect()
-                    }) {
-                        Ok(rows) => {
+                    rows.clear();
+                    match decoder.finish() {
+                        Ok(remaining) => {
+                            rows.append_owned(remaining);
                             if let Err(err) = stage_rows(
                                 ctx,
                                 session,
-                                stmt,
-                                &plan.columns,
+                                &plan.insert,
                                 in_txn,
                                 &mut buffer,
-                                rows,
+                                &rows,
                                 &mut inserted,
                             )
                             .await
@@ -296,12 +295,17 @@ where
                 break;
             }
             Ok(None) => {
-                let n = stream.read(read_buf).await?;
+                // Read into the same backing storage that take_frame splits.
+                // Bound each poll to the connection's normal receive window.
+                let window = read_buf.len().max(1);
+                if frames.capacity() == frames.len() {
+                    frames.reserve(window);
+                }
+                let n = (&mut *stream).take(window as u64).read_buf(frames).await?;
                 if n == 0 {
                     // The peer vanished mid-COPY. There is nobody left to report to.
                     return Ok(());
                 }
-                frames.extend_from_slice(&read_buf[..n]);
             }
             Err(e) => {
                 failure = Some(query::error_response(
@@ -363,34 +367,22 @@ where
 ///
 /// This is the ONE place the transaction-vs-autocommit decision is made for COPY rows, so the two
 /// modes cannot drift apart.
-#[allow(clippy::too_many_arguments)]
 async fn stage_rows(
     ctx: &QueryContext,
     session: &mut Session,
-    stmt: &CopyFromStdinStmt,
-    columns: &[String],
+    ins: &InsertStmt,
     in_txn: bool,
     buffer: &mut TxnWriteSet,
-    rows: Vec<TextRow>,
+    rows: &FrameRows,
     inserted: &mut u64,
 ) -> Result<(), BackendMessage> {
-    if in_txn {
-        // Buffer into the SAME write-set INSERT/TRUNCATE use, so COMMIT applies it and ROLLBACK
-        // discards it. `flush_locally` is false: an open transaction must never be committed
-        // mid-statement — the write-set's own staging buffer bounds residency, not FLUSH_EVERY.
-        insert_rows(
-            ctx,
-            stmt,
-            columns,
-            session.txn_writes_mut(),
-            rows,
-            inserted,
-            false,
-        )
-        .await
+    // Only autocommit may flush mid-statement.
+    let buffer = if in_txn {
+        session.txn_writes_mut()
     } else {
-        insert_rows(ctx, stmt, columns, buffer, rows, inserted, true).await
-    }
+        buffer
+    };
+    insert_rows(ctx, ins, buffer, rows, inserted, !in_txn).await
 }
 
 /// Resolve the table, the columns and the payload options — everything that could refuse the
@@ -481,7 +473,13 @@ fn plan_copy(
         CopyFormatKind::Csv => 1,
     };
     Ok(CopyPlan {
-        columns,
+        insert: InsertStmt {
+            table: stmt.table.clone(),
+            columns,
+            rows: Vec::new(),
+            on_conflict: None,
+            returning: None,
+        },
         options,
         format_code,
     })
@@ -499,24 +497,18 @@ fn plan_copy(
 /// truncating it would store a row the client never sent.
 async fn insert_rows(
     ctx: &QueryContext,
-    stmt: &CopyFromStdinStmt,
-    columns: &[String],
+    ins: &InsertStmt,
     buffer: &mut TxnWriteSet,
-    rows: Vec<TextRow>,
+    rows: &FrameRows,
     inserted: &mut u64,
     flush_locally: bool,
 ) -> Result<(), BackendMessage> {
     // A decoded frame can straddle a flush. Share SQL setup within each
     // piece, keeping one statement bounded even in an explicit transaction.
-    let mut rows = rows.into_iter().peekable();
-    let mut ins = InsertStmt {
-        table: stmt.table.clone(),
-        columns: columns.to_vec(),
-        rows: Vec::new(),
-        on_conflict: None,
-        returning: None,
-    };
-    while let Some(first) = rows.peek() {
+    let mut offset = 0;
+    let columns = &ins.columns;
+    while offset < rows.len() {
+        let first = rows.row(offset);
         if first.len() != columns.len() {
             return Err(bad_payload(&format!(
                 "COPY row has {} fields but {} columns are expected",
@@ -531,23 +523,25 @@ async fn insert_rows(
         };
         // Leave a malformed row for the next iteration so an earlier
         // constraint failure still wins in input order.
-        ins.rows.clear();
-        while ins.rows.len() < limit {
-            let Some(row) = rows.next_if(|row| row.len() == columns.len()) else {
-                break;
-            };
-            ins.rows.push(copy_values(row));
+        let start = offset;
+        while offset < rows.len()
+            && offset - start < limit
+            && rows.row(offset).len() == columns.len()
+        {
+            offset += 1;
         }
+        let batch = (start..offset).map(|index| rows.row(index));
         #[cfg(test)]
-        tests::record_text_addresses(&ins);
-        let msgs = query::execute_insert(
+        tests::record_text_addresses(batch.clone());
+        let msgs = query::execute_insert_rows(
             dml_context(ctx, Some(buffer)),
-            &ins,
+            ins,
             &[],
             ReturningOpts {
                 with_row_description: false,
                 result_formats: &[],
             },
+            batch,
         )
         .await;
         if let Some(err) = msgs
@@ -556,18 +550,12 @@ async fn insert_rows(
         {
             return Err(err);
         }
-        *inserted += ins.rows.len() as u64;
+        *inserted += (offset - start) as u64;
         if flush_locally && buffer.len() >= FLUSH_EVERY {
             flush(ctx, buffer).await?;
         }
     }
     Ok(())
-}
-
-fn copy_values(row: TextRow) -> Vec<ScalarValue> {
-    row.into_iter()
-        .map(|field| ScalarValue::Literal(field.map_or(Value::Null, Value::Text)))
-        .collect()
 }
 
 /// Commit the buffered write set, using the same parameters the autocommit path uses so a COPY
@@ -581,27 +569,7 @@ async fn flush(ctx: &QueryContext, buffer: &mut TxnWriteSet) -> Result<(), Backe
     let staged = std::mem::replace(buffer, TxnWriteSet::copy_batch())
         .into_staged()
         .map_err(|error| query::write_error_response(&error))?;
-    match query::commit_mutations(
-        &ctx.engine,
-        &ctx.schema,
-        &ctx.mvcc,
-        &ctx.mvcc.snapshot(),
-        &std::collections::HashSet::new(),
-        staged,
-    ) {
-        Ok(_) => Ok(()),
-        // Mirrors the autocommit arms exactly, so a COPY refused for the same reason reports the
-        // same SQLSTATE an INSERT would.
-        Err(MvccCommitError::SerializationFailure) => Err(query::error_response(
-            "40001",
-            "could not serialize COPY FROM STDIN",
-        )),
-        Err(MvccCommitError::Storage(error)) => Err(query::write_error_response(&error)),
-        Err(error) => Err(query::error_response(
-            "58000",
-            &format!("COPY write set failed to commit: {error:?}"),
-        )),
-    }
+    query::commit_copy(&ctx.engine, &ctx.schema, &ctx.mvcc, staged).map(|_| ())
 }
 
 /// `22P04` — the payload did not match the table.
@@ -678,6 +646,10 @@ mod tests {
             .await
             .expect("drive returns");
 
+        assert!(
+            read_buf.iter().all(|&b| b == 0),
+            "COPY used a second socket buffer"
+        );
         // Close our end of the pipe so the read below can reach EOF instead of blocking forever.
         // `drive` has already returned, so everything the server will ever write is buffered.
         drop(server);
@@ -795,6 +767,64 @@ mod tests {
     }
 
     #[test]
+    fn copy_account_load_probe() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_dir, ctx) = rt.block_on(crate::server::txn_atomicity_tests::make_load_ctx());
+        let mut table = ctx.schema.snapshot().tables[&("public".into(), "kv".into())].clone();
+        table.id = uuid::Uuid::new_v4();
+        table.name = "pgbench_accounts".into();
+        let key = table.columns["k"].clone();
+        let regular = table.columns["v"].clone();
+        table.columns.clear();
+        table.partition_key = vec!["aid".into()];
+        for name in ["aid", "bid", "abalance", "filler"] {
+            let mut c = if name == "aid" {
+                key.clone()
+            } else {
+                regular.clone()
+            };
+            c.name = name.into();
+            if name == "filler" {
+                c.char_width = Some(84);
+            } else {
+                c.column_type = "int".into();
+            }
+            table.columns.insert(name.into(), c);
+        }
+        ctx.schema.create_table_internal(table.clone()).unwrap();
+        ctx.engine
+            .register_table(table.to_storage_schema())
+            .unwrap();
+
+        let mut session = Session::new(superuser());
+        let mut elapsed = std::time::Duration::ZERO;
+        for batch in 0..100 {
+            let n = 1000;
+            let payload = (batch * n..(batch + 1) * n)
+                .map(|i| format!("{i}\t1\t0\t{:84}\n", ""))
+                .collect::<String>();
+            let messages = [copy_data(payload.as_bytes()), frame(b'c', &[])];
+
+            let start = std::time::Instant::now();
+            let (_, response) = rt.block_on(run_copy_in(
+                &ctx,
+                &mut session,
+                "COPY pgbench_accounts (aid, bid, abalance, filler) FROM STDIN",
+                &messages,
+            ));
+            elapsed += start.elapsed();
+            assert!(
+                response.contains(&format!("COPY {n}")),
+                "batch {batch}: {response}"
+            );
+        }
+        eprintln!("load rows=100000 ns={}", elapsed.as_nanos());
+    }
+
+    #[test]
     fn copy_cost_account_batch() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -831,7 +861,7 @@ mod tests {
             .map(|i| format!("{i}\t1\t0\t{:84}\n", ""))
             .collect::<String>();
         let messages = [copy_data(payload.as_bytes()), frame(b'c', &[])];
-        let total = crate::mvcc::tests::allocation_probe::count(|| {
+        let (total, bytes) = crate::mvcc::tests::allocation_probe::measure(|| {
             let (_, response) = rt.block_on(run_copy(
                 &ctx,
                 "COPY pgbench_accounts (aid, bid, abalance, filler) FROM STDIN",
@@ -839,10 +869,54 @@ mod tests {
             ));
             assert!(response.contains(&format!("COPY {n}")));
         });
-        // The initial account probe took ~75k. Leave room for HAMT shape variation.
-        eprintln!("account rows={n} allocs={total}");
-        assert!(total < 28_000, "account batch used {total} allocations");
+        // Regression ceiling, distinct from the 2/row design target. HAMT shape varies.
+        // The storage ownership probe below isolates three remaining calls per row.
+        eprintln!("account rows={n} allocs={total} requested={bytes}");
+        assert!(total < 9_300, "account batch used {total} allocations");
     }
+    #[test]
+    fn copy_cost_storage_ownership() {
+        use crate::mvcc::tests::allocation_probe::count;
+        use ferrosa_common::CqlValue;
+        use ferrosa_row_bridge::RowKey;
+        use std::sync::Arc;
+        let fields = [(0, CqlValue::Int(7)), (1, CqlValue::Int(0))];
+        let previous = ferrosa_row_bridge::build_row(&fields, RowKey::partition(), 41, None);
+        let mut key = None;
+        let encode = count(|| {
+            key = Some(ferrosa_row_bridge::build_decorated_key(&[CqlValue::Int(1)], &[]).unwrap());
+        });
+        let mut next = None;
+        let cells = count(|| {
+            next = Some(ferrosa_row_bridge::row::build_row_reusing(
+                &fields,
+                RowKey::partition(),
+                42,
+                None,
+                Some(&previous),
+            ));
+        });
+        let mut rows = None;
+        let owners = count(|| {
+            rows = Some([Arc::new(next.unwrap())]);
+        });
+        // Exclude one-time initialization of the process-wide mutation ID generator.
+        let _ = ferrosa_common::mutation_id::next_mutation_id();
+        let mut mutation = None;
+        let names = count(|| {
+            mutation = Some(ferrosa_storage::commitlog::Mutation::from_names(
+                "public",
+                "pgbench_accounts",
+                key.unwrap(),
+                rows.unwrap(),
+                42,
+            ));
+        });
+        assert_eq!(mutation.unwrap().rows[0].cells.len(), 2);
+        eprintln!("COPY storage key={encode} cells={cells} owners={owners} names={names}");
+        assert!(encode <= 1 && cells <= 1 && owners <= 1 && names == 0);
+    }
+
     #[test]
     fn copy_cost_fixed_cells_and_blob_avoid_temporary_vectors() {
         use ferrosa_common::CqlValue;
@@ -983,6 +1057,11 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copy_cost_fresh_overlay_avoids_per_key_wrappers() {
+        assert_eq!(copy_counts(&crate::mvcc::LOCAL_WRAPPERS).await, [0, 0, 0]);
+    }
+
+    #[tokio::test]
     async fn copy_cost_one_staged_relation_name() {
         let counts = copy_counts(&crate::txn_write_set::RELATION_NAMES).await;
         assert_eq!(counts, [1, 1, 1]);
@@ -1000,6 +1079,22 @@ mod tests {
             copy_counts(&crate::storage_provider::PARTITION_COPIES).await,
             [0, 0, 0]
         );
+    }
+
+    #[tokio::test]
+    async fn copy_cost_exclusive_insert_uses_storage_as_current_image() {
+        let (_dir, ctx) = make_ctx().await;
+        let initial = ctx.mvcc.history_stats().local_keys;
+        for key in ["alpha", "beta"] {
+            let payload = format!("{key}\n");
+            let messages = [copy_data(payload.as_bytes()), frame(b'c', &[])];
+            let (_, text) = run_copy(&ctx, "COPY kv (k) FROM STDIN", &messages).await;
+            assert!(text.contains("COPY 1"), "{text:?}");
+            assert_eq!(row_count(&ctx, key).await, 1);
+            assert_eq!(ctx.mvcc.history_stats().local_keys, initial);
+            let (_, duplicate) = run_copy(&ctx, "COPY kv (k) FROM STDIN", &messages).await;
+            assert!(duplicate.contains("23505"), "{duplicate:?}");
+        }
     }
 
     #[tokio::test]
@@ -1034,10 +1129,10 @@ mod tests {
         static ADDRESSES: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
     }
 
-    pub(super) fn record_text_addresses(ins: &InsertStmt) {
+    pub(super) fn record_text_addresses<'a>(rows: impl Iterator<Item = &'a [ScalarValue]>) {
         ADDRESSES.with_borrow_mut(|slot| {
             if let Some(out) = slot {
-                for field in ins.rows.iter().flatten() {
+                for field in rows.flatten() {
                     if let ScalarValue::Literal(Value::Text(text)) = field {
                         out.push(text.as_ptr() as usize);
                     }
@@ -1078,6 +1173,8 @@ mod tests {
 
     #[tokio::test]
     async fn copy_cost_one_epoch_per_relation_and_shared_reservation_keys() {
+        // No persistent version tree is edited for an exclusive fresh COPY.
+        assert_eq!(copy_counts(&crate::mvcc::TABLE_EDITS).await, [0, 0, 0]);
         crate::mvcc::DUPLICATE_KEYS.set(0);
         let counts = copy_counts(&crate::mvcc::EPOCH_WRITES).await;
         assert_eq!(
@@ -1113,6 +1210,35 @@ mod tests {
         for i in [0, FLUSH_EVERY - 1, FLUSH_EVERY] {
             assert_eq!(row_count(&ctx, &format!("k{i}")).await, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn copy_rechecks_the_committed_key_at_flush_before_any_apply() {
+        let (_dir, ctx) = make_ctx().await;
+        let sql = "COPY kv (k) FROM STDIN";
+        let plan = plan_copy(&ctx, &Session::new(superuser()), &parse_copy(sql)).unwrap();
+        let mut rows = FrameRows::default();
+        let input = bytes::Bytes::from_static(b"fresh\nraced\n");
+        CopyDecoder::new(plan.options)
+            .push_frame(input.clone(), input.len(), &mut rows)
+            .unwrap();
+        let mut batch = TxnWriteSet::copy_batch();
+        let mut count = 0;
+        insert_rows(&ctx, &plan.insert, &mut batch, &rows, &mut count, true)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        let (_, reply) = run_copy(&ctx, sql, &[copy_data(b"raced\n"), frame(b'c', &[])]).await;
+        assert!(reply.contains("COPY 1"), "{reply}");
+        let error = flush(&ctx, &mut batch).await.unwrap_err();
+        let BackendMessage::ErrorResponse { fields } = error else {
+            panic!("expected duplicate key")
+        };
+        assert!(fields
+            .iter()
+            .any(|(tag, field)| *tag == b'C' && field == "23505"));
+        assert_eq!(row_count(&ctx, "fresh").await, 0);
+        assert_eq!(row_count(&ctx, "raced").await, 1);
     }
 
     #[tokio::test]

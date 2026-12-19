@@ -177,7 +177,7 @@ impl PairCoordinator {
 
     /// Apply a mutation to local storage.
     pub(crate) fn apply_locally(&self, mutation: &Mutation) -> Result<()> {
-        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        let table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
         let columns = row_layout::planned_columns(mutation)?;
         for row in &mutation.rows {
             self.storage
@@ -628,10 +628,10 @@ mod tests {
         Mutation {
             layout: Some(Arc::new(columns)),
             mutation_id: [0x82u8; 16],
-            keyspace: "test_ks".to_string(),
-            table: "test_tbl".to_string(),
+            keyspace: "test_ks".into(),
+            table: "test_tbl".into(),
             key,
-            rows: vec![Arc::new(row)],
+            rows: smallvec::smallvec![Arc::new(row)],
             timestamp: 1000,
         }
     }
@@ -784,7 +784,7 @@ mod tests {
         let coordinator = Arc::new(coordinator);
         let storage = Arc::clone(coordinator.local_storage());
         let mutation = test_mutation();
-        let table = TableId::new(&mutation.keyspace, &mutation.table);
+        let table = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
         let key = mutation.key.clone();
         let (progressed, progress) = std::sync::mpsc::sync_channel(1);
         let holder = hold_pair_flush(Arc::clone(&storage), progress);
@@ -882,7 +882,7 @@ mod tests {
             coordinator
                 .storage
                 .read(
-                    &TableId::new(&mutation.keyspace, &mutation.table),
+                    &TableId::new(mutation.keyspace.as_str(), mutation.table.as_str()),
                     &mutation.key,
                 )
                 .unwrap()
@@ -993,7 +993,7 @@ mod tests {
             .expect("handoff must acquire after admitted write ACK");
         drop(handoff);
         let mutation = test_mutation();
-        let table = TableId::new(&mutation.keyspace, &mutation.table);
+        let table = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
         for coordinator in [&primary, &secondary] {
             assert!(coordinator
                 .storage
@@ -1270,7 +1270,7 @@ mod tests {
         assert!(secondary
             .storage
             .read(
-                &TableId::new(&mutation.keyspace, &mutation.table),
+                &TableId::new(mutation.keyspace.as_str(), mutation.table.as_str()),
                 &mutation.key
             )
             .unwrap()
@@ -1734,7 +1734,8 @@ mod tests {
         // Step 2: Read back from local storage to confirm the mutation is
         // present.  This proves data cannot be lost by a subsequent primary
         // crash because it was already written locally.
-        let table_id = ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table);
+        let table_id =
+            ferrosa_storage::TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
         let partition = coordinator
             .storage
             .read(&table_id, &mutation.key)

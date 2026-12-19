@@ -24,6 +24,8 @@ pub mod mem_index;
 mod mem_partition;
 pub use mem_partition::{DEFAULT_SMALL_PARTITION_ROWS, SMALL_PARTITION_ROWS_RANGE};
 #[cfg(feature = "skiplist-memtable")]
+mod partition_trie;
+#[cfg(feature = "skiplist-memtable")]
 mod point_index;
 mod row_trie;
 pub mod sharded;
@@ -1080,6 +1082,17 @@ fn partition_with_matching_clustering(
         static_row: partition.static_row.clone(),
         rows,
     })
+}
+
+/// The lower bound only decreases during a memtable's lifetime. Once a
+/// smaller value is observed, concurrent puts cannot make it larger.
+/// A racing lower timestamp still wins via fetch_min before publication.
+fn record_min_timestamp(min: &std::sync::atomic::AtomicI64, row: &Row) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let candidate = row_min_timestamp(row);
+    if candidate < min.load(SeqCst) {
+        min.fetch_min(candidate, SeqCst);
+    }
 }
 
 /// The smallest timestamp a row carries: its cells, primary-key liveness and

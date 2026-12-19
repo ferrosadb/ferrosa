@@ -88,15 +88,63 @@ use super::mem_partition::MemPartition;
 use super::point_index::{Lookup, PartitionSlot, PointIndex};
 use super::Memtable;
 
-/// Memtable using crossbeam-skiplist for the ordered index, a hash index for
-/// point operations, and a per-partition `RwLock<Arc<Partition>>` for the
-/// value (in-place merge; see module docs).
+// Only an indexed partition needs a second owner. Otherwise the skiplist
+// entry itself keeps the lock alive, including while a reader waits.
+type DirectSlot = RwLock<MemPartition>;
+enum Slots {
+    Trie(super::partition_trie::Index),
+    Direct(SkipMap<DecoratedKey, DirectSlot>),
+    Indexed(SkipMap<DecoratedKey, PartitionSlot>, PointIndex),
+}
+enum Slot<'a> {
+    Trie(super::partition_trie::Handle),
+    Direct(crossbeam_skiplist::map::Entry<'a, DecoratedKey, DirectSlot>),
+    Shared(PartitionSlot),
+}
+impl std::ops::Deref for Slot<'_> {
+    type Target = DirectSlot;
+    fn deref(&self) -> &DirectSlot {
+        match self {
+            Self::Trie(slot) => slot,
+            Self::Direct(entry) => entry.value(),
+            Self::Shared(slot) => slot,
+        }
+    }
+}
+
+impl Slots {
+    // Filter before locking. Exactly one iterator is present, in key order.
+    fn scan<'a>(
+        &'a self,
+        include: impl Fn(&DecoratedKey) -> bool + 'a,
+    ) -> impl Iterator<Item = Slot<'a>> + 'a {
+        let (direct, shared, trie) = match self {
+            Self::Trie(tree) => (None, None, Some(tree.entries())),
+            Self::Direct(map) => (Some(map), None, None),
+            Self::Indexed(map, _) => (None, Some(map), None),
+        };
+        let mut trie = trie;
+        let mut direct = direct.map(SkipMap::iter);
+        let mut shared = shared.map(SkipMap::iter);
+        std::iter::from_fn(move || {
+            if let Some(iter) = &mut trie {
+                iter.find(|(k, _)| include(k)).map(|(_, v)| Slot::Trie(v))
+            } else if let Some(iter) = &mut direct {
+                iter.find(|e| include(e.key())).map(Slot::Direct)
+            } else {
+                shared
+                    .as_mut()?
+                    .find(|e| include(e.key()))
+                    .map(|e| Slot::Shared(e.value().clone()))
+            }
+        })
+    }
+}
+
+/// Ordered partitions with optional shared slots for the point index.
 pub struct SkipListMemtable {
-    map: SkipMap<DecoratedKey, PartitionSlot>,
-    /// Point lookups by token and key; `None` only in the skiplist-only
-    /// reference the tests compare against.
-    point: Option<PointIndex>,
-    size: AtomicUsize,
+    slots: Slots,
+    size: Arc<AtomicUsize>,
     count: AtomicUsize,
     /// Smallest timestamp of anything accepted by `put` (`i64::MAX` when empty).
     min_ts: AtomicI64,
@@ -122,18 +170,21 @@ pub struct SkipListMemtable {
 /// `MemPartition` itself reports ([`MemPartition::heap_bytes`]: its key's
 /// bytes, charged once since the node's key, the partition's and the point
 /// index's are clones sharing them, and its stored `Arc<Partition>`): the
-/// shared slot (`Arc` header and the locked `MemPartition`, inline), and the
-/// skip-list node,
-/// which stores the key handle, the slot pointer, the node's reference count
+/// locked partition (inline unless the point index shares an Arc), and
+/// the skip-list node, which stores the key handle, reference count
 /// and height, and its tower. Tower height is geometric with ratio one half,
 /// so a node carries two links on average. The point index's table is charged
 /// separately, by the bytes it actually grows ([`PointIndex::publish`]).
-fn new_partition_bytes(empty_partition: usize) -> usize {
+fn new_partition_bytes(empty_partition: usize, indexed: bool) -> usize {
     const MEAN_TOWER_LINKS: usize = 2;
-    let slot = super::sharded::ARC_HEADER_BYTES + std::mem::size_of::<RwLock<MemPartition>>();
-    let node = std::mem::size_of::<DecoratedKey>()
-        + std::mem::size_of::<PartitionSlot>()
-        + (1 + MEAN_TOWER_LINKS) * std::mem::size_of::<usize>();
+    let slot = std::mem::size_of::<DirectSlot>()
+        + if indexed {
+            super::sharded::ARC_HEADER_BYTES + std::mem::size_of::<PartitionSlot>()
+        } else {
+            0
+        };
+    let node =
+        std::mem::size_of::<DecoratedKey>() + (1 + MEAN_TOWER_LINKS) * std::mem::size_of::<usize>();
     empty_partition + slot + node
 }
 
@@ -148,10 +199,17 @@ impl SkipListMemtable {
     /// memtable from `[storage] memtable_point_index`
     /// (`FERROSA_MEMTABLE_POINT_INDEX`); a live memtable never changes mode.
     pub fn with_point_index(enabled: bool) -> Self {
+        Self::from_slots(if enabled {
+            Slots::Indexed(SkipMap::new(), PointIndex::new())
+        } else {
+            Slots::Direct(SkipMap::new())
+        })
+    }
+
+    fn from_slots(slots: Slots) -> Self {
         Self {
-            map: SkipMap::new(),
-            point: enabled.then(PointIndex::new),
-            size: AtomicUsize::new(0),
+            slots,
+            size: Arc::default(),
             count: AtomicUsize::new(0),
             min_ts: AtomicI64::new(i64::MAX),
             write_epoch: AtomicUsize::new(0),
@@ -160,6 +218,12 @@ impl SkipListMemtable {
             #[cfg(test)]
             searches: AtomicUsize::new(0),
         }
+    }
+
+    /// Experimental ordered partition directory. Only explicit callers select
+    /// it while allocation, throughput and contention are being evaluated.
+    pub fn with_partition_trie() -> Self {
+        Self::from_slots(Slots::Trie(super::partition_trie::Index::new()))
     }
 
     /// This memtable with partitions held as a sorted `Vec` up to `rows`
@@ -204,52 +268,43 @@ impl SkipListMemtable {
     /// node: a second writer can find the node before its creator has
     /// published it, and must not return with its row unreachable by a point
     /// read. Publishing an already-published key is a no-op (I-H3).
-    fn slot_for_write(&self, key: &DecoratedKey, schema: &TableSchema) -> PartitionSlot {
-        if let Some(Lookup::Hit(slot)) = self.point.as_ref().map(|p| p.lookup(key)) {
-            return slot;
-        }
-        // Take the index entry in ONE walk: `get_or_insert_with` finds the
-        // partition or links a new one at the position its search found, and
-        // resolves a concurrent first-insert race atomically (its closure runs
-        // at most once per key, and only for the winner). A separate `get`
-        // first made every write that created a partition walk twice
-        // (t_29273513). The owned key it needs is a reference-count bump: a
-        // key's bytes are shared, never copied (t_7a1e2cc3). The closure has no
-        // side effect beyond `created`, which only the winning insert sets.
-        self.note_search();
-        let mut created = false;
-        let entry = self.map.get_or_insert_with(key.clone(), || {
-            created = true;
-            Arc::new(RwLock::new(MemPartition::for_schema(
-                key.clone(),
-                schema,
-                self.small_rows,
-            )))
-        });
-        let slot = Arc::clone(entry.value());
-        drop(entry);
-        let mut grown = 0;
-        if let Some(point) = &self.point {
-            grown = point.publish(key, &slot);
-        }
-        if created {
-            // A partition this call created costs its own allocation, the slot
-            // and the map node that hold it, beyond the row the merge reports.
-            grown += new_partition_bytes(slot.read().heap_bytes());
-        }
+    fn slot_for_write(&self, key: &DecoratedKey, schema: &TableSchema) -> Result<Slot<'_>> {
+        let mut initial = 0;
+        let mut make = || {
+            let empty = MemPartition::for_schema(key.clone(), schema, self.small_rows);
+            // A racing writer can grow the slot as soon as it is linked.
+            initial =
+                new_partition_bytes(empty.heap_bytes(), matches!(self.slots, Slots::Indexed(..)));
+            RwLock::new(empty)
+        };
+        let (slot, mut grown) = match &self.slots {
+            Slots::Trie(index) => {
+                let (s, n) = index.insert(key, schema, self.small_rows)?;
+                (Slot::Trie(s), n)
+            }
+            Slots::Direct(map) => {
+                self.note_search();
+                (Slot::Direct(map.get_or_insert_with(key.clone(), make)), 0)
+            }
+            Slots::Indexed(map, point) => {
+                if let Lookup::Hit(slot) = point.lookup(key) {
+                    return Ok(Slot::Shared(slot));
+                }
+                self.note_search();
+                let entry = map.get_or_insert_with(key.clone(), || Arc::new(make()));
+                let grown = point.publish(key, entry.value());
+                (Slot::Shared(Arc::clone(entry.value())), grown)
+            }
+        };
+        grown += initial;
         if grown > 0 {
             self.size.fetch_add(grown, Ordering::Relaxed);
         }
-        slot
+        Ok(slot)
     }
 
-    /// Run `read` on the partition held for `key` under its read lock, or
-    /// return `None` when the memtable holds none.
-    ///
-    /// The per-read table-tombstone probe misses without a search until a
-    /// truncate writes the reserved key here. A `put` of that key raises the
-    /// flag before inserting, so a reader that finds it clear is ordered
-    /// before that write, exactly as if its search had missed.
+    /// Read a flat snapshot outside the lock. Clustered rows retain their
+    /// existing locking and materialization rules.
     ///
     /// A resident-only read (`read_scope`) does not wait for a writer's row
     /// merge: it refuses with `MemtableBusy`, except off the runtime worker
@@ -261,41 +316,65 @@ impl SkipListMemtable {
         key: &DecoratedKey,
         read: impl FnOnce(&MemPartition) -> R,
     ) -> Result<Option<R>> {
+        self.read_slot(key, true, read)
+    }
+
+    // A whole-partition get must publish its lazy image on the resident
+    // slot. Other flat reads can release the guard before invoking the reader.
+    fn read_slot<R>(
+        &self,
+        key: &DecoratedKey,
+        snapshot: bool,
+        read: impl FnOnce(&MemPartition) -> R,
+    ) -> Result<Option<R>> {
         if self.is_unwritten_table_tombstone(key) {
             return Ok(None);
         }
-        let Some(slot) = self.slot_for_read(key) else {
+        let Some(slot) = self.slot_for_read(key)? else {
             return Ok(None);
         };
-        if !ferrosa_common::read_scope::active() {
-            return Ok(Some(read(&slot.read())));
-        }
-        let guard = match slot.try_read() {
-            Some(guard) => guard,
-            None if ferrosa_common::read_scope::waits_for_locks() => slot.read(),
-            None => {
-                return Err(ferrosa_common::read_scope::refuse(
+        let scoped = ferrosa_common::read_scope::active();
+        let guard = if !scoped || ferrosa_common::read_scope::waits_for_locks() {
+            slot.read()
+        } else {
+            slot.try_read().ok_or_else(|| {
+                ferrosa_common::read_scope::refuse(
                     ferrosa_common::read_scope::ReadRefusal::MemtableBusy,
-                ))
-            }
+                )
+            })?
         };
-        ferrosa_common::read_scope::check_memtable_rows(guard.row_count())?;
-        Ok(Some(read(&guard)))
+        let part = &*guard;
+        if scoped {
+            ferrosa_common::read_scope::check_memtable_rows(part.row_count())?;
+        }
+        if let Some(snapshot) = snapshot.then(|| part.flat_snapshot()).flatten() {
+            drop(guard);
+            return Ok(Some(read(&snapshot)));
+        }
+        Ok(Some(read(part)))
     }
 
     /// `key`'s partition handle for a read, or `None` when the memtable holds
     /// no row for it. The point index answers both a hit and an absent token
     /// without a walk (an absent token is authoritative by I-H2); only a token
     /// owned by a colliding key, or the skiplist-only reference, walks.
-    fn slot_for_read(&self, key: &DecoratedKey) -> Option<PartitionSlot> {
-        match self.point.as_ref().map(|p| p.lookup(key)) {
-            Some(Lookup::Hit(slot)) => Some(slot),
-            Some(Lookup::Absent) => None,
-            Some(Lookup::Collision) | None => {
+    fn slot_for_read(&self, key: &DecoratedKey) -> Result<Option<Slot<'_>>> {
+        Ok(match &self.slots {
+            Slots::Trie(index) => index.get(key)?.map(Slot::Trie),
+            Slots::Direct(map) => {
                 self.note_search();
-                self.map.get(key).map(|entry| Arc::clone(entry.value()))
+                map.get(key).map(Slot::Direct)
             }
-        }
+            Slots::Indexed(map, point) => match point.lookup(key) {
+                Lookup::Hit(slot) => Some(Slot::Shared(slot)),
+                Lookup::Absent => None,
+                Lookup::Collision => {
+                    self.note_search();
+                    map.get(key)
+                        .map(|entry| Slot::Shared(Arc::clone(entry.value())))
+                }
+            },
+        })
     }
 }
 
@@ -305,11 +384,18 @@ impl Default for SkipListMemtable {
     }
 }
 
-/// The partition in `slot`, taken under its read lock: an O(1) clone (the
-/// row trie's nodes are shared), so the lock is held for a few refcount bumps
-/// and the caller builds its `Partition` after releasing it.
-fn held(slot: &PartitionSlot) -> MemPartition {
-    slot.read().clone()
+impl Slot<'_> {
+    // Keep uncached scan images transient. Wide partitions
+    // only pin the trie root under lock and materialize outside the guard.
+    fn image(&self, size: &Arc<AtomicUsize>) -> Arc<Partition> {
+        let guard = self.read();
+        if let Some(view) = guard.flat_scan_view() {
+            return view;
+        }
+        let snapshot = guard.clone();
+        drop(guard);
+        snapshot.into_partition(size)
+    }
 }
 
 impl Memtable for SkipListMemtable {
@@ -319,8 +405,7 @@ impl Memtable for SkipListMemtable {
         // before any lock is taken, so a rejected row never mutates the table.
         super::validate_row_against_schema(&row, schema)?;
         // Lowered before the row is visible; see `ShardedBTreeMemtable::put`.
-        self.min_ts
-            .fetch_min(super::row_min_timestamp(&row), Ordering::SeqCst);
+        super::record_min_timestamp(&self.min_ts, &row);
 
         // Raise the table-tombstone flag before the key can become visible, so
         // a reader that sees the entry has also seen the flag (see `get`).
@@ -328,7 +413,7 @@ impl Memtable for SkipListMemtable {
             self.table_tombstone_written.store(true, Ordering::Release);
         }
         // Published in the point index before the row lands (I-H2).
-        let slot = self.slot_for_write(key, schema);
+        let slot = self.slot_for_write(key, schema)?;
 
         // Merge the row IN PLACE under the per-partition write lock. `Arc::make_mut`
         // reuses the partition's buffer when this memtable holds the only `Arc`
@@ -358,8 +443,7 @@ impl Memtable for SkipListMemtable {
     }
 
     fn get(&self, key: &DecoratedKey) -> Result<Option<Arc<Partition>>> {
-        // One atomic refcount bump under a brief read lock; never a deep copy.
-        self.read_partition(key, MemPartition::partition)
+        self.read_slot(key, false, |p| p.partition(&self.size))
     }
 
     fn partition_deletion(&self, key: &DecoratedKey) -> Result<Option<DeletionTime>> {
@@ -396,9 +480,12 @@ impl Memtable for SkipListMemtable {
 
     fn snapshot(&self) -> Vec<Partition> {
         // SkipMap iterates in key order (DecoratedKey: token then key bytes).
-        self.map
-            .iter()
-            .map(|entry| held(entry.value()).to_partition())
+        self.slots
+            .scan(|_| true)
+            .map(|p| {
+                let held = p.read().clone();
+                held.to_partition()
+            })
             .collect()
     }
 
@@ -408,14 +495,13 @@ impl Memtable for SkipListMemtable {
         end: Option<&DecoratedKey>,
         limit: usize,
     ) -> Vec<Partition> {
-        self.map
-            .iter()
-            .filter(|entry| {
-                let key = entry.key();
-                start.is_none_or(|s| key >= s) && end.is_none_or(|e| key <= e)
-            })
+        self.slots
+            .scan(|key| start.is_none_or(|s| key >= s) && end.is_none_or(|e| key <= e))
             .take(limit)
-            .map(|entry| held(entry.value()).to_partition())
+            .map(|p| {
+                let held = p.read().clone();
+                held.to_partition()
+            })
             .collect()
     }
 
@@ -430,15 +516,13 @@ impl Memtable for SkipListMemtable {
         let start = start.cloned();
         let end = end.cloned();
         Box::new(
-            self.map
-                .iter()
-                .filter(move |entry| {
-                    let key = entry.key();
+            self.slots
+                .scan(move |key| {
                     start.as_ref().is_none_or(|s| key >= s) && end.as_ref().is_none_or(|e| key <= e)
                 })
                 // Take the partition under its lock (O(1): the row trie is
                 // shared) and build the `Partition` after releasing it.
-                .map(|entry| held(entry.value()).into_partition()),
+                .map(|entry| entry.image(&self.size)),
         )
     }
 
@@ -464,14 +548,11 @@ impl Memtable for SkipListMemtable {
         end: Option<&DecoratedKey>,
         f: &mut dyn FnMut(&Partition) -> bool,
     ) {
-        // Bounds are compared, not cloned: `DecoratedKey`'s clone allocates.
+        // Compare bounds by reference.
         let in_range =
             |key: &DecoratedKey| start.is_none_or(|s| key >= s) && end.is_none_or(|e| key <= e);
-        for entry in self.map.iter() {
-            if !in_range(entry.key()) {
-                continue;
-            }
-            let partition = held(entry.value()).into_partition();
+        for entry in self.slots.scan(in_range) {
+            let partition = entry.image(&self.size);
             if !f(&partition) {
                 return;
             }
@@ -490,11 +571,9 @@ impl Memtable for SkipListMemtable {
     ) {
         let in_range =
             |key: &DecoratedKey| start.is_none_or(|s| key >= s) && end.is_none_or(|e| key <= e);
-        for entry in self.map.iter() {
-            if !in_range(entry.key()) {
-                continue;
-            }
-            let owned = held(entry.value()).to_partition();
+        for entry in self.slots.scan(in_range) {
+            let held = entry.read().clone();
+            let owned = held.to_partition();
             f(&owned);
         }
     }
@@ -562,6 +641,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn published_flat_view_charged_once_and_retired_on_update() {
+        let mem = SkipListMemtable::new();
+        let key = make_key("cache");
+        let schema = test_schema();
+        mem.put(&key, Arc::new(make_row(0, b"one", 1)), &schema)
+            .unwrap();
+        let before = mem.size_bytes();
+        let one = mem.get(&key).unwrap().unwrap();
+        let cached = mem.size_bytes();
+        assert!(cached > before);
+        let again = mem.get(&key).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&one, &again));
+        assert_eq!(mem.size_bytes(), cached);
+        mem.put(&key, Arc::new(make_row(0, b"two", 2)), &schema)
+            .unwrap();
+        assert_eq!(mem.size_bytes(), before);
+        let two = mem.get(&key).unwrap().unwrap();
+        assert_eq!(cell_value(&one), b"one");
+        assert_eq!(cell_value(&two), b"two");
+        assert_eq!(mem.size_bytes(), cached);
+    }
+
+    #[test]
+    fn published_flat_reader_can_hold_an_old_root_across_a_write() {
+        let table = SkipListMemtable::new();
+        let key = make_key("versions");
+        let schema = test_schema();
+        table
+            .put(&key, Arc::new(make_row(0, b"old", 1)), &schema)
+            .unwrap();
+        std::thread::scope(|scope| {
+            table
+                .read_partition(&key, |old| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let table = &table;
+                    let key = &key;
+                    let schema = &schema;
+                    scope.spawn(move || {
+                        table
+                            .put(key, Arc::new(make_row(0, b"new", 2)), schema)
+                            .unwrap();
+                        let _ = tx.send(());
+                    });
+                    rx.recv_timeout(std::time::Duration::from_secs(2))
+                        .expect("reader held up publication");
+                    assert_eq!(cell_value(&old.partition(&table.size)), b"old");
+                })
+                .unwrap()
+                .unwrap();
+        });
+        assert_eq!(cell_value(&table.get(&key).unwrap().unwrap()), b"new");
+    }
+
+    #[test]
+    fn published_flat_concurrent_partial_updates_keep_all_columns() {
+        let table = SkipListMemtable::with_point_index(true);
+        let key = make_key("race");
+        let schema = wide_schema(8);
+        let gate = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for col in 0..8u16 {
+                let (table, key, schema, gate) = (&table, &key, &schema, &gate);
+                scope.spawn(move || {
+                    gate.wait();
+                    for ts in 1..=100 {
+                        table
+                            .put(key, Arc::new(make_row(col, &[col as u8], ts)), schema)
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let image = table.get(&key).unwrap().unwrap();
+        assert_eq!(image.rows[0].cells.len(), 8);
+        assert!(image.rows[0].cells.iter().all(|(_, c)| c.timestamp == 100));
+        assert_eq!(table.write_epoch(), 800);
+        assert_eq!(table.partition_count(), 1);
+    }
+
     /// t_2aa63e9e: inline, a writer-held partition lock refuses
     /// (`memtable_busy`); on the CPU hand-off pool the same read waits for the
     /// writer and finishes instead of refusing forever.
@@ -572,8 +731,8 @@ mod tests {
         let key = make_key("busy");
         mem.put(&key, Arc::new(make_row(0, b"v", 1)), &test_schema())
             .unwrap();
-        let entry = mem.map.get(&key).expect("written");
-        let writer = entry.value().write();
+        let entry = mem.slot_for_read(&key).unwrap().expect("written");
+        let writer = entry.write();
 
         let (_, refused) = read_scope::resident_only(ReadBudget::default(), || mem.get(&key));
         assert_eq!(refused, Some(ReadRefusal::MemtableBusy));
@@ -871,6 +1030,16 @@ mod tests {
             .unwrap();
         }
 
+        // Cold streaming scans must not leave a wrapper per partition.
+        let before = mem.size_bytes();
+        let cold: Vec<_> = mem.range_iter(None, None).collect();
+        assert_eq!(before, mem.size_bytes());
+        for part in &cold {
+            let cached = mem.get(&part.key).unwrap().unwrap();
+            assert!(Arc::ptr_eq(&cached.rows[0], &part.rows[0]));
+        }
+        drop(cold);
+        // The next scans must reuse those published point-read views.
         // `Arc::as_ptr` is the address of the shared allocation. If the scan
         // yields the stored rows, two independent scans observe the SAME
         // addresses; a deep-clone-and-rewrap allocates fresh ones each scan.
@@ -1038,7 +1207,10 @@ mod tests {
         let mem = SkipListMemtable::with_point_index(true);
         let schema = test_schema();
         let key = make_key("raced");
-        mem.map.insert(
+        let super::Slots::Indexed(map, _) = &mem.slots else {
+            unreachable!()
+        };
+        map.insert(
             key.clone(),
             Arc::new(RwLock::new(MemPartition::new(
                 key.clone(),
@@ -1066,14 +1238,15 @@ mod tests {
     /// holding every writer's cell: no partition lost, none split in two.
     #[test]
     fn racing_creators_and_point_reads_never_lose_or_split_a_partition() {
-        race_creators_and_point_reads(true);
-        race_creators_and_point_reads(false);
+        race_creators_and_point_reads(SkipListMemtable::with_point_index(true));
+        race_creators_and_point_reads(SkipListMemtable::new());
+        race_creators_and_point_reads(SkipListMemtable::with_partition_trie());
     }
 
-    fn race_creators_and_point_reads(point_index: bool) {
+    fn race_creators_and_point_reads(table: SkipListMemtable) {
         const WRITERS: usize = 4;
         const KEYS: usize = 2_000;
-        let mem = Arc::new(SkipListMemtable::with_point_index(point_index));
+        let mem = Arc::new(table);
         let schema = Arc::new(wide_schema(WRITERS));
         let progress: Arc<Vec<AtomicUsize>> =
             Arc::new((0..WRITERS).map(|_| AtomicUsize::new(0)).collect());
@@ -1145,7 +1318,7 @@ mod tests {
             let key = make_key(&format!("race{i}"));
             let partition = mem.get(&key).unwrap().expect("every key landed");
             assert_eq!(partition.rows[0].cells.len(), WRITERS, "race{i} split");
-            if point_index {
+            if matches!(&mem.slots, super::Slots::Indexed(..)) {
                 assert_one_handle(&mem, &key);
             }
         }
@@ -1179,8 +1352,10 @@ mod tests {
 
     /// The point index and the skiplist hold the same handle for `key`.
     fn assert_one_handle(mem: &SkipListMemtable, key: &DecoratedKey) {
-        let node = Arc::clone(mem.map.get(key).expect("linked").value());
-        let point = mem.point.as_ref().expect("indexed memtable");
+        let super::Slots::Indexed(map, point) = &mem.slots else {
+            unreachable!()
+        };
+        let node = Arc::clone(map.get(key).expect("linked").value());
         match point.lookup(key) {
             Lookup::Hit(slot) => assert!(
                 Arc::ptr_eq(&slot, &node),
@@ -1281,23 +1456,28 @@ mod tests {
             ) {
                 let schema = wide_schema(2);
                 let indexed = SkipListMemtable::with_point_index(true);
+                let trie = SkipListMemtable::with_partition_trie();
                 let reference = SkipListMemtable::with_point_index(false);
                 for op in ops {
                     match op {
                         Op::Put { key: k, column, value, ts } => {
                             let row = Arc::new(make_row(column, &[value], ts));
                             let a = indexed.put(&key(k), Arc::clone(&row), &schema).is_ok();
+                            prop_assert_eq!(a,trie.put(&key(k), Arc::clone(&row), &schema).is_ok());
                             let b = reference.put(&key(k), row, &schema).is_ok();
                             prop_assert_eq!(a, b);
                         }
                         Op::Get { key: k } => {
                             let a = indexed.get(&key(k)).unwrap().map(|p| (*p).clone());
+                            let from_trie = trie.get(&key(k)).unwrap();
+                            prop_assert_eq!(a.as_ref(), from_trie.as_deref());
                             let b = reference.get(&key(k)).unwrap().map(|p| (*p).clone());
                             prop_assert_eq!(a, b);
                         }
                     }
                 }
                 prop_assert_eq!(indexed.partition_count(), reference.partition_count());
+                prop_assert_eq!(trie.snapshot(), reference.snapshot());
                 prop_assert_eq!(indexed.snapshot(), reference.snapshot());
                 let a: Vec<Partition> = indexed.range_iter(None, None).map(|p| (*p).clone()).collect();
                 let b: Vec<Partition> = reference.range_iter(None, None).map(|p| (*p).clone()).collect();

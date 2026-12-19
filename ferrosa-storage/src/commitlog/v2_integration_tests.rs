@@ -52,7 +52,7 @@ pub(super) fn mutation(table: &str, n: u32) -> Mutation {
         keyspace: "ks".into(),
         table: table.into(),
         key: DecoratedKey::new(PartitionKey::new(format!("key{n}").into_bytes())),
-        rows: vec![Arc::new(Row {
+        rows: smallvec::smallvec![Arc::new(Row {
             clustering: vec![],
             cells: vec![(0, CellValue::live(format!("value-{n}").into_bytes(), ts))],
             deletion: DeletionTime::LIVE,
@@ -105,7 +105,7 @@ fn v2_appends_replay_exactly_across_sections_and_paths() {
         }
     }
     let single = mutation("single", 99);
-    let table = TableId::new(&single.keyspace, &single.table);
+    let table = TableId::new(single.keyspace.as_str(), single.table.as_str());
     log.append_single_row(&table, &single.key, &single.rows[0], single.timestamp)
         .unwrap();
     log.shutdown().unwrap();
@@ -223,7 +223,7 @@ fn v2_append_refuses_a_list_append_without_id() {
     m.mutation_id = [0; 16];
     let mut row = (*m.rows[0]).clone();
     row.cells[0].0 |= CELL_REBIND_LIST_PATH_FLAG;
-    m.rows = vec![Arc::new(row)];
+    m.rows = smallvec::smallvec![Arc::new(row)];
     let err = log.append(&m).unwrap_err().to_string();
     assert!(err.contains("mutation_id"), "{err}");
     log.shutdown().unwrap();

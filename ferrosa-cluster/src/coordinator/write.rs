@@ -1668,7 +1668,7 @@ mod tests {
                 _ => return None,
             };
             let mutation = crate::pair::coordinator::decode_mutation(&body).ok()?;
-            let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+            let table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
             for row in &mutation.rows {
                 if let Err(e) =
                     self.storage

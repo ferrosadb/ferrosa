@@ -343,10 +343,10 @@ mod tests {
         Mutation {
             layout: None,
             mutation_id: [0x81u8; 16],
-            keyspace: "ks".to_string(),
-            table: "tbl".to_string(),
+            keyspace: "ks".into(),
+            table: "tbl".into(),
             key,
-            rows: vec![Arc::new(row)],
+            rows: smallvec::smallvec![Arc::new(row)],
             timestamp: ts,
         }
     }

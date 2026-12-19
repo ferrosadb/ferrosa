@@ -379,7 +379,7 @@ impl RpcHandler for MutationForwardHandler {
             };
         let row_count = mutation.rows.len();
         metrics::inc_inbound_mutation_forward(row_count);
-        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        let table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
         // A coordinator can forward a write the instant CREATE or ALTER TABLE
         // commits, while this replica's apply is a moment behind, so wait for
         // the schema. Refusing is safe (no ACK, the coordinator hints it) but
@@ -529,7 +529,7 @@ impl RpcHandler for RepairWriteHandler {
                     return None;
                 }
             };
-        let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+        let table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
         // No wait: the next read of the key repairs it again.
         if let Err(reason) = row_layout::map_to_local(&self.storage, &mut mutation, sender.as_ref())
         {
@@ -981,10 +981,10 @@ mod tests {
         let mutation = Mutation {
             layout: None,
             mutation_id: [0x90u8; 16],
-            keyspace: "test_ks".to_string(),
-            table: "test_tbl".to_string(),
+            keyspace: "test_ks".into(),
+            table: "test_tbl".into(),
             key: test_key(),
-            rows: vec![Arc::new(test_row())],
+            rows: smallvec::smallvec![Arc::new(test_row())],
             timestamp: 1000,
         };
         let body = encode_mutation(&mutation);
@@ -1024,10 +1024,10 @@ mod tests {
         let mutation = Mutation {
             layout: None,
             mutation_id: [0x91u8; 16],
-            keyspace: "test_ks".to_string(),
-            table: "test_tbl".to_string(),
+            keyspace: "test_ks".into(),
+            table: "test_tbl".into(),
             key: test_key(),
-            rows: vec![Arc::new(test_row())],
+            rows: smallvec::smallvec![Arc::new(test_row())],
             timestamp: 1000,
         };
         let msg = Message::MutationForward(encode_mutation(&mutation));
@@ -1053,10 +1053,10 @@ mod tests {
         let mutation = Mutation {
             layout: None,
             mutation_id: [0x92u8; 16],
-            keyspace: "test_ks".to_string(),
-            table: "never_created".to_string(),
+            keyspace: "test_ks".into(),
+            table: "never_created".into(),
             key: test_key(),
-            rows: vec![Arc::new(test_row())],
+            rows: smallvec::smallvec![Arc::new(test_row())],
             timestamp: 1000,
         };
         let msg = Message::MutationForward(encode_mutation(&mutation));
@@ -1196,10 +1196,10 @@ mod tests {
         let mutation = Mutation {
             layout: None,
             mutation_id: [0x91u8; 16],
-            keyspace: "nonexistent_ks".to_string(),
-            table: "nonexistent_tbl".to_string(),
+            keyspace: "nonexistent_ks".into(),
+            table: "nonexistent_tbl".into(),
             key: test_key(),
-            rows: vec![Arc::new(test_row())],
+            rows: smallvec::smallvec![Arc::new(test_row())],
             timestamp: 1000,
         };
         let body = encode_mutation(&mutation);
@@ -1286,10 +1286,10 @@ mod tests {
         let mutation = Mutation {
             layout: None,
             mutation_id: [0x91u8; 16],
-            keyspace: "test_ks".to_string(),
-            table: "test_tbl".to_string(),
+            keyspace: "test_ks".into(),
+            table: "test_tbl".into(),
             key: test_key(),
-            rows: vec![Arc::new(test_row())],
+            rows: smallvec::smallvec![Arc::new(test_row())],
             timestamp: 1000,
         };
         let body = encode_mutation(&mutation);

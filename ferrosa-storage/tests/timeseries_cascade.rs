@@ -37,10 +37,10 @@ fn make_mutation(table: &str, pk: &[u8], ts: i64, value: f64) -> ferrosa_storage
     ferrosa_storage::Mutation {
         layout: None,
         mutation_id: [0x60u8; 16],
-        keyspace: "ks".to_string(),
-        table: table.to_string(),
+        keyspace: "ks".into(),
+        table: table.into(),
         key: DecoratedKey::new(PartitionKey::new(pk.to_vec())),
-        rows: vec![Arc::new(Row {
+        rows: smallvec::smallvec![Arc::new(Row {
             clustering: ts.to_be_bytes().to_vec(),
             cells: vec![(0, CellValue::live(value.to_be_bytes().to_vec(), ts))],
             deletion: DeletionTime::LIVE,

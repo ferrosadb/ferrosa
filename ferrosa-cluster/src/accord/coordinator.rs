@@ -4247,10 +4247,10 @@ mod tests {
             let m = Mutation {
                 layout: None,
                 mutation_id: [0u8; 16],
-                keyspace: "ks".to_string(),
-                table: "t".to_string(),
+                keyspace: "ks".into(),
+                table: "t".into(),
                 key: DecoratedKey::new(PartitionKey::new(b"k".to_vec())),
-                rows: vec![Arc::new(Row {
+                rows: smallvec::smallvec![Arc::new(Row {
                     clustering: vec![],
                     cells: vec![(0, CellValue::live(b"v".to_vec(), cell_ts))],
                     deletion: DeletionTime::LIVE,

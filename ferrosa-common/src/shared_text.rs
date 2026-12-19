@@ -46,11 +46,31 @@ impl SharedText {
     /// Validate once and retain the original immutable owner, including siblings.
     pub fn from_cell(bytes: CellBytes) -> Result<Self, std::str::Utf8Error> {
         let retained_capacity = bytes.retained_capacity();
+        // Do not build chains of CellBytes -> Bytes owner -> CellBytes.
+        if let Some(value) = bytes.shared_text() {
+            return Ok(Self {
+                value,
+                retained_capacity,
+            });
+        }
         ByteString::try_from(Bytes::from_owner(bytes)).map(|value| Self {
             value,
             retained_capacity,
         })
     }
+    /// Share exact-size owners. Compact partial fields so that one small
+    /// persisted cell cannot retain an entire protocol frame.
+    pub fn to_cell(&self) -> CellBytes {
+        if self.is_empty() {
+            CellBytes::default()
+        } else if self.retained_capacity == self.len() {
+            CellBytes::exact_text(self.value.clone())
+        } else {
+            // Detach the frame once and preserve validation for all SQL images.
+            CellBytes::exact_text(ByteString::from(self.as_str().to_owned()))
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         self.value.as_ref()
     }
@@ -148,6 +168,20 @@ mod tests {
     use super::*;
     use crate::CqlValue;
     use std::hash::{Hash, Hasher};
+
+    #[test]
+    fn storage_compacts_small_slices_of_large_frames() {
+        let frame = Bytes::from(vec![b'x'; 65536]);
+        let text = SharedText::from_frame(frame.slice(..8), frame.len()).unwrap();
+        let cell = text.to_cell();
+        assert_eq!(cell.as_slice(), text.as_bytes());
+        assert_eq!(cell.retained_capacity(), 8);
+        assert_ne!(cell.as_ptr(), frame.as_ptr());
+        assert!(
+            cell.shared_text().is_some(),
+            "compacted text needs a reusable UTF-8 owner"
+        );
+    }
 
     #[test]
     fn shared_text_retains_cell_and_clone_allocations() {

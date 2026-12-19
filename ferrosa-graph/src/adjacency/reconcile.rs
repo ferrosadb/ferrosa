@@ -1123,7 +1123,7 @@ async fn write_mutation(
     index: &AdjacencyIndex,
     mutation: Mutation,
 ) -> ferrosa_common::Result<()> {
-    let table_id = TableId::new(&mutation.keyspace, &mutation.table);
+    let table_id = TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
     for row in mutation.rows {
         write_path
             .write(

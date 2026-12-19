@@ -990,8 +990,8 @@ mod tests {
         let mutation = Mutation {
             layout: None,
             mutation_id: [0x3Cu8; 16],
-            keyspace: keyspace.to_string(),
-            table: table.to_string(),
+            keyspace: keyspace.into(),
+            table: table.into(),
             key: DecoratedKey {
                 token: Token(ts),
                 key: PartitionKey::new(pk.to_vec()),
@@ -999,7 +999,7 @@ mod tests {
             // The cell timestamp is the token here, so a frame decoded out of
             // order is detectable: the row's `primary_key_liveness` timestamp
             // carries the intended position.
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: vec![],
                 cells: vec![(0, CellValue::live(value.to_vec(), ts))],
                 deletion: DeletionTime::LIVE,

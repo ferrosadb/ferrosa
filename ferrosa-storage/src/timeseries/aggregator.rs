@@ -877,10 +877,10 @@ mod tests {
         Mutation {
             layout: None,
             mutation_id: [0x57u8; 16],
-            keyspace: "ks".to_string(),
-            table: "sensor".to_string(),
+            keyspace: "ks".into(),
+            table: "sensor".into(),
             key: DecoratedKey::new(PartitionKey::new(partition_key.as_bytes().to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: ts.to_be_bytes().to_vec(),
                 cells: vec![(0, CellValue::live(val.to_be_bytes().to_vec(), ts))],
                 deletion: DeletionTime::LIVE,
@@ -1004,10 +1004,10 @@ mod tests {
         let mutation = Mutation {
             layout: None,
             mutation_id: [0x50u8; 16],
-            keyspace: "ks".to_string(),
-            table: "sensor_1s".to_string(),
+            keyspace: "ks".into(),
+            table: "sensor_1s".into(),
             key: DecoratedKey::new(PartitionKey::new(b"sensor-1".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: 5_000_000_i64.to_be_bytes().to_vec(),
                 cells: vec![(0, CellValue::live(value_bytes, 5_000_000))],
                 deletion: DeletionTime::LIVE,
@@ -1049,10 +1049,10 @@ mod tests {
         let make_mutation = |ts: i64, val: f64| Mutation {
             layout: None,
             mutation_id: [0x51u8; 16],
-            keyspace: "ks".to_string(),
-            table: "sensor_1s".to_string(),
+            keyspace: "ks".into(),
+            table: "sensor_1s".into(),
             key: DecoratedKey::new(PartitionKey::new(b"s1".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: ts.to_be_bytes().to_vec(),
                 cells: vec![(0, CellValue::live(val.to_be_bytes().to_vec(), ts))],
                 deletion: DeletionTime::LIVE,
@@ -1508,10 +1508,10 @@ mod tests {
         let make_mutation = |ts: i64, val: f64| Mutation {
             layout: None,
             mutation_id: [0x53u8; 16],
-            keyspace: "ks".to_string(),
-            table: "sensor".to_string(),
+            keyspace: "ks".into(),
+            table: "sensor".into(),
             key: DecoratedKey::new(PartitionKey::new(b"s1".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: ts.to_be_bytes().to_vec(),
                 cells: vec![(0, CellValue::live(val.to_be_bytes().to_vec(), ts))],
                 deletion: DeletionTime::LIVE,
@@ -1564,10 +1564,10 @@ mod tests {
         let make_mutation = |ts: i64, val: f64| Mutation {
             layout: None,
             mutation_id: [0x52u8; 16],
-            keyspace: "ks".to_string(),
-            table: "sensor_1s".to_string(),
+            keyspace: "ks".into(),
+            table: "sensor_1s".into(),
             key: DecoratedKey::new(PartitionKey::new(b"s1".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: ts.to_be_bytes().to_vec(),
                 cells: vec![(0, CellValue::live(val.to_be_bytes().to_vec(), ts))],
                 deletion: DeletionTime::LIVE,
@@ -1612,10 +1612,10 @@ mod tests {
         let make_mutation = |ts: i64, val: f64| Mutation {
             layout: None,
             mutation_id: [0x53u8; 16],
-            keyspace: "ks".to_string(),
-            table: "sensor_1s".to_string(),
+            keyspace: "ks".into(),
+            table: "sensor_1s".into(),
             key: DecoratedKey::new(PartitionKey::new(b"s1".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: ts.to_be_bytes().to_vec(),
                 cells: vec![(0, CellValue::live(val.to_be_bytes().to_vec(), ts))],
                 deletion: DeletionTime::LIVE,
@@ -1761,10 +1761,10 @@ mod tests {
         let mutation = Mutation {
             layout: None,
             mutation_id: [0x54u8; 16],
-            keyspace: "ks".to_string(),
-            table: "sensor".to_string(),
+            keyspace: "ks".into(),
+            table: "sensor".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk1".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: 1_000_000_i64.to_be_bytes().to_vec(),
                 cells: vec![(0, CellValue::live(bad_bytes, 1_000_000))],
                 deletion: DeletionTime::LIVE,
@@ -1817,10 +1817,10 @@ mod tests {
         let mutation = Mutation {
             layout: None,
             mutation_id: [0x55u8; 16],
-            keyspace: "ks".to_string(),
-            table: "sensor".to_string(),
+            keyspace: "ks".into(),
+            table: "sensor".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk1".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: 1_000_000_i64.to_be_bytes().to_vec(),
                 cells: vec![(0, CellValue::live(float_bytes, 1_000_000))],
                 deletion: DeletionTime::LIVE,

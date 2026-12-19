@@ -5585,7 +5585,7 @@ fn verification_replica(storage: Arc<StorageEngine>, schema: Arc<Schema>) -> Arc
 /// primary is unreachable the forward fails and this stays false.
 fn replica_holds_verification_row(controller: &ModeController) -> bool {
     let mutation = verification_mutation();
-    let table = ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table);
+    let table = ferrosa_storage::TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
     controller
         .storage
         .read(&table, &mutation.key)
@@ -5637,7 +5637,8 @@ async fn pair_replica_admits_reads_without_admitting_client_writes() {
         let schema = test_schema();
         install_kv(&schema, &storage, false);
         let mutation = verification_mutation();
-        let table = ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table);
+        let table =
+            ferrosa_storage::TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
         // Internal replica apply is allowed; client mutation admission is separate.
         storage
             .write(
@@ -5780,11 +5781,11 @@ async fn promoted_pair_survivor_refuses_all_rf2_without_a_follower() {
         .write_path
         .load_full()
         .write(
-            &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
+            &ferrosa_storage::TableId::new(mutation.keyspace.as_str(), mutation.table.as_str()),
             &mutation.key,
             crate::row_layout::planned_now(
                 handles.write_path.load_full().local_engine().unwrap(),
-                &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
+                &ferrosa_storage::TableId::new(mutation.keyspace.as_str(), mutation.table.as_str()),
                 mutation.rows[0].clone(),
             ),
             mutation.timestamp,
@@ -5801,11 +5802,11 @@ async fn promoted_pair_survivor_refuses_all_rf2_without_a_follower() {
     for cl in [ConsistencyLevel::One, ConsistencyLevel::Quorum] {
         let path = handles.write_path.load_full();
         path.write(
-            &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
+            &ferrosa_storage::TableId::new(mutation.keyspace.as_str(), mutation.table.as_str()),
             &mutation.key,
             crate::row_layout::planned_now(
                 path.local_engine().unwrap(),
-                &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
+                &ferrosa_storage::TableId::new(mutation.keyspace.as_str(), mutation.table.as_str()),
                 mutation.rows[0].clone(),
             ),
             mutation.timestamp,
@@ -6186,7 +6187,10 @@ impl RpcHandler for HeldReplicaWrite {
         for row in mutation.rows {
             self.storage
                 .write(
-                    &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
+                    &ferrosa_storage::TableId::new(
+                        mutation.keyspace.as_str(),
+                        mutation.table.as_str(),
+                    ),
                     &mutation.key,
                     row,
                     mutation.timestamp,
@@ -6300,7 +6304,7 @@ async fn switchover_drains_admitted_writes_before_granting_the_peer_authority() 
     assert_eq!(**peer.role.load(), PairRole::Primary);
     let read = peer_storage
         .read(
-            &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
+            &ferrosa_storage::TableId::new(mutation.keyspace.as_str(), mutation.table.as_str()),
             &mutation.key,
         )
         .unwrap()
@@ -6351,7 +6355,7 @@ async fn a_reconnected_secondary_is_replayed_what_it_missed() {
     // A write the primary acknowledged while the peer was away: in the primary's
     // commit log, never forwarded, because there was nobody to forward it to.
     let mutation = verification_mutation();
-    let table = ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table);
+    let table = ferrosa_storage::TableId::new(mutation.keyspace.as_str(), mutation.table.as_str());
     for row in mutation.rows.clone() {
         storage
             .write(&table, &mutation.key, row, mutation.timestamp)
@@ -8279,11 +8283,11 @@ async fn restarted_promoted_survivor_operator_action_preserves_rf2_all_requireme
     let path = handles.write_path.load_full();
     let result = path
         .write(
-            &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
+            &ferrosa_storage::TableId::new(mutation.keyspace.as_str(), mutation.table.as_str()),
             &mutation.key,
             crate::row_layout::planned_now(
                 path.local_engine().unwrap(),
-                &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
+                &ferrosa_storage::TableId::new(mutation.keyspace.as_str(), mutation.table.as_str()),
                 mutation.rows[0].clone(),
             ),
             mutation.timestamp,
@@ -8299,11 +8303,11 @@ async fn restarted_promoted_survivor_operator_action_preserves_rf2_all_requireme
     );
     for cl in [ConsistencyLevel::One, ConsistencyLevel::Quorum] {
         path.write(
-            &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
+            &ferrosa_storage::TableId::new(mutation.keyspace.as_str(), mutation.table.as_str()),
             &mutation.key,
             crate::row_layout::planned_now(
                 path.local_engine().unwrap(),
-                &ferrosa_storage::TableId::new(&mutation.keyspace, &mutation.table),
+                &ferrosa_storage::TableId::new(mutation.keyspace.as_str(), mutation.table.as_str()),
                 mutation.rows[0].clone(),
             ),
             mutation.timestamp,

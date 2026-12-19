@@ -177,7 +177,7 @@ fn merged(
             key: mutation.key,
             deletion: DeletionTime::LIVE,
             static_row: None,
-            rows: mutation.rows,
+            rows: mutation.rows.into_vec(),
         });
     }
     let mut partition = ferrosa_storage::merge_partitions(parts, order);

@@ -133,17 +133,48 @@ pub struct CopyDecoder {
 /// The legacy end-of-data marker: a text-format line consisting of exactly a backslash and a dot.
 const TEXT_END_OF_DATA_MARKER: &[u8] = b"\\.";
 
-pub(crate) type TextRow = Vec<Option<ferrosa_common::SharedText>>;
+/// Bind frame slices directly into SQL literals, retaining the frame owner.
+#[derive(Default)]
+pub(crate) struct FrameRows {
+    fields: Vec<ferrosa_sql::ScalarValue>,
+    ends: Vec<usize>,
+}
 
-pub(crate) fn owned_text(row: CopyRow) -> TextRow {
-    row.into_iter()
-        .map(|field| {
-            field.map(|bytes| match String::from_utf8(bytes) {
-                Ok(s) => s.into(),
-                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned().into(),
-            })
-        })
-        .collect()
+impl FrameRows {
+    pub fn clear(&mut self) {
+        self.fields.clear();
+        self.ends.clear();
+    }
+
+    pub fn append_owned(&mut self, rows: Vec<CopyRow>) {
+        for row in rows {
+            self.fields.extend(owned_text(row));
+            self.ends.push(self.fields.len());
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn row(&self, index: usize) -> &[ferrosa_sql::ScalarValue] {
+        let start = if index == 0 { 0 } else { self.ends[index - 1] };
+        &self.fields[start..self.ends[index]]
+    }
+}
+
+fn literal(field: Option<ferrosa_common::SharedText>) -> ferrosa_sql::ScalarValue {
+    use ferrosa_sql::{ScalarValue, Value};
+    ScalarValue::Literal(field.map_or(Value::Null, Value::Text))
+}
+
+fn owned_text(row: CopyRow) -> impl Iterator<Item = ferrosa_sql::ScalarValue> {
+    row.into_iter().map(|field| {
+        literal(field.map(|bytes| match String::from_utf8(bytes) {
+            Ok(s) => s.into(),
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned().into(),
+        }))
+    })
 }
 
 impl CopyDecoder {
@@ -153,9 +184,11 @@ impl CopyDecoder {
         &mut self,
         chunk: bytes::Bytes,
         capacity: usize,
-    ) -> Result<Vec<TextRow>, CopyDecodeError> {
+        rows: &mut FrameRows,
+    ) -> Result<(), CopyDecodeError> {
+        rows.clear();
         if self.ended {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if self.opts.format != CopyFormat::Text
             || !self.pending.is_empty()
@@ -163,30 +196,28 @@ impl CopyDecoder {
         {
             return self
                 .push(chunk.into())
-                .map(|rows| rows.into_iter().map(owned_text).collect());
+                .map(|decoded| rows.append_owned(decoded));
         }
-        let mut rows = Vec::new();
+
         for line in chunk.split_inclusive(|b| *b == b'\n') {
             let Some(raw) = line.strip_suffix(b"\n") else {
                 self.pending.extend_from_slice(line);
                 break;
             };
             let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-            let fields = raw
-                .split(|b| *b == self.opts.delimiter)
-                .map(|field| {
-                    if field == self.opts.null {
-                        return None;
-                    }
-                    Some(
-                        ferrosa_common::SharedText::from_frame(chunk.slice_ref(field), capacity)
-                            .unwrap_or_else(|_| String::from_utf8_lossy(field).into_owned().into()),
-                    )
-                })
-                .collect();
-            rows.push(fields);
+            let fields = raw.split(|b| *b == self.opts.delimiter).map(|field| {
+                if field == self.opts.null {
+                    return literal(None);
+                }
+                literal(Some(
+                    ferrosa_common::SharedText::from_frame(chunk.slice_ref(field), capacity)
+                        .unwrap_or_else(|_| String::from_utf8_lossy(field).into_owned().into()),
+                ))
+            });
+            rows.fields.extend(fields);
+            rows.ends.push(rows.fields.len());
         }
-        Ok(rows)
+        Ok(())
     }
 
     pub fn new(opts: CopyOptions) -> Self {
@@ -482,6 +513,26 @@ mod tests {
     }
 
     #[test]
+    fn copy_cost_reuses_frame_scratch_without_retaining_prior_values() {
+        let mut decoder = CopyDecoder::new(CopyOptions::text());
+        let mut frame = FrameRows::default();
+        decoder
+            .push_frame(bytes::Bytes::from_static(b"11\tx\n22\ty\n"), 10, &mut frame)
+            .unwrap();
+        let calls = crate::mvcc::tests::allocation_probe::count(|| {
+            decoder
+                .push_frame(bytes::Bytes::from_static(b"33\tz\n"), 5, &mut frame)
+                .unwrap();
+        });
+        assert_eq!(calls, 0);
+        assert_eq!(frame.len(), 1);
+        assert_eq!(
+            frame.row(0),
+            &[literal(Some("33".into())), literal(Some("z".into()))]
+        );
+    }
+
+    #[test]
     fn copy_cost_frame_matches_owned_decoder_at_every_split() {
         for (decoder, input) in [
             (
@@ -496,19 +547,25 @@ mod tests {
                 .push(input.to_vec())
                 .unwrap()
                 .into_iter()
-                .map(owned_text)
+                .map(|row| owned_text(row).collect::<Vec<_>>())
                 .collect();
             for cut in 0..=input.len() {
                 let mut actual = decoder();
                 let mut rows = Vec::new();
+                let mut frame = FrameRows::default();
                 for part in [&input[..cut], &input[cut..]] {
-                    rows.extend(
-                        actual
-                            .push_frame(bytes::Bytes::copy_from_slice(part), part.len())
-                            .unwrap(),
-                    );
+                    actual
+                        .push_frame(bytes::Bytes::copy_from_slice(part), part.len(), &mut frame)
+                        .unwrap();
+                    rows.extend((0..frame.len()).map(|i| frame.row(i).to_vec()));
                 }
-                rows.extend(actual.finish().unwrap().into_iter().map(owned_text));
+                rows.extend(
+                    actual
+                        .finish()
+                        .unwrap()
+                        .into_iter()
+                        .map(|row| owned_text(row).collect::<Vec<_>>()),
+                );
                 assert_eq!(rows, expected, "frame split at {cut}");
             }
         }

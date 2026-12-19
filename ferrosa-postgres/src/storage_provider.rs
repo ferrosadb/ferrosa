@@ -826,6 +826,20 @@ mod validation_tests {
     }
 }
 
+impl ScanContext {
+    // A tracked deletion shadows both older rows and physical storage.
+    fn replacement<'a>(
+        &'a self,
+        key: &[Value],
+        history: &'a Option<crate::mvcc::SharedRow>,
+    ) -> Option<Option<&'a [Value]>> {
+        self.overlay
+            .get(key)
+            .map(|image| image.as_ref().map(|r| r.0.as_slice()))
+            .or_else(|| history.as_ref().map(Option::as_deref))
+    }
+}
+
 /// Drain `range_iter` into `tx`, decoding one partition at a time.
 ///
 /// Returns — releasing the storage stream and the engine handle — on any of the
@@ -911,9 +925,9 @@ async fn produce_scan(
                     return;
                 }
             };
-            let replacement = ctx.overlay.get(key.as_slice()).or(historical.as_deref());
+            let replacement = ctx.replacement(key.as_slice(), &historical);
             let row = match replacement {
-                Some(Some(row)) => Some(row.clone()),
+                Some(Some(values)) => Some(Row::new(values.to_vec())),
                 Some(None) => None,
                 None => match decoded_row_values(cql_row) {
                     Ok(values) => Some(Row::new(values)),
@@ -952,8 +966,8 @@ async fn produce_scan(
                     return;
                 }
             };
-            if let Some(Some(row)) = ctx.overlay.get(&point.row_key).or(historical.as_deref()) {
-                let _ = tx.send(row.clone()).await;
+            if let Some(Some(row)) = ctx.replacement(&point.row_key, &historical) {
+                let _ = tx.send(Row::new(row.to_vec())).await;
             }
         }
         return;
@@ -978,7 +992,7 @@ async fn produce_scan(
             };
             if !overlay_seen.contains(key.as_ref()) && !ctx.overlay.contains_key(key.as_ref()) {
                 if let Some(row) = row.as_ref() {
-                    if tx.send(row.clone()).await.is_err() {
+                    if tx.send(Row::new(row.to_vec())).await.is_err() {
                         return;
                     }
                 }
@@ -1316,7 +1330,7 @@ pub(crate) fn staged_overlay(
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 if let Some(image) = view.row(&key)? {
-                    overlay.insert(key, (*image).clone());
+                    overlay.insert(key, image.map(|values| Row::new(values.to_vec())));
                 }
             }
         }
@@ -1370,13 +1384,13 @@ fn commit_profile_enabled() -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct ApplyOutputs<'a> {
+pub(crate) struct ApplyOutputs<'a, K = Vec<Value>> {
     /// Per-key partition bytes, when the caller needs them for the commit payload.
-    pub partition_keys: Option<&'a mut std::collections::HashMap<Vec<Value>, Vec<u8>>>,
+    pub partition_keys: Option<&'a mut std::collections::HashMap<K, Vec<u8>>>,
     /// Only existing rows need a before-image. The overlay records every visited
     /// key, including deletes, so missing rows never need a second key allocation.
     /// The prefetch cache below still has to distinguish absent from unprobed.
-    pub before_images: Option<&'a mut std::collections::HashMap<Vec<Value>, Row>>,
+    pub before_images: Option<&'a mut std::collections::HashMap<K, Row>>,
     /// Batch-prefetched storage before-images, keyed by SQL key, produced by
     /// [`prefetch_before_images`] against ONE store-view snapshot.
     ///
@@ -1389,16 +1403,86 @@ pub(crate) struct ApplyOutputs<'a> {
     pub before_cache: Option<&'a std::collections::HashMap<Vec<Value>, Option<Row>>>,
 }
 
-pub(crate) fn apply_pending_writes_with_partition_keys<'a, I>(
+/// Prefetch and overlay apply must identify the same row. Borrow both
+/// components from storage and move decoded values into the SQL key.
+fn mutation_key<K: From<[Value; 1]> + From<Vec<Value>>>(
+    codec: &TableCodec,
+    mutation: &ferrosa_storage::Mutation,
+    clustering: &[u8],
+) -> Result<(K, usize), String> {
+    use ferrosa_row_bridge::row::{clustering_components, pk_components};
+    // A scalar key goes straight from the decoder to its final owner.
+    let mut key = smallvec::SmallVec::<[Value; 1]>::with_capacity(codec.pk.len() + codec.ck.len());
+    let mut append = |index: usize, part: &[u8]| -> Result<(), String> {
+        let value = ferrosa_row_bridge::decode_value(&codec.types[index], part)
+            .map_err(|error| error.to_string())?;
+        key.push(decoded_cell_value(Some(value))?);
+        Ok(())
+    };
+    let mut partition_len = 0;
+    for (&index, part) in codec
+        .pk
+        .iter()
+        .zip(pk_components(&mutation.key, codec.pk.len()))
+    {
+        append(index, part)?;
+        partition_len += 1;
+    }
+    for (&index, part) in codec
+        .ck
+        .iter()
+        .zip(clustering_components(clustering, codec.ck.len()))
+    {
+        append(index, part)?;
+    }
+    let key = match key.into_inner() {
+        Ok(single) => K::from(single),
+        Err(parts) => K::from(parts.into_vec()),
+    };
+    Ok((key, partition_len))
+}
+
+/// The same decoder populates an owned executor overlay or a private MVCC
+/// slice. Only the latter is published, after the overlay has finished.
+pub(crate) trait OverlayRow {
+    fn from_row(row: Row) -> Self;
+    fn blank(width: usize) -> Self;
+    fn values_mut(&mut self) -> &mut [Value];
+}
+impl OverlayRow for Row {
+    fn from_row(row: Row) -> Self {
+        row
+    }
+    fn blank(width: usize) -> Self {
+        Row::new(vec![Value::Null; width])
+    }
+    fn values_mut(&mut self) -> &mut [Value] {
+        &mut self.0
+    }
+}
+impl OverlayRow for Arc<[Value]> {
+    fn from_row(row: Row) -> Self {
+        row.0.into()
+    }
+    fn blank(width: usize) -> Self {
+        std::iter::repeat_n(Value::Null, width).collect()
+    }
+    fn values_mut(&mut self) -> &mut [Value] {
+        Arc::make_mut(self)
+    }
+}
+
+pub(crate) fn apply_pending_writes_with_partition_keys<'a, I, K, R: OverlayRow>(
     engine: &StorageEngine,
     codec: &TableCodec,
     keyspace: &str,
     table: &str,
-    overlay: &mut std::collections::HashMap<Vec<Value>, Option<Row>>,
+    overlay: &mut std::collections::HashMap<K, Option<R>>,
     writes: I,
-    outputs: ApplyOutputs<'_>,
+    outputs: ApplyOutputs<'_, K>,
 ) -> Result<(), String>
 where
+    K: Clone + Eq + std::hash::Hash + AsRef<[Value]> + From<[Value; 1]> + From<Vec<Value>>,
     I: IntoIterator<Item = &'a ferrosa_storage::Mutation>,
 {
     let mut partition_keys = outputs.partition_keys;
@@ -1424,65 +1508,70 @@ where
             .rows_numbered_by(&codec.columns, UnknownColumn::Refuse)
             .map_err(|error| error.to_string())?;
         for mutation_row in rows.iter() {
-            let ck_parts =
-                ferrosa_row_bridge::decode_clustering(&mutation_row.clustering, codec.ck.len());
-            let mut key = Vec::with_capacity(codec.pk.len() + codec.ck.len());
-            let mut values = vec![Value::Null; codec.names.len()];
-            for (index, part) in codec.pk.iter().zip(ferrosa_row_bridge::row::pk_components(
-                &mutation.key,
-                codec.pk.len(),
-            )) {
-                let cql = ferrosa_row_bridge::decode_value(&codec.types[*index], part)
-                    .map_err(|error| error.to_string())?;
-                let value = decoded_cell_value(Some(cql))?;
-                key.push(value.clone());
-                values[*index] = value;
-            }
-            for (index, part) in codec.ck.iter().zip(ck_parts.iter()) {
-                let cql = ferrosa_row_bridge::decode_value(&codec.types[*index], part)
-                    .map_err(|error| error.to_string())?;
-                let value = decoded_cell_value(Some(cql))?;
-                key.push(value.clone());
-                values[*index] = value;
-            }
+            let (key, partition_len) =
+                mutation_key::<K>(codec, mutation, &mutation_row.clustering)?;
             if let Some(partition_keys) = partition_keys.as_deref_mut() {
                 #[cfg(test)]
                 PARTITION_COPIES.set(PARTITION_COPIES.get() + 1);
                 partition_keys.insert(key.clone(), mutation.key.key.as_bytes().to_vec());
             }
 
-            let base = if let Some(snapshot_row) = overlay.get(&key) {
-                snapshot_row.clone()
-            } else if let Some(cached) = before_cache.and_then(|cache| cache.get(&key)) {
-                // Prefetched batch before-image: byte-for-byte what the per-row
-                // read below would return, but resolved once per key across a whole
-                // window of mutations against one store view (see
-                // `prefetch_before_images`).
-                if let (Some(before), Some(row)) = (before_images.as_deref_mut(), cached.as_ref()) {
-                    before.insert(key.clone(), row.clone());
+            // Only the transaction-private overlay is mutable. Leave the
+            // original before-image and published snapshot roots untouched.
+            use std::collections::hash_map::Entry;
+            let live = mutation_row.deletion.is_live();
+            let mut entry = match overlay.entry(key) {
+                Entry::Occupied(slot) => slot,
+                Entry::Vacant(slot) => {
+                    let key = slot.key();
+                    let image = if let Some(cached) =
+                        before_cache.and_then(|cache| cache.get(key.as_ref()))
+                    {
+                        cached.clone()
+                    } else {
+                        let started = commit_profile_enabled().then(std::time::Instant::now);
+                        let image =
+                            read_row_image(engine, codec, mutation, &mutation_row.clustering)?
+                                .map(|(_, row)| row);
+                        if let Some(started) = started {
+                            let elapsed =
+                                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            READ_IMAGE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            READ_IMAGE_NS.fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        image
+                    };
+                    if let (Some(before), Some(row)) =
+                        (before_images.as_deref_mut(), image.as_ref())
+                    {
+                        before.insert(key.clone(), row.clone());
+                    }
+                    slot.insert_entry(image.map(R::from_row))
                 }
-                cached.clone()
-            } else {
-                let started = commit_profile_enabled().then(std::time::Instant::now);
-                let image = read_row_image(engine, codec, mutation, &mutation_row.clustering)?
-                    .map(|(_, row)| row);
-                if let Some(started) = started {
-                    let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    READ_IMAGE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    READ_IMAGE_NS.fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
-                }
-                if let (Some(before), Some(row)) = (before_images.as_deref_mut(), image.as_ref()) {
-                    before.insert(key.clone(), row.clone());
-                }
-                image
             };
-            if let Some(base) = base {
-                values = base.0;
-            }
-            if !mutation_row.deletion.is_live() {
-                overlay.insert(key, None);
+            if !live {
+                entry.insert(None);
                 continue;
             }
+            if entry.get().is_none() {
+                let mut row = R::blank(codec.names.len());
+                let values = row.values_mut();
+                for (&index, value) in codec
+                    .pk
+                    .iter()
+                    .take(partition_len)
+                    .chain(&codec.ck)
+                    .zip(entry.key().as_ref())
+                {
+                    values[index] = value.clone();
+                }
+                entry.insert(Some(row));
+            }
+            let values = entry
+                .get_mut()
+                .as_mut()
+                .expect("live row initialized")
+                .values_mut();
             for (storage_index, cell) in &mutation_row.cells {
                 let storage_index = usize::from(*storage_index & 0x3fff);
                 let Some(table_index) = codec.storage_to_table.get(storage_index).copied() else {
@@ -1500,7 +1589,6 @@ where
                     None => Value::Null,
                 };
             }
-            overlay.insert(key, Some(Row::new(values)));
         }
     }
     Ok(())
@@ -1615,21 +1703,8 @@ where
         if ferrosa_storage::table_tombstone::is_table_tombstone_key(&mutation.key) {
             continue;
         }
-        let pk_parts = ferrosa_row_bridge::decode_pk(&mutation.key, codec.pk.len());
         for mutation_row in &mutation.rows {
-            let ck_parts =
-                ferrosa_row_bridge::decode_clustering(&mutation_row.clustering, codec.ck.len());
-            let mut key = Vec::with_capacity(codec.pk.len() + codec.ck.len());
-            for (index, part) in codec.pk.iter().zip(pk_parts.iter()) {
-                let cql = ferrosa_row_bridge::decode_value(&codec.types[*index], part)
-                    .map_err(|error| error.to_string())?;
-                key.push(cql_to_value(&cql)?);
-            }
-            for (index, part) in codec.ck.iter().zip(ck_parts.iter()) {
-                let cql = ferrosa_row_bridge::decode_value(&codec.types[*index], part)
-                    .map_err(|error| error.to_string())?;
-                key.push(cql_to_value(&cql)?);
-            }
+            let (key, _) = mutation_key(codec, mutation, &mutation_row.clustering)?;
             if overlay.contains_key(&key) {
                 continue;
             }
@@ -2926,6 +3001,70 @@ mod tests {
         engine.shutdown().unwrap();
     }
 
+    #[test]
+    fn copy_cost_wide_overlay_allocates_once_and_forks_only_when_shared() {
+        use crate::mvcc::tests::allocation_probe::count;
+        let mut staged = None;
+        let allocations = count(|| {
+            let mut image = <Arc<[Value]> as OverlayRow>::blank(37);
+            image.values_mut()[36] = Value::Int(1);
+            staged = Some(image);
+        });
+        assert_eq!(allocations, 1);
+        let mut image = staged.unwrap();
+        let original = image.as_ptr();
+        assert_eq!(count(|| image.values_mut()[36] = Value::Int(2)), 0);
+        assert_eq!(image.as_ptr(), original);
+        let snapshot = Arc::clone(&image);
+        image.values_mut()[36] = Value::Int(3);
+        assert_eq!(snapshot[36], Value::Int(2));
+        assert_eq!(image[36], Value::Int(3));
+        assert!(!Arc::ptr_eq(&snapshot, &image));
+    }
+
+    #[test]
+    fn repeated_overlay_write_preserves_the_row_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = StorageEngine::new(engine_config(dir.path()), None).unwrap();
+        engine.register_table(storage_schema()).unwrap();
+        let schema = schema_with_table();
+        let codec = TableCodec::build("ks", "t", &schema).unwrap();
+        let mut mutation = ferrosa_storage::Mutation {
+            layout: None,
+            mutation_id: [0x42u8; 16],
+            keyspace: "ks".into(),
+            table: "t".into(),
+            key: DecoratedKey::new(PartitionKey::new(b"k1".to_vec())),
+            rows: smallvec::smallvec![Arc::new(storage_row(1, "initial", 1, 1000))],
+            timestamp: 1000,
+        };
+        let mut overlay = std::collections::HashMap::<Vec<Value>, Option<Row>>::new();
+        let mut apply = |m: &ferrosa_storage::Mutation| {
+            apply_pending_writes_with_partition_keys(
+                &engine,
+                &codec,
+                "ks",
+                "t",
+                &mut overlay,
+                [m],
+                ApplyOutputs::default(),
+            )
+            .unwrap();
+            let row = overlay.values().next().unwrap().as_ref().unwrap();
+            (
+                row.0.as_ptr(),
+                row.0.contains(&Value::Text("updated".into())),
+            )
+        };
+        let (first, updated) = apply(&mutation);
+        assert!(!updated);
+        mutation.rows[0] = Arc::new(storage_row(1, "updated", 2, 2000));
+        mutation.timestamp = 2000;
+        let (second, updated) = apply(&mutation);
+        assert!(updated);
+        assert_eq!(first, second);
+    }
+
     /// OWED RED-FIRST GUARD for the batched before-image read landed in b9900eb3.
     ///
     /// That commit replaced a point read per row with one batched read per
@@ -2981,10 +3120,10 @@ mod tests {
             .map(|i| ferrosa_storage::Mutation {
                 layout: None,
                 mutation_id: [0x42u8; 16],
-                keyspace: "ks".to_string(),
-                table: "t".to_string(),
+                keyspace: "ks".into(),
+                table: "t".into(),
                 key: DecoratedKey::new(PartitionKey::new(format!("k{i}").into_bytes())),
-                rows: vec![Arc::new(storage_row(1, "new", i as i32, TS))],
+                rows: smallvec::smallvec![Arc::new(storage_row(1, "new", i as i32, TS))],
                 timestamp: TS,
             })
             .collect();
@@ -3047,8 +3186,8 @@ mod tests {
             let mut bytes = Vec::new();
             let columns = engine
                 .column_layout(&ferrosa_storage::TableId::new(
-                    &mutation.keyspace,
-                    &mutation.table,
+                    mutation.keyspace.as_str(),
+                    mutation.table.as_str(),
                 ))
                 .unwrap();
             mutation.serialize_with_layout_into(&columns, &mut bytes);
@@ -3096,10 +3235,10 @@ mod tests {
             .map(|(i, width)| ferrosa_storage::Mutation {
                 layout: None,
                 mutation_id: [0x5Au8; 16],
-                keyspace: "ks".to_string(),
-                table: "t".to_string(),
+                keyspace: "ks".into(),
+                table: "t".into(),
                 key: DecoratedKey::new(PartitionKey::new(format!("k{i}").into_bytes())),
-                rows: vec![Arc::new(storage_row(
+                rows: smallvec::smallvec![Arc::new(storage_row(
                     1,
                     &"n".repeat(*width),
                     100 + i as i32,
@@ -3116,8 +3255,8 @@ mod tests {
                 let mut bytes = Vec::new();
                 let columns = engine
                     .column_layout(&ferrosa_storage::TableId::new(
-                        &mutation.keyspace,
-                        &mutation.table,
+                        mutation.keyspace.as_str(),
+                        mutation.table.as_str(),
                     ))
                     .unwrap();
                 mutation.serialize_with_layout_into(&columns, &mut bytes);
@@ -3199,10 +3338,10 @@ mod tests {
             .map(|i| ferrosa_storage::Mutation {
                 layout: None,
                 mutation_id: [0x33u8; 16],
-                keyspace: "ks".to_string(),
-                table: "t".to_string(),
+                keyspace: "ks".into(),
+                table: "t".into(),
                 key: DecoratedKey::new(PartitionKey::new(format!("k{i:08}").into_bytes())),
-                rows: vec![Arc::new(storage_row(
+                rows: smallvec::smallvec![Arc::new(storage_row(
                     1,
                     &"v".repeat(1 + i % 64),
                     i as i32,

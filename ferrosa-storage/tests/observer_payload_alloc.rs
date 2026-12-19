@@ -176,7 +176,7 @@ fn measure_observer_write_allocations() {
                     let (received_table, mutation) = receiver.try_recv().unwrap();
                     assert_eq!(received_table, table);
                     assert_eq!(mutation.key, key);
-                    assert_eq!(mutation.rows, [Arc::new(expected.clone())]);
+                    assert_eq!(mutation.rows.as_slice(), [Arc::new(expected.clone())]);
                     assert!(receiver.try_recv().is_err());
                 }
                 let stored = engine.read(&table, &key).unwrap().unwrap();
@@ -260,8 +260,8 @@ fn observers_share_the_same_immutable_payload() {
     // addresses cannot then be allocator reuse after dropping the first value.
     let (_, a) = left.try_recv().unwrap();
     let (_, b) = right.try_recv().unwrap();
-    assert_eq!(a.rows, [Arc::new(expected.clone())]);
-    assert_eq!(b.rows, [Arc::new(expected)]);
+    assert_eq!(a.rows.as_slice(), [Arc::new(expected.clone())]);
+    assert_eq!(b.rows.as_slice(), [Arc::new(expected)]);
     assert!(
         std::ptr::eq(a.rows.as_ptr(), b.rows.as_ptr()),
         "fan-out deep-copied rows"
@@ -301,8 +301,8 @@ fn owned_and_borrowed_batches_share_observer_payloads() {
         }
         let (_, a) = left.try_recv().unwrap();
         let (_, b) = right.try_recv().unwrap();
-        assert_eq!(a.rows, [Arc::new(expected.clone())]);
-        assert_eq!(b.rows, [Arc::new(expected.clone())]);
+        assert_eq!(a.rows.as_slice(), [Arc::new(expected.clone())]);
+        assert_eq!(b.rows.as_slice(), [Arc::new(expected.clone())]);
         assert_eq!(a.key, key);
         assert_eq!(a.mutation_id, b.mutation_id);
         assert!(std::ptr::eq(a.rows.as_ptr(), b.rows.as_ptr()));

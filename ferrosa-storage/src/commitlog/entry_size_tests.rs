@@ -50,10 +50,10 @@ pub(crate) fn lab_keyvalue_mutation() -> Mutation {
     Mutation {
         layout: None,
         mutation_id: LAB_ID,
-        keyspace: "baselines".to_string(),
-        table: "keyvalue".to_string(),
+        keyspace: "baselines".into(),
+        table: "keyvalue".into(),
         key: DecoratedKey::new(PartitionKey::new(LAB_KEY.to_vec())),
-        rows: vec![Arc::new(Row {
+        rows: smallvec::smallvec![Arc::new(Row {
             clustering: vec![],
             cells: vec![(0, CellValue::live(lab_value(), LAB_TS))],
             deletion: DeletionTime::LIVE,
@@ -182,7 +182,7 @@ pub(crate) fn lab_mean_keyvalue_mutation() -> Mutation {
     let value = lab_mean_value();
     let mut m = lab_keyvalue_mutation();
     m.key = DecoratedKey::new(PartitionKey::new(LAB_MEAN_KEY.to_vec()));
-    m.rows = vec![Arc::new(Row {
+    m.rows = smallvec::smallvec![Arc::new(Row {
         clustering: vec![],
         cells: vec![(0, CellValue::live(value, LAB_TS))],
         deletion: DeletionTime::LIVE,

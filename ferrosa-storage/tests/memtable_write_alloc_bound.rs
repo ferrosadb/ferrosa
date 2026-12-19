@@ -330,3 +330,115 @@ fn memtable_writes_do_not_allocate_per_write() {
          costs millions. This is the O(N^2) shape that stalled replay."
     );
 }
+
+/// A fresh flat write should pay only for the skiplist node. The key and row
+/// are already owned, and lazy read images do not belong in this window.
+#[test]
+fn flat_insert_does_not_allocate_a_partition_wrapper() {
+    let mut schema = schema();
+    schema.clustering_columns.clear();
+    let mut r = row(0, b"payload", 1);
+    r.clustering.clear();
+    let r = Arc::new(r);
+    let mem = SkipListMemtable::new();
+    mem.put(&key("warm"), r.clone(), &schema).unwrap();
+    let keys: Vec<_> = (0..4096).map(|i| key(&i.to_string())).collect();
+    let (_, calls) = count_allocs(|| {
+        for k in &keys {
+            mem.put(k, Arc::clone(&r), &schema).unwrap();
+        }
+    });
+    eprintln!("fresh flat writes {} allocations {calls}", keys.len());
+    // Allow amortized epoch maintenance outside the node itself.
+    assert!(calls <= keys.len() + 64, "{calls} allocations");
+    for k in &keys {
+        assert!(Arc::ptr_eq(&mem.get(k).unwrap().unwrap().rows[0], &r));
+    }
+}
+
+/// A partition trie amortizes both slot pages and leaves. Reusing a key
+/// must never reserve a second slot, including when tokens collide.
+#[test]
+fn trie_shares_nodes_and_preserves_colliding_keys() {
+    let mut schema = schema();
+    schema.clustering_columns.clear();
+    let mut r = row(0, b"payload", 1);
+    r.clustering.clear();
+    let r = Arc::new(r);
+    let mem = SkipListMemtable::with_partition_trie();
+    let mut keys: Vec<_> = (0..32768).map(|i| key(&i.to_string())).collect();
+    for k in &mut keys[..500] {
+        k.token = ferrosa_common::Token(-1);
+    }
+    let (_, calls) = count_allocs(|| {
+        for k in &keys {
+            mem.put(k, Arc::clone(&r), &schema).unwrap();
+        }
+    });
+    eprintln!("trie fresh writes {} allocations {calls}", keys.len());
+    assert!(calls < keys.len() / 3, "{calls} allocations");
+    keys.sort();
+    assert_eq!(mem.partition_count(), keys.len());
+    assert!(mem
+        .range_iter(None, None)
+        .map(|p| p.key.clone())
+        .eq(keys.iter().cloned()));
+    for k in &keys {
+        assert!(Arc::ptr_eq(&mem.get(k).unwrap().unwrap().rows[0], &r));
+    }
+}
+
+#[test]
+fn trie_cursor_pins_one_shard_root_across_leaf_splits() {
+    let mut schema = schema();
+    schema.clustering_columns.clear();
+    let mut r = row(0, b"payload", 1);
+    r.clustering.clear();
+    let r = Arc::new(r);
+    let mem = SkipListMemtable::with_partition_trie();
+    let k = |i: u32| DecoratedKey {
+        token: ferrosa_common::Token(i64::MIN),
+        key: PartitionKey::new(i.to_be_bytes().to_vec()),
+    };
+    for i in (0..1024).step_by(2) {
+        mem.put(&k(i), r.clone(), &schema).unwrap();
+    }
+    let mut held = mem.range_iter(None, None);
+    assert_eq!(held.next().unwrap().key, k(0));
+    for i in (1..1024).step_by(2) {
+        mem.put(&k(i), r.clone(), &schema).unwrap();
+    }
+    assert!(held.map(|p| p.key.clone()).eq((2..1024).step_by(2).map(k)));
+    assert!(mem
+        .range_iter(Some(&k(80)), Some(&k(300)))
+        .map(|p| p.key.clone())
+        .eq((80..=300).map(k)));
+    assert_eq!(mem.snapshot_range_limited(None, None, 10).len(), 10);
+    assert_eq!(mem.partition_count(), 1024);
+}
+
+#[test]
+fn trie_update_at_a_page_boundary_does_not_allocate_a_spare_page() {
+    let mut schema = schema();
+    schema.clustering_columns.clear();
+    let mut r = row(0, b"payload", 1);
+    r.clustering.clear();
+    let r = Arc::new(r);
+    let mem = SkipListMemtable::with_partition_trie();
+    let keys: Vec<_> = (0..64)
+        .map(|i| DecoratedKey {
+            token: ferrosa_common::Token(0),
+            key: PartitionKey::new(vec![i]),
+        })
+        .collect();
+    for k in &keys {
+        mem.put(k, r.clone(), &schema).unwrap();
+    }
+    let before = mem.size_bytes();
+    let mut next = row(0, b"payload", 2);
+    next.clustering.clear();
+    let next = Arc::new(next);
+    let (_, calls) = count_allocs(|| mem.put(&keys[0], next, &schema).unwrap());
+    assert_eq!(calls, 0);
+    assert_eq!(before, mem.size_bytes());
+}

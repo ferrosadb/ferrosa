@@ -167,7 +167,11 @@ impl Shape {
 }
 
 fn prefill(schema: &TableSchema) -> SkipListMemtable {
-    let mem = SkipListMemtable::with_point_index(env_point_index());
+    let mem = if std::env::var("MEMTABLE_BENCH_TRIE").as_deref() == Ok("true") {
+        SkipListMemtable::with_partition_trie()
+    } else {
+        SkipListMemtable::with_point_index(env_point_index())
+    };
     for i in 0..PREFILL {
         mem.put(&key(i), row(1), schema).expect("prefill put");
     }
@@ -292,7 +296,11 @@ fn main() {
     let schema = Arc::new(schema());
     let reps = env_reps();
     bytes_per_partition(&schema);
-    println!("point index: {}", env_point_index());
+    println!(
+        "point index: {} trie: {}",
+        env_point_index(),
+        std::env::var("MEMTABLE_BENCH_TRIE").as_deref() == Ok("true")
+    );
     println!("shape     threads    wall_ns/op   cpu_ns/op  (median of {reps}, {OPS} ops, prefill {PREFILL})");
     for shape in env_shapes() {
         for threads in [1usize, 2, 4] {

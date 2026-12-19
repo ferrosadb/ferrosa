@@ -97,6 +97,13 @@ elif os.environ["GATE_FAILURE"] in ("fetch", "check"):
         self.assertIn("cargo install", proc.stderr)
         self.assertEqual([["deny", "--version"]], calls)
 
+    def test_advisory_checkout_includes_older_event_base(self):
+        workflow = (ROOT / ".github/workflows/security.yml").read_text()
+        job = workflow.split("name: Dependency Advisories", 1)[1].split("  python-advisories:", 1)[0]
+        checkout = job.split("uses: actions/checkout@", 1)[1].split("- uses:", 1)[0]
+        self.assertRegex(checkout, r"(?m)^ +fetch-depth: 0(?: +#.*)?$")
+        self.assertIn('--base-ref "$BASE_SHA"', job)
+
     def test_ci_and_local_hook_use_the_shared_script_before_builds(self):
         workflow = (ROOT / ".github/workflows/security.yml").read_text()
         hooks = (ROOT / ".pre-commit-config.yaml").read_text()

@@ -108,3 +108,9 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+## Replica row ownership
+
+Accord apply moves a single decoded row handle into each mutation inline. Multi-row read
+votes preserve row order. Conversion to the CDC event vector moves row handles and leaves
+the immutable cell buffers shared.

@@ -2041,8 +2041,16 @@ fn new_memtable_with(tuning: &crate::runtime_tuning::StorageRuntimeTuning) -> Ar
 
 #[cfg(all(feature = "skiplist-memtable", not(miri)))]
 fn new_skiplist_memtable(tuning: &crate::runtime_tuning::StorageRuntimeTuning) -> SkipListMemtable {
-    SkipListMemtable::with_point_index(tuning.memtable_point_index)
-        .with_small_partition_rows(tuning.memtable_small_partition_rows)
+    // Explicit lab opt-in only. An explicitly enabled point index wins.
+    let table = if !tuning.memtable_point_index
+        && std::env::var("FERROSA_EXPERIMENTAL_PARTITION_TRIE").as_deref() == Ok("1")
+    {
+        tracing::debug!("using shared partition trie");
+        SkipListMemtable::with_partition_trie()
+    } else {
+        SkipListMemtable::with_point_index(tuning.memtable_point_index)
+    };
+    table.with_small_partition_rows(tuning.memtable_small_partition_rows)
 }
 
 /// `[storage] memtable_point_index` reaches the memtables the store builds.

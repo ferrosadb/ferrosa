@@ -166,8 +166,8 @@ fn single_row_encode_matches_the_mutation_encoder_and_copies_no_row() {
     // I3: the row survives the wire exactly.
     let decoded = decode_mutation(&borrowed).expect("decode the encoded single-row mutation");
     assert_eq!(
-        decoded.rows,
-        vec![Arc::new(row.clone())],
+        decoded.rows.as_slice(),
+        [Arc::new(row.clone())],
         "row bytes changed on the wire"
     );
     assert_eq!(decoded.key, key, "partition key changed on the wire");

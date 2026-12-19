@@ -56,7 +56,7 @@ fn observe(
             "PostgreSQL transaction snapshot expired".to_string()
         })?
         .flatten();
-    let replacement = ctx.overlay.get(key.as_slice()).or(historical.as_deref());
+    let replacement = ctx.replacement(&key, &historical);
     let Some(state) = state else {
         return Ok(replacement.is_none());
     };

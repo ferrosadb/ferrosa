@@ -204,7 +204,7 @@ fn refused_write_allocates(len: usize) -> usize {
     };
     let (current_row, bytes) = allocated_bytes(write);
     let reported = Mutation::deserialize_from(&current_row).expect("the row decodes");
-    assert_eq!(reported.rows, [Arc::new(row(value, STAMP))]);
+    assert_eq!(reported.rows.as_slice(), [Arc::new(row(value, STAMP))]);
     bytes
 }
 

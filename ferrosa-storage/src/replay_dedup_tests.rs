@@ -81,10 +81,10 @@ fn mutation(pk: &str, value: &[u8], ts: i64, mutation_id: [u8; 16]) -> Mutation 
     Mutation {
         layout: None,
         mutation_id,
-        keyspace: KEYSPACE.to_string(),
-        table: TABLE.to_string(),
+        keyspace: KEYSPACE.into(),
+        table: TABLE.into(),
         key: key(pk),
-        rows: vec![Arc::new(row(value, ts))],
+        rows: smallvec::smallvec![Arc::new(row(value, ts))],
         timestamp: ts,
     }
 }

@@ -111,13 +111,13 @@ fn make_mutation(key_id: u64, timestamp: i64) -> Mutation {
             id[8..].copy_from_slice(&timestamp.to_be_bytes());
             id
         },
-        keyspace: "test_ks".to_string(),
-        table: "test_tbl".to_string(),
+        keyspace: "test_ks".into(),
+        table: "test_tbl".into(),
         key: DecoratedKey {
             token: Token(key_id as i64),
             key: PartitionKey::new(key_bytes),
         },
-        rows: vec![Arc::new(Row {
+        rows: smallvec::smallvec![Arc::new(Row {
             clustering: vec![],
             cells: vec![(0, CellValue::live(b"value".to_vec(), timestamp))],
             deletion: DeletionTime::LIVE,

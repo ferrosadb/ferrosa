@@ -263,10 +263,10 @@ mod tests {
         let mutation = Mutation {
             layout: None,
             mutation_id: [0x20u8; 16],
-            keyspace: "ks".to_string(),
-            table: "tbl".to_string(),
+            keyspace: "ks".into(),
+            table: "tbl".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk".to_vec())),
-            rows: vec![],
+            rows: smallvec::smallvec![],
             timestamp: 1000,
         };
 
@@ -291,10 +291,10 @@ mod tests {
         let mutation = Mutation {
             layout: None,
             mutation_id: [0x21u8; 16],
-            keyspace: "ks".to_string(),
-            table: "tbl".to_string(),
+            keyspace: "ks".into(),
+            table: "tbl".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk".to_vec())),
-            rows: vec![],
+            rows: smallvec::smallvec![],
             timestamp: 1000,
         };
 
@@ -324,10 +324,10 @@ mod tests {
         let mutation = Mutation {
             layout: None,
             mutation_id: [0x22u8; 16],
-            keyspace: "ks".to_string(),
-            table: "tbl".to_string(),
+            keyspace: "ks".into(),
+            table: "tbl".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk".to_vec())),
-            rows: vec![],
+            rows: smallvec::smallvec![],
             timestamp: 1000,
         };
 

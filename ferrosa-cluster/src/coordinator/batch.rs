@@ -96,7 +96,7 @@ impl ClusterCoordinator {
         let mut futs = FuturesUnordered::new();
 
         for m in &mutations {
-            let table_id = ferrosa_storage::TableId::new(&m.keyspace, &m.table);
+            let table_id = ferrosa_storage::TableId::new(m.keyspace.as_str(), m.table.as_str());
             for row in &m.rows {
                 let permit = sem.clone().acquire_owned().await.map_err(|_| {
                     crate::error::ClusterError::Internal("batch semaphore closed".to_string())
@@ -359,7 +359,7 @@ fn apply_entry(storage: &StorageEngine, mut entry: BatchlogEntry) -> Result<(), 
         })?;
     }
     for m in entry.mutations {
-        let table_id = ferrosa_storage::TableId::new(&m.keyspace, &m.table);
+        let table_id = ferrosa_storage::TableId::new(m.keyspace.as_str(), m.table.as_str());
         let columns = crate::row_layout::planned_columns(&m)
             .map_err(|e| e.to_string())?
             .clone();
@@ -580,10 +580,10 @@ mod tests {
                     .unwrap(),
             ),
             mutation_id: [0x92u8; 16],
-            keyspace: "test_ks".to_string(),
-            table: "test_tbl".to_string(),
+            keyspace: "test_ks".into(),
+            table: "test_tbl".into(),
             key: test_key(),
-            rows: vec![Arc::new(test_row())],
+            rows: smallvec::smallvec![Arc::new(test_row())],
             timestamp: 1000,
         }];
 
@@ -672,10 +672,10 @@ mod tests {
             mutations: vec![Mutation {
                 layout: None,
                 mutation_id: [0x93u8; 16],
-                keyspace: "test_ks".to_string(),
-                table: "test_tbl".to_string(),
+                keyspace: "test_ks".into(),
+                table: "test_tbl".into(),
                 key: test_key(),
-                rows: vec![Arc::new(test_row())],
+                rows: smallvec::smallvec![Arc::new(test_row())],
                 timestamp: 1000,
             }],
             layouts: vec![],
@@ -710,10 +710,10 @@ mod tests {
                 mutations: vec![Mutation {
                     layout: None,
                     mutation_id: [0x94u8; 16],
-                    keyspace: "test_ks".to_string(),
-                    table: "test_tbl".to_string(),
+                    keyspace: "test_ks".into(),
+                    table: "test_tbl".into(),
                     key: test_key(),
-                    rows: vec![Arc::new(test_row())],
+                    rows: smallvec::smallvec![Arc::new(test_row())],
                     timestamp: 1000,
                 }],
                 layouts: vec![],

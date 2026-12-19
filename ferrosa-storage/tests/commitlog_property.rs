@@ -101,8 +101,8 @@ fn arb_mutation() -> impl Strategy<Value = Mutation> {
             Mutation {
                 layout: None,
                 mutation_id,
-                keyspace,
-                table,
+                keyspace: keyspace.into(),
+                table: table.into(),
                 key,
                 rows: rows.into_iter().map(Arc::new).collect(),
                 timestamp,
@@ -225,12 +225,12 @@ fn cas_allocation_non_overlapping() {
                     let m = Mutation {
                         layout: None,
                         mutation_id: [0x70u8; 16],
-                        keyspace: "ks".to_string(),
-                        table: "tbl".to_string(),
+                        keyspace: "ks".into(),
+                        table: "tbl".into(),
                         key: ferrosa_common::DecoratedKey::new(ferrosa_common::PartitionKey::new(
                             format!("t{t}_k{i}").into_bytes(),
                         )),
-                        rows: vec![Arc::new(Row {
+                        rows: smallvec::smallvec![Arc::new(Row {
                             clustering: vec![t as u8, i as u8],
                             cells: vec![(0, CellValue::live(vec![0u8; 16], 1000))],
                             deletion: DeletionTime::LIVE,
@@ -391,12 +391,12 @@ proptest! {
             let ma = Mutation {
                 layout: None,
                 mutation_id: [0x71u8; 16],
-                keyspace: "ks".to_string(),
-                table: "table_a".to_string(),
+                keyspace: "ks".into(),
+                table: "table_a".into(),
                 key: ferrosa_common::DecoratedKey::new(
                     ferrosa_common::PartitionKey::new(b"pk".to_vec()),
                 ),
-                rows: vec![Arc::new(Row {
+                rows: smallvec::smallvec![Arc::new(Row {
                     clustering: vec![i as u8],
                     cells: vec![(0, CellValue::live(vec![0u8; 8], 1000 + i))],
                     deletion: DeletionTime::LIVE,
@@ -412,12 +412,12 @@ proptest! {
             let mb = Mutation {
                 layout: None,
                 mutation_id: [0x72u8; 16],
-                keyspace: "ks".to_string(),
-                table: "table_b".to_string(),
+                keyspace: "ks".into(),
+                table: "table_b".into(),
                 key: ferrosa_common::DecoratedKey::new(
                     ferrosa_common::PartitionKey::new(b"pk".to_vec()),
                 ),
-                rows: vec![Arc::new(Row {
+                rows: smallvec::smallvec![Arc::new(Row {
                     clustering: vec![i as u8],
                     cells: vec![(0, CellValue::live(vec![0u8; 8], 2000 + i))],
                     deletion: DeletionTime::LIVE,
@@ -510,12 +510,12 @@ proptest! {
             let m = Mutation {
                 layout: None,
                 mutation_id: [0x73u8; 16],
-                keyspace: "ks".to_string(),
-                table: "tbl".to_string(),
+                keyspace: "ks".into(),
+                table: "tbl".into(),
                 key: ferrosa_common::DecoratedKey::new(
                     ferrosa_common::PartitionKey::new(format!("pk_{i}").into_bytes()),
                 ),
-                rows: vec![Arc::new(Row {
+                rows: smallvec::smallvec![Arc::new(Row {
                     clustering: vec![i as u8],
                     cells: vec![(0, CellValue::live(format!("val_{i}").into_bytes(), 1000 + i as i64))],
                     deletion: DeletionTime::LIVE,
@@ -645,12 +645,12 @@ proptest! {
                 let ma = Mutation {
                     layout: None,
                     mutation_id: [0x74u8; 16],
-                    keyspace: "ks".to_string(),
-                    table: "table_a".to_string(),
+                    keyspace: "ks".into(),
+                    table: "table_a".into(),
                     key: ferrosa_common::DecoratedKey::new(
                         ferrosa_common::PartitionKey::new(b"pk".to_vec()),
                     ),
-                    rows: vec![Arc::new(Row {
+                    rows: smallvec::smallvec![Arc::new(Row {
                         clustering: vec![i as u8],
                         cells: vec![(0, CellValue::live(vec![0u8; 8], 1000 + i))],
                         deletion: DeletionTime::LIVE,
@@ -666,12 +666,12 @@ proptest! {
                 let mb = Mutation {
                     layout: None,
                     mutation_id: [0x75u8; 16],
-                    keyspace: "ks".to_string(),
-                    table: "table_b".to_string(),
+                    keyspace: "ks".into(),
+                    table: "table_b".into(),
                     key: ferrosa_common::DecoratedKey::new(
                         ferrosa_common::PartitionKey::new(b"pk".to_vec()),
                     ),
-                    rows: vec![Arc::new(Row {
+                    rows: smallvec::smallvec![Arc::new(Row {
                         clustering: vec![i as u8],
                         cells: vec![(0, CellValue::live(vec![0u8; 8], 2000 + i))],
                         deletion: DeletionTime::LIVE,
@@ -790,12 +790,12 @@ proptest! {
             let m = Mutation {
                 layout: None,
                 mutation_id: [0x76u8; 16],
-                keyspace: "ks".to_string(),
-                table: "tbl".to_string(),
+                keyspace: "ks".into(),
+                table: "tbl".into(),
                 key: ferrosa_common::DecoratedKey::new(
                     ferrosa_common::PartitionKey::new(format!("pk_{i}").into_bytes()),
                 ),
-                rows: vec![Arc::new(Row {
+                rows: smallvec::smallvec![Arc::new(Row {
                     clustering: vec![i as u8],
                     cells: vec![(0, CellValue::live(format!("v{i}").into_bytes(), 1000 + i as i64))],
                     deletion: DeletionTime::LIVE,

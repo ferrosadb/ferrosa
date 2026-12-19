@@ -146,6 +146,10 @@ impl TxnWriteSet {
         }
     }
 
+    pub(crate) fn is_copy_batch(&self) -> bool {
+        self.copy_tokens.is_some()
+    }
+
     pub(crate) fn may_contain_partition(&self, token: i64) -> bool {
         self.copy_tokens
             .as_ref()
@@ -178,10 +182,12 @@ impl TxnWriteSet {
                 .iter()
                 .next()
                 .is_some_and(|((ks, table), id)| {
-                    ks == &mutation.keyspace && table == &mutation.table && *id == write.1
+                    ks == mutation.keyspace.as_str()
+                        && table == mutation.table.as_str()
+                        && *id == write.1
                 });
         if !same_relation {
-            let name = (mutation.keyspace.clone(), mutation.table.clone());
+            let name = (mutation.keyspace.to_string(), mutation.table.to_string());
             #[cfg(test)]
             RELATION_NAMES.set(RELATION_NAMES.get() + 1);
             if self
@@ -305,7 +311,7 @@ impl TxnWriteSet {
     pub(crate) fn pending_writes(&mut self) -> Result<Vec<PgWrite>> {
         let mut out: Vec<PgWrite> = Vec::with_capacity(self.count);
         for m in &self.resident {
-            let id = self.incarnations[&(m.keyspace.clone(), m.table.clone())];
+            let id = self.incarnations[&(m.keyspace.to_string(), m.table.to_string())];
             out.push(PgWrite(m.clone(), id));
         }
         self.stage.for_each_staged(&mut |frame| {
@@ -316,7 +322,8 @@ impl TxnWriteSet {
                     "txn write-set: staged entry is not a decodable mutation frame: {e}"
                 ))
             })?;
-            let id = self.incarnations[&(mutation.keyspace.clone(), mutation.table.clone())];
+            let id =
+                self.incarnations[&(mutation.keyspace.to_string(), mutation.table.to_string())];
             out.push(PgWrite(mutation, id));
             Ok(())
         })?;
@@ -356,7 +363,8 @@ impl PgStagedWriteSet {
     ) -> std::result::Result<(), crate::messages::BackendMessage> {
         let mut wanted = std::collections::BTreeMap::<uuid::Uuid, [bool; STRIPES]>::new();
         self.for_each_mutation(&mut |mutation| {
-            let id = self.incarnations[&(mutation.keyspace.clone(), mutation.table.clone())];
+            let id =
+                self.incarnations[&(mutation.keyspace.to_string(), mutation.table.to_string())];
             let slots = wanted.entry(id).or_insert([false; STRIPES]);
             if ferrosa_storage::table_tombstone::is_table_tombstone_key(&mutation.key) {
                 slots.fill(true);

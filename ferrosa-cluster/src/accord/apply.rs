@@ -896,7 +896,7 @@ pub fn encode_partition_at(
     // `accord_cell_timestamp`): compared raw, the nanosecond `t.time` sat
     // ~1000x above every cell and bounded nothing (t_277e2bf9).
     let cell_ts_bound = accord_cell_timestamp(t);
-    let rows: Vec<Arc<ferrosa_sstable::types::Row>> = partition
+    let rows: smallvec::SmallVec<[Arc<ferrosa_sstable::types::Row>; 1]> = partition
         .rows
         .into_iter()
         .filter(|row| clustering.is_none_or(|ck| row.clustering == ck))
@@ -941,8 +941,8 @@ pub fn encode_partition_at(
     let mutation = Mutation {
         layout: None,
         mutation_id: [0u8; 16],
-        keyspace: keyspace.to_string(),
-        table: table.to_string(),
+        keyspace: keyspace.into(),
+        table: table.into(),
         key: decorated,
         rows,
         timestamp: cell_ts,
@@ -1500,11 +1500,11 @@ impl ferrosa_storage::write_set_stage::WriteSetSource for AccordWriteSet<'_, '_>
             for mut row in rows {
                 // Freshly decoded, so this is the only handle: no copy.
                 restamp_row(Arc::make_mut(&mut row), &order);
-                let op = Mutation::new(
-                    keyspace.clone(),
-                    table.clone(),
+                let op = Mutation::from_names(
+                    keyspace.as_str(),
+                    table.as_str(),
                     key.clone(),
-                    vec![row],
+                    [row],
                     cell_ts,
                 );
                 visit(&op)?;
@@ -2510,10 +2510,10 @@ impl CdcPublishingApplier {
         // the whole payload of the event.
         Ok(Some(ferrosa_cdc::CdcEvent {
             stream: ferrosa_cdc::CdcStream::CommittedToCluster,
-            keyspace: m.keyspace,
-            table: m.table,
+            keyspace: m.keyspace.into(),
+            table: m.table.into(),
             key: m.key,
-            rows: m.rows,
+            rows: m.rows.into_vec(),
             timestamp: m.timestamp,
             accord_ts: Some(mutation.t),
             mutation_id: m.mutation_id,

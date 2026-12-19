@@ -2577,10 +2577,10 @@ mod tests {
         Mutation {
             layout: None,
             mutation_id: [0x14u8; 16],
-            keyspace: "test_ks".to_string(),
-            table: "test_table".to_string(),
+            keyspace: "test_ks".into(),
+            table: "test_table".into(),
             key: DecoratedKey::new(PartitionKey::new(b"pk1".to_vec())),
-            rows: vec![Arc::new(Row {
+            rows: smallvec::smallvec![Arc::new(Row {
                 clustering: vec![1, 2, 3],
                 cells: vec![(0, CellValue::live(b"hello".to_vec(), 1000))],
                 deletion: DeletionTime::LIVE,

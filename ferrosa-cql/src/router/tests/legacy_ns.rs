@@ -54,7 +54,7 @@ fn apply_old_style(state: &SharedState, ctx: &RequestContext<'_>, stmt: &str, t_
     let stmt = crate::parser::parse(stmt).unwrap();
     let LwtWrite { mutation, .. } = build_lwt_mutation(state, ctx, &stmt).unwrap();
     let m = ferrosa_storage::Mutation::deserialize_from(&mutation).unwrap();
-    let table = ferrosa_storage::TableId::new(&m.keyspace, &m.table);
+    let table = ferrosa_storage::TableId::new(m.keyspace.as_str(), m.table.as_str());
     for mut shared in m.rows {
         let row = std::sync::Arc::make_mut(&mut shared);
         for (_, cell) in &mut row.cells {
