@@ -11405,7 +11405,28 @@ impl StorageEngine {
     /// larger than a fresh commit-log segment) fails the whole set before
     /// anything is appended. A staging or decode failure fails loud.
     pub fn write_atomic_batch<S: WriteSetSource>(&self, source: S) -> ferrosa_common::Result<()> {
-        self.write_atomic_batch_inner(source, None, Watermarks::Enforce)
+        self.write_atomic_batch_inner(source, None, Watermarks::Enforce, CommitLog::force_sync)
+    }
+
+    /// Like [`Self::write_atomic_batch`], with concurrent writers collecting
+    /// behind a running device sync before claiming their next WAL range.
+    /// A single writer pays no timer delay. Atomic apply still waits for the
+    /// full batch to be durable.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the same preflight, staging and durability errors as
+    /// [`Self::write_atomic_batch`], including failure of the preceding sync.
+    pub fn write_grouped_atomic_batch<S: WriteSetSource>(
+        &self,
+        source: S,
+    ) -> ferrosa_common::Result<()> {
+        self.write_atomic_batch_inner(
+            source,
+            None,
+            Watermarks::Enforce,
+            CommitLog::force_sync_grouped,
+        )
     }
 
     /// [`Self::write_atomic_batch`] for a write-set a transaction committer
@@ -11417,7 +11438,12 @@ impl StorageEngine {
         &self,
         source: S,
     ) -> ferrosa_common::Result<()> {
-        self.write_atomic_batch_inner(source, None, Watermarks::AgreedCommit)
+        self.write_atomic_batch_inner(
+            source,
+            None,
+            Watermarks::AgreedCommit,
+            CommitLog::force_sync,
+        )
     }
 
     fn write_atomic_batch_inner<S: WriteSetSource>(
@@ -11425,6 +11451,7 @@ impl StorageEngine {
         source: S,
         record: Option<Mutation>,
         watermarks: Watermarks,
+        sync: fn(&CommitLog) -> ferrosa_common::Result<()>,
     ) -> ferrosa_common::Result<()> {
         if source.is_empty_set() {
             return Ok(());
@@ -11575,7 +11602,7 @@ impl StorageEngine {
         // remains all-or-nothing: the appended entries replay together on the
         // next restart if they reached disk, or are lost together if they did
         // not — never a torn, partly-visible state.
-        self.commit_log.force_sync()?;
+        sync(&self.commit_log)?;
 
         // Phase 2: Apply to memtables and update commit log positions.
         source.for_each_mutation(&mut |m| {

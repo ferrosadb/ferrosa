@@ -2756,9 +2756,24 @@ fn commit_checked<S: crate::txn_write_set::PgWriteSource, E: From<MvccCommitErro
     let tables = collect_images(engine, schema, &source, false)?;
     validate(&tables)?;
     let batch = local_batch(mvcc, &snapshot, tables)?;
-    Ok(mvcc.commit_batch(snapshot, read_tables, batch, || {
-        engine.write_atomic_batch(source)
-    })?)
+    // Give the runtime worker back during the synchronous durability barrier.
+    // Keep ownership and the lifecycle guard on this stack: a cancelled client
+    // must not leave a detached commit running after its guards drop.
+    let commit = || {
+        mvcc.commit_batch(snapshot, read_tables, batch, || {
+            engine.write_grouped_atomic_batch(source)
+        })
+    };
+    if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+        matches!(
+            handle.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        )
+    }) {
+        Ok(tokio::task::block_in_place(commit)?)
+    } else {
+        Ok(commit()?)
+    }
 }
 
 /// Preserve the row map across validation and publication when there are

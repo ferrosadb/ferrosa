@@ -3303,6 +3303,35 @@ pub(crate) mod txn_atomicity_tests {
         messages
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn held_local_sync_keeps_the_sql_worker_available_without_acknowledging() {
+        let (_dir, ctx) = make_ctx().await;
+        let hold = ctx.engine.commit_log_sync_faults_for_test().hold_next();
+        let writer = tokio::spawn(async move {
+            let mut session = Session::new(superuser());
+            execute_simple(&ctx, &mut session, "INSERT INTO kv (k,v) VALUES ('p','v')").await
+        });
+        // The runtime's only worker is inside the synchronous commit. A second
+        // connection must still be schedulable while the device is stalled.
+        let started = hold.wait_entered(Duration::from_secs(10));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tokio::spawn(async move {
+            let _ = tx.send(());
+        });
+        let progressed = rx.recv_timeout(Duration::from_secs(3)).is_ok();
+        let early = writer.is_finished();
+        hold.release();
+        let reply = writer.await.unwrap();
+        assert!(started && !early, "commit must wait for the device");
+        assert!(progressed, "local fsync monopolized the runtime worker");
+        assert!(
+            reply
+                .iter()
+                .any(|m| matches!(m, BackendMessage::CommandComplete { .. })),
+            "{reply:?}"
+        );
+    }
+
     #[tokio::test]
     async fn sql_mix_cost_simple_point_select() {
         let (_dir, ctx) = make_ctx().await;
@@ -5107,6 +5136,30 @@ pub(crate) mod txn_atomicity_tests {
         assert_eq!(row_count(&recovered_ctx, "restart-committed").await, 1);
         assert_eq!(row_count(&recovered_ctx, "restart-uncommitted").await, 0);
         recovered_ctx.engine.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_local_sync_does_not_publish_or_acknowledge_the_transaction() {
+        let (_dir, ctx) = make_ctx().await;
+        let mut session = Session::new(superuser());
+        ctx.engine
+            .commit_log_sync_faults_for_test()
+            .push(ferrosa_storage::commitlog::SyncFault {
+                delay: Duration::ZERO,
+                fail: true,
+            });
+        let reply = execute_simple(
+            &ctx,
+            &mut session,
+            "INSERT INTO kv (k,v) VALUES ('unsynced','v')",
+        )
+        .await;
+        assert!(is_error(&reply, "58000"), "{reply:?}");
+        assert!(!reply
+            .iter()
+            .any(|m| matches!(m, BackendMessage::CommandComplete { .. })));
+        assert!(!session.in_txn());
+        assert_eq!(row_count(&ctx, "unsynced").await, 0);
     }
 
     #[tokio::test]

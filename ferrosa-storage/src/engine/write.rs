@@ -747,7 +747,12 @@ impl StorageEngine {
             &mutations,
             self.commit_log.max_entry_size(),
         )?;
-        self.write_atomic_batch_inner(mutations, Some(record), Watermarks::Enforce)
+        self.write_atomic_batch_inner(
+            mutations,
+            Some(record),
+            Watermarks::Enforce,
+            crate::commitlog::CommitLog::force_sync,
+        )
     }
 }
 

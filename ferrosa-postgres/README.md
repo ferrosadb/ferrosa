@@ -51,6 +51,11 @@ even when the server has room for another input batch. The staging file is
 temporary transaction state. Recovery after commit is a separate
 [storage responsibility](../ferrosa-storage/README.md).
 
+Standalone SQL commits record their WAL segment and offset after appending.
+If a sync is running, concurrent writers can share the next flush. A lone
+writer starts immediately. Each commit waits for its own durable offset before
+applying rows or reporting success. Cluster transactions still use Accord.
+
 For a trigger fired by the load, cross into the [procedural language
 host](../ferrosa-plpgsql/README.md). Its SQL runs in the caller’s transaction.
 
