@@ -41,6 +41,7 @@ use clap::{Parser, Subcommand};
 
 mod auth;
 mod commands;
+mod control;
 mod credentials;
 mod tui;
 
@@ -60,8 +61,12 @@ struct Cli {
     #[arg(long, default_value_t = 9090)]
     web_port: u16,
 
+    /// HTTPS origin for add-node, cluster status, switchover and promote.
+    #[arg(long, global = true)]
+    admin_url: Option<String>,
+
     /// User to authenticate as, for CQL and the web admin API. Falls back to
-    /// FERROSA_CTL_USERNAME; with neither, connects anonymously.
+    /// FERROSA_CTL_USERNAME. Required for add-node and pair control.
     #[arg(long, global = true)]
     username: Option<String>,
 
@@ -127,10 +132,10 @@ enum Commands {
         panel: Option<String>,
     },
 
-    /// Pre-approve a node for cluster join.
+    /// Approve a joining node and print its host UUID. Omit the ID for a fresh node.
     AddNode {
-        /// Host ID of the node to approve.
-        host_id: String,
+        /// An existing host ID. Never reassign an initialized node.
+        host_id: Option<String>,
     },
 
     /// Decommission a node from the cluster.
@@ -606,6 +611,16 @@ enum AuthAction {
 /// Cluster sub-actions (ADR-015).
 #[derive(Debug, Subcommand)]
 enum ClusterAction {
+    /// Show authenticated cluster mode, pair role and host ID.
+    Status,
+    /// Transfer primary authority to the caught-up follower.
+    Switchover,
+    /// Promote the survivor only after fencing the failed primary.
+    Promote {
+        /// Confirm that the former primary cannot accept writes.
+        #[arg(long, required = true)]
+        primary_fenced: bool,
+    },
     /// Bootstrap a new per-DC Raft group (W6.7, ADR-015).
     ///
     /// Creates a fresh Raft group identified by `RaftGroupId::for_dc(<dc>)`
@@ -746,6 +761,21 @@ async fn main() {
             });
     let creds = credentials.as_ref();
 
+    if cli.admin_url.is_some()
+        && !matches!(
+            &cli.command,
+            Commands::AddNode { .. }
+                | Commands::Cluster {
+                    action: ClusterAction::Status
+                        | ClusterAction::Switchover
+                        | ClusterAction::Promote { .. }
+                }
+        )
+    {
+        eprintln!("error: --admin-url applies to add-node, cluster status, cluster switchover and cluster promote");
+        process::exit(1);
+    }
+    let control = |action| control::run(addr, web_port, cli.admin_url.as_deref(), creds, action);
     let result: Result<(), MainError> = match cli.command {
         Commands::Status => commands::run_status(addr, creds).await.map_err(Into::into),
         Commands::Connections { sort } => commands::run_connections(addr, sort.as_deref(), creds)
@@ -768,9 +798,7 @@ async fn main() {
         Commands::Monitor { panel } => commands::run_monitor(addr, panel.as_deref(), creds)
             .await
             .map_err(Into::into),
-        Commands::AddNode { host_id } => {
-            commands::add_node(&web_host, web_port, &host_id, creds).await
-        }
+        Commands::AddNode { host_id } => control(control::Action::Add(host_id)).await,
         Commands::Decommission { host_id } => {
             commands::decommission(&web_host, web_port, host_id.as_deref(), creds).await
         }
@@ -832,6 +860,14 @@ async fn main() {
             }
         },
         Commands::Cluster { action } => match action {
+            ClusterAction::Status => control(control::Action::Status).await,
+            ClusterAction::Switchover => control(control::Action::Switchover).await,
+            ClusterAction::Promote {
+                primary_fenced: true,
+            } => control(control::Action::Promote).await,
+            ClusterAction::Promote {
+                primary_fenced: false,
+            } => Err("promotion requires --primary-fenced".into()),
             ClusterAction::BootstrapDc { dc, seeds } => commands::cluster_bootstrap_dc(&dc, &seeds),
             ClusterAction::AddLearner {
                 host_id,
@@ -1331,10 +1367,28 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_pair_commands_parse() {
+        for args in [
+            vec!["add-node"],
+            vec!["cluster", "status"],
+            vec!["cluster", "switchover"],
+            vec!["cluster", "promote", "--primary-fenced"],
+        ] {
+            Cli::try_parse_from(
+                ["ferrosa-ctl", "--username", "admin", "--password-stdin"]
+                    .into_iter()
+                    .chain(args),
+            )
+            .unwrap();
+        }
+        assert!(Cli::try_parse_from(["ferrosa-ctl", "cluster", "promote"]).is_err());
+    }
+
+    #[test]
     fn subcommand_add_node_parses() {
         let cli = Cli::try_parse_from(["ferrosa-ctl", "add-node", "host-uuid-1234"]).unwrap();
         match cli.command {
-            Commands::AddNode { host_id } => assert_eq!(host_id, "host-uuid-1234"),
+            Commands::AddNode { host_id } => assert_eq!(host_id.as_deref(), Some("host-uuid-1234")),
             other => panic!("unexpected: {other:?}"),
         }
     }

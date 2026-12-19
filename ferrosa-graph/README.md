@@ -46,6 +46,13 @@ tests](tests/adjacency_deploy_heal.rs) before assuming a missing neighbor is a
 parser problem. For explicit Bolt transactions start with [transaction
 state](src/transaction.rs).
 
+## Sharing the HTTP listener
+
+When [document search](../ferrosa-search/README.md) is enabled, the server
+mounts its routes behind the same Basic authentication middleware and TLS
+configuration. The graph routes take precedence. Search checks superuser
+access separately.
+
 ## Workspace connections
 
 - **Direct dependencies** · [ferrosa-cluster](../ferrosa-cluster/README.md), [ferrosa-common](../ferrosa-common/README.md), [ferrosa-index](../ferrosa-index/README.md), [ferrosa-net](../ferrosa-net/README.md), [ferrosa-row-bridge](../ferrosa-row-bridge/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-sstable](../ferrosa-sstable/README.md), [ferrosa-storage](../ferrosa-storage/README.md)
@@ -58,7 +65,7 @@ state](src/transaction.rs).
 
 Previous · [Converting CQL rows to Arrow arrays](../ferrosa-flight/README.md)
 
-Next · [From a triple pattern to bindings](../ferrosa-sparql/README.md)
+Next · [From a document to a ranked hit](../ferrosa-search/README.md)
 
 ---
 

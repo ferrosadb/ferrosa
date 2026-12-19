@@ -44,7 +44,7 @@ python3 -m venv target/nmbrs-venv
 . target/nmbrs-venv/bin/activate
 python -m pip install PyYAML==6.0.3
 git clone --no-checkout https://github.com/ferrosadb/nmbrs.git target/nmbrs-source
-git -C target/nmbrs-source checkout --detach 0782913952d6decbd095e366eabedc3a90747a89
+git -C target/nmbrs-source checkout --detach dcd187744fa1d340898ffa3a44b5cd855a09c874
 (
   cd target/nmbrs-source
   RUSTFLAGS="-C force-frame-pointers=yes -C link-arg=-lz" cargo build --locked -p nmbrs --bin nmbrs
@@ -86,6 +86,154 @@ and CQL IDs are compared, including generated serial IDs.
 
 The CQL comparison checks the non-frozen UDT field update and the entire
 row read back, including both address columns. There are no UDT exclusions.
+
+## Elasticsearch v8 API inventory
+
+The [nmbrs fork](https://github.com/ferrosadb/nmbrs/tree/dcd187744fa1d340898ffa3a44b5cd855a09c874/workloads/elasticsearch)
+pairs each operation in the [v8 OpenAPI document](https://www.elastic.co/docs/api/doc/elasticsearch/v8.json)
+with a concrete request. Its reference came from a single Elasticsearch
+8.19.0 node with security and ML disabled. The 540 operations span 422 paths.
+
+| Reference result | Requests | Ferrosa matches |
+| --- | ---: | ---: |
+| Success | 134 | 65 |
+| Validation, missing resources and disabled features | 369 | 369 |
+| Deliberately invalid parameters on disruptive operations | 37 | 37 |
+
+A match covers one request. Error matches establish rejection behavior.
+They say nothing about successful use of a feature. The comparison checks
+the HTTP status, response keys and selected values, including search results,
+write counts and SQL rows. CAT arrays and text reports have type checks only.
+
+Follow the setup above to build the pinned driver. Run from the Ferrosa root.
+
+```sh
+python bench/nmbrs/elastic_api.py --ferrosa-bin target/debug/ferrosa \
+  --source target/nmbrs-source --nmbrs-bin target/nmbrs-source/target/debug/nmbrs \
+  --report target/elastic-api.json
+```
+
+The [runner](elastic_api.py) starts a fresh loopback node and writes the
+operation IDs and mismatch reasons to the report. CI publishes it as
+`elastic-api`. The job fails on transport failures, server errors, missing
+cycles or a change to the [69 known gaps](elastic_gaps.txt). Use `--strict`
+to fail on every mismatch. After fixing a route, remove its ID from the gap
+list and rerun the workload. The separate 78-case suite below must stay green.
+
+### Python client checks
+
+[client_search.py](client_search.py) starts a disposable authenticated node.
+Pass a directory containing the stock 8.19.0 client and its async dependencies,
+then a separate directory containing the installed Ferrosa client wheel.
+The distributions share the same import name. The harness starts separate
+processes to avoid loading both versions into one interpreter.
+
+```sh
+python3 -B bench/nmbrs/client_search.py "$PWD" "$STOCK" "$FORK"
+```
+
+Both stock clients must reject the server identity after authentication.
+The fork must preserve the anonymous 401 and pass the [document checks](search_contract.py).
+Both sync and async clients also check discovery and traverse 41 documents
+in pages of seven while the current index changes. The synchronous check
+holds 1, 16 and 32 simultaneous views and verifies that the next open
+returns 429 at capacity.
+
+[client_security.py](client_security.py) checks TLS trust, document
+durability across restart, stale handles, principal isolation and role
+revocation. Run from the repository root with OpenSSL on PATH and the
+Cassandra Python driver installed. Use the same client directories as above.
+
+```sh
+PYTHONPATH="$FORK:$STOCK" python3 -B bench/nmbrs/client_security.py
+```
+
+## Search HTTP conformance
+
+The [search workload](workloads/search_coverage.yaml) defines the first
+HTTP contract for `ferrosa-search`. It runs 78 operations in order on a
+single node. The [reference](references/search.jsonl) was recorded against
+[Elasticsearch 8.17.0](https://www.elastic.co/guide/en/elasticsearch/reference/8.17/rest-apis.html)
+with one primary shard and no replicas.
+
+| Area | What the suite checks |
+| --- | --- |
+| Index lifecycle | Create, inspect, extend and reject mappings, inspect field capabilities, add and remove an alias, delete the index |
+| Documents | Create, replace, read, project fields, update, upsert, reject a stale write, delete and verify absence |
+| Batch requests | Multi-get, multi-search and NDJSON bulk operations with per-item successes and conflicts |
+| Search | Text analysis, matching, phrases, ranges, Boolean filters, query strings, ranking, sorting, highlighting, pagination and aggregations |
+
+The [mock](mock_search.py) listens on a temporary loopback port. It checks
+the method, path, query string, request body and payload type before returning
+each recorded reply. CI runs this check without a database. A passing replay
+verifies the driver and fixtures. Only a live run tests the server.
+
+Run these commands from the repository root after building nmbrs and Ferrosa above.
+
+```sh
+# Offline replay
+python bench/nmbrs/mock_search.py --nmbrs-bin target/nmbrs-source/target/debug/nmbrs
+
+# Start an isolated Ferrosa node, compare all replies, then test restart and access
+python bench/nmbrs/live_search.py --ferrosa-bin target/debug/ferrosa --nmbrs-bin target/nmbrs-source/target/debug/nmbrs
+
+# Live comparison against a disposable, unauthenticated HTTP node on loopback
+python bench/nmbrs/search.py --nmbrs-bin target/nmbrs-source/target/debug/nmbrs --port 9200
+```
+
+The standalone `search.py` run creates a random index and deletes it at the end. If interrupted,
+check the printed index name before cleaning up. To capture a new baseline,
+run the live command against Elasticsearch 8.17.0 with `--record /tmp/search.jsonl`.
+Review the differences before replacing the reference and regenerating
+`fixtures.json` with `python manifest.py > fixtures.json` from this directory.
+
+The [comparator](search.py) checks every operation and cycle, exact HTTP
+status, document values, hit order, error types and bulk item outcomes.
+It allows timing, generated IDs, sequence numbers, numeric relevance scores
+and error wording to vary. It checks that the server reports a version
+without requiring a particular product identity.
+
+The [authenticated CLI test](ctl_pair.py) starts a populated node with a
+high UUID, allocates the replica ID through the admin API and checks that
+the original node remains primary. It verifies an authenticated handoff
+and manual recovery. Missing credentials, a wrong password and an open
+development endpoint must all fail.
+
+```sh
+python bench/nmbrs/ctl_pair.py --ferrosa-bin target/debug/ferrosa --ctl-bin target/debug/ferrosa-ctl
+```
+
+The [upgrade test](cluster_search.py) starts with one document on a single
+node. It adds a read replica, checks primary-only writes, then adds a third
+node. Two coordinators race to replace the same version. Exactly one must
+succeed. It repeats the race through one coordinator and reads the winner
+from another replica. The test repeats all 78 operations, changing only the expected node
+count. It then stops the Raft leader, checks a write after the next election
+and verifies that one remaining node cannot commit.
+
+```sh
+python bench/nmbrs/cluster_search.py --ferrosa-bin target/debug/ferrosa --nmbrs-bin target/nmbrs-source/target/debug/nmbrs
+python bench/nmbrs/cluster_search.py --promotion --ferrosa-bin target/debug/ferrosa --nmbrs-bin target/nmbrs-source/target/debug/nmbrs
+```
+
+The second run stops the primary and checks that the follower stays read-only.
+It restarts the survivor to clear the old connection before manual promotion.
+A write with `ALL` must still fail. An explicit `ONE` can succeed.
+
+For the six-node test, install `cassandra-driver` in the test environment.
+The driver creates the search keyspace with three replicas in each data
+center. The test races conditional writes from both sites, checks the
+winner on all six nodes and compares the local and global quorum sizes.
+
+```sh
+python bench/nmbrs/cluster_search.py --multi-dc --ferrosa-bin target/debug/ferrosa --nmbrs-bin target/nmbrs-source/target/debug/nmbrs
+```
+
+The [live test](live_search.py) also checks Basic authentication and the default-off configuration. TLS,
+client product checks, distributed ranking, scrolling, snapshots and
+cluster administration remain outside this suite. Ferrosa's
+[graph HTTP router](../../ferrosa-graph/src/http.rs) shows how the server
+currently handles Axum routing, Basic authentication and TLS.
 
 ## Local dashboard and retained results
 

@@ -47,6 +47,7 @@ ferrosa-common = { path = "../ferrosa-common" }
 ferrosa-cql = { path = "../ferrosa-cql" }
 ferrosa-flight = { path = "../ferrosa-flight", optional = true }
 ferrosa-graph = { path = "../ferrosa-graph" }
+ferrosa-search = { path = "../ferrosa-search" }
 ferrosa-sparql = { path = "../ferrosa-sparql" }
 ferrosa-net = { path = "../ferrosa-net" }
 ferrosa-postgres = { path = "../ferrosa-postgres" }

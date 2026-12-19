@@ -31,6 +31,50 @@ which endpoint and identity the command uses. For offline inspection record the
 source file and generation. The [server’s listener table](../ferrosa/README.md)
 maps those endpoints to their owners.
 
+## Add a replica to an existing node
+
+Run the following commands on the existing node. The CLI prompts for the
+password of a superuser, admin or operator. For automation, pass
+`--password-stdin` and supply one line from your secret manager.
+
+```bash
+ferrosa-ctl --username ferrosa_admin cluster status
+replica_id=$(ferrosa-ctl --username ferrosa_admin add-node) || exit 1
+printf '%s\n' "$replica_id"
+```
+
+The [admin client](src/control.rs) verifies that the server authenticated
+the request. It refuses an open development endpoint. For remote access,
+use `--admin-url https://db.example.org:9090` with a trusted certificate.
+Plain HTTP works only on a loopback IP.
+
+`add-node` approves a host ID and prints only the UUID. It does not launch a
+server. On a **fresh** replica, set `FERROSA_HOST_ID` to that UUID and
+`FERROSA_SEED` to the existing node’s internode address before first boot.
+Keep each node’s data directory and identity together.
+
+The [pair controller](../ferrosa-cluster/src/controller/pair.rs) assigns
+initial authority to the lower UUID. The [allocation handler](../ferrosa/src/web/api.rs)
+generates a higher ID for the first replica so the populated node stays
+primary. If you supply an existing UUID with `add-node UUID`, the server
+rejects an ID that would reverse the first pair’s roles. Never change
+the identity of a populated node to resolve a conflict.
+
+Check `cluster status` on each endpoint. The existing node should report
+`primary` and the new one `secondary`. Wait for catch-up before a handoff.
+[Search replication](../ferrosa-search/README.md#replication) shows how a
+write reaches both copies.
+
+| Operation | Run on | Command after `ferrosa-ctl --username ferrosa_admin` |
+| --- | --- | --- |
+| Planned handoff | Current primary | `cluster switchover` |
+| Recovery after fencing the failed primary | Surviving replica | `cluster promote --primary-fenced` |
+
+The flag confirms that the old primary cannot serve writes. The CLI does
+not fence it for you. The controller rejects promotion while the peer
+is connected. Promotion retains RF 2, so `ALL` still needs a second copy.
+Raft clusters elect their own leaders.
+
 ## Starting with a slow request
 
 The commands below query the running node over CQL. Check the configured

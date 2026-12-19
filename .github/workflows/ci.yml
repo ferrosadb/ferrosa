@@ -863,12 +863,12 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
           test "$(cat node-bin/source-revision.txt)" = "$SOURCE_REVISION"
-          chmod +x node-bin/ferrosa
+          chmod +x node-bin/ferrosa node-bin/ferrosa-ctl
           echo "Ferrosa $SOURCE_REVISION"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: ferrosadb/nmbrs
-          ref: 0782913952d6decbd095e366eabedc3a90747a89
+          ref: dcd187744fa1d340898ffa3a44b5cd855a09c874
           path: nmbrs-source
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
@@ -878,7 +878,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/nmbrs-venv"
           source "$RUNNER_TEMP/nmbrs-venv/bin/activate"
           python -m pip install PyYAML==6.0.3
-          python -m unittest -v test_gate test_ab
+          python -m unittest -v test_gate test_ab test_search test_search_contract test_elastic_api
+          python -m unittest discover ../../nmbrs-source/workloads/elasticsearch
           python -c 'import gate; gate.check_fixtures()'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -891,10 +892,46 @@ jobs:
         run: |
           git rev-parse HEAD
           cargo build --locked -p nmbrs --bin nmbrs
+      - name: Verify search HTTP requests against the recorded mock
+        run: |
+          "$RUNNER_TEMP/nmbrs-venv/bin/python" bench/nmbrs/mock_search.py \
+            --nmbrs-bin nmbrs-source/target/debug/nmbrs
       - name: Replay PostgreSQL, CQL, Bolt and SPARQL
         run: |
           "$RUNNER_TEMP/nmbrs-venv/bin/python" bench/nmbrs/gate.py \
             --ferrosa-bin node-bin/ferrosa --nmbrs-bin nmbrs-source/target/debug/nmbrs
+
+      - name: Check live search HTTP and restart recovery
+        run: |
+          "$RUNNER_TEMP/nmbrs-venv/bin/python" bench/nmbrs/live_search.py \
+            --ferrosa-bin node-bin/ferrosa --nmbrs-bin nmbrs-source/target/debug/nmbrs
+
+      - name: Compare the Elasticsearch v8 operation inventory
+        run: |
+          "$RUNNER_TEMP/nmbrs-venv/bin/python" bench/nmbrs/elastic_api.py \
+            --ferrosa-bin node-bin/ferrosa --nmbrs-bin nmbrs-source/target/debug/nmbrs \
+            --source nmbrs-source --report "$RUNNER_TEMP/elastic-api.json" --offset 5000
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: elastic-api
+          path: ${{ runner.temp }}/elastic-api.json
+          retention-days: 14
+
+      - name: Verify authenticated node admission and pair control
+        run: |
+          "$RUNNER_TEMP/nmbrs-venv/bin/python" bench/nmbrs/ctl_pair.py \
+            --ferrosa-bin node-bin/ferrosa --ctl-bin node-bin/ferrosa-ctl
+
+      - name: Exercise search upgrades, promotion, elections and cross-DC writes
+        run: |
+          source "$RUNNER_TEMP/nmbrs-venv/bin/activate"
+          python -m pip install cassandra-driver==3.30.1
+          search_test=(python bench/nmbrs/cluster_search.py
+            --ferrosa-bin node-bin/ferrosa --nmbrs-bin nmbrs-source/target/debug/nmbrs)
+          "${search_test[@]}"
+          "${search_test[@]}" --promotion
+          "${search_test[@]}" --multi-dc
 
   build-node-image:
     name: Build node image

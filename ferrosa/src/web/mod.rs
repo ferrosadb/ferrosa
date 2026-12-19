@@ -152,7 +152,7 @@ impl FromRef<WebAppState> for Arc<ModeController> {
 /// scrape) remain publicly accessible without credentials.
 ///
 /// When `state.auth_disabled` is `true` (development mode), the
-/// `auth_middleware` bypasses credential checks for all protected routes.
+/// middleware bypasses credential checks unless a client requires authentication.
 pub fn build_router(state: WebAppState) -> Router {
     let protected = Router::new()
         .nest("/api", api::routes())

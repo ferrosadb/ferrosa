@@ -1,0 +1,495 @@
+# Run through search.py with a fresh index, one operation at a time.
+params:
+  adapter: http
+  endpoint: "http://127.0.0.1:9200"
+  idx: "REQUIRES_RUNNER"
+  record_file: ""
+  concurrency: "1"
+  errors: ".*:warn,count"
+
+scenarios:
+  default:
+    - contract
+
+phases:
+  contract:
+    ops:
+      info:
+        method: "GET"
+        uri: "{endpoint}/"
+        ok_status: "200"
+      health:
+        method: "GET"
+        uri: "{endpoint}/_cluster/health"
+        ok_status: "200"
+      missing_index:
+        method: "HEAD"
+        uri: "{endpoint}/{idx}"
+        ok_status: "404"
+      create_index:
+        method: "PUT"
+        uri: "{endpoint}/{idx}"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"settings":\{"number_of_shards":1,"number_of_replicas":0\},"mappings":\{"dynamic":"strict","properties":\{"title":\{"type":"text"\},"category":\{"type":"keyword"\},"price":\{"type":"integer"\},"active":\{"type":"boolean"\},"created":\{"type":"date"\}\}\}\}
+      exists_index:
+        method: "HEAD"
+        uri: "{endpoint}/{idx}"
+        ok_status: "200"
+      duplicate_index:
+        method: "PUT"
+        uri: "{endpoint}/{idx}"
+        ok_status: "400"
+        content_type: "application/json"
+        body: |-
+          \{\}
+      mapping:
+        method: "GET"
+        uri: "{endpoint}/{idx}/_mapping"
+        ok_status: "200"
+      extend_mapping:
+        method: "PUT"
+        uri: "{endpoint}/{idx}/_mapping"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"properties":\{"label":\{"type":"keyword"\}\}\}
+      mapping_conflict:
+        method: "PUT"
+        uri: "{endpoint}/{idx}/_mapping"
+        ok_status: "400"
+        content_type: "application/json"
+        body: |-
+          \{"properties":\{"price":\{"type":"text"\}\}\}
+      reject_unknown:
+        method: "PUT"
+        uri: "{endpoint}/{idx}/_doc/x"
+        ok_status: "400"
+        content_type: "application/json"
+        body: |-
+          \{"unknown":1\}
+      put:
+        method: "PUT"
+        uri: "{endpoint}/{idx}/_doc/a"
+        ok_status: "201"
+        content_type: "application/json"
+        body: |-
+          \{"title":"Blue river guide","category":"book","price":12,"active":true,"created":"2026-01-01"\}
+      get_realtime:
+        method: "GET"
+        uri: "{endpoint}/{idx}/_doc/a"
+        ok_status: "200"
+      exists_doc:
+        method: "HEAD"
+        uri: "{endpoint}/{idx}/_doc/a"
+        ok_status: "200"
+      create_conflict:
+        method: "PUT"
+        uri: "{endpoint}/{idx}/_create/a"
+        ok_status: "409"
+        content_type: "application/json"
+        body: |-
+          \{"title":"River trail map","category":"map","price":8,"active":true,"created":"2026-01-02"\}
+      create:
+        method: "PUT"
+        uri: "{endpoint}/{idx}/_create/b"
+        ok_status: "201"
+        content_type: "application/json"
+        body: |-
+          \{"title":"River trail map","category":"map","price":8,"active":true,"created":"2026-01-02"\}
+      bulk:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_bulk?refresh=wait_for"
+        ok_status: "200"
+        content_type: "application/x-ndjson"
+        body: |
+          \{"index":\{"_id":"c"\}\}
+          \{"title":"Mountain guide","category":"book","price":20,"active":false,"created":"2026-01-03"\}
+          \{"create":\{"_id":"d"\}\}
+          \{"title":"Blue mountain map","category":"map","price":10,"active":true,"created":"2026-01-04"\}
+          \{"create":\{"_id":"a"\}\}
+          \{"title":"Blue river guide","category":"book","price":12,"active":true,"created":"2026-01-01"\}
+          \{"delete":\{"_id":"missing"\}\}
+      refresh:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_refresh"
+        ok_status: "200"
+      get_source:
+        method: "GET"
+        uri: "{endpoint}/{idx}/_source/a"
+        ok_status: "200"
+      get_filtered:
+        method: "GET"
+        uri: "{endpoint}/{idx}/_doc/b?_source_includes=title,price"
+        ok_status: "200"
+      missing_doc:
+        method: "GET"
+        uri: "{endpoint}/{idx}/_doc/missing"
+        ok_status: "404"
+      multi_get:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_mget"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"ids":["d","missing","a"]\}
+      count:
+        method: "GET"
+        uri: "{endpoint}/{idx}/_count"
+        ok_status: "200"
+      filtered_count:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_count"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"term":\{"active":true\}\}\}
+      match_all:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"match_all":\{\}\},"sort":[\{"price":"asc"\}]\}
+      match:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"match":\{"title":"RIVER"\}\},"sort":[\{"price":"asc"\}]\}
+      match_and:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"match":\{"title":\{"query":"blue river","operator":"and"\}\}\},"sort":[\{"price":"asc"\}]\}
+      phrase:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"match_phrase":\{"title":"river guide"\}\},"sort":[\{"price":"asc"\}]\}
+      term:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"term":\{"category":"book"\}\},"sort":[\{"price":"asc"\}]\}
+      terms:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"terms":\{"price":[8,12]\}\},"sort":[\{"price":"asc"\}]\}
+      numeric_range:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"range":\{"price":\{"gte":10,"lt":20\}\}\},"sort":[\{"price":"asc"\}]\}
+      date_range:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"range":\{"created":\{"gt":"2026-01-02"\}\}\},"sort":[\{"price":"asc"\}]\}
+      boolean:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"bool":\{"must":[\{"match":\{"title":"blue"\}\}],"filter":[\{"term":\{"active":true\}\}],"must_not":[\{"term":\{"category":"book"\}\}]\}\},"sort":[\{"price":"asc"\}]\}
+      prefix:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"prefix":\{"category":"ma"\}\},"sort":[\{"price":"asc"\}]\}
+      ids:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"ids":\{"values":["a","c"]\}\},"sort":[\{"price":"asc"\}]\}
+      exists:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"exists":\{"field":"label"\}\},"sort":[\{"price":"asc"\}]\}
+      page:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"match_all":\{\}\},"sort":[\{"price":"asc"\}],"from":1,"size":2,"_source":["title"]\}
+      ranked:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"match":\{"title":"blue river"\}\},"size":1\}
+      aggregate:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"size":0,"aggs":\{"categories":\{"terms":\{"field":"category"\}\},"average":\{"avg":\{"field":"price"\}\}\}\}
+      bad_query:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "400"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"unknown":\{\}\}\}
+      multi_search:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_msearch"
+        ok_status: "200"
+        content_type: "application/x-ndjson"
+        body: |
+          \{\}
+          \{"query":\{"term":\{"price":8\}\}\}
+          \{\}
+          \{"query":\{"term":\{"price":900\}\}\}
+      wildcard:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"wildcard":\{"category":"bo*"\}\},"sort":[\{"price":"asc"\}]\}
+      match_phrase_prefix:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"match_phrase_prefix":\{"title":"river tr"\}\},"sort":[\{"price":"asc"\}]\}
+      multi_match:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"multi_match":\{"query":"river","fields":["title","category"]\}\},"sort":[\{"price":"asc"\}]\}
+      query_string:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"query_string":\{"query":"title:river AND price:[10 TO 20]"\}\},"sort":[\{"price":"asc"\}]\}
+      simple_query_string:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"simple_query_string":\{"query":"blue +river","fields":["title"]\}\},"sort":[\{"price":"asc"\}]\}
+      should:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"bool":\{"should":[\{"term":\{"category":"map"\}\},\{"term":\{"active":false\}\}],"minimum_should_match":1\}\},"sort":[\{"price":"asc"\}]\}
+      search_after:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"match_all":\{\}\},"sort":[\{"price":"asc"\}],"search_after":[10],"size":2\}
+      no_source:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"match_all":\{\}\},"sort":[\{"price":"asc"\}],"_source":false,"size":1\}
+      highlight:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"match":\{"title":"river"\}\},"sort":[\{"price":"asc"\}],"highlight":\{"fields":\{"title":\{\}\}\}\}
+      stats:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"size":0,"aggs":\{"prices":\{"stats":\{"field":"price"\}\}\}\}
+      get_search:
+        method: "GET"
+        uri: "{endpoint}/{idx}/_search?q=title%3Ariver&sort=price:asc"
+        ok_status: "200"
+      replace:
+        method: "PUT"
+        uri: "{endpoint}/{idx}/_doc/b?refresh=true"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"title":"Atlas","price":30\}
+      replacement_source:
+        method: "GET"
+        uri: "{endpoint}/{idx}/_source/b"
+        ok_status: "200"
+      partial_update:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_update/a?refresh=true"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"doc":\{"price":15,"label":"sale"\}\}
+      updated_source:
+        method: "GET"
+        uri: "{endpoint}/{idx}/_source/a"
+        ok_status: "200"
+      noop:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_update/a"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"doc":\{"price":15\}\}
+      missing_update:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_update/z"
+        ok_status: "404"
+        content_type: "application/json"
+        body: |-
+          \{"doc":\{"price":1\}\}
+      upsert:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_update/z?refresh=true"
+        ok_status: "201"
+        content_type: "application/json"
+        body: |-
+          \{"doc":\{"price":1\},"doc_as_upsert":true\}
+      delete:
+        method: "DELETE"
+        uri: "{endpoint}/{idx}/_doc/c?refresh=true"
+        ok_status: "200"
+      deleted:
+        method: "HEAD"
+        uri: "{endpoint}/{idx}/_doc/c"
+        ok_status: "404"
+      delete_missing:
+        method: "DELETE"
+        uri: "{endpoint}/{idx}/_doc/c"
+        ok_status: "404"
+      global_bulk:
+        method: "POST"
+        uri: "{endpoint}/_bulk?refresh=true"
+        ok_status: "200"
+        content_type: "application/x-ndjson"
+        body: |
+          \{"update":\{"_index":"{idx}","_id":"a"\}\}
+          \{"doc":\{"price":19\}\}
+          \{"delete":\{"_index":"{idx}","_id":"d"\}\}
+      final_state:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"match_all":\{\}\},"sort":[\{"price":"asc"\}]\}
+      mapping_after_update:
+        method: "GET"
+        uri: "{endpoint}/{idx}/_mapping"
+        ok_status: "200"
+      field_caps:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_field_caps?fields=title,price"
+        ok_status: "200"
+      analyze:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_analyze"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"analyzer":"standard","text":"The River, the SEA!"\}
+      validate:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_validate/query"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"term":\{"category":"book"\}\}\}
+      add_alias:
+        method: "PUT"
+        uri: "{endpoint}/{idx}/_alias/{idx}-public"
+        ok_status: "200"
+      alias_read:
+        method: "GET"
+        uri: "{endpoint}/{idx}/_alias/{idx}-public"
+        ok_status: "200"
+      alias_search:
+        method: "POST"
+        uri: "{endpoint}/{idx}-public/_search"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"term":\{"price":19\}\}\}
+      remove_alias:
+        method: "DELETE"
+        uri: "{endpoint}/{idx}/_alias/{idx}-public"
+        ok_status: "200"
+      stale_write:
+        method: "PUT"
+        uri: "{endpoint}/{idx}/_doc/a?if_seq_no=0&if_primary_term=1"
+        ok_status: "409"
+        content_type: "application/json"
+        body: |-
+          \{"title":"River trail map","category":"map","price":8,"active":true,"created":"2026-01-02"\}
+      after_conflict:
+        method: "GET"
+        uri: "{endpoint}/{idx}/_doc/a"
+        ok_status: "200"
+      multi_get_global:
+        method: "POST"
+        uri: "{endpoint}/_mget"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"docs":[\{"_index":"{idx}","_id":"a"\},\{"_index":"{idx}","_id":"c"\}]\}
+      auto_id:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_doc?refresh=true"
+        ok_status: "201"
+        content_type: "application/json"
+        body: |-
+          \{"price":40,"category":"book","title":"City guide"\}
+      count_after_auto:
+        method: "POST"
+        uri: "{endpoint}/{idx}/_count"
+        ok_status: "200"
+        content_type: "application/json"
+        body: |-
+          \{"query":\{"term":\{"price":40\}\}\}
+      delete_index:
+        method: "DELETE"
+        uri: "{endpoint}/{idx}"
+        ok_status: "200"
+      gone:
+        method: "GET"
+        uri: "{endpoint}/{idx}/_mapping"
+        ok_status: "404"
