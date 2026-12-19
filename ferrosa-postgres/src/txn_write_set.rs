@@ -65,6 +65,9 @@ pub struct TxnWriteSet {
     pub(crate) read_committed: bool,
     pub(crate) writers: WriterLease,
     unowned_tables: std::collections::BTreeSet<(String, uuid::Uuid)>,
+    // Only transactional CREATE. Move the key out after encoding, then
+    // order offsets at COMMIT without sorting or copying the staged rows.
+    private_keys: Vec<(ferrosa_common::PartitionKey, usize)>,
     stage: WriteSetStage,
     resident: Vec<Mutation>,
     heap: usize,
@@ -111,6 +114,7 @@ impl TxnWriteSet {
             writers: WriterLease::default(),
             unowned_tables: Default::default(),
             copy_tokens: None,
+            private_keys: Vec::new(),
             resident: Vec::new(),
             heap: 0,
             stage: WriteSetStage::new(root),
@@ -128,6 +132,7 @@ impl TxnWriteSet {
             writers: WriterLease::default(),
             unowned_tables: Default::default(),
             copy_tokens: None,
+            private_keys: Vec::new(),
             resident: Vec::new(),
             heap: 0,
             stage: WriteSetStage::with_threshold(root, bytes),
@@ -208,6 +213,14 @@ impl TxnWriteSet {
             self.stage_copy(mutation)?;
         } else {
             Self::encode(&mut self.stage, &mutation)?;
+            if !self.read_committed
+                && self
+                    .ddl
+                    .private_view(&mutation.keyspace, &mutation.table)
+                    .is_some()
+            {
+                self.private_keys.push((mutation.key.key, self.count));
+            }
         }
         if let Some(tokens) = &mut self.copy_tokens {
             tokens.insert(token);
@@ -250,8 +263,19 @@ impl TxnWriteSet {
     /// The qualified `schema.table` of every table written, in sorted order. One
     /// entry per TABLE, so this is bounded by the schema, not the row count.
     #[must_use]
+    pub(crate) fn writes_only(&self, table: &ferrosa_schema::TableMetadata) -> bool {
+        self.incarnations.len() == 1
+            && self.incarnations.iter().all(|((ks, name), id)| {
+                *ks == table.keyspace && *name == table.name && *id == table.id
+            })
+    }
+
     pub(crate) fn written_tables(&self) -> Vec<String> {
         self.tables.iter().cloned().collect()
+    }
+
+    pub(crate) fn ddl_batch(&self) -> &crate::ddl_txn::DdlBatch {
+        &self.ddl
     }
 
     /// The block's buffered DDL, for a DDL statement to record into.
@@ -335,8 +359,11 @@ impl TxnWriteSet {
     /// # Errors
     ///
     /// A staging flush or map failure is surfaced.
-    pub(crate) fn into_staged(self) -> Result<PgStagedWriteSet> {
+    pub(crate) fn into_staged(mut self) -> Result<PgStagedWriteSet> {
+        self.private_keys.sort_unstable();
         Ok(PgStagedWriteSet {
+            private: None,
+            private_keys: self.private_keys,
             writers: self.writers,
             unowned_tables: self.unowned_tables,
             resident: self.resident,
@@ -348,6 +375,8 @@ impl TxnWriteSet {
 
 /// A streamed write source retains relation identities independently of spilled rows.
 pub(crate) struct PgStagedWriteSet {
+    private_keys: Vec<(ferrosa_common::PartitionKey, usize)>,
+    pub(crate) private: Option<std::sync::Arc<ferrosa_schema::TableMetadata>>,
     pub(crate) writers: WriterLease,
     unowned_tables: std::collections::BTreeSet<(String, uuid::Uuid)>,
     inner: StagedWriteSet,
@@ -420,6 +449,15 @@ impl WriteSetSource for PgStagedWriteSet {
 }
 
 pub(crate) trait PgWriteSource: WriteSetSource {
+    fn for_each_accord_mutation(
+        &self,
+        visit: &mut dyn FnMut(Mutation) -> Result<()>,
+    ) -> Result<()> {
+        self.for_each_owned_mutation(visit)
+    }
+    fn private_table(&self) -> Option<&ferrosa_schema::TableMetadata> {
+        None
+    }
     /// Called with the schema lifecycle read lease held, before any batch effects.
     fn validate_incarnations(
         &self,
@@ -434,6 +472,39 @@ impl PgWriteSource for Vec<Mutation> {}
 #[cfg(test)]
 impl PgWriteSource for StagedWriteSet {}
 impl PgWriteSource for PgStagedWriteSet {
+    fn for_each_accord_mutation(
+        &self,
+        visit: &mut dyn FnMut(Mutation) -> Result<()>,
+    ) -> Result<()> {
+        if self.private.is_none() {
+            return self.for_each_owned_mutation(visit);
+        }
+        if self.private_keys.len() != self.len() || !self.resident.is_empty() {
+            return Err(Error::InvalidData(
+                "incomplete private partition index".into(),
+            ));
+        }
+        // Accord agrees one timestamp per partition. Put its statement rows
+        // into one write in original order, so WriteOrder sees every timestamp.
+        let read = |index| {
+            Mutation::deserialize_planned(self.inner.entry(index)?)
+                .map_err(|e| Error::InvalidData(format!("invalid staged CREATE mutation: {e}")))
+        };
+        for group in self.private_keys.chunk_by(|a, b| a.0 == b.0) {
+            let mut mutation = read(group[0].1)?;
+            for (_, index) in &group[1..] {
+                let next = read(*index)?;
+                mutation.timestamp = mutation.timestamp.max(next.timestamp);
+                mutation.rows.extend(next.rows);
+            }
+            visit(mutation)?;
+        }
+        Ok(())
+    }
+
+    fn private_table(&self) -> Option<&ferrosa_schema::TableMetadata> {
+        self.private.as_deref()
+    }
     fn validate_incarnations(
         &self,
         schema: &ferrosa_schema::Schema,
@@ -442,7 +513,15 @@ impl PgWriteSource for PgStagedWriteSet {
         if self
             .incarnations
             .iter()
-            .any(|(name, id)| snap.tables.get(name).is_none_or(|table| table.id != *id))
+            .any(|(name, id)| match self.private_table() {
+                Some(t) => {
+                    t.id != *id
+                        || name.0 != t.keyspace
+                        || name.1 != t.name
+                        || snap.tables.contains_key(name)
+                }
+                None => snap.tables.get(name).is_none_or(|table| table.id != *id),
+            })
         {
             return Err(crate::mvcc::MvccCommitError::SerializationFailure);
         }

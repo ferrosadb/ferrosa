@@ -360,7 +360,7 @@ fn lex_mode(sql: &str, lenient: bool) -> Result<Vec<Tok>, ParseError> {
                 toks.push(Tok::Comma);
                 i += 1;
             }
-            '.' => {
+            '.' if !chars.get(i + 1).is_some_and(char::is_ascii_digit) => {
                 toks.push(Tok::Dot);
                 i += 1;
             }
@@ -462,7 +462,13 @@ fn lex_mode(sql: &str, lenient: bool) -> Result<Vec<Tok>, ParseError> {
                 }
                 toks.push(Tok::Str(s));
             }
+            '-' if chars.get(i + 1) == Some(&'-') => {
+                while i < chars.len() && !matches!(chars[i], '\r' | '\n') {
+                    i += 1;
+                }
+            }
             c if c.is_ascii_digit()
+                || c == '.'
                 || (c == '-' && chars.get(i + 1).is_some_and(|d| d.is_ascii_digit())) =>
             {
                 let start = i;
@@ -802,7 +808,11 @@ impl Parser {
 
     pub(crate) fn ident(&mut self) -> Result<String, ParseError> {
         match self.next() {
-            Some(Tok::Ident(s) | Tok::QuotedIdent(s)) => Ok(s),
+            Some(Tok::Ident(mut s)) => {
+                s.make_ascii_lowercase();
+                Ok(s)
+            }
+            Some(Tok::QuotedIdent(s)) => Ok(s),
             Some(t) => Err(ParseError::Unexpected {
                 expected: "identifier",
                 found: format!("{t:?}"),
@@ -902,6 +912,7 @@ impl Parser {
             ],
             projection: Projection::Star,
             from: TableRef {
+                column_aliases: Box::default(),
                 schema: None,
                 table: "\0set".into(),
                 alias: None,
@@ -924,6 +935,18 @@ impl Parser {
             true
         } else {
             false
+        };
+        if !distinct && self.peek_word("ALL") {
+            self.next();
+        }
+        // A lone qualified wildcard over one source is a regular star.
+        let star_table = match self.toks.get(self.pos..) {
+            Some([Tok::Ident(_) | Tok::QuotedIdent(_), Tok::Dot, Tok::Star, Tok::From, ..]) => {
+                let name = self.ident()?;
+                self.next();
+                Some(name)
+            }
+            _ => None,
         };
         let mut projection = self.parse_projection()?;
         // A single global aggregate can filter its input stream directly.
@@ -968,6 +991,7 @@ impl Parser {
                     query,
                 });
                 TableRef {
+                    column_aliases: Box::default(),
                     schema: None,
                     table,
                     alias: Some(alias),
@@ -976,11 +1000,18 @@ impl Parser {
             } else {
                 self.parse_from_item()?
             };
-            let (join, joins) = self.parse_joins()?;
+            let (join, joins) = self.parse_joins(&from, &projection)?;
             (from, join, joins)
         } else {
             (TableRef::no_relation(), None, Vec::new())
         };
+        if let Some(name) = star_table {
+            if name != from.binding_name() || join.is_some() || !joins.is_empty() {
+                return Err(ParseError::Unsupported(
+                    "wildcard outside a single matching source".into(),
+                ));
+            }
+        }
         let filter = if matches!(self.peek(), Some(Tok::Where)) {
             self.next();
             Some(self.parse_condition()?)
@@ -1022,6 +1053,7 @@ impl Parser {
                     if name.eq_ignore_ascii_case("unnest") && args.len() == 1 {
                         let column = alias.take().unwrap_or_else(|| "unnest".into());
                         from = TableRef {
+                            column_aliases: Box::default(),
                             schema: None,
                             table: "unnest".into(),
                             alias: None,
@@ -1283,7 +1315,12 @@ impl Parser {
     /// `RESET <name>` (`RESET ALL` → name `ALL`). Assumes `self.pos` is at `RESET`.
     fn parse_reset(&mut self) -> Result<Statement, ParseError> {
         self.next(); // RESET
-        let name = self.ident()?;
+        let name = if self.peek_word("ALL") {
+            self.next();
+            "ALL".to_owned()
+        } else {
+            self.ident()?
+        };
         self.expect_end()?;
         Ok(Statement::Reset { name })
     }
@@ -1608,6 +1645,7 @@ impl Parser {
             (None, first)
         };
         Ok(TableRef {
+            column_aliases: Box::default(),
             schema,
             table,
             alias: None,
@@ -1864,7 +1902,11 @@ impl Parser {
         let series = self.peek_word("GENERATE_SERIES")
             && matches!(self.toks.get(self.pos + 1), Some(Tok::LParen));
         if !values && !unnest && !series {
-            return self.parse_table_ref();
+            let mut table = self.parse_table_ref()?;
+            if table.alias.is_some() && matches!(self.peek(), Some(Tok::LParen)) {
+                table.column_aliases = self.parse_paren_ident_list()?.into_boxed_slice();
+            }
+            return Ok(table);
         }
         let source = if values {
             self.next(); // (
@@ -1950,6 +1992,7 @@ impl Parser {
             },
         };
         Ok(TableRef {
+            column_aliases: Box::default(),
             schema: None,
             table: alias.clone(),
             alias: Some(alias),
@@ -1979,7 +2022,11 @@ impl Parser {
     /// Zero or more `[INNER | LEFT [OUTER]] JOIN table ON condition`. A single inner
     /// join on `column = column` stays the legacy [`Join`] (hash-join fast path);
     /// any other shape, or more than one join, is a list of [`JoinClause`]s.
-    fn parse_joins(&mut self) -> Result<(Option<Join>, Vec<JoinClause>), ParseError> {
+    fn parse_joins(
+        &mut self,
+        from: &TableRef,
+        projection: &Projection,
+    ) -> Result<(Option<Join>, Vec<JoinClause>), ParseError> {
         let mut joins = Vec::new();
         // `FROM a, b` and `FROM a CROSS JOIN b` are the same thing in PostgreSQL: an
         // inner join with no qualifying predicate, i.e. the full cross product. Both
@@ -2033,8 +2080,54 @@ impl Parser {
             };
             self.expect(&Tok::Join, "JOIN")?;
             let table = self.parse_from_item()?;
-            self.expect(&Tok::On, "ON")?;
-            let on = self.parse_top_scalar_expr()?;
+            let on = if self.peek_word("USING") {
+                // Qualified projections retain the two original slots, including
+                // the null-padded side of an outer join. A merged star or a chain
+                // of USING joins would need a different output layout.
+                if !joins.is_empty() || matches!(projection, Projection::Star) {
+                    return Err(ParseError::Unsupported("merged USING projection".into()));
+                }
+                self.next();
+                let keys = self.parse_paren_ident_list()?;
+                if self.eat(&Tok::As) {
+                    let alias = self.ident()?;
+                    if alias == from.binding_name() || alias == table.binding_name() {
+                        return Err(ParseError::BadToken(alias));
+                    }
+                }
+                let mut predicate = None;
+                for (i, key) in keys.iter().enumerate() {
+                    if keys[..i].contains(key) {
+                        return Err(ParseError::BadToken(key.clone()));
+                    }
+                    let col = |source: &TableRef| {
+                        Box::new(ScalarExpr::Column(ColumnRef {
+                            qualifier: Some(source.binding_name().into()),
+                            name: key.clone(),
+                        }))
+                    };
+                    let equality = ScalarExpr::Binary {
+                        op: BinOp::Cmp(CmpOp::Eq),
+                        left: col(from),
+                        right: col(&table),
+                    };
+                    predicate = Some(match predicate {
+                        None => equality,
+                        Some(previous) => {
+                            self.deepen()?;
+                            ScalarExpr::Binary {
+                                op: BinOp::And,
+                                left: Box::new(previous),
+                                right: Box::new(equality),
+                            }
+                        }
+                    });
+                }
+                predicate.ok_or(ParseError::UnexpectedEnd)?
+            } else {
+                self.expect(&Tok::On, "ON")?;
+                self.parse_top_scalar_expr()?
+            };
             joins.push(JoinClause { kind, table, on });
         }
         if let [JoinClause {
@@ -2106,6 +2199,19 @@ impl Parser {
                 "recursive CTE requires one seed and a linear UNION ALL step".into(),
             )
         };
+        // A linear step streams one row at a time. Silently ignoring a
+        // modifier here can leave an unbounded producer behind the consumer.
+        let modified = |q: &SelectStmt| {
+            !q.order_by.is_empty()
+                || q.limit.is_some()
+                || q.offset.is_some()
+                || q.limit_param.is_some()
+                || q.offset_param.is_some()
+                || q.lock.is_some()
+        };
+        if modified(query) {
+            return Err(unsupported());
+        }
         let Some(RowSource::Set { left, op, .. }) = query.from.rows.as_deref_mut() else {
             return Err(unsupported());
         };
@@ -2116,6 +2222,7 @@ impl Parser {
         let step = &step.query;
         if *op != crate::ast::SetOperation::UnionAll
             || !seed_query.from.is_no_relation()
+            || modified(step)
             || step.from.table != name
             || step.from.schema.is_some()
             || step.from.rows.is_some()
@@ -2481,6 +2588,26 @@ fn parse_numeric_literal(s: &str) -> Result<Value, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recursive_union_rejects_unsupported_modifiers_before_streaming() {
+        let prefix = "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x";
+        for clause in [
+            "ORDER BY 1",
+            "LIMIT 10 OFFSET 1",
+            "OFFSET 1",
+            "LIMIT $1",
+            "OFFSET $1",
+            "FOR UPDATE",
+        ] {
+            let sql = format!("{prefix} {clause}) SELECT * FROM x");
+            assert!(
+                matches!(parse_statement(&sql), Err(ParseError::Unsupported(_))),
+                "{clause}"
+            );
+        }
+        parse_statement(&format!("{prefix}) SELECT * FROM x LIMIT 5")).unwrap();
+    }
 
     #[test]
     fn parses_select_star_from_table() {
@@ -3946,6 +4073,27 @@ mod tests {
         assert_eq!(c.columns[1].ty, PgType::Json);
         assert_eq!(c.columns[1].ty.storage(), PgType::Jsonb);
         assert_eq!(c.columns[2].ty, PgType::Jsonb);
+    }
+
+    #[test]
+    fn numeric_type_aliases_resolve_to_existing_types() {
+        use crate::ast::PgType;
+        let c = create("CREATE TABLE t (a float, b float(1), c float(24), d float(25), e float(53), f dec(7,2))");
+        assert_eq!(c.columns[0].ty, PgType::DoublePrecision);
+        assert_eq!(c.columns[1].ty, PgType::Real);
+        assert_eq!(c.columns[2].ty, PgType::Real);
+        assert_eq!(c.columns[3].ty, PgType::DoublePrecision);
+        assert_eq!(c.columns[4].ty, PgType::DoublePrecision);
+        assert_eq!(
+            c.columns[5].ty,
+            PgType::Numeric {
+                precision: Some(7),
+                scale: Some(2),
+            }
+        );
+        for invalid in ["float(0)", "float(54)", "float(5,2)"] {
+            assert!(parse_statement(&format!("CREATE TABLE t (a {invalid})")).is_err());
+        }
     }
 
     #[test]

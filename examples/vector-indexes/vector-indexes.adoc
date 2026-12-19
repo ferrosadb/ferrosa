@@ -47,7 +47,7 @@ scalar column.
 
 [source,sql]
 ----
-include::schema.cql[]
+include::schema.cql[lines=15..-1]
 ----
 
 == Load sample data
@@ -58,7 +58,7 @@ The six articles fall into two clear clusters of the embedding space: a
 
 [source,sql]
 ----
-include::data.cql[]
+include::data.cql[lines=15..-1]
 ----
 
 == Query each index
@@ -70,7 +70,7 @@ ranking as HNSW.
 
 [source,sql]
 ----
-include::queries.cql[]
+include::queries.cql[lines=15..-1]
 ----
 
 TIP: The quantized index trades a small amount of recall for a large reduction

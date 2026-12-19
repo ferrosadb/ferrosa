@@ -162,6 +162,9 @@ pub struct SchemaConfig {
 /// Holds the current `SchemaSnapshot` behind an `ArcSwap` for lock-free reads.
 /// Mutations acquire `write_lock`, clone-and-swap the snapshot, and emit audit events.
 pub struct Schema {
+    // Derived only from this Raft group's private CREATE reservations. Never
+    // enumerate these via the client schema snapshot or system tables.
+    prepared_relations: ArcSwap<HashMap<Uuid, (String, TableMetadata)>>,
     /// Lock-free swappable snapshot, wrapped in Arc so virtual tables can share it.
     inner: Arc<ArcSwap<SchemaSnapshot>>,
     /// Serializes writes (clone → mutate → store).
@@ -286,6 +289,7 @@ impl Schema {
             inner: Arc::new(ArcSwap::new(Arc::new(snapshot))),
             write_lock: Mutex::new(()),
             lifecycle: Arc::new(crate::lifecycle::Lifecycle::default()),
+            prepared_relations: ArcSwap::from_pointee(HashMap::new()),
             hasher_config: config.hasher,
             graph_passwords: Default::default(),
             #[cfg(test)]
@@ -330,6 +334,26 @@ impl Schema {
     /// Never hold this guard across an await.
     pub fn lifecycle_write(&self) -> crate::SchemaWriteLease {
         self.lifecycle.write()
+    }
+
+    /// Raft apply and snapshot restore own the lifecycle write lease.
+    /// This projection carries no rows and grants no query/catalog visibility.
+    pub fn replace_prepared_relations(&self, tables: HashMap<Uuid, (String, TableMetadata)>) {
+        let _guard = self.lifecycle_write();
+        self.prepared_relations.store(Arc::new(tables));
+    }
+
+    /// Internal Raft recovery projection. Never used by user-facing catalogs.
+    pub fn private_creates(&self) -> Arc<HashMap<Uuid, (String, TableMetadata)>> {
+        self.prepared_relations.load_full()
+    }
+
+    /// Validate a replica apply against the exact reserved relation UUID.
+    pub fn prepared_relation_matches(&self, name: &str, id: Uuid) -> bool {
+        self.prepared_relations
+            .load()
+            .get(&id)
+            .is_some_and(|(registered, _)| registered == name)
     }
 
     /// Return a lock-free snapshot of the current schema state.

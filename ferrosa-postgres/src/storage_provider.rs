@@ -349,6 +349,7 @@ thread_local! {pub(crate) static PARTITION_COPIES:std::cell::Cell<usize>=const {
 /// defect" rule applied to the read path: remove the repeated allocation rather
 /// than shrink the schema.
 pub(crate) struct TableCodec {
+    private: bool,
     storage_table: TableId,
     pub(crate) table_id: uuid::Uuid,
     /// Declared column names, in declared order.
@@ -374,6 +375,28 @@ impl TableCodec {
             .tables
             .get(&(keyspace.to_string(), table.to_string()))
             .ok_or_else(|| format!("table {keyspace}.{table} is not registered"))?;
+        Self::from_meta(keyspace, table, schema, meta, false)
+    }
+
+    pub(crate) fn for_read(
+        keyspace: &str,
+        table: &str,
+        schema: &Schema,
+        private: Option<&TableMetadata>,
+    ) -> Result<Self, String> {
+        match private {
+            Some(meta) => Self::from_meta(keyspace, table, schema, meta, true),
+            None => Self::build(keyspace, table, schema),
+        }
+    }
+
+    fn from_meta(
+        keyspace: &str,
+        table: &str,
+        schema: &Schema,
+        meta: &TableMetadata,
+        private: bool,
+    ) -> Result<Self, String> {
         let names: Vec<String> = meta.columns.keys().cloned().collect();
         let types = meta
             .columns
@@ -388,6 +411,7 @@ impl TableCodec {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
         Ok(Self {
+            private,
             storage_table: TableId::new(keyspace, table),
             table_id: meta.id,
             names,
@@ -627,6 +651,7 @@ impl fmt::Debug for ScanFailure {
 /// Everything a scan producer needs, resolved once at load time so that
 /// re-scanning costs a storage pass and not a metadata pass.
 struct ScanContext {
+    private: bool,
     engine: Arc<StorageEngine>,
     table_id: TableId,
     col_names: Vec<String>,
@@ -679,6 +704,9 @@ async fn open_partition_stream(
     ctx: &Arc<ScanContext>,
     view: Option<&crate::mvcc::MvccTableView>,
 ) -> Result<ScanPartitionStream, ScanCause> {
+    if ctx.private {
+        return Ok(Box::pin(futures::stream::empty()));
+    }
     match &ctx.cluster_read {
         Some(reader) => {
             let cl = read_consistency().map_err(|error| {
@@ -827,6 +855,19 @@ mod validation_tests {
 }
 
 impl ScanContext {
+    /// ADD COLUMN appends nullable fields without rewriting immutable images.
+    /// Project the visible prefix into the executor's one owned row, reserving
+    /// the final width up front. The historical image stays unchanged.
+    fn image_row(&self, values: &[Value]) -> Row {
+        let width = self.col_names.len();
+        let mut row = Vec::with_capacity(width.max(values.len()));
+        row.extend_from_slice(values);
+        if row.len() < width {
+            row.resize_with(width, || Value::Null);
+        }
+        Row::new(row)
+    }
+
     // A tracked deletion shadows both older rows and physical storage.
     fn replacement<'a>(
         &'a self,
@@ -927,7 +968,7 @@ async fn produce_scan(
             };
             let replacement = ctx.replacement(key.as_slice(), &historical);
             let row = match replacement {
-                Some(Some(values)) => Some(Row::new(values.to_vec())),
+                Some(Some(values)) => Some(ctx.image_row(values)),
                 Some(None) => None,
                 None => match decoded_row_values(cql_row) {
                     Ok(values) => Some(Row::new(values)),
@@ -967,7 +1008,7 @@ async fn produce_scan(
                 }
             };
             if let Some(Some(row)) = ctx.replacement(&point.row_key, &historical) {
-                let _ = tx.send(Row::new(row.to_vec())).await;
+                let _ = tx.send(ctx.image_row(row)).await;
             }
         }
         return;
@@ -992,7 +1033,7 @@ async fn produce_scan(
             };
             if !overlay_seen.contains(key.as_ref()) && !ctx.overlay.contains_key(key.as_ref()) {
                 if let Some(row) = row.as_ref() {
-                    if tx.send(Row::new(row.to_vec())).await.is_err() {
+                    if tx.send(ctx.image_row(row)).await.is_err() {
                         return;
                     }
                 }
@@ -1002,7 +1043,7 @@ async fn produce_scan(
     for (key, row) in ctx.overlay.iter() {
         if !overlay_seen.contains(key) {
             if let Some(row) = row {
-                if tx.send(row.clone()).await.is_err() {
+                if tx.send(ctx.image_row(&row.0)).await.is_err() {
                     return;
                 }
             }
@@ -1163,6 +1204,7 @@ pub async fn load_table(
         Default::default(),
         SCAN_BUFFER_ROWS,
         None,
+        None,
     )
     .await
 }
@@ -1180,14 +1222,18 @@ pub(crate) async fn load_table_with_overlay(
     overlay: std::collections::HashMap<Vec<Value>, Option<Row>>,
     scan_buffer_rows: usize,
     cluster_read: Option<Arc<dyn RangeRead>>,
+    private: Option<&TableMetadata>,
 ) -> Result<StreamingTable, LoadError> {
     let snapshot = schema.snapshot();
 
     // R15 guard: existence is decided by schema metadata, never by an empty
     // stream. A missing table errors; an existing empty table loads zero rows.
-    let meta = snapshot
-        .tables
-        .get(&(keyspace.to_string(), table.to_string()))
+    let meta = private
+        .or_else(|| {
+            snapshot
+                .tables
+                .get(&(keyspace.to_string(), table.to_string()))
+        })
         .ok_or_else(|| LoadError::NoSuchTable {
             keyspace: keyspace.to_string(),
             table: table.to_string(),
@@ -1235,7 +1281,9 @@ pub(crate) async fn load_table_with_overlay(
     Ok(StreamingTable {
         schema: rel_schema,
         ctx: Arc::new(ScanContext {
-            metadata_countable: pk_idx.len() == 1
+            private: private.is_some(),
+            metadata_countable: private.is_none()
+                && pk_idx.len() == 1
                 && ck_idx.is_empty()
                 && meta
                     .columns
@@ -1270,8 +1318,15 @@ pub(crate) fn apply_pending_writes(
     table: &str,
     overlay: &mut std::collections::HashMap<Vec<Value>, Option<Row>>,
     writes: &[crate::mvcc::PgWrite],
+    private: Option<&TableMetadata>,
 ) -> Result<(), String> {
-    let codec = TableCodec::build(keyspace, table, schema)?;
+    let codec = TableCodec::for_read(keyspace, table, schema, private)?;
+    if writes
+        .iter()
+        .any(|w| w.0.keyspace == keyspace && w.0.table == table && w.1 != codec.table_id)
+    {
+        return Err("table incarnation changed during transaction".into());
+    }
     apply_pending_writes_with_partition_keys(
         engine,
         &codec,
@@ -1288,16 +1343,16 @@ pub(crate) fn apply_pending_writes(
 pub(crate) fn staged_overlay(
     engine: &StorageEngine,
     schema: &Schema,
-    keyspace: &str,
-    table: &str,
+    (keyspace, table): (&str, &str),
     overlay: &mut std::collections::HashMap<Vec<Value>, Option<Row>>,
     writes: &[crate::mvcc::PgWrite],
     view: Option<&crate::mvcc::MvccTableView>,
+    private: Option<&TableMetadata>,
 ) -> Result<(), crate::mvcc::MvccCommitError> {
     use crate::mvcc::MvccCommitError;
     let storage_error =
         |message: String| MvccCommitError::Storage(ferrosa_common::Error::InvalidData(message));
-    let codec = TableCodec::build(keyspace, table, schema).map_err(storage_error)?;
+    let codec = TableCodec::for_read(keyspace, table, schema, private).map_err(storage_error)?;
     if writes.iter().any(|write| {
         write.0.keyspace == keyspace && write.0.table == table && write.1 != codec.table_id
     }) {
@@ -1524,7 +1579,9 @@ where
                 Entry::Occupied(slot) => slot,
                 Entry::Vacant(slot) => {
                     let key = slot.key();
-                    let image = if let Some(cached) =
+                    let image = if codec.private {
+                        None
+                    } else if let Some(cached) =
                         before_cache.and_then(|cache| cache.get(key.as_ref()))
                     {
                         cached.clone()
@@ -2489,6 +2546,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2577,6 +2635,7 @@ mod tests {
             Some(&staged),
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2619,6 +2678,7 @@ mod tests {
             Some(&manager),
             Some(&racing_snapshot),
             Some(&staged),
+            None,
             None,
             None,
         )
@@ -2795,6 +2855,7 @@ mod tests {
                         Some(&manager),
                         Some(&snapshot),
                         writes,
+                        None,
                         None,
                         None,
                     )
@@ -2975,6 +3036,52 @@ mod tests {
             other => panic!("expected NoSuchTable, got {other:?}"),
         }
 
+        engine.shutdown().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pre_alter_image_has_null_for_added_column_on_scan_and_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(StorageEngine::new(engine_config(dir.path()), None).unwrap());
+        engine.register_table(storage_schema()).unwrap();
+        let schema = schema_with_table();
+        let key = vec![Value::Text("alpha".into()), Value::Int(1)];
+        let old = Row::new(vec![
+            key[0].clone(),
+            Value::Int(1),
+            Value::Text("ann".into()),
+        ]);
+        let expected = Row::new(vec![
+            key[0].clone(),
+            Value::Int(1),
+            Value::Text("ann".into()),
+            Value::Null,
+        ]);
+        for point in [
+            None,
+            Some(PointLookup {
+                storage_key: DecoratedKey::new(PartitionKey::new(b"alpha".to_vec())),
+                row_key: key.clone(),
+            }),
+        ] {
+            let table = load_table_with_overlay(
+                &engine,
+                &schema,
+                "ks",
+                "t",
+                ScanFailure::default(),
+                [(key.clone(), Some(old.clone()))].into(),
+                1,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .with_point_lookup(point);
+            let mut rows = table.rows();
+            assert_eq!(rows.recv().await.as_ref(), Some(&expected));
+            assert!(rows.recv().await.is_none());
+        }
         engine.shutdown().unwrap();
     }
 

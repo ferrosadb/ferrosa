@@ -16,7 +16,7 @@ Open your `cqlsh` session and run:
 
 [source,sql]
 ----
-include::schema.cql[lines=1..2]
+include::schema.cql[lines=15..16]
 ----
 
 Setting `replication_factor` to 3 means every piece of data is stored on three nodes.
@@ -35,7 +35,7 @@ This table stores metadata about each conversation: its name, when it was create
 
 [source,sql]
 ----
-include::schema.cql[lines=6..12]
+include::schema.cql[lines=20..26]
 ----
 
 Because the primary key is just `conversation_id`, each conversation lives on a single partition.
@@ -49,7 +49,7 @@ The clustering column `message_id` is a `timeuuid`, which keeps messages sorted 
 
 [source,sql]
 ----
-include::schema.cql[lines=14..21]
+include::schema.cql[lines=28..35]
 ----
 
 TIP: *Why DESC?* Chat apps almost always show the newest messages first. By clustering in descending order, Ferrosa returns the most recent messages without any extra sorting step.
@@ -61,7 +61,7 @@ Each user gets their own partition, and conversations within that partition are 
 
 [source,sql]
 ----
-include::schema.cql[lines=23..30]
+include::schema.cql[lines=37..44]
 ----
 
 Before we move on, here is a summary of how the tables relate to each other:
@@ -91,7 +91,7 @@ The data includes fixed timeuuids so the results are reproducible.
 
 [source,sql]
 ----
-include::data.cql[]
+include::data.cql[lines=15..-1]
 ----
 
 == Query Your Data

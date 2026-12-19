@@ -567,7 +567,6 @@ impl Session {
     }
 
     /// The open transaction's staged write-set.
-    #[cfg(test)]
     pub(crate) fn txn_writes(&self) -> &TxnWriteSet {
         &self.txn_writes
     }

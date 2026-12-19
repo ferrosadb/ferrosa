@@ -418,6 +418,48 @@ pub async fn confirm_applied(voters: &dyn DdlVoters, raft: &FerrosRaft, index: u
     }
 }
 
+/// Transactional CREATE requires confirmation from every member of this
+/// Raft group, including learners. Ordinary DDL keeps its quorum policy.
+/// A configuration change invalidates the set of acknowledgements.
+pub async fn confirm_all_members(
+    voters: &dyn DdlVoters,
+    raft: &FerrosRaft,
+    index: u64,
+) -> Result<(), String> {
+    let metrics = raft.metrics();
+    let (configuration, me) = {
+        let state = metrics.borrow();
+        (state.membership_config.clone(), state.id)
+    };
+    if index == 0 || !configuration.membership().nodes().any(|(id, _)| *id == me) {
+        return Err("no confirmed local Raft membership or schema index".into());
+    }
+    let peers = configuration
+        .membership()
+        .nodes()
+        .map(|(id, _)| *id)
+        .filter(|id| *id != me);
+    let remote = futures::future::try_join_all(peers.map(|id| async move {
+        match wait_for_voter(voters, id, index).await {
+            VoterOutcome::Applied => Ok(()),
+            other => Err(format!(
+                "member {id} did not confirm schema index {index}: {other:?}"
+            )),
+        }
+    }));
+    let local = async {
+        wait_for_own_apply(raft, index)
+            .await
+            .then_some(())
+            .ok_or_else(|| format!("local apply stopped before schema index {index}"))
+    };
+    tokio::try_join!(local, remote)?;
+    if configuration != metrics.borrow().membership_config {
+        return Err("Raft membership changed during schema confirmation".into());
+    }
+    Ok(())
+}
+
 /// Wait until THIS node has applied `index`. Registers on the metrics channel
 /// before reading it, so an apply in between is not missed.
 pub async fn wait_for_own_apply(raft: &FerrosRaft, index: u64) -> bool {

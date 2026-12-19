@@ -1295,3 +1295,109 @@ fn recursive_linear_cte_evaluates_each_step_once() {
     assert_eq!(select("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x * 2 FROM n WHERE x < 7) SELECT sum(x) FROM n",&[]),vec![vec![int(15)]]);
     assert_eq!(select("WITH RECURSIVE n(x) AS (SELECT 10 UNION ALL SELECT x - 1 FROM n WHERE x > 7) SELECT x FROM n LIMIT 2",&[]),vec![vec![int(10)],vec![int(9)]]);
 }
+
+#[test]
+fn surface_numeric_literals_and_comments() {
+    assert_eq!(
+        select(
+            "SELECT +5, +.2E2, -.25, .75, 1+2 FROM t WHERE id=1 -- hello",
+            &[]
+        ),
+        vec![vec![
+            int(5),
+            Value::float(20.),
+            Value::float(-0.25),
+            Value::float(0.75),
+            int(3)
+        ]]
+    );
+    assert_eq!(
+        select("SELECT '--' FROM t -- ignored\n WHERE id=2", &[]),
+        vec![vec![text("--")]]
+    );
+}
+
+#[test]
+fn surface_projection_and_case() {
+    assert_eq!(
+        select("SELECT ALL T.* FROM T", &[]),
+        select("SELECT * FROM t", &[])
+    );
+    assert_eq!(
+        select("SELECT ALL A FROM T WHERE ID=1", &[]),
+        vec![vec![int(1)]]
+    );
+    assert_eq!(
+        select("SELECT Z.X FROM T AS Z (X,Y) WHERE Z.Y=2", &[]),
+        vec![vec![int(2)]]
+    );
+    assert!(parse_statement("SELECT wrong.* FROM t").is_err());
+    let Statement::Select(q) = parse_statement("SELECT \"A\" FROM \"MiX\"").unwrap() else {
+        panic!()
+    };
+    assert_eq!(q.from.table, "MiX");
+}
+
+#[test]
+fn surface_quantified_comparisons() {
+    assert_eq!(
+        select(
+            "SELECT id FROM t WHERE a < ALL (SELECT b FROM t WHERE id > 1) ORDER BY id",
+            &[]
+        ),
+        vec![vec![int(1)], vec![int(2)]]
+    );
+    assert_eq!(
+        select(
+            "SELECT id FROM t WHERE a = ALL (SELECT n FROM t WHERE id = 1)",
+            &[]
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        select(
+            "SELECT id FROM t WHERE a = ALL (SELECT n FROM t WHERE id = 0)",
+            &[]
+        )
+        .len(),
+        3
+    );
+}
+
+#[test]
+fn surface_between_and_escape() {
+    assert_eq!(
+        select(
+            "SELECT id FROM t WHERE id BETWEEN SYMMETRIC 3 AND 2 ORDER BY id",
+            &[]
+        ),
+        vec![vec![int(2)], vec![int(3)]]
+    );
+    assert!(select("SELECT id FROM t WHERE id BETWEEN ASYMMETRIC 3 AND 2", &[]).is_empty());
+    assert_eq!(
+        select(
+            "SELECT id FROM t WHERE 'a_b' LIKE 'a!_b' ESCAPE '!' AND id=1",
+            &[]
+        ),
+        vec![vec![int(1)]]
+    );
+    assert!(select("SELECT id FROM t WHERE 'axb' LIKE 'a!_b' ESCAPE '!'", &[]).is_empty());
+}
+
+#[test]
+fn surface_string_functions() {
+    assert_eq!(select("SELECT TRIM(BOTH 'ab' FROM 'abXba'), TRIM(LEADING FROM ' a '), TRIM(TRAILING 'z' FROM 'zzXz'), OCTET_LENGTH('é') FROM t WHERE id=1",&[]), vec![vec![text("X"),text("a "),text("zzX"),int(2)]]);
+}
+
+#[test]
+fn surface_temporal_casts() {
+    assert_eq!(select("SELECT CAST(CAST('01:02:03' AS TIME) AS VARCHAR), CAST(CAST('2016-03-26' AS DATE) AS VARCHAR) FROM t WHERE id=1",&[]),vec![vec![text("01:02:03"),text("2016-03-26")]]);
+}
+
+#[test]
+fn surface_using_qualified_columns_preserve_outer_nulls() {
+    let sql = "SELECT a.id,b.id FROM t AS a LEFT JOIN t AS b USING (id) AS keys WHERE a.id=1";
+    assert_eq!(select(sql, &[]), vec![vec![int(1), int(1)]]);
+    let sql = "SELECT a.id, b.id FROM t AS a LEFT JOIN u AS b(id, name) USING (id) WHERE a.id=2";
+    assert_eq!(select(sql, &[]), vec![vec![int(2), Value::Null]]);
+}

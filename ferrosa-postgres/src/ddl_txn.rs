@@ -43,12 +43,14 @@
 //! logged at `error`. The transaction's row writes are then not committed. The outcome is
 //! never a silent partial application (`failed_commit_reports_the_exact_prefix`).
 //!
-//! DDL is applied **before** the transaction's row writes, because those may target a
-//! table the batch creates. If the row writes then fail to commit (e.g. `40001`), the
-//! schema changes stay applied, and the error says so.
+//! For a single new table and its initial rows the server reserves a private
+//! definition through Raft. All members must apply that definition before
+//! Accord commits the rows. Only a successful decision permits publication
+//! of the same table UUID. Other mixed batches fail before any schema replay.
 //!
-//! DML inside the block runs against the *committed* schema: a table created earlier in
-//! the same block does not exist for an `INSERT` yet (`42P01`).
+//! A relation created by this batch has no committed storage. Resolve its
+//! metadata from the private view and read only this transaction's staged rows.
+//! Existing relations continue to use the committed schema.
 //!
 //! Correctness: [`apply_step`] is the Lean model's `apply` (a partial function on the
 //! schema); [`replay`] is its `commit`.
@@ -367,6 +369,17 @@ impl DdlBatch {
         self.steps.is_empty()
     }
 
+    /// Only a CREATE in this batch owns a private incarnation. A missing
+    /// committed table alone is never evidence of an empty private table.
+    pub(crate) fn private_view(&self, ks: &str, name: &str) -> Option<&Arc<SchemaSnapshot>> {
+        let view = self.view.as_ref()?;
+        self.steps.iter().rev().find_map(|step| match step {
+            DdlStep::CreateTable(meta) if meta.keyspace == ks && meta.name == name => Some(view),
+            DdlStep::DropTable { keyspace, table } if keyspace == ks && table == name => Some(view),
+            _ => None,
+        })
+    }
+
     /// The schema a DDL statement inside the block plans against.
     pub(crate) fn view(&self, committed: &Schema) -> Arc<SchemaSnapshot> {
         match &self.view {
@@ -388,6 +401,12 @@ impl DdlBatch {
         apply_step(Arc::make_mut(view), &step).map_err(|c| c.0)?;
         self.steps.push(step);
         Ok(())
+    }
+
+    pub(crate) fn contains_create(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, DdlStep::CreateTable(_)))
     }
 
     /// The buffered steps, in order, consuming the batch.

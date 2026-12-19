@@ -42,6 +42,11 @@ authorization tests](tests/auth_integration.rs). If a system table has no storag
 
 [Cargo manifest](Cargo.toml) · [Source](src/)
 
+## Transactional CREATE recovery
+
+The private CREATE projection lets recovery locate a reservation by table UUID. Its metadata
+can include encoded pending rows. Keep it out of catalog results, logs and public snapshots.
+
 ---
 
 Previous · [Routing before and after cluster formation](../ferrosa-session/README.md)
