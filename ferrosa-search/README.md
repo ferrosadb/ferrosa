@@ -58,6 +58,25 @@ BM25 reads field statistics before scoring. [Numeric aggregations](src/aggregati
 keep one accumulator per field. Terms spill sorted counts to temporary
 files, then merge equal keys before selecting the largest buckets.
 
+## How many clauses must match?
+
+The [query compiler](src/query.rs) resolves `minimum_should_match` once
+before the scan. With five optional clauses, `75%` requires three matches.
+`-25%` permits one miss and therefore requires four. The conditional rule
+`2<-25% 9<-3` requires every clause up to two, allows a quarter of the
+clauses to miss through nine, then allows three misses.
+
+A Boolean query containing only `should` clauses still requires a match
+when the threshold is zero. Add a required `filter` and those clauses
+become optional by default. A `constant_score` filter assigns the same
+boost to every match, including when that boost is zero.
+
+For analyzed text, `zero_terms_query: "all"` matches every document when
+analysis leaves no terms. The default matches none. Term, prefix and
+wildcard queries support ASCII case folding with `case_insensitive`.
+Backslashes quote wildcard characters. The [regression workload](../bench/nmbrs/README.md#query-regressions)
+checks these rules against Elasticsearch 8.19.0.
+
 ## Ingest a document
 
 Register a processor chain and select it on a single write or bulk request.

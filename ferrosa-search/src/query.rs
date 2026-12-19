@@ -107,6 +107,82 @@ fn string_query(s: &str, fields: Vec<String>) -> Result<V> {
     Ok(json!({"bool":{"must":must}}))
 }
 
+// Resolve once per query. A negative percentage subtracts the rounded-down
+// number of allowed misses, so -25% and 75% differ for five clauses.
+fn minimum_should_match(spec: Option<&V>, count: usize) -> Result<usize> {
+    let invalid = || parse("invalid minimum_should_match");
+    let Some(spec) = spec else { return Ok(0) };
+    let count = count as i64;
+    let apply = |n: i32, percent: bool| {
+        let n = i64::from(n);
+        let amount = if percent { count * n / 100 } else { n };
+        (if n < 0 { count + amount } else { amount }).max(0) as usize
+    };
+    if let Some(n) = spec.as_i64() {
+        return Ok(apply(i32::try_from(n).map_err(|_| invalid())?, false));
+    }
+    let text = required(spec)?.trim();
+    let threshold = |rule: &str| -> Result<usize> {
+        let raw = rule.strip_suffix('%');
+        let n = raw.unwrap_or(rule).parse::<i32>().map_err(|_| invalid())?;
+        Ok(apply(n, raw.is_some()))
+    };
+    if !text.contains('<') {
+        return threshold(text);
+    }
+    let mut minimum = count as usize;
+    for condition in text.split_whitespace() {
+        let (limit, rule) = condition.split_once('<').ok_or_else(invalid)?;
+        let limit = limit.parse::<u32>().map_err(|_| invalid())?;
+        let target = threshold(rule)?;
+        if count > i64::from(limit) {
+            minimum = target;
+        }
+    }
+    Ok(minimum)
+}
+
+// Translate wildcard syntax once. Backslashes quote the next character,
+// and a question mark consumes one Unicode scalar, including a newline.
+fn term_pattern(kind: &str, input: &str, insensitive: bool) -> Result<Regex> {
+    let mut pattern = String::from(r"\A");
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        let literal = match (kind, c) {
+            ("wildcard", '*') => {
+                pattern.push_str(".*");
+                continue;
+            }
+            ("wildcard", '?') => {
+                pattern.push('.');
+                continue;
+            }
+            ("wildcard", '\\') => chars.next().unwrap_or('\\'),
+            _ => c,
+        };
+        if insensitive && literal.is_ascii_alphabetic() {
+            pattern.extend([
+                '[',
+                literal.to_ascii_lowercase(),
+                literal.to_ascii_uppercase(),
+                ']',
+            ]);
+        } else {
+            if r"\.+*?()|[]{}^$".contains(literal) {
+                pattern.push('\\');
+            }
+            pattern.push(literal);
+        }
+    }
+    if kind != "prefix" {
+        pattern.push_str(r"\z");
+    }
+    regex::RegexBuilder::new(&pattern)
+        .dot_matches_new_line(true)
+        .build()
+        .map_err(|_| parse("invalid pattern"))
+}
+
 struct Compiler<'a> {
     index: &'a Index,
     highlights: BTreeMap<String, BTreeSet<String>>,
@@ -129,6 +205,25 @@ impl<'a> Compiler<'a> {
         match kind {
             "match_all" => return Ok(filter(|_, _| true)),
             "match_none" => return Ok(filter(|_, _| false)),
+            "constant_score" => {
+                if object(arg)?
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "filter" | "boost"))
+                {
+                    return Err(parse("unknown constant_score option"));
+                }
+                let boost = match arg.get("boost") {
+                    None => 1.0,
+                    Some(n) => n
+                        .as_f64()
+                        .filter(|v| *v >= 0.0 && *v <= f64::from(f32::MAX))
+                        .ok_or_else(|| parse("invalid constant_score boost"))?,
+                };
+                let predicate = self.compile(&arg["filter"])?;
+                return Ok(Box::new(move |id, source| {
+                    predicate(id, source).map(|_| boost)
+                }));
+            }
             "bool" => {
                 let mut group = |k: &str| {
                     clauses(&arg[k])
@@ -140,15 +235,9 @@ impl<'a> Compiler<'a> {
                 let filters = group("filter")?;
                 let excluded = group("must_not")?;
                 let should = group("should")?;
-                let minimum = match arg.get("minimum_should_match") {
-                    Some(x) => x
-                        .as_u64()
-                        .ok_or_else(|| bad("minimum_should_match must be a number"))?
-                        as usize,
-                    None => {
-                        usize::from(!should.is_empty() && must.is_empty() && filters.is_empty())
-                    }
-                };
+                let pure = !should.is_empty() && must.is_empty() && filters.is_empty();
+                let minimum = minimum_should_match(arg.get("minimum_should_match"), should.len())?
+                    .max(usize::from(pure));
                 for field in object(arg)?.keys() {
                     if !matches!(
                         field.as_str(),
@@ -225,9 +314,15 @@ impl<'a> Compiler<'a> {
                     let text = text.to_owned();
                     return Ok(filter(move |_, s| s[&field] == text));
                 }
+                let match_empty = match value.get("zero_terms_query") {
+                    None => false,
+                    Some(v) if v == "none" => false,
+                    Some(v) if v == "all" => true,
+                    _ => return Err(parse("invalid zero_terms_query")),
+                };
                 let words = tokens(text);
                 if words.is_empty() {
-                    return Ok(filter(|_, _| false));
+                    return Ok(filter(move |_, _| match_empty));
                 }
                 if words.len() > 64 {
                     return Err(bad("too many search terms"));
@@ -242,6 +337,12 @@ impl<'a> Compiler<'a> {
                     Some("AND" | "and") => true,
                     Some("OR" | "or") | None => false,
                     _ => return Err(bad("unsupported match operator")),
+                };
+                // A single analyzed token is a term, with no optional clauses.
+                let minimum = if phrase || all || words.len() == 1 {
+                    words.len()
+                } else {
+                    minimum_should_match(value.get("minimum_should_match"), words.len())?.max(1)
                 };
                 let mut df = vec![0u64; words.len()];
                 let (mut n, mut length) = (0u64, 0usize);
@@ -276,11 +377,10 @@ impl<'a> Compiler<'a> {
                         return None;
                     }
                     let mut score = 0.;
+                    let mut matched = 0;
                     for (i, w) in words.iter().enumerate() {
                         let tf = terms.iter().filter(|t| *t == w).count() as u32;
-                        if tf == 0 && all {
-                            return None;
-                        }
+                        matched += usize::from(tf > 0);
                         score += bm25_score(
                             tf,
                             df[i],
@@ -290,28 +390,34 @@ impl<'a> Compiler<'a> {
                             &Bm25Params::default(),
                         );
                     }
-                    (score > 0. || phrase).then_some(score)
+                    (matched >= minimum || phrase).then_some(score)
                 }))
             }
             "term" | "terms" | "prefix" | "wildcard" => {
-                let wanted = if kind == "terms" {
+                let insensitive = value
+                    .get("case_insensitive")
+                    .map(|flag| {
+                        flag.as_bool()
+                            .ok_or_else(|| parse("case_insensitive must be boolean"))
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
+                let pattern =
+                    if matches!(kind, "wildcard" | "prefix") || (kind == "term" && insensitive) {
+                        let input = value
+                            .get("value")
+                            .or_else(|| value.get(kind))
+                            .unwrap_or(value);
+                        Some(term_pattern(kind, required(input)?, insensitive)?)
+                    } else {
+                        None
+                    };
+                let wanted = if pattern.is_some() {
+                    Vec::new()
+                } else if kind == "terms" {
                     array(value)?.clone()
                 } else {
                     vec![value.get("value").unwrap_or(value).clone()]
-                };
-                let pattern = if matches!(kind, "wildcard" | "prefix") {
-                    let s = required(&wanted[0])?;
-                    let pat = if kind == "prefix" {
-                        format!("^{}", regex::escape(s))
-                    } else {
-                        format!(
-                            "^{}$",
-                            regex::escape(s).replace(r"\*", ".*").replace(r"\?", ".")
-                        )
-                    };
-                    Some(Regex::new(&pat).map_err(|_| parse("invalid pattern"))?)
-                } else {
-                    None
                 };
                 Ok(filter(move |_, s| {
                     let v = &s[&field];

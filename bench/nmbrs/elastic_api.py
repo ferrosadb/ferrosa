@@ -40,6 +40,7 @@ def main():
     parser.add_argument("--strict", action="store_true")
     args = parser.parse_args()
     sys.path.insert(0, str(args.source.resolve() / "workloads/elasticsearch"))
+    import behavior
     import contract
 
     for key in node.PORTS:
@@ -52,6 +53,12 @@ def main():
         )
         try:
             server.start()
+            regressions = contract.replay(
+                args.nmbrs_bin,
+                node.PORTS["graph"],
+                behavior.REFERENCE,
+                behavior.project,
+            )
             failures = contract.replay(args.nmbrs_bin, node.PORTS["graph"])
         finally:
             server.stop()
@@ -67,7 +74,15 @@ def main():
             )
             matches[category].append(row["id"])
     args.report.write_text(
-        json.dumps({"matches": matches, "mismatches": failures}, indent=2) + "\n"
+        json.dumps(
+            {
+                "matches": matches,
+                "mismatches": failures,
+                "behavior_failures": regressions,
+            },
+            indent=2,
+        )
+        + "\n"
     )
     print(
         {key: len(value) for key, value in matches.items()}, len(failures), "mismatches"
@@ -76,7 +91,8 @@ def main():
     changed = differences(known, failures, args.strict)
     for op in sorted(changed):
         print(op, failures.get(op, "now matches, remove from elastic_gaps.txt"))
-    return int(bool(changed))
+    print("Behavior mismatches:", len(regressions), regressions)
+    return int(bool(changed or regressions))
 
 
 if __name__ == "__main__":

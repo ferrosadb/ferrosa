@@ -44,7 +44,7 @@ python3 -m venv target/nmbrs-venv
 . target/nmbrs-venv/bin/activate
 python -m pip install PyYAML==6.0.3
 git clone --no-checkout https://github.com/ferrosadb/nmbrs.git target/nmbrs-source
-git -C target/nmbrs-source checkout --detach dcd187744fa1d340898ffa3a44b5cd855a09c874
+git -C target/nmbrs-source checkout --detach 6843eb6b99e91c06c5db8f4b3af20f59655283fc
 (
   cd target/nmbrs-source
   RUSTFLAGS="-C force-frame-pointers=yes -C link-arg=-lz" cargo build --locked -p nmbrs --bin nmbrs
@@ -110,7 +110,7 @@ load runs separately from the PR gate.
 
 ## Elasticsearch v8 API inventory
 
-The [nmbrs fork](https://github.com/ferrosadb/nmbrs/tree/dcd187744fa1d340898ffa3a44b5cd855a09c874/workloads/elasticsearch)
+The [nmbrs fork](https://github.com/ferrosadb/nmbrs/tree/6843eb6b99e91c06c5db8f4b3af20f59655283fc/workloads/elasticsearch)
 pairs each operation in the [v8 OpenAPI document](https://www.elastic.co/docs/api/doc/elasticsearch/v8.json)
 with a concrete request. Its reference came from a single Elasticsearch
 8.19.0 node with security and ML disabled. The 540 operations span 422 paths.
@@ -140,6 +140,15 @@ operation IDs and mismatch reasons to the report. CI publishes it as
 cycles or a change to the [58 known gaps](elastic_gaps.txt). Use `--strict`
 to fail on every mismatch. After fixing a route, remove its ID from the gap
 list and rerun the workload. The separate 78-case suite below must stay green.
+
+### Query regressions
+
+The same runner replays [138 queries](https://github.com/ferrosadb/nmbrs/blob/6843eb6b99e91c06c5db8f4b3af20f59655283fc/workloads/elasticsearch/README.md#query-regressions)
+after 14 setup requests against a separate index. It compares each total,
+the complete set of hit IDs including duplicates, and individual scores for
+constant-score queries. A different tie order is allowed. Every regression
+must pass. The API gap list applies only to the 540-operation inventory.
+The CI artifact records differences under `behavior_failures`.
 
 ### Python client checks
 
