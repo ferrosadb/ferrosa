@@ -3937,6 +3937,7 @@ async fn run() -> Result<Option<String>, Box<dyn std::error::Error>> {
     let udf_executor = Arc::new(
         ferrosa_udf::UdfExecutor::new(udf_sandbox).expect("failed to initialize UDF executor"),
     );
+    ferrosa_cql::router::restore_function_components(&schema.snapshot(), &udf_executor);
     storage.set_time_series_wasm_aggregate_executor(Arc::new(
         ferrosa_cql::wasm_aggregate::UdfTimeSeriesAggregateExecutor::new(Arc::clone(&udf_executor)),
     ));

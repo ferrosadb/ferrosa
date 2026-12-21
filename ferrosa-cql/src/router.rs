@@ -19424,6 +19424,9 @@ async fn route_drop_type(
 
 /// Decode a hex-encoded string to bytes.
 fn hex_decode(hex: &str) -> Result<Vec<u8>, CqlError> {
+    if !hex.is_ascii() {
+        return Err(CqlError::Invalid("non-ASCII hex body".into()));
+    }
     // Strip optional 0x / 0X prefix.
     let hex = hex
         .strip_prefix("0x")
@@ -19545,21 +19548,37 @@ async fn load_function_body(body: &FunctionBodySource) -> Result<(Vec<u8>, Strin
     }
 }
 
+/// Rebuild the process-local executor from persisted components before serving CQL.
+/// Both languages store hex Wasm. Never re-fetch a URL or re-run asc at startup.
+pub fn restore_function_components(
+    snapshot: &ferrosa_schema::SchemaSnapshot,
+    executor: &ferrosa_udf::UdfExecutor,
+) {
+    for f in snapshot.functions.values() {
+        if !matches!(f.language.as_str(), "wasm" | "assemblyscript") {
+            continue;
+        }
+        let result = hex_decode(&f.body).and_then(|bytes| {
+            compile_function_component(executor, &f.keyspace, &f.name, &f.arg_types, &bytes)
+        });
+        if let Err(error) = result {
+            tracing::warn!(keyspace = %f.keyspace, function = %f.name, %error,
+                "failed to restore UDF component");
+        }
+    }
+}
+
 fn compile_function_component(
-    state: &SessionCore,
+    executor: &ferrosa_udf::UdfExecutor,
     keyspace: &str,
     name: &str,
     arg_types: &[ferrosa_common::CqlType],
     wasm_bytes: &[u8],
 ) -> Result<(), CqlError> {
     if ferrosa_udf::UdfExecutor::wasm_declares_streaming_aggregate_abi(wasm_bytes) {
-        state
-            .udf_executor
-            .compile_streaming_aggregate(keyspace, name, arg_types, wasm_bytes)
+        executor.compile_streaming_aggregate(keyspace, name, arg_types, wasm_bytes)
     } else {
-        state
-            .udf_executor
-            .compile(keyspace, name, arg_types, wasm_bytes)
+        executor.compile(keyspace, name, arg_types, wasm_bytes)
     }
     .map_err(CqlError::from)
 }
@@ -19673,7 +19692,13 @@ async fn route_create_function(
     let ddl_guard = settled_ddl_path(&state.ddl_path).await?;
     let ddl = &*ddl_guard;
     if !matches!(ddl, DdlPath::Direct { .. }) {
-        compile_function_component(state, &ks, &name, &func_meta.arg_types, &wasm_bytes)?;
+        compile_function_component(
+            &state.udf_executor,
+            &ks,
+            &name,
+            &func_meta.arg_types,
+            &wasm_bytes,
+        )?;
     }
     match ddl {
         DdlPath::Direct { .. } => {
@@ -19705,7 +19730,7 @@ async fn route_create_function(
                 // metadata. Both persisted operations remain in this same job
                 // if the awaiting request is dropped.
                 compile_function_component(
-                    core,
+                    &core.udf_executor,
                     &func_meta.keyspace,
                     &func_meta.name,
                     &func_meta.arg_types,
@@ -30427,6 +30452,15 @@ mod tests {
         assert_eq!(func.return_type, CqlType::Int);
         assert!(func.called_on_null);
         assert_eq!(func.language, "wasm");
+
+        let fresh = ferrosa_udf::UdfExecutor::new(Default::default()).unwrap();
+        restore_function_components(&state.schema.snapshot(), &fresh);
+        assert_eq!(
+            fresh
+                .get_kind("udf_ks", "my_func", &[CqlType::Int])
+                .unwrap(),
+            ferrosa_udf::FunctionKind::Scalar
+        );
     }
 
     /// CREATE FUNCTION ... LANGUAGE assemblyscript compiles the inline source to a
@@ -30479,17 +30513,21 @@ mod tests {
             .expect("asc function registered in schema");
         assert_eq!(func.language, "assemblyscript");
 
-        let out = state
-            .udf_executor
-            .call(
-                "udf_as",
-                "addi",
-                vec![CqlValue::Int(2), CqlValue::Int(3)],
-                &[CqlType::Int, CqlType::Int],
-                &CqlType::Int,
-            )
-            .expect("invoke compiled asc UDF");
-        assert_eq!(out, CqlValue::Int(5));
+        // A restarted node has only the persisted schema and an empty executor.
+        let fresh = ferrosa_udf::UdfExecutor::new(Default::default()).unwrap();
+        restore_function_components(&state.schema.snapshot(), &fresh);
+        for executor in [state.udf_executor.as_ref(), &fresh] {
+            let out = executor
+                .call(
+                    "udf_as",
+                    "addi",
+                    vec![CqlValue::Int(2), CqlValue::Int(3)],
+                    &[CqlType::Int, CqlType::Int],
+                    &CqlType::Int,
+                )
+                .expect("invoke compiled asc UDF");
+            assert_eq!(out, CqlValue::Int(5));
+        }
     }
 
     #[tokio::test]
@@ -30528,6 +30566,15 @@ mod tests {
         assert_eq!(
             state
                 .udf_executor
+                .get_kind("udf_agg_ks", "stddev", &[CqlType::Double])
+                .unwrap(),
+            ferrosa_udf::FunctionKind::Aggregate
+        );
+
+        let fresh = ferrosa_udf::UdfExecutor::new(Default::default()).unwrap();
+        restore_function_components(&state.schema.snapshot(), &fresh);
+        assert_eq!(
+            fresh
                 .get_kind("udf_agg_ks", "stddev", &[CqlType::Double])
                 .unwrap(),
             ferrosa_udf::FunctionKind::Aggregate
