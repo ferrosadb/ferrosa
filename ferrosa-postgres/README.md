@@ -51,6 +51,11 @@ even when the server has room for another input batch. The staging file is
 temporary transaction state. Recovery after commit is a separate
 [storage responsibility](../ferrosa-storage/README.md).
 
+Standalone SQL commits record their WAL segment and offset after appending.
+If a sync is running, concurrent writers can share the next flush. A lone
+writer starts immediately. Each commit waits for its own durable offset before
+applying rows or reporting success. Cluster transactions still use Accord.
+
 For a trigger fired by the load, cross into the [procedural language
 host](../ferrosa-plpgsql/README.md). Its SQL runs in the caller’s transaction.
 
@@ -88,6 +93,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
+Simple queries pass one parsed statement through authorization and execution.
+A serialization retry parses a fresh statement for the new attempt.
+
 ## COPY staging
 
 COPY decodes plain text directly into SQL literals in reusable frame storage.
@@ -95,6 +103,12 @@ Row boundaries select borrowed slices for INSERT. The decoder releases frame
 owners after staging each batch of input. CSV, escapes and split rows still use
 the stateful parser. A plain INSERT encodes its partition key once for writer
 ownership, duplicate checks and the storage mutation.
+
+Autocommit COPY and local read-committed transactions retain the original
+mutations within the staging budget. Commit can replay those rows without
+decoding them. If the budget fills, staging writes the buffered rows to disk
+in order and streams subsequent rows to the same file. Reading pending writes
+inside an open transaction still materializes the write set.
 
 Point reads use a persistent set. Each local commit builds one immutable hash
 set of write keys shared by its reservation and the snapshot's read dependencies.
