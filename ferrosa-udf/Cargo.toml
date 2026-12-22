@@ -48,7 +48,7 @@ uuid = { version = "1", features = ["v4"] }
 bumpalo = { version = "3", features = ["collections"] }
 # Inline AssemblyScript->WASM compiler (feature `asc-udf`): runs the asc+binaryen
 # JS toolchain in QuickJS with a wasmtime-backed `WebAssembly` shim.
-rquickjs = { version = "0.9", features = [
+rquickjs = { version = "0.15", features = [
     "loader",
     "array-buffer",
     "futures",

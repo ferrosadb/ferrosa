@@ -55,8 +55,7 @@ use std::sync::OnceLock;
 
 use rquickjs::function::{Args, Rest};
 use rquickjs::{
-    async_with, AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Function, Object, Persistent,
-    Value,
+    AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Function, Object, Persistent, Value,
 };
 use wasmtime::{
     AsContextMut, Caller, Engine, Func, Instance, Linker, Memory, Module as WtModule, Ref, Store,
@@ -173,36 +172,47 @@ fn compiler_main(bundle: String, jobs: Receiver<Job>, init: Sender<Result<(), St
 
         // One-time init: install the wasmtime-backed `WebAssembly`, evaluate the
         // bundle (binaryen ctors run here), and confirm __ascCompile is defined.
-        let init_result: Result<(), String> = async_with!(ctx => |ctx| {
-            let log = Function::new(ctx.clone(), |msg: String| {
-                if std::env::var_os("ASC_TRACE").is_some() {
-                    eprintln!("[asc-js] {msg}");
+        let init_result: Result<(), String> = match ctx
+            .async_with(async |ctx| {
+                let log = Function::new(ctx.clone(), |msg: String| {
+                    if std::env::var_os("ASC_TRACE").is_some() {
+                        eprintln!("[asc-js] {msg}");
+                    }
+                    tracing::trace!(target: "ferrosa_udf::asc", "{msg}");
+                })
+                .map_err(|e| format!("install __log: {e}"))?;
+                ctx.globals()
+                    .set("__log", log)
+                    .map_err(|e| format!("set __log: {e}"))?;
+                ctx.eval::<(), _>(PRELUDE)
+                    .catch(&ctx)
+                    .map_err(|e| format!("prelude: {e}"))?;
+                install_webassembly(&ctx, engine.clone());
+
+                let module =
+                    rquickjs::Module::evaluate(ctx.clone(), "asc_bundle", bundle.as_bytes())
+                        .catch(&ctx)
+                        .map_err(|e| format!("evaluating asc bundle: {e}"))?;
+                module
+                    .into_future::<()>()
+                    .await
+                    .catch(&ctx)
+                    .map_err(|e| format!("asc bundle init (top-level await): {e}"))?;
+
+                let defined: bool = ctx
+                    .eval("typeof globalThis.__ascCompile === 'function'")
+                    .unwrap_or(false);
+                if !defined {
+                    return Err("asc bundle did not define globalThis.__ascCompile".to_string());
                 }
-                tracing::trace!(target: "ferrosa_udf::asc", "{msg}");
+                Ok(())
             })
-            .map_err(|e| format!("install __log: {e}"))?;
-            ctx.globals().set("__log", log).map_err(|e| format!("set __log: {e}"))?;
-            ctx.eval::<(), _>(PRELUDE).catch(&ctx).map_err(|e| format!("prelude: {e}"))?;
-            install_webassembly(&ctx, engine.clone());
-
-            let module = rquickjs::Module::evaluate(ctx.clone(), "asc_bundle", bundle.as_bytes())
-                .catch(&ctx)
-                .map_err(|e| format!("evaluating asc bundle: {e}"))?;
-            module
-                .into_future::<()>()
-                .await
-                .catch(&ctx)
-                .map_err(|e| format!("asc bundle init (top-level await): {e}"))?;
-
-            let defined: bool = ctx
-                .eval("typeof globalThis.__ascCompile === 'function'")
-                .unwrap_or(false);
-            if !defined {
-                return Err("asc bundle did not define globalThis.__ascCompile".to_string());
-            }
-            Ok(())
-        })
-        .await;
+            .await
+        {
+            Ok(result) => result,
+            // A queued job that threw while the bundle ran its top-level await.
+            Err(error) => Err(format!("quickjs job: {error}")),
+        };
 
         if let Err(e) = init_result {
             let _ = init.send(Err(e));
@@ -224,24 +234,33 @@ fn compiler_main(bundle: String, jobs: Receiver<Job>, init: Sender<Result<(), St
 /// Run one compile against the already-initialised QuickJS context.
 async fn compile_one(ctx: &AsyncContext, source: &str) -> Result<Vec<u8>, String> {
     let source = source.to_string();
-    async_with!(ctx => |ctx| {
-        let compile: Function = ctx
-            .globals()
-            .get("__ascCompile")
-            .map_err(|e| format!("__ascCompile missing: {e}"))?;
-        let promise: rquickjs::Promise = compile
-            .call((source,))
-            .map_err(|e| format!("invoking __ascCompile: {e}"))?;
-        match promise.into_future::<Value>().await.catch(&ctx) {
-            Ok(v) => {
-                let ta = rquickjs::TypedArray::<u8>::from_value(v)
-                    .map_err(|e| format!("compile result was not a Uint8Array: {e}"))?;
-                Ok(ta.as_bytes().unwrap_or(&[]).to_vec())
+    match ctx
+        .async_with(async |ctx| {
+            let compile: Function = ctx
+                .globals()
+                .get("__ascCompile")
+                .map_err(|e| format!("__ascCompile missing: {e}"))?;
+            let promise: rquickjs::Promise = compile
+                .call((source,))
+                .map_err(|e| format!("invoking __ascCompile: {e}"))?;
+            match promise.into_future::<Value>().await.catch(&ctx) {
+                Ok(v) => {
+                    let ta = rquickjs::TypedArray::<u8>::from_value(v)
+                        .map_err(|e| format!("compile result was not a Uint8Array: {e}"))?;
+                    // SAFETY: the bytes are copied out with `to_vec` before any
+                    // JavaScript runs again, so the borrowed slice cannot be
+                    // invalidated or detached while it is alive.
+                    Ok(unsafe { ta.as_bytes().unwrap_or(&[]).to_vec() })
+                }
+                Err(e) => Err(format!("{e}")),
             }
-            Err(e) => Err(format!("{e}")),
-        }
-    })
-    .await
+        })
+        .await
+    {
+        Ok(result) => result,
+        // A queued job that threw while the compiler promise was awaited.
+        Err(error) => Err(format!("quickjs job: {error}")),
+    }
 }
 
 // ===========================================================================
@@ -435,13 +454,16 @@ fn bigint_from_i64<'js>(ctx: &Ctx<'js>, n: i64) -> rquickjs::Result<Value<'js>> 
 fn external_array_buffer<'js>(ctx: &Ctx<'js>, ptr: *mut u8, len: usize) -> Value<'js> {
     // SAFETY: `ptr`/`len` describe the wasmtime linear memory of a live `Store`, and the caller
     // builds this buffer inside a host closure that borrows that store, so the memory outlives the
-    // `Value`. A null free callback means QuickJS takes no ownership and will never free memory it
-    // does not own, and `false` leaves the buffer non-shared.
+    // `Value`. A zero `max_len` makes it a regular fixed-length ArrayBuffer (a non-zero one would
+    // make it resizable, which requires a realloc callback); the null realloc callback means
+    // QuickJS takes no ownership and will never free memory it does not own, and `false` leaves
+    // the buffer non-shared.
     let raw = unsafe {
         rquickjs::qjs::JS_NewArrayBuffer(
             ctx.as_raw().as_ptr(),
             ptr,
             len as _,
+            0,
             None,
             std::ptr::null_mut(),
             false,
@@ -510,7 +532,11 @@ fn install_webassembly<'js>(ctx: &Ctx<'js>, engine: Engine) {
     wa.set(
         "validate",
         Function::new(ctx.clone(), move |bytes: rquickjs::TypedArray<'js, u8>| {
-            WtModule::new(&eng_v, bytes.as_bytes().unwrap_or(&[])).is_ok()
+            // SAFETY: `bytes` is the `Uint8Array` the engine just passed to this host
+            // function. No JavaScript runs while the slice is borrowed, and it is
+            // consumed by `WtModule::new` before this closure returns.
+            let bytes = unsafe { bytes.as_bytes().unwrap_or(&[]) };
+            WtModule::new(&eng_v, bytes).is_ok()
         })
         .unwrap(),
     )
@@ -523,12 +549,10 @@ fn install_webassembly<'js>(ctx: &Ctx<'js>, engine: Engine) {
         Function::new(
             ctx.clone(),
             move |cx: Ctx<'js>, bytes: rquickjs::TypedArray<'js, u8>, imports: Object<'js>| {
-                instantiate(
-                    &cx,
-                    &eng_i,
-                    bytes.as_bytes().unwrap_or(&[]).to_vec(),
-                    imports,
-                )
+                // SAFETY: the bytes are copied out before any JavaScript runs again, so
+                // the borrowed slice cannot be invalidated or detached while it is alive.
+                let wasm = unsafe { bytes.as_bytes().unwrap_or(&[]).to_vec() };
+                instantiate(&cx, &eng_i, wasm, imports)
             },
         )
         .unwrap(),
