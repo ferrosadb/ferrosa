@@ -69,6 +69,7 @@ async-trait = "0.1"
 indexmap = "2"
 
 [features]
+pg-recovery-test = []
 # Opt-in gate for tests that require external infrastructure (a real
 # PostgreSQL container via podman/docker). Default `cargo test` does NOT
 # enable this, so the differential oracle compiles to nothing and needs no

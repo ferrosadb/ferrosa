@@ -105,6 +105,10 @@ impl ModeController {
 
 #[async_trait::async_trait]
 impl crate::ddl_path::DdlRelay for ModeController {
+    fn has_remote_groups(&self) -> bool {
+        !self.cross_dc_registry().is_empty()
+    }
+
     async fn relay_committed_ddl(&self, op: &DdlOperation, cl: ConsistencyLevel) -> CrossDcOutcome {
         self.relay_ddl(op, cl).await
     }

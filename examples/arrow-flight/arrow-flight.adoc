@@ -15,7 +15,7 @@ NOTE: The Flight endpoint is built behind the `flight` cargo feature and listens
 
 [source,sql]
 ----
-include::schema.cql[]
+include::schema.cql[lines=15..-1]
 ----
 
 == Authentication
@@ -60,7 +60,7 @@ For *streaming* changes rather than point-in-time reads, use CQL `SUBSCRIBE` via
 
 [source,python]
 ----
-include::flight_demo.py[lines=39..72]
+include::flight_demo.py[lines=36..-1]
 ----
 
 Running it against the seeded `schema.cql` prints the three sensor rows read back over Arrow:
@@ -71,4 +71,9 @@ Running it against the seeded `schema.cql` prints the three sensor rows read bac
 [flight] read 3 rows over Arrow Flight
 ----
 
-NOTE: Wiring `flight_demo.py` into CI (a job that boots a `flight`-enabled server and runs it, alongside the existing "Example CQL Scripts" job which already runs `schema.cql`) is tracked in forge `t_0c1f92ee`.
+Use a login role with `SELECT` on `flight_demo`. On a fresh table, this command checks the row count.
+
+[source,shell]
+----
+python flight_demo.py --user "$FLIGHT_USER" --password "$FLIGHT_PASSWORD" --expect-rows 3
+----

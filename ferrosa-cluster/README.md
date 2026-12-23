@@ -91,6 +91,14 @@ positions, two peers can decode identical bytes under different names.
 
 [Cargo manifest](Cargo.toml) · [Source](src/)
 
+## Transactional CREATE recovery
+
+For transactional CREATE, Raft fences cancellation against delivery. A sealed record binds
+the original Accord ID, timestamp, dependencies, replica assignments and mutations. Recovery
+requires every schema member and the original write participants. An unavailable participant
+can keep the table private. Legacy reservations without a recovery record require
+inspection.
+
 ---
 
 Previous · [Why a row needs two keys](../ferrosa-common/README.md)

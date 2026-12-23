@@ -55,6 +55,7 @@ def main() -> int:
     ap.add_argument("--password", default="cassandra")
     ap.add_argument("--keyspace", default="flight_demo")
     ap.add_argument("--table", default="sensor_readings")
+    ap.add_argument("--expect-rows", type=int)
     args = ap.parse_args()
 
     client = flight.FlightClient(args.flight)
@@ -76,6 +77,8 @@ def main() -> int:
         for row in table.to_pylist():
             print(f"[flight] row: {row}")
     print(f"[flight] read {total} rows over Arrow Flight")
+    if args.expect_rows is not None and total != args.expect_rows:
+        raise SystemExit(f"expected {args.expect_rows} rows, received {total}")
     return 0
 
 

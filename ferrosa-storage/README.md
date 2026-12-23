@@ -106,6 +106,11 @@ during admission. A cache miss falls back to the published SSTable.
 
 [Cargo manifest](Cargo.toml) · [Source](src/)
 
+## Transactional CREATE recovery
+
+The optional private CREATE journal binds the Accord identity before ordering and seals the
+bounded recovery record before replica apply. Ordinary writes use the existing commit path.
+
 ---
 
 Previous · [Peer traffic and timeouts](../ferrosa-net/README.md)

@@ -55,6 +55,12 @@ replica.
 
 [Cargo manifest](Cargo.toml) · [Source](src/)
 
+## Transactional CREATE recovery
+
+A peer advertises `CAP_CREATE_RECOVERY` when it understands the private CREATE decision
+records. A mixed group without this capability rejects transactional CREATE before reserving
+the table.
+
 ---
 
 Previous · [When two replies suffice](../ferrosa-cluster/README.md)

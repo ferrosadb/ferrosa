@@ -10,9 +10,7 @@
 
 A paper-search engine where *one corpus of papers* is queried five different
 ways -- keyword, meaning, fuzzy author name, trending, and influence -- and the
-results are fused into a single ranked list. In Cassandra you would run five
-systems (a search engine, a vector DB, a fuzzy matcher, a time-series store, and
-a graph DB) and ETL between them. In Ferrosa it is one keyspace.
+results are fused into a single ranked list. All five queries use one keyspace.
 
 NOTE: This tutorial uses the same 3-node Docker cluster as the others. If you
 haven't set one up, start with the link:cluster-setup.html[3-Node Cluster Setup]
@@ -31,7 +29,7 @@ can't:
 | *Meaning* (vector ANN) | "papers _about_ efficient similarity search, even with no shared words" | `vector<float, 768>` + `ORDER BY ... ANN OF`
 | *Fuzzy name* (phonetic) | "the author I remember as _Jon Smyth_" | phonetic index + `SOUNDS LIKE`
 | *Trending* (RRD) | "what's being cited a lot _lately_" | `consolidation.*` rollups
-| *Influence* (graph) | "the most-cited, central papers" | `graph.*` edges + Cypher
+| *Influence* (graph) | "the most-cited, central papers" | `graph.*` edges and Cypher® queries
 |===
 
 The payoff at the end fuses the three retrieval lenses and re-ranks with the two
@@ -100,7 +98,7 @@ SELECT author_id, name, affiliation FROM author
 
 `SOUNDS LIKE` matches on a Double-Metaphone code, so the misspelled `Jon Smyth`
 finds the stored `John Smith`. Useful when a name is half-remembered or
-transliterated. Cassandra has no phonetic matching at all.
+transliterated.
 
 == Lens 4 -- Trending (RRD consolidation)
 
@@ -123,7 +121,8 @@ look at recent velocity -- papers 3 (Accord) and 8 (Scalar Quantization) are
 accelerating, paper 1 (Paxos) is flat. That recency signal is the kind of thing
 a pure relevance search misses.
 
-== Lens 5 -- Influence (property graph, Cypher)
+[[_lens_5influence_property_graph_cypher]]
+== Lens 5 -- Influence (Graph)
 
 The `paper`, `author`, `authored`, and `cites` tables were created with
 `graph.*` extensions, so the *same data* is a property graph. Centrality --

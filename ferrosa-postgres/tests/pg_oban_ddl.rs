@@ -428,19 +428,24 @@ async fn extended_pipeline_ddl_is_applied_at_sync() {
     assert!(table_exists(&fx, "piped"));
 }
 
-/// DML inside the block runs against the COMMITTED schema: a table created earlier in the
-/// same block does not exist for it yet. That is refused loudly, never written somewhere.
+/// Only the creating transaction can read and write the private table.
 #[tokio::test]
-async fn dml_against_a_table_created_in_the_same_block_is_refused() {
+async fn same_block_dml_stays_private_and_rolls_back_with_the_table() {
     let fx = start().await;
     let c = &fx.client;
-    c.batch_execute("BEGIN").await.unwrap();
-    c.batch_execute("CREATE TABLE not_yet (id int PRIMARY KEY)")
+    let other = connect(fx.port).await;
+    c.batch_execute("BEGIN; CREATE TABLE not_yet (id int PRIMARY KEY)")
         .await
         .unwrap();
-    let error = code(c.batch_execute("INSERT INTO not_yet (id) VALUES (1)").await);
-    assert_eq!(error, "42P01");
+    let insert = "INSERT INTO not_yet (id) VALUES (1)";
+    c.batch_execute(insert).await.unwrap();
+    let select = "SELECT id FROM not_yet";
+    assert_eq!(rows(c, select).await, vec![vec![Some("1".to_string())]]);
+    assert_eq!(code(other.batch_execute(insert).await), "42P01");
+    assert_eq!(code(other.batch_execute(select).await), "42P01");
     c.batch_execute("ROLLBACK").await.unwrap();
+    assert_eq!(code(c.batch_execute(select).await), "42P01");
+    assert_eq!(code(other.batch_execute(select).await), "42P01");
 }
 
 // ---------------------------------------------------------------------------

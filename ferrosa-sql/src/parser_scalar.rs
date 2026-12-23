@@ -107,6 +107,24 @@ impl Parser {
         let left = self.scalar_concat()?;
         if let Some(op) = self.peek_cmp_op() {
             self.next();
+            // ALL is the three-valued negation of ANY with the inverse
+            // comparison. This also preserves TRUE for an empty subquery.
+            if self.peek_word("ALL") {
+                self.next();
+                let inverse = match op {
+                    CmpOp::Eq => CmpOp::Ne,
+                    CmpOp::Ne => CmpOp::Eq,
+                    CmpOp::Lt => CmpOp::Ge,
+                    CmpOp::Le => CmpOp::Gt,
+                    CmpOp::Gt => CmpOp::Le,
+                    CmpOp::Ge => CmpOp::Lt,
+                };
+                let query = self.parenthesised_select()?;
+                return Ok(ScalarExpr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(any_of_subquery(left, inverse, query)),
+                });
+            }
             if self.peek_word("ANY") || self.peek_word("SOME") {
                 self.next();
                 // `op ANY (SELECT …)` compares against the subquery's rows.
@@ -144,7 +162,16 @@ impl Parser {
         }
         if self.peek_word("LIKE") {
             self.next();
-            let predicate = binary(BinOp::Like, left, self.scalar_concat()?);
+            let pattern = self.scalar_concat()?;
+            let predicate = if self.peek_word("ESCAPE") {
+                self.next();
+                ScalarExpr::Func {
+                    name: "\0like_escape_match".into(),
+                    args: vec![left, pattern, self.scalar_concat()?],
+                }
+            } else {
+                binary(BinOp::Like, left, pattern)
+            };
             return Ok(if negated {
                 ScalarExpr::Unary {
                     op: UnaryOp::Not,
@@ -180,6 +207,10 @@ impl Parser {
         }
         if self.peek_word("BETWEEN") {
             self.next();
+            let symmetric = self.peek_word("SYMMETRIC");
+            if symmetric || self.peek_word("ASYMMETRIC") {
+                self.next();
+            }
             let low = self.scalar_concat()?;
             self.expect(&Tok::And, "AND")?;
             let high = self.scalar_concat()?;
@@ -187,6 +218,7 @@ impl Parser {
                 expr: Box::new(left),
                 low: Box::new(low),
                 high: Box::new(high),
+                symmetric,
                 negated,
             });
         }
@@ -292,6 +324,15 @@ impl Parser {
     }
 
     fn scalar_unary(&mut self) -> Result<ScalarExpr, ParseError> {
+        if matches!(self.peek(), Some(Tok::Plus))
+            && matches!(
+                self.toks.get(self.pos + 1),
+                Some(Tok::Int(_) | Tok::Float(_))
+            )
+            && !matches!(self.toks.get(self.pos + 2), Some(Tok::Cast))
+        {
+            self.next();
+        }
         if matches!(self.peek(), Some(Tok::Minus)) {
             self.next();
             let expr = self.nested(Self::scalar_unary)?;
@@ -391,6 +432,40 @@ impl Parser {
         Ok(stmt)
     }
 
+    fn scalar_trim(&mut self) -> Result<ScalarExpr, ParseError> {
+        self.next();
+        self.expect(&Tok::LParen, "(")?;
+        let name = if self.peek_word("LEADING") {
+            self.next();
+            "ltrim"
+        } else if self.peek_word("TRAILING") {
+            self.next();
+            "rtrim"
+        } else {
+            if self.peek_word("BOTH") {
+                self.next();
+            }
+            "btrim"
+        };
+        let args = if self.eat(&Tok::From) {
+            vec![self.parse_scalar_expr()?]
+        } else {
+            let first = self.parse_scalar_expr()?;
+            if self.eat(&Tok::From) {
+                vec![self.parse_scalar_expr()?, first]
+            } else if self.eat(&Tok::Comma) {
+                vec![first, self.parse_scalar_expr()?]
+            } else {
+                vec![first]
+            }
+        };
+        self.expect(&Tok::RParen, ")")?;
+        Ok(ScalarExpr::Func {
+            name: name.into(),
+            args,
+        })
+    }
+
     /// A primary that starts with a word: keyword forms, a typed literal, a
     /// function or aggregate call, or a (possibly qualified) column.
     fn scalar_word(&mut self) -> Result<ScalarExpr, ParseError> {
@@ -405,6 +480,9 @@ impl Parser {
                         query: Box::new(self.parenthesised_select()?),
                         negated: false,
                     });
+                }
+                "TRIM" if matches!(self.toks.get(self.pos + 1), Some(Tok::LParen)) => {
+                    return self.scalar_trim()
                 }
                 "ARRAY" => return self.scalar_array(),
                 "CAST" if matches!(self.toks.get(self.pos + 1), Some(Tok::LParen)) => {

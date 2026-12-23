@@ -1,0 +1,1 @@
+{"mappings":{"properties":{"id":{"type":"integer"},"station":{"type":"keyword"},"temperature":{"type":"integer"}}}}

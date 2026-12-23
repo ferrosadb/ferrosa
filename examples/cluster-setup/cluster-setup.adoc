@@ -192,7 +192,7 @@ Type (or paste) each command at the `cqlsh>` prompt:
 
 [source,sql]
 ----
-include::setup.cql[]
+include::setup.cql[lines=15..-1]
 ----
 
 You should see your row:
