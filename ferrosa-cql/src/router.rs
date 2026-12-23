@@ -929,6 +929,22 @@ fn ranked_limit(
         })
 }
 
+// Estimate the next replica page from the last reconciled payload. Bound
+// both the number of rows and the working set for wide vector columns.
+fn ann_next_page_rows(rows: usize, bytes: usize) -> usize {
+    let avg = bytes.div_ceil(rows.max(1)).max(1);
+    ((4 * 1024 * 1024) / avg).clamp(1, 1024)
+}
+
+#[test]
+fn ann_pages_adapt_to_payload_instead_of_top_k() {
+    assert_eq!(ann_next_page_rows(128, 128 * 4096), 1024);
+    assert_eq!(ann_next_page_rows(128, 128 * 8192), 512);
+    assert_eq!(ann_next_page_rows(128, 128 * 1024 * 1024), 4);
+    assert_eq!(ann_next_page_rows(1, 0), 1024);
+    assert_eq!(ann_next_page_rows(1, usize::MAX), 1);
+}
+
 // Stable page-wise top-k. A pruning step may discard a row only after
 // comparing its distance. Equal scores retain the original clustering order.
 async fn ranked_partition(
@@ -944,7 +960,7 @@ async fn ranked_partition(
         .ok_or_else(|| CqlError::Invalid("expected ANN ordering".into()))?;
     let mut best = Vec::new();
     let mut after: Option<Vec<u8>> = None;
-    let width = limit.max(128);
+    let mut width = 128;
     loop {
         let page = match &after {
             None => {
@@ -1002,6 +1018,20 @@ async fn ranked_partition(
         if partition.rows.len() < width {
             break;
         }
+        let bytes = partition
+            .rows
+            .iter()
+            .map(|row| {
+                row.clustering.len()
+                    + 64
+                    + row
+                        .cells
+                        .iter()
+                        .map(|(_, cell)| 32 + cell.value.as_ref().map_or(0, |v| v.len()))
+                        .sum::<usize>()
+            })
+            .sum();
+        width = ann_next_page_rows(partition.rows.len(), bytes);
         tokio::task::yield_now().await;
     }
     Ok(best)

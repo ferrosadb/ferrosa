@@ -145,17 +145,21 @@ readers retain immutable partition snapshots.
 
 ## Scoped vector reads
 
-A table can retain up to 64 MiB of estimated vector and key data for
-row-addressable partition searches. The first search builds positions from
-reconciled pages. Warm reads rank those vectors and batch-read the winning
-keys. Ordinary writes queue only the changed clustering keys in matching
-cached partitions. The next read reconciles those rows in a batch and edits
-their vector slots in clustering order. Writers share a publication lock
-until notification completes. Readers validate after fetching winners.
+The first eligible search streams visible rows into a disposable, compressed
+projection of clustering keys and vectors. The shared SSTable resident cache
+admits individual pages. An evicted page can be reloaded from the anonymous
+file without reading the base partition again. Searches pin one page at a
+time and batch-read the winning keys. There is no partition byte cutoff.
+
+Writes queue changed keys only for the affected partitions. Reads reconcile
+those keys with the table and merge the sorted changes during scoring.
+The delta folds into a fresh compressed stream at 256 KiB. Writers share a
+publication lock until notification completes. Readers validate after fetching
+winners.
 
 A new table view or table deletion invalidates the mapping. Partition and
-range deletions invalidate only the affected partition. The cache holds at
-most 256 scopes per table. More than 1,024 pending keys or 256 KiB of
-estimated pending keys in one scope forces a rebuild of that scope.
-Expiring vectors, flushing memtables and oversized scopes fall back to
-ordinary reads. No row payloads or SSTable readers are pinned by the cache.
+range deletions invalidate only the affected partition. Each table tracks
+up to 256 scopes. Over 1,024 queued keys or 256 KiB of queued key metadata
+forces a rebuild of the affected scope. Expiring vectors and flushing
+memtables use ordinary reads. The projections hold no full row payloads or
+SSTable readers and are rebuilt after a restart.

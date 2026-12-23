@@ -103,33 +103,6 @@ impl VectorMemtableIndex {
         inner.scopes.push(scope);
     }
 
-    /// Only for the row-addressable cache, where positions are consecutive
-    /// slots and every entry belongs to the same partition.
-    pub(crate) fn edit_dense_slot(
-        &self,
-        slot: usize,
-        present: bool,
-        value: Option<Arc<[f32]>>,
-        scope: &Arc<[u8]>,
-    ) {
-        let mut inner = self.inner.write();
-        match (present, value) {
-            (true, Some(v)) => inner.vectors[slot] = v,
-            (false, Some(v)) => {
-                let pos = RowPosition::new(inner.positions.len() as u64);
-                inner.positions.push(pos);
-                inner.scopes.push(Some(scope.clone()));
-                inner.vectors.insert(slot, v);
-            }
-            (true, None) => {
-                inner.vectors.remove(slot);
-                inner.positions.pop();
-                inner.scopes.pop();
-            }
-            (false, None) => {}
-        }
-    }
-
     /// Search for the `k` nearest vectors to `query`.
     ///
     /// `ef_search` is accepted for API compatibility but ignored in this

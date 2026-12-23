@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+tempfile = "3"
 arc-swap = "1.7"
 # CRC32C (Castagnoli) for the fnf framing layer (ADR-022). BTI keeps CRC32
 # (IEEE) through `crc32fast`, which is what Cassandra writes.
@@ -74,7 +75,6 @@ criterion = "0.5"
 ferrosa-common = { path = "../ferrosa-common", features = ["test-generators"] }
 proptest = "1"
 sha2.workspace = true
-tempfile = "3"
 # Only the mapped_index_inline bench: a spawn_blocking round trip from a tokio worker.
 tokio = { version = "1", features = ["rt-multi-thread"] }
 

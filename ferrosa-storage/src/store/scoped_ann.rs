@@ -1,18 +1,17 @@
 //! Row-addressable scoped vector indexes. Generation-local vector offsets
 //! cannot be treated as clustering keys. Build the key map and the vector
 //! positions together from the reconciled, visible row stream.
-use super::{FlushTarget, StoreView, TableStore, VectorMemtableIndex};
+use super::{FlushTarget, StoreView, TableStore};
 use ferrosa_common::{key::DecoratedKey, Error, Result};
-use ferrosa_index::vector::RowPosition;
+use ferrosa_sstable::projection::Projection;
 use ferrosa_sstable::types::Partition;
 use std::sync::{Arc, Weak};
 
-const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const PAGE: usize = 1024;
 
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // Bound queued key memory and work under a sustained write burst.
 const MAX_PENDING_BYTES: usize = 256 * 1024;
@@ -32,8 +31,7 @@ pub(super) struct Scope {
     key: Arc<[u8]>,
     rows: RwLock<Rows>,
     changes: Mutex<Changes>,
-    // Zero while a cold builder is filling the first pages.
-    bytes: AtomicUsize,
+    ready: AtomicBool,
 }
 
 impl Scope {
@@ -71,20 +69,63 @@ impl Scope {
                 return Ok(false);
             }
         }
-        self.bytes.store(rows.bytes, Ordering::Release);
-        drop(rows);
-        store.trim_row_indexes();
+        if rows.pending >= BLOCK {
+            if let Err(error) = rows.compact(&order) {
+                self.changes.lock().stale = true;
+                return Err(error);
+            }
+        }
         Ok(true)
     }
 }
 
+// Each record is [key length LE][key][dims little-endian floats]. It never
+// straddles a page. The scanner borrows both fields from one cache pin.
+const BLOCK: usize = 256 * 1024;
+struct Encoder {
+    index: Projection,
+    buffer: Vec<u8>,
+}
+
+impl Encoder {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            index: Projection::new()?,
+            buffer: Vec::new(),
+        })
+    }
+
+    fn record(&mut self, key: &[u8], bytes: &[u8]) -> Result<()> {
+        if self.buffer.len() + 4 + key.len() + bytes.len() > BLOCK {
+            self.flush()?;
+        }
+        let n = u32::try_from(key.len())
+            .map_err(|_| Error::InvalidData("oversized clustering key".into()))?;
+        self.buffer.extend_from_slice(&n.to_le_bytes());
+        self.buffer.extend_from_slice(key);
+        self.buffer.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.index.append(&self.buffer)?;
+        self.buffer.clear();
+        Ok(())
+    }
+}
+
+struct Edit {
+    key: Vec<u8>,
+    value: Option<Vec<u8>>,
+}
+
 struct Rows {
-    key: Arc<[u8]>,
     column: usize,
     dims: usize,
-    vectors: VectorMemtableIndex,
-    keys: Vec<Vec<u8>>,
-    bytes: usize,
+    metric: ferrosa_index::DistanceMetric,
+    base: Encoder,
+    edits: Vec<Edit>,
+    pending: usize,
 }
 
 impl Rows {
@@ -102,64 +143,159 @@ impl Rows {
             Some((_, c)) => c.value.as_ref(),
             None => None,
         };
-        let vector = match value {
-            Some(v) if v.len() == self.dims * 4 => {
-                let Ok(v) = ferrosa_index::bytes_to_f32s::<Arc<[f32]>>(v) else {
-                    return false;
-                };
-                Some(v)
-            }
-            Some(_) => return false,
-            None => None,
-        };
-        let charge = self.dims * 4 + ck.len() + 160;
-        let slot = self.keys.binary_search_by(|k| order.compare(k, &ck));
-        match (slot, vector.is_some()) {
-            (Err(i), true) => {
-                self.bytes += charge;
-                if self.bytes > CACHE_BYTES {
-                    return false;
-                }
-                self.keys.insert(i, ck);
-            }
-            (Ok(i), false) => {
-                self.bytes -= charge;
-                self.keys.remove(i);
-            }
-            _ => {}
+        if value.is_some_and(|v| v.len() != self.dims * 4) {
+            return false;
         }
-        self.vectors
-            .edit_dense_slot(slot.unwrap_or_else(|i| i), slot.is_ok(), vector, &self.key);
+        let edit = Edit {
+            key: ck,
+            value: value.map(|v| little_endian(v)),
+        };
+        self.pending += edit.key.len() + edit.value.as_ref().map_or(0, Vec::len) + 64;
+        match self
+            .edits
+            .binary_search_by(|e| order.compare(&e.key, &edit.key))
+        {
+            Ok(i) => self.edits[i] = edit,
+            Err(i) => self.edits.insert(i, edit),
+        }
         true
     }
 
-    fn append_page(&mut self, page: &Partition, column: usize, dims: usize) -> bool {
+    fn append_page(&mut self, page: &Partition) -> Result<bool> {
         for row in &page.rows {
-            let Some((_, cell)) = row.cells.iter().find(|(n, _)| usize::from(*n) == column) else {
+            let Some((_, cell)) = row
+                .cells
+                .iter()
+                .find(|(n, _)| usize::from(*n) == self.column)
+            else {
                 continue;
             };
             if cell.ttl != 0 {
-                return false;
+                return Ok(false);
             }
             let Some(value) = &cell.value else { continue };
-            if value.len() != dims * 4 {
-                return false;
+            if value.len() != self.dims * 4 {
+                return Ok(false);
             }
-            self.bytes += value.len() + row.clustering.len() + 160;
-            if self.bytes > CACHE_BYTES {
-                return false;
-            }
-            let Ok(vector) = ferrosa_index::bytes_to_f32s::<Arc<[f32]>>(value) else {
-                return false;
-            };
-            let pos = RowPosition::new(self.keys.len() as u64);
-            self.keys.push(row.clustering.clone());
-            self.vectors
-                .insert_with_scope(pos, vector, Some(self.key.clone()));
+            self.base.record(&row.clustering, &little_endian(value))?;
         }
-        true
+        Ok(true)
+    }
+
+    fn visit(
+        &self,
+        order: &ferrosa_common::ClusteringComparator,
+        mut emit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut edits = self.edits.iter().peekable();
+        self.base.index.visit(|mut bytes| {
+            while !bytes.is_empty() {
+                let invalid = || Error::InvalidData("malformed scoped vector page".into());
+                let (len, tail) = bytes.split_first_chunk::<4>().ok_or_else(invalid)?;
+                let (key, rest) = tail
+                    .split_at_checked(u32::from_le_bytes(*len) as usize)
+                    .ok_or_else(invalid)?;
+                let (vector, next) = rest.split_at_checked(self.dims * 4).ok_or_else(invalid)?;
+                bytes = next;
+                let mut replaced = false;
+                while let Some(edit) = edits.next_if(|e| !order.compare(&e.key, key).is_gt()) {
+                    if let Some(value) = &edit.value {
+                        emit(&edit.key, value)?;
+                    }
+                    if order.compare(&edit.key, key).is_eq() {
+                        replaced = true;
+                        break;
+                    }
+                }
+                if !replaced {
+                    emit(key, vector)?;
+                }
+            }
+            Ok(())
+        })?;
+        for edit in edits {
+            if let Some(value) = &edit.value {
+                emit(&edit.key, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    // Merge a bounded delta through one old and one new block, never back
+    // through the table. Keys arrive in clustering order including edits.
+    fn compact(&mut self, order: &ferrosa_common::ClusteringComparator) -> Result<()> {
+        let mut next = Encoder::new()?;
+        self.visit(order, |k, v| next.record(k, v))?;
+        next.flush()?;
+        next.buffer = Vec::new();
+        self.base = next;
+        self.edits.clear();
+        self.pending = 0;
+        Ok(())
+    }
+
+    fn winners(
+        &self,
+        order: &ferrosa_common::ClusteringComparator,
+        query: &[f32],
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut best = std::collections::BinaryHeap::<Winner>::new();
+        let mut ordinal = 0;
+        self.visit(order, |key, v| {
+            let score = ferrosa_index::vector::distance_le(&self.metric, v, query);
+            if best.len() < limit
+                || best
+                    .peek()
+                    .is_some_and(|w| score.total_cmp(&w.score).is_lt())
+            {
+                if best.len() == limit {
+                    best.pop();
+                }
+                best.push(Winner {
+                    score,
+                    ordinal,
+                    key: key.to_vec(),
+                });
+            }
+            ordinal += 1;
+            Ok(())
+        })?;
+        Ok(best.into_sorted_vec().into_iter().map(|w| w.key).collect())
     }
 }
+
+fn little_endian(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len());
+    for word in value.as_chunks::<4>().0 {
+        out.extend_from_slice(&u32::from_be_bytes(*word).to_le_bytes());
+    }
+    out
+}
+
+struct Winner {
+    score: f32,
+    ordinal: usize,
+    key: Vec<u8>,
+}
+impl Ord for Winner {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then(self.ordinal.cmp(&other.ordinal))
+    }
+}
+impl PartialOrd for Winner {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Winner {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Winner {}
 
 impl<F: FlushTarget> TableStore<F> {
     // Writers share the registry through publication and notification. A
@@ -198,25 +334,13 @@ impl<F: FlushTarget> TableStore<F> {
 
     fn trim_row_indexes(&self) {
         let mut cache = self.row_indexes.write();
-        let mut size = cache
-            .iter()
-            .map(|i| i.bytes.load(Ordering::Acquire))
-            .sum::<usize>();
-        while size > CACHE_BYTES || cache.len() > MAX_SCOPES {
+        while cache.len() > MAX_SCOPES {
             let Some(old) = cache.pop_front() else { break };
-            // A detached scope cannot observe future writes.
             old.changes.lock().stale = true;
-            size = size.saturating_sub(old.bytes.load(Ordering::Acquire));
         }
     }
 
-    fn populate_scope(
-        &self,
-        idx: &mut Rows,
-        key: &DecoratedKey,
-        column: usize,
-        dims: usize,
-    ) -> Result<bool> {
+    fn populate_scope(&self, idx: &mut Rows, key: &DecoratedKey) -> Result<bool> {
         let mut after: Option<Vec<u8>> = None;
         loop {
             let page = match &after {
@@ -229,13 +353,15 @@ impl<F: FlushTarget> TableStore<F> {
                 return Ok(false);
             }
             after = Some(last.clustering.clone());
-            if !idx.append_page(&page, column, dims) {
+            if !idx.append_page(&page)? {
                 return Ok(false);
             }
             if page.rows.len() < PAGE {
                 break;
             }
         }
+        idx.base.flush()?;
+        idx.base.buffer = Vec::new();
         Ok(true)
     }
 
@@ -265,9 +391,7 @@ impl<F: FlushTarget> TableStore<F> {
             cache.retain(|i| i.current(&now));
             cache
                 .iter()
-                .find(|i| {
-                    i.bytes.load(Ordering::Acquire) != 0 && i.name == name && &*i.key == scope
-                })
+                .find(|i| i.ready.load(Ordering::Acquire) && i.name == name && &*i.key == scope)
                 .cloned()
         };
         if let Some(hit) = cached() {
@@ -289,26 +413,26 @@ impl<F: FlushTarget> TableStore<F> {
             rows: RwLock::new(Rows {
                 column: cfg.column_position,
                 dims,
-                key: scope.into(),
-                vectors: VectorMemtableIndex::new(cfg.metric, cfg.m, cfg.ef_construction),
-                keys: Vec::new(),
-                bytes: 512 + scope.len(),
+                metric: cfg.metric,
+                base: Encoder::new()?,
+                edits: Vec::new(),
+                pending: 0,
             }),
             changes: Default::default(),
-            bytes: AtomicUsize::new(0),
+            ready: AtomicBool::new(false),
         });
         // Register before reading so concurrent writes are tracked, including
         // an insert behind the pagination cursor.
         self.row_indexes.write().push_back(idx.clone());
         let mut rows = idx.rows.write();
-        match self.populate_scope(&mut rows, key, cfg.column_position, dims) {
+        match self.populate_scope(&mut rows, key) {
             Ok(true) if idx.current(&self.view.load_full()) => {}
             result => {
                 idx.changes.lock().stale = true;
                 return result.map(|_| None);
             }
         }
-        idx.bytes.store(rows.bytes, Ordering::Release);
+        idx.ready.store(true, Ordering::Release);
         drop(rows);
         self.trim_row_indexes();
         Ok(Some(idx))
@@ -339,18 +463,14 @@ impl<F: FlushTarget> TableStore<F> {
             }
             changes.revision
         };
-        let hits = data
-            .vectors
-            .search_with_scope(query, limit, limit, &index.key)
-            .map_err(|e| Error::InvalidData(e.to_string()))?;
-        let mut requests = Vec::with_capacity(hits.len());
-        for hit in hits {
-            let ck = data
-                .keys
-                .get(hit.position.offset as usize)
-                .ok_or_else(|| Error::InvalidData("invalid scoped vector position".into()))?;
-            requests.push((key.clone(), ck.clone()));
-        }
+        let hits = match data.winners(&self.clustering_order(), query, limit) {
+            Ok(hits) => hits,
+            Err(error) => {
+                index.changes.lock().stale = true;
+                return Err(error);
+            }
+        };
+        let requests: Vec<_> = hits.into_iter().map(|ck| (key.clone(), ck)).collect();
         drop(data);
         let rows = self.read_clustering_rows_batch(&requests)?;
         // No registry guard is held across scoring or point reads.
