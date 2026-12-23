@@ -142,3 +142,20 @@ Struct literals must supply the inline container or convert with `.into()`. The 
 encoding is unchanged. The default skiplist stores the partition lock inside the node.
 Enabling the point index shares the lock through an Arc between both indexes. In both modes
 readers retain immutable partition snapshots.
+
+## Scoped vector reads
+
+A table can retain up to 64 MiB of estimated vector and key data for
+row-addressable partition searches. The first search builds positions from
+reconciled pages. Warm reads rank those vectors and batch-read the winning
+keys. Ordinary writes queue only the changed clustering keys in matching
+cached partitions. The next read reconciles those rows in a batch and edits
+their vector slots in clustering order. Writers share a publication lock
+until notification completes. Readers validate after fetching winners.
+
+A new table view or table deletion invalidates the mapping. Partition and
+range deletions invalidate only the affected partition. The cache holds at
+most 256 scopes per table. More than 1,024 pending keys or 256 KiB of
+estimated pending keys in one scope forces a rebuild of that scope.
+Expiring vectors, flushing memtables and oversized scopes fall back to
+ordinary reads. No row payloads or SSTable readers are pinned by the cache.

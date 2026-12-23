@@ -103,6 +103,33 @@ impl VectorMemtableIndex {
         inner.scopes.push(scope);
     }
 
+    /// Only for the row-addressable cache, where positions are consecutive
+    /// slots and every entry belongs to the same partition.
+    pub(crate) fn edit_dense_slot(
+        &self,
+        slot: usize,
+        present: bool,
+        value: Option<Arc<[f32]>>,
+        scope: &Arc<[u8]>,
+    ) {
+        let mut inner = self.inner.write();
+        match (present, value) {
+            (true, Some(v)) => inner.vectors[slot] = v,
+            (false, Some(v)) => {
+                let pos = RowPosition::new(inner.positions.len() as u64);
+                inner.positions.push(pos);
+                inner.scopes.push(Some(scope.clone()));
+                inner.vectors.insert(slot, v);
+            }
+            (true, None) => {
+                inner.vectors.remove(slot);
+                inner.positions.pop();
+                inner.scopes.pop();
+            }
+            (false, None) => {}
+        }
+    }
+
     /// Search for the `k` nearest vectors to `query`.
     ///
     /// `ef_search` is accepted for API compatibility but ignored in this
@@ -166,7 +193,9 @@ impl VectorMemtableIndex {
             })
             .collect();
 
-        scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        // Match CQL ranking before truncating. Stable order breaks equal
+        // distances by insertion (clustering) order.
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0));
         scored.truncate(k);
 
         Ok(scored
@@ -290,6 +319,16 @@ mod tests {
     use super::*;
     use ferrosa_index::vector::RowPosition;
     use ferrosa_index::DistanceMetric;
+
+    #[test]
+    fn scoped_limit_uses_cql_total_distance_order() {
+        let index = VectorMemtableIndex::new(DistanceMetric::L2, 16, 200);
+        for (pos, x) in [(0, f32::NAN), (1, 1.0), (2, 1.0)] {
+            index.insert_with_scope(RowPosition::new(pos), vec![x], Some(Arc::from(&b"k"[..])));
+        }
+        let hits = index.search_with_scope(&[1.0], 1, 20, b"k").unwrap();
+        assert_eq!(hits[0].position.offset, 1);
+    }
 
     #[test]
     fn insert_and_search_l2() {

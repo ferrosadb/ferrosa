@@ -906,6 +906,29 @@ struct BoundedPartitionReadContext<'a> {
     strategy: &'a ferrosa_cluster::ring::strategy::ReplicationStrategy,
 }
 
+fn ranked_limit(
+    s: &SelectStatement,
+    table_meta: &TableMetadata,
+    count_only_select: bool,
+) -> Option<usize> {
+    s.ann_of
+        .as_ref()
+        .and_then(|_| partition_prefix_limit(s, table_meta, count_only_select))
+        .filter(|_| {
+            !s.distinct
+                && s.geo_predicates.is_empty()
+                && s.geo_nearest.is_none()
+                && !table_meta.clustering_key.is_empty()
+                && !table_meta
+                    .columns
+                    .values()
+                    .any(|c| c.kind == ColumnKind::Static)
+                && s.columns
+                    .iter()
+                    .all(|c| matches!(c, SelectColumn::Column(_) | SelectColumn::Star))
+        })
+}
+
 // Stable page-wise top-k. A pruning step may discard a row only after
 // comparing its distance. Equal scores retain the original clustering order.
 async fn ranked_partition(
@@ -8586,24 +8609,44 @@ async fn route_select_user_table_inner(
                 .map(|values| bridge::build_clustering_key(&values))
         };
         let mut pk_rows = Vec::new();
-        let ranked_limit = s
-            .ann_of
-            .as_ref()
-            .and_then(|_| partition_prefix_limit(s, table_meta, count_only_select))
-            .filter(|_| {
-                !s.distinct
-                    && s.geo_predicates.is_empty()
-                    && s.geo_nearest.is_none()
-                    && !table_meta.clustering_key.is_empty()
-                    && !table_meta
-                        .columns
-                        .values()
-                        .any(|c| c.kind == ColumnKind::Static)
-                    && s.columns
-                        .iter()
-                        .all(|c| matches!(c, SelectColumn::Column(_) | SelectColumn::Star))
-            });
-        let partitions: Vec<ferrosa_sstable::types::Partition> = if let Some(limit) = ranked_limit {
+        let ranked_limit = ranked_limit(s, table_meta, count_only_select);
+        let indexed = match (ann_index, ranked_limit, &s.ann_of) {
+            (Some((name, _)), Some(limit), Some((col, term)))
+                if state.write_path.load().local_ann_eligible(
+                    &decorated_key,
+                    ctx.consistency,
+                    &read_strategy,
+                ) =>
+            {
+                let ty = all_col_names
+                    .iter()
+                    .position(|n| n == col)
+                    .and_then(|i| all_col_types.get(i))
+                    .ok_or_else(|| CqlError::Invalid("unknown ANN column".into()))?;
+                let bits = vector_bits_from_term(term, ty)?;
+                let query = bits.into_iter().map(f32::from_bits).collect::<Vec<_>>();
+                let engine = state.engine.clone();
+                let id = table_id.clone();
+                let key = decorated_key.clone();
+                let index = name.to_owned();
+                let rows = tokio::task::spawn_blocking(move || {
+                    engine.scoped_ann_rows(&id, &key, &index, &query, limit)
+                })
+                .await
+                .map_err(|e| CqlError::ServerError(e.to_string()))?
+                .map_err(ann_search_error)?;
+                if rows.is_some() {
+                    state
+                        .index_usage_tracker
+                        .record(ks, &s.table, name, "VectorAnn");
+                }
+                rows
+            }
+            _ => None,
+        };
+        let partitions: Vec<ferrosa_sstable::types::Partition> = if let Some(rows) = indexed {
+            rows
+        } else if let Some(limit) = ranked_limit {
             let write_path = state.write_path.load();
             pk_rows = ranked_partition(
                 BoundedPartitionReadContext {
@@ -10850,6 +10893,46 @@ fn route_explain(
             state,
         )?
     };
+
+    // Resolve full partition keys before the global vector plan, exactly
+    // as the read router does. The scoped plan can fall back at runtime.
+    if let Some((col, _)) = &s.ann_of {
+        if let Ok(values) = extract_pk_values(
+            &s.where_clauses,
+            &table_meta.partition_key,
+            table_meta,
+            ks,
+            &state.schema,
+        ) {
+            let types = table_meta
+                .partition_key
+                .iter()
+                .map(|n| resolve_col_type(&table_meta.columns[n].column_type, ks, &state.schema))
+                .collect::<Result<Vec<_>, _>>()?;
+            let key = bridge::build_decorated_key(&values, &types)?;
+            let index = vector_index_for_ann_column(&snap, ks, &s.table, col)?;
+            let plan = match index {
+                Some((name, _))
+                    if ranked_limit(&s, table_meta, is_count_only_select(&s.columns)).is_some()
+                        && state.write_path.load().local_ann_eligible(
+                            &key,
+                            ctx.consistency,
+                            &keyspace_strategy(&state.schema, ks),
+                        ) =>
+                {
+                    format!("ScopedVectorAnn({name} on {col}, fallback=PartitionRank)")
+                }
+                _ => "PartitionRank".to_string(),
+            };
+            return Ok(result::encode_rows(
+                &["plan".to_owned()],
+                &[CqlType::Varchar],
+                ks,
+                &s.table,
+                &[vec![Some(CqlValue::Text(plan.into()))]],
+            ));
+        }
+    }
 
     // `ORDER BY col ANN OF [...]` on a vector-indexed column is served by the
     // index consult in `route_select_user_table`, not the WHERE-clause planner,
@@ -37414,6 +37497,147 @@ mod tests {
     /// own nearest row (id 1), never the closer cross-partition row (id 2) — the
     /// global vector index must not out-rank the in-partition row.
     #[tokio::test]
+    async fn ann_scoped_matches_exhaustive_768() {
+        let (state, _dir) =
+            setup_with_engine_overrides(ferrosa_storage::index::IndexBackendConfig::Local, |cfg| {
+                cfg.commit_log.segment_size = 64 * 1024 * 1024;
+                cfg.commit_log.sync_strategy = SyncStrategyConfig::Periodic {
+                    sync_interval: std::time::Duration::from_millis(10),
+                };
+            });
+        let ctx = RequestContext {
+            auth: &dev_auth(),
+            current_keyspace: &None,
+            consistency: ConsistencyLevel::One,
+            serial_consistency: None,
+            paging: crate::paging::PagingParams::default(),
+            client_address: String::new(),
+            protocol_version: 4,
+        };
+
+        // No CI wall-clock threshold. Measure with --release --nocapture.
+        let n = std::env::var("FERROSA_ANN_BENCH_ROWS")
+            .ok()
+            .map_or(160, |s| s.parse::<i32>().unwrap());
+        for cql in [
+          "CREATE KEYSPACE scbench WITH REPLICATION = {'class': 'SimpleStrategy', 'replication_factor': '1'}",
+          "CREATE TABLE scbench.v (tenant int, session int, id int, v vector<float,768>, PRIMARY KEY ((tenant,session),id))",
+        ] { route(&state,&ctx,crate::parser::parse(cql).unwrap()).await.unwrap(); }
+        let mut terms = Vec::new();
+        let mut winner = String::new();
+        for id in 0..n {
+            let mut seed = id as u32 + 1;
+            let data = (0..768)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((seed >> 20) as f32 / 4096.0).to_string()
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            if id == n - 1 || id == n / 2 {
+                terms.push(format!("SELECT id FROM scbench.v WHERE tenant=4 AND session=8 ORDER BY v ANN OF [{data}] LIMIT 20"));
+            }
+            let q =
+                format!("INSERT INTO scbench.v (tenant,session,id,v) VALUES (4,8,{id},[{data}])");
+            route(&state, &ctx, crate::parser::parse(&q).unwrap())
+                .await
+                .unwrap();
+            if id == n - 1 {
+                winner = q;
+            }
+        }
+        let mut expected = Vec::new();
+        for q in &terms {
+            let start = std::time::Instant::now();
+            let RouteResult::Result(b) = route(&state, &ctx, crate::parser::parse(q).unwrap())
+                .await
+                .unwrap()
+            else {
+                panic!("expected ranked rows")
+            };
+            let ids = extract_int_column_values(&b, "id");
+            assert_eq!(ids.len(), 20);
+            assert_eq!(
+                ids.first(),
+                Some(&if expected.is_empty() { n / 2 } else { n - 1 })
+            );
+            eprintln!("scoped n={n} exhaustive={:?}", start.elapsed());
+            expected.push(ids);
+        }
+        route(
+            &state,
+            &ctx,
+            crate::parser::parse("CREATE INDEX vi ON scbench.v (v) USING 'vector'").unwrap(),
+        )
+        .await
+        .unwrap();
+        for flushed in [false, true] {
+            if flushed {
+                // Index creation can itself rotate the table. Rewrite the last
+                // winner so this flush always publishes a new generation.
+                route(&state, &ctx, crate::parser::parse(&winner).unwrap())
+                    .await
+                    .unwrap();
+                state.engine.flush(&TableId::new("scbench", "v")).unwrap();
+            }
+            let mut samples = Vec::new();
+            for i in 0..=20 {
+                let start = std::time::Instant::now();
+                let RouteResult::Result(b) =
+                    route(&state, &ctx, crate::parser::parse(&terms[i % 2]).unwrap())
+                        .await
+                        .unwrap()
+                else {
+                    panic!("expected indexed rows")
+                };
+                let elapsed = start.elapsed();
+                assert_eq!(extract_int_column_values(&b, "id"), expected[i % 2]);
+                if i == 0 {
+                    eprintln!("scoped n={n} flushed={flushed} cold={elapsed:?}");
+                } else {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort();
+            eprintln!(
+                "scoped n={n} flushed={flushed} p50={:?} p95={:?}",
+                samples[9], samples[18]
+            );
+        }
+        // One agent in another session and one in this session both publish
+        // a turn before each search. Equal vectors must retain key order.
+        let mut samples = Vec::new();
+        let mut ids = expected[1].clone();
+        for id in n..n + 20 {
+            for session in [9, 8] {
+                let insert =
+                    winner.replace(&format!("(4,8,{},", n - 1), &format!("(4,{session},{id},"));
+                route(&state, &ctx, crate::parser::parse(&insert).unwrap())
+                    .await
+                    .unwrap();
+            }
+            ids.insert((id - n + 1) as usize, id);
+            ids.truncate(20);
+            let start = std::time::Instant::now();
+            let RouteResult::Result(b) =
+                route(&state, &ctx, crate::parser::parse(&terms[1]).unwrap())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected refreshed rows")
+            };
+            samples.push(start.elapsed());
+            assert_eq!(extract_int_column_values(&b, "id"), ids);
+        }
+        samples.sort();
+        eprintln!(
+            "scoped n={n} after_writes p50={:?} p95={:?}",
+            samples[9], samples[18]
+        );
+        assert_eq!(state.index_usage_tracker.total_index_hits(), 62);
+    }
+
+    #[tokio::test]
     async fn ann_select_with_full_partition_key_stays_in_partition() {
         let (state, _dir) = setup();
         let ctx = RequestContext {
@@ -37452,6 +37676,11 @@ mod tests {
             vec![1],
             "ANN scoped to tenant-a/session-1 must return its own row (id 1), not the closer \
              cross-partition row (id 2): got {ids:?}"
+        );
+        assert_eq!(
+            state.index_usage_tracker.total_index_hits(),
+            1,
+            "scoped ANN must consult its index"
         );
     }
 
@@ -37497,6 +37726,26 @@ mod tests {
             _ => panic!("expected Result"),
         };
         assert_eq!(ids, vec![135, 3]);
+        // The unindexed exhaustive result above is the oracle for the index.
+        let select="SELECT id FROM annscope.entities WHERE tenant = 'tenant-a' AND session = 'session-1' ORDER BY embedding ANN OF [1.0, 0.0, 0.0] LIMIT 2";
+        assert_eq!(state.index_usage_tracker.total_index_hits(), 0);
+        for (change, expected) in [
+            ("CREATE INDEX scoped_embedding ON annscope.entities (embedding) USING 'vector'",vec![135,3]),
+            ("UPDATE annscope.entities SET embedding = [0.0,0.0,1.0] WHERE tenant='tenant-a' AND session='session-1' AND id=135",vec![3,1]),
+            ("DELETE FROM annscope.entities WHERE tenant='tenant-a' AND session='session-1' AND id=3",vec![1,4]),
+        ] {
+            route(&state,&ctx,crate::parser::parse(change).unwrap()).await.unwrap();
+            for flush in [false,true] {
+                if flush { state.engine.flush(&TableId::new("annscope","entities")).unwrap(); }
+                let result=route(&state,&ctx,crate::parser::parse(select).unwrap()).await.unwrap();
+                let RouteResult::Result(b)=result else {panic!("expected rows")};
+                assert_eq!(extract_int_column_values(&b,"id"),expected,"{change} flush={flush}");
+            }
+        }
+        assert_eq!(state.index_usage_tracker.total_index_hits(), 6);
+        assert_explain_plan(&state, &ctx, select, "ScopedVectorAnn").await;
+        let residual = select.replace(" ORDER BY", " AND id=1 ORDER BY");
+        assert_explain_plan(&state, &ctx, &residual, "PartitionRank").await;
     }
 
     // ── CREATE INDEX … USING 'vector' WITH OPTIONS={'method': …} ──────

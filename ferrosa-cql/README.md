@@ -38,11 +38,12 @@ That request can use a different stream identifier.
 ## Ranking vectors within a partition
 
 For `ORDER BY embedding ANN OF ... LIMIT k`, the limit applies after ranking.
-On a simple partition-key lookup with clustering rows, the router reads
-successive pages and retains the best k rows across page boundaries. Tied
-scores preserve clustering order. The read still covers the whole partition.
-Other query shapes use the general ranking path without a clustering-prefix
-limit.
+A full partition key with a vector index can use `ScopedVectorAnn` for
+direct reads and local single-replica reads. It ranks the visible vectors of
+that partition, then fetches only the winning clustering keys. EXPLAIN shows
+`PartitionRank` when the plan needs ordinary reads. A runtime fallback does
+not increment the index-hit counter. Ranking across pages preserves late
+winners and uses clustering order for ties.
 
 ## Three requests that look like updates
 

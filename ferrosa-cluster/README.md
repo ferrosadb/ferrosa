@@ -114,3 +114,10 @@ limitations under the License.
 Accord apply moves a single decoded row handle into each mutation inline. Multi-row read
 votes preserve row order. Conversion to the CDC event vector moves row handles and leaves
 the immutable cell buffers shared.
+
+## Scoped vector routing
+
+The local ANN path requires direct storage or membership in the partition's
+replica set at ONE or LOCAL_ONE. Higher consistency levels retain normal
+replica coordination and reconciliation. Pair and unavailable states do not
+use this optimization.

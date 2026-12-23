@@ -9045,6 +9045,21 @@ impl StorageEngine {
             .ann_search_partitions(index_name, query, k, ef_search)
     }
 
+    /// Ranked rows from one complete local replica. None requires normal paging.
+    pub fn scoped_ann_rows(
+        &self,
+        table: &TableId,
+        key: &DecoratedKey,
+        index: &str,
+        query: &[f32],
+        limit: usize,
+    ) -> ferrosa_common::Result<Option<Vec<Partition>>> {
+        let state = self.require_table(table)?;
+        self.require_index_or_build(table, index, || state.store.require_vector_index(index))?;
+        state.note_foreground_read();
+        state.store.scoped_rows(key, index, query, limit)
+    }
+
     /// Run an ANN search bounded to partition keys with `partition_scope`.
     pub fn ann_search_in_partition_scope(
         &self,
