@@ -31696,8 +31696,13 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "release timing probe for scoped lexical retrieval"]
     async fn scoped_lexical_latency_probe() {
+        // Exercise the full 512-hit batch in debug builds and time a wider partition in release.
+        let rows = if cfg!(debug_assertions) {
+            2_560
+        } else {
+            28_000
+        };
         let (state, _dir) = setup_with_engine_overrides(
             ferrosa_storage::index::IndexBackendConfig::Local,
             |config| {
@@ -31720,7 +31725,7 @@ mod tests {
             "CREATE INDEX docs_fts ON fts_wide.docs (body) USING 'fulltext'".to_string(),
         ]
         .into_iter()
-        .chain((1..=28_000).map(|id| {
+        .chain((1..=rows).map(|id| {
             let body = if id % 5 == 0 { "the needle entity" } else { "ordinary filler entity" };
             format!("INSERT INTO fts_wide.docs (tenant, sid, id, body, payload) VALUES (1, 1, {id}, '{body}', '{}')", "x".repeat(3072))
         })) {
