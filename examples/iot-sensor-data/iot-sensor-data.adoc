@@ -28,7 +28,7 @@ A traditional relational database would struggle here for a few reasons:
 * The data grows without bound. After a year of operation, a single building generates over 3 billion rows. Queries against a table that large require careful indexing and partitioning that most relational databases were not designed for.
 * You need the system to stay up even when hardware fails. A single-server database is a single point of failure.
 
-Ferrosa (and the Cassandra data model it implements) was built for exactly this kind of workload.
+Use a partition per device to group readings for the same sensor.
 Writes are fast because they go to an append-only commit log.
 Data is automatically distributed across the cluster.
 And with a replication factor of 3, the system keeps running even if a node goes down.
@@ -54,7 +54,7 @@ A keyspace is like a database in the relational world -- it is a namespace that 
 
 [source,sql]
 ----
-include::schema.cql[lines=1..4]
+include::schema.cql[lines=15..17]
 ----
 
 This tells Ferrosa to keep 3 copies of every piece of data across your cluster nodes.
@@ -64,7 +64,7 @@ With a 3-node cluster, every node will have a full copy -- which means any singl
 
 [source,sql]
 ----
-include::schema.cql[lines=8..16]
+include::schema.cql[lines=21..29]
 ----
 
 Let's break this down column by column:
@@ -94,12 +94,12 @@ Instead, we create a separate table that stores only the latest reading from eac
 
 [source,sql]
 ----
-include::schema.cql[lines=18..25]
+include::schema.cql[lines=31..38]
 ----
 
 With `device_id` as the sole primary key, each device gets exactly one row.
 Every time a new reading arrives, your application writes to both `sensor_readings` (the full history) and `latest_reading` (overwriting the previous value).
-This is a common pattern in Cassandra-style databases called *denormalization* -- you trade a little extra write work for dramatically faster reads.
+This is *denormalization*. An extra write lets you read the result directly.
 
 NOTE: *Why two tables?* In a relational database, you would write one INSERT and use a query like `SELECT DISTINCT ON (device_id) ... ORDER BY reading_time DESC`. That works because relational databases can scan and sort arbitrary columns. In Ferrosa, queries must follow the primary key structure. By maintaining a separate `latest_reading` table, you get a single-partition, single-row lookup -- the fastest possible query.
 
@@ -113,7 +113,7 @@ Here, we will do it by hand so you can see the shape of the data.
 
 [source,sql]
 ----
-include::data.cql[]
+include::data.cql[lines=15..-1]
 ----
 
 That gives us 22 readings across 3 devices, spanning a morning.
@@ -242,7 +242,7 @@ The solution is *time bucketing*: include a date in the partition key so each pa
 
 [source,sql]
 ----
-include::schema.cql[lines=27..35]
+include::schema.cql[lines=40..49]
 ----
 
 Now each partition holds exactly one device's readings for one day -- about 8,640 rows.

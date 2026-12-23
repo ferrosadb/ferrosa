@@ -48,6 +48,13 @@ use](tests/aggregate_memory_bound.rs). A sort or hash aggregate can need more
 state than a simple filter. [Spill handling](src/spill.rs) moves work to disk
 while preserving comparison and grouping rules.
 
+## Session-level statements
+
+The parser also accepts the PostgreSQL wire-protocol session commands the
+[ferrosa-postgres](../ferrosa-postgres/README.md) front end executes — `SET`,
+`SHOW`, `RESET`, and `DEALLOCATE` (which drops a connection's server-side
+prepared statements). See `Statement` in [ast.rs](src/ast.rs).
+
 ## Workspace connections
 
 - **Direct dependencies** · [ferrosa-common](../ferrosa-common/README.md), [ferrosa-jsonb](../ferrosa-jsonb/README.md), [ferrosa-storage](../ferrosa-storage/README.md)

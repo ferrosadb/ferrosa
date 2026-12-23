@@ -13,7 +13,7 @@ Security event data is write-heavy and time-sensitive. You are going to be inges
 
 [source,sql]
 ----
-include::schema.cql[lines=4..7]
+include::schema.cql[lines=18..19]
 ----
 
 == Design the schema
@@ -26,7 +26,7 @@ This is your primary log. Every firewall event, IDS alert, and authentication at
 
 [source,sql]
 ----
-include::schema.cql[lines=9..25]
+include::schema.cql[lines=23..38]
 ----
 
 NOTE: *Why partition by date?* Security analysts work in time windows -- "show me everything from the last hour" or "what happened yesterday between 2am and 4am." Date partitioning makes these queries hit a single partition (or at most two, if the window spans midnight).
@@ -37,7 +37,7 @@ When investigating a specific host, you need to pull all events from that IP qui
 
 [source,sql]
 ----
-include::schema.cql[lines=27..37]
+include::schema.cql[lines=40..50]
 ----
 
 This is denormalization in action -- the same event data appears in both tables, optimized for different query patterns. You write to both tables when an event arrives.
@@ -48,7 +48,7 @@ This stores known indicators of compromise (IOCs): malicious IP addresses, domai
 
 [source,sql]
 ----
-include::schema.cql[lines=39..49]
+include::schema.cql[lines=52..62]
 ----
 
 Partitioning by `indicator_type` (like "ip", "domain", or "hash") groups similar indicators together. Lookups by type and value are O(1).
@@ -59,7 +59,7 @@ When events are correlated into a confirmed security incident, the details go he
 
 [source,sql]
 ----
-include::schema.cql[lines=51..62]
+include::schema.cql[lines=64..74]
 ----
 
 The `related_events` column uses a list to store references to the event UUIDs that make up this incident.
@@ -103,7 +103,7 @@ First, some baseline activity that looks completely routine -- web browsing, DNS
 
 [source,sql]
 ----
-include::data.cql[lines=6..22]
+include::data.cql[lines=20..37]
 ----
 
 === Insert SSH brute force attack
@@ -112,14 +112,14 @@ Now let's simulate an attacker trying to brute-force SSH credentials. Notice the
 
 [source,sql]
 ----
-include::data.cql[lines=24..42]
+include::data.cql[lines=38..54]
 ----
 
 === Insert port scan activity
 
 [source,sql]
 ----
-include::data.cql[lines=44..58]
+include::data.cql[lines=55..68]
 ----
 
 === Insert malware beacon
@@ -128,7 +128,7 @@ This is the most dangerous pattern -- an internal host communicating with a know
 
 [source,sql]
 ----
-include::data.cql[lines=60..80]
+include::data.cql[lines=69..88]
 ----
 
 === Populate events_by_source for investigation
@@ -137,21 +137,21 @@ In a production system, your ingestion pipeline would write to both tables simul
 
 [source,sql]
 ----
-include::data.cql[lines=82..106]
+include::data.cql[lines=89..113]
 ----
 
 === Add threat intelligence
 
 [source,sql]
 ----
-include::data.cql[lines=108..122]
+include::data.cql[lines=114..135]
 ----
 
 === Create an incident
 
 [source,sql]
 ----
-include::data.cql[lines=124..140]
+include::data.cql[lines=136..155]
 ----
 
 == Query your data
@@ -162,7 +162,7 @@ The most common SIEM query: "show me everything that happened in the last hour."
 
 [source,sql]
 ----
-include::queries.cql[lines=6..10]
+include::queries.cql[lines=21..25]
 ----
 
 This returns only the events within that hour, in reverse chronological order. You will see the C2 beacons, lateral movement, and data exfiltration -- a clear attack timeline.
@@ -173,7 +173,7 @@ When an alert fires on a specific IP, you need all its activity fast. The `event
 
 [source,sql]
 ----
-include::queries.cql[lines=12..15]
+include::queries.cql[lines=28..31]
 ----
 
 The results clearly show a pattern: four SSH login failures in rapid succession against the same target, all on port 22. Textbook brute force.
@@ -184,7 +184,7 @@ During an active incident, analysts need to focus on the most critical events. P
 
 [source,sql]
 ----
-include::queries.cql[lines=17..20]
+include::queries.cql[lines=34..37]
 ----
 
 In your application layer, filter for `severity IN ('high', 'critical')`. You will see the SSH brute force detection event, the port scan on RDP, all three C2 beacons, the lateral movement, and the data exfiltration -- a clear escalation from reconnaissance to compromise to data theft.
@@ -197,7 +197,7 @@ Now the critical investigation -- what has 10.0.1.200 been doing?
 
 [source,sql]
 ----
-include::queries.cql[lines=22..25]
+include::queries.cql[lines=40..43]
 ----
 
 The timeline tells the whole story: C2 beacons at regular intervals, lateral movement to internal servers, and a large data exfiltration. This host is compromised and actively being used by an attacker.
@@ -208,7 +208,7 @@ Cross-reference the C2 server's IP against your threat intel database:
 
 [source,sql]
 ----
-include::queries.cql[lines=27..30]
+include::queries.cql[lines=46..49]
 ----
 
 This confirms the IP is a known Cobalt Strike C2 server, first seen in January, reported by AlienVault OTX. The tags tell you exactly what you are dealing with.
@@ -219,7 +219,7 @@ Pull up the full incident record to see the investigation status and all related
 
 [source,sql]
 ----
-include::queries.cql[lines=32..35]
+include::queries.cql[lines=52..54]
 ----
 
 The `related_events` list gives you direct references back to the individual events in the `events` table. In your application, you would loop through these UUIDs to build a complete attack timeline.
@@ -230,7 +230,7 @@ Let's see if the SSH brute force attacker (203.0.113.42) was also targeting othe
 
 [source,sql]
 ----
-include::queries.cql[lines=37..40]
+include::queries.cql[lines=57..60]
 ----
 
 The result confirms this IP is part of a known SSH brute force botnet. This is valuable context -- it tells you the attack is automated, not targeted, which changes your response posture.
@@ -241,7 +241,7 @@ To see all known malicious IPs in your threat database:
 
 [source,sql]
 ----
-include::queries.cql[lines=42..44]
+include::queries.cql[lines=63..65]
 ----
 
 This returns all IP-based indicators, sorted by the indicator value. You could feed these into your firewall rules or use them to enrich incoming events in real time.
@@ -250,7 +250,7 @@ This returns all IP-based indicators, sorted by the indicator value. You could f
 
 [source,sql]
 ----
-include::queries.cql[lines=46..49]
+include::queries.cql[lines=68..70]
 ----
 
 Your detection engine can check every outbound DNS query against this table. If a host resolves `evil-payload.example.net`, you know immediately that it is trying to reach a known malware distribution site.
@@ -261,7 +261,7 @@ Good investigations connect the dots. Let's update the incident to document what
 
 [source,sql]
 ----
-include::queries.cql[lines=51..56]
+include::queries.cql[lines=73..77]
 ----
 
 == What you learned

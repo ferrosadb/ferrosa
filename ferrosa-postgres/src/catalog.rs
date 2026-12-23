@@ -768,6 +768,7 @@ fn description_lookup(
             alias: None,
         }]),
         from: ferrosa_sql::ast::TableRef {
+            column_aliases: Box::default(),
             schema: Some("pg_catalog".into()),
             table: "pg_description".into(),
             alias: Some("d".into()),

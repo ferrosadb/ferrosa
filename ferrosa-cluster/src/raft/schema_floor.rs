@@ -130,8 +130,32 @@ impl SchemaFloors {
 /// Apply `op` to `tables`, returning the table whose columns it may have set.
 fn fold(tables: &mut BTreeMap<TableName, TableMetadata>, op: RaftOp) -> Option<TableName> {
     match op {
-        RaftOp::CreateTable(table) => {
+        RaftOp::CreateTable(mut table) => {
             let name = (table.keyspace.clone(), table.name.clone());
+            // The recovery floor may only expose a published definition.
+            match table
+                .extensions
+                .remove(crate::ddl_path::PRIVATE_CREATE)
+                .as_deref()
+            {
+                Some("prepare" | "open") => return None,
+                Some("abort") => {
+                    if tables.get(&name).is_some_and(|t| {
+                        t.id == table.id
+                            && t.extensions.contains_key(crate::ddl_path::PRIVATE_CREATE)
+                    }) {
+                        tables.remove(&name);
+                    }
+                    return None;
+                }
+                Some("publish") => {
+                    if let Some(held) = tables.get_mut(&name).filter(|t| t.id == table.id) {
+                        held.extensions.remove(crate::ddl_path::PRIVATE_CREATE);
+                    }
+                }
+                Some(_) => return None,
+                None => {}
+            }
             tables.entry(name.clone()).or_insert(*table);
             Some(name)
         }

@@ -226,6 +226,7 @@
     "pg_commit_path_consumer_residency": 2,
     "pg_commit_path_key_attribution": 3,
     "pg_ddl_create_table": 1,
+    "pg_deallocate": 1,
     "pg_do_block": 1,
     "pg_drop_recreate_mvcc": 2,
     "pg_from_rows": 1,

@@ -90,6 +90,7 @@ import Ferrosa.Sql.ScanStarvation
 import Ferrosa.Sql.ReadyzVerdict
 import Ferrosa.Sql.NumericCompare
 import Ferrosa.Sql.Ddl
+import Ferrosa.Sql.CreateRecovery
 import Ferrosa.Sql.Enum
 import Ferrosa.Sql.Serial
 import Ferrosa.Sql.Constraint

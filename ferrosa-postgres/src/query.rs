@@ -1354,7 +1354,15 @@ pub(crate) async fn execute_parsed_streaming<O: ReplySink>(
         None
     };
     let pending = pending_owned.as_deref();
-    let mut stream = match open_select_stream(env, *select, pending, Vec::new()).await {
+    let mut stream = match open_select_stream(
+        env,
+        *select,
+        pending,
+        Vec::new(),
+        txn.as_deref().map(TxnWriteSet::ddl_batch),
+    )
+    .await
+    {
         Ok(stream) => stream,
         Err(error) => return Ok(vec![error]),
     };
@@ -1390,6 +1398,7 @@ pub(crate) async fn open_select_stream(
     mut select: ferrosa_sql::SelectStmt,
     pending_writes: Option<&[PgWrite]>,
     params: Vec<SqlValue>,
+    ddl: Option<&crate::ddl_txn::DdlBatch>,
 ) -> Result<ResultStream, BackendMessage> {
     // Resolve every `::` cast to a concrete value BEFORE planning: the `::type`
     // semantics (a relation name to its `pg_class.oid`) live here, in the
@@ -1407,6 +1416,7 @@ pub(crate) async fn open_select_stream(
         pending_writes,
         cluster_read,
         Some((&params, env.jsonb_limits)),
+        ddl,
     )
     .await?;
     open_stream(
@@ -2152,7 +2162,8 @@ pub(crate) fn is_utility(stmt: &Statement) -> bool {
         | Statement::CopyFromStdin(_)
         | Statement::Truncate(_)
         | Statement::Vacuum(_)
-        | Statement::Analyze(_) => false,
+        | Statement::Analyze(_)
+        | Statement::Deallocate { .. } => false,
     }
 }
 
@@ -2245,6 +2256,12 @@ async fn execute_statement(
                 "session settings require a connection",
             )]
         }
+        // DEALLOCATE drops prepared statements from the connection's registry,
+        // which exists only on the session path.
+        Statement::Deallocate { .. } => vec![error_response(
+            "0A000",
+            "DEALLOCATE requires a session; this path has no prepared-statement registry",
+        )],
         // DDL (T-132a): through the same schema-change path CQL DDL uses — applied now in
         // autocommit, buffered until COMMIT inside a transaction block (`ddl_txn`).
         stmt @ (Statement::CreateTable(_)
@@ -2998,13 +3015,14 @@ where
     let _lifecycle = schema.lifecycle_read();
     source.validate_incarnations(schema)?;
     let mut builder = AccordWriteSetBuilder::new(engine, schema, row_keys);
+    builder.private = source.private_table();
     let mut pending: Vec<Mutation> = Vec::with_capacity(
         source
             .mutation_count()
             .min(AccordWriteSetBuilder::BEFORE_IMAGE_PREFETCH_CHUNK),
     );
     source
-        .for_each_owned_mutation(&mut |mutation| {
+        .for_each_accord_mutation(&mut |mutation| {
             pending.push(mutation);
             if pending.len() >= AccordWriteSetBuilder::BEFORE_IMAGE_PREFETCH_CHUNK {
                 builder.process_chunk(&mut pending, sink)?;
@@ -3039,6 +3057,7 @@ where
 /// per-chunk work is a method over it rather than a free function with a dozen
 /// parameters. See [`prepare_accord_writes_streaming_with_row_keys`].
 struct AccordWriteSetBuilder<'a> {
+    private: Option<&'a ferrosa_schema::TableMetadata>,
     engine: &'a StorageEngine,
     schema: &'a Schema,
     /// Each written partition's ROW conflict keys, recorded as its mutation streams past.
@@ -3078,6 +3097,7 @@ impl<'a> AccordWriteSetBuilder<'a> {
         row_keys: &'a mut ferrosa_storage::accord::conflict_index::PostgresRowConflictKeys,
     ) -> Self {
         Self {
+            private: None,
             engine,
             schema,
             row_keys,
@@ -3129,11 +3149,14 @@ impl<'a> AccordWriteSetBuilder<'a> {
             let codec = match self.codecs.entry(table.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                    TableCodec::build(&table.0, &table.1, schema)
+                    TableCodec::for_read(&table.0, &table.1, schema, self.private)
                         .map_err(ferrosa_common::Error::InvalidData)?,
                 ),
             };
             let overlay = self.overlays.entry(table.clone()).or_default();
+            if self.private.is_some() {
+                continue;
+            }
             let cache = crate::storage_provider::prefetch_before_images(
                 engine,
                 codec,
@@ -3185,7 +3208,7 @@ impl<'a> AccordWriteSetBuilder<'a> {
             let codec = match self.codecs.entry(table.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                    TableCodec::build(&table.0, &table.1, schema)
+                    TableCodec::for_read(&table.0, &table.1, schema, self.private)
                         .map_err(ferrosa_common::Error::InvalidData)?,
                 ),
             };
@@ -3792,7 +3815,11 @@ pub(crate) async fn execute_insert_rows<'a>(
     #[cfg(test)]
     INSERT_SETUPS.set(INSERT_SETUPS.get() + 1);
     let ks = ins.table.schema.as_deref().unwrap_or(default_schema);
-    let snap = schema.snapshot();
+    let snap = txn
+        .as_deref()
+        .and_then(|set| set.ddl_batch().private_view(ks, &ins.table.table))
+        .cloned()
+        .unwrap_or_else(|| schema.snapshot());
     let meta = match snap.tables.get(&(ks.to_string(), ins.table.table.clone())) {
         Some(m) => m,
         None => {
@@ -4434,6 +4461,7 @@ fn conflict_outcome(
     }
     let upd = UpdateStmt {
         table: ferrosa_sql::ast::TableRef {
+            column_aliases: Box::default(),
             schema: Some(cx.ks.to_string()),
             table: cx.table.to_string(),
             alias: None,
@@ -5495,20 +5523,30 @@ impl CandidateContext<'_> {
     ) -> Result<(tokio::sync::mpsc::Receiver<Row>, ScanFailure), BackendMessage> {
         let snapshot = self.mvcc.snapshot();
         let qualified = format!("{}.{}", self.ks, self.table);
-        self.mvcc
-            .bind_relation(&snapshot, &qualified, self.meta.id)
-            .map_err(|_| error_response("40001", "table incarnation changed during statement"))?;
-        let view = self.mvcc.table_view(&snapshot, &qualified, self.meta.id);
+        let private = txn
+            .ddl_batch()
+            .private_view(self.ks, self.table)
+            .map(|_| self.meta);
+        let view = if private.is_none() {
+            self.mvcc
+                .bind_relation(&snapshot, &qualified, self.meta.id)
+                .map_err(|_| {
+                    error_response("40001", "table incarnation changed during statement")
+                })?;
+            Some(self.mvcc.table_view(&snapshot, &qualified, self.meta.id))
+        } else {
+            None
+        };
         let pending = txn.pending_writes().map_err(|e| write_error_response(&e))?;
         let mut overlay = std::collections::HashMap::new();
         crate::storage_provider::staged_overlay(
             self.engine,
             self.schema,
-            self.ks,
-            self.table,
+            (self.ks, self.table),
             &mut overlay,
             &pending,
-            Some(&view),
+            view.as_ref(),
+            private,
         )
         .map_err(|error| match error {
             MvccCommitError::Storage(error) => write_error_response(&error),
@@ -5516,7 +5554,12 @@ impl CandidateContext<'_> {
         })?;
         drop(pending);
         let failure = ScanFailure::default();
-        let codec = TableCodec::build(self.ks, self.table, self.schema)
+        let Some(view) = view else {
+            // A fresh relation has only staged rows. Never probe a physical
+            // table, index or snapshot of a different incarnation.
+            return Ok((self.staged_rows(overlay), failure));
+        };
+        let codec = TableCodec::for_read(self.ks, self.table, self.schema, private)
             .map_err(|error| error_response("58000", &error))?;
         let mut point = None;
         if storage_key_complete(self.meta, predicate) {
@@ -5576,15 +5619,7 @@ impl CandidateContext<'_> {
                     selected.insert(key, Some(Row::new(values)));
                 }
                 selected.extend(overlay);
-                let (tx, rx) = tokio::sync::mpsc::channel(self.mvcc.scan_buffer_rows());
-                tokio::spawn(async move {
-                    for row in selected.into_values().flatten() {
-                        if tx.send(row).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-                return Ok((rx, failure));
+                return Ok((self.staged_rows(selected), failure));
             }
         }
         if point.is_none() {
@@ -5599,12 +5634,28 @@ impl CandidateContext<'_> {
             overlay,
             self.mvcc.scan_buffer_rows(),
             None,
+            private,
         )
         .await
         .map_err(|error| error_response("58000", &format!("candidate read failed: {error}")))?
         .with_mvcc_view(view)
         .with_point_lookup(point);
         Ok((provider.rows(), failure))
+    }
+
+    fn staged_rows(
+        &self,
+        rows: std::collections::HashMap<Vec<SqlValue>, Option<Row>>,
+    ) -> tokio::sync::mpsc::Receiver<Row> {
+        let (tx, rx) = tokio::sync::mpsc::channel(self.mvcc.scan_buffer_rows());
+        tokio::spawn(async move {
+            for row in rows.into_values().flatten() {
+                if tx.send(row).await.is_err() {
+                    break;
+                }
+            }
+        });
+        rx
     }
 
     fn resolve(
@@ -6158,7 +6209,11 @@ pub(crate) async fn execute_update(
 
     let ks = upd.table.schema.as_deref().unwrap_or(default_schema);
     let table = upd.table.table.as_str();
-    let snap = schema.snapshot();
+    let snap = txn
+        .as_deref()
+        .and_then(|set| set.ddl_batch().private_view(ks, table))
+        .cloned()
+        .unwrap_or_else(|| schema.snapshot());
     let meta = match snap.tables.get(&(ks.to_string(), table.to_string())) {
         Some(m) => m,
         None => {
@@ -6197,7 +6252,9 @@ pub(crate) async fn execute_update(
         where_values.insert(col_name.clone(), value);
     }
 
-    if let Some(buffer) = txn.as_deref_mut().filter(|buffer| buffer.read_committed) {
+    if let Some(buffer) = txn.as_deref_mut().filter(|buffer| {
+        buffer.read_committed || buffer.ddl_batch().private_view(ks, table).is_some()
+    }) {
         let target = UpdateTarget {
             timestamp_micros,
             engine,
@@ -6583,6 +6640,13 @@ fn read_current_row_in_table(
     // Rows this transaction has already written, merged over their committed base —
     // so an earlier `UPDATE` in the same transaction is seen, not the stale base.
     let mut overlay: HashMap<Vec<SqlValue>, Option<Row>> = HashMap::new();
+    let private_snapshot = txn
+        .as_deref()
+        .and_then(|set| set.ddl_batch().private_view(ks, table))
+        .cloned();
+    let private = private_snapshot
+        .as_ref()
+        .and_then(|view| view.tables.get(&(ks.to_owned(), table.to_owned())));
     if let Some(buffer) = txn.filter(|b| b.may_contain_partition(decorated.token.0)) {
         let writes = buffer.pending_writes().map_err(|e| {
             error_response(
@@ -6597,6 +6661,7 @@ fn read_current_row_in_table(
             table,
             &mut overlay,
             &writes,
+            private,
         )
         .map_err(|e| {
             error_response(
@@ -6608,6 +6673,9 @@ fn read_current_row_in_table(
 
     if let Some(found) = overlay.remove(key) {
         return Ok(found);
+    }
+    if private_snapshot.is_some() {
+        return Ok(None);
     }
     let row = {
         // Not written by this transaction: the committed row. A cluster deployment has
@@ -6827,7 +6895,11 @@ pub(crate) async fn execute_delete(
 
     let ks = del.table.schema.as_deref().unwrap_or(default_schema);
     let table = del.table.table.as_str();
-    let snap = schema.snapshot();
+    let snap = txn
+        .as_deref()
+        .and_then(|set| set.ddl_batch().private_view(ks, table))
+        .cloned()
+        .unwrap_or_else(|| schema.snapshot());
     let meta = match snap.tables.get(&(ks.to_string(), table.to_string())) {
         Some(m) => m,
         None => {
@@ -6862,7 +6934,9 @@ pub(crate) async fn execute_delete(
         where_values.insert(col_name.clone(), value);
     }
 
-    if let Some(buffer) = txn.as_deref_mut().filter(|buffer| buffer.read_committed) {
+    if let Some(buffer) = txn.as_deref_mut().filter(|buffer| {
+        buffer.read_committed || buffer.ddl_batch().private_view(ks, table).is_some()
+    }) {
         let target = DeleteTarget {
             jsonb_limits,
             engine,
@@ -7127,7 +7201,8 @@ async fn eval_scalar_subquery(
             "a scalar subquery requires a storage context",
         ));
     };
-    let mut stream = open_select_stream(env, stmt.clone(), ctx.pending_writes, Vec::new()).await?;
+    let mut stream =
+        open_select_stream(env, stmt.clone(), ctx.pending_writes, Vec::new(), None).await?;
     // The output column count is known before any row: refuse a multi-column
     // subquery here, exactly as PostgreSQL's parser does, never reading a row.
     let ty = match stream.columns() {
@@ -7327,6 +7402,7 @@ pub(crate) async fn load_catalog(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -7494,6 +7570,7 @@ pub(crate) async fn load_catalog_with_mvcc(
     pending_writes: Option<&[PgWrite]>,
     cluster_read: Option<Arc<dyn crate::RangeRead>>,
     bindings: Option<(&[SqlValue], &ferrosa_jsonb::Limits)>,
+    ddl: Option<&crate::ddl_txn::DdlBatch>,
 ) -> Result<(MapCatalog, ScanFailure), BackendMessage> {
     let mut catalog = MapCatalog::new();
     if let (Some(mvcc), Some(snapshot)) = (mvcc, snapshot) {
@@ -7574,16 +7651,18 @@ pub(crate) async fn load_catalog_with_mvcc(
             continue;
         }
         let table_name = format!("{keyspace}.{}", table_ref.table);
-        let schema_snapshot = schema.snapshot();
-        let table_id = schema_snapshot
+        let private = ddl.and_then(|batch| batch.private_view(keyspace, &table_ref.table));
+        let schema_snapshot = private.cloned().unwrap_or_else(|| schema.snapshot());
+        let metadata = schema_snapshot
             .tables
             .get(&(keyspace.to_owned(), table_ref.table.clone()))
             .ok_or_else(|| {
                 error_response("42P01", &format!("relation {table_name} does not exist"))
-            })?
-            .id;
+            })?;
+        let table_id = metadata.id;
+        let private = private.map(|_| metadata);
         let view = match (mvcc, snapshot) {
-            (Some(mvcc), Some(snapshot)) => {
+            (Some(mvcc), Some(snapshot)) if private.is_none() => {
                 mvcc.bind_relation(snapshot, &table_name, table_id)
                     .map_err(|_| {
                         error_response("40001", "table incarnation changed during transaction")
@@ -7611,11 +7690,11 @@ pub(crate) async fn load_catalog_with_mvcc(
             crate::storage_provider::staged_overlay(
                 engine,
                 schema,
-                keyspace,
-                &table_ref.table,
+                (keyspace, &table_ref.table),
                 &mut overlay,
                 writes,
                 view.as_ref(),
+                private,
             )
             .map_err(overlay_error)?;
         }
@@ -7628,6 +7707,7 @@ pub(crate) async fn load_catalog_with_mvcc(
             overlay,
             scan_buffer_rows,
             cluster_read.clone(),
+            private,
         )
         .await
         {
@@ -13068,7 +13148,7 @@ mod scalar_subquery_tests {
             jsonb_limits: &limits,
             cluster_read: &disabled,
         };
-        let mut stream = open_select_stream(env, select, None, Vec::new())
+        let mut stream = open_select_stream(env, select, None, Vec::new(), None)
             .await
             .expect("the stream opens");
         let row = stream
