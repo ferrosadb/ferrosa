@@ -28,7 +28,7 @@ The `all_types` table creates one column for each.
 
 [source,sql]
 ----
-include::schema.cql[lines=10..30]
+include::schema.cql[lines=24..44]
 ----
 
 The following types are tested:
@@ -53,7 +53,7 @@ The data file inserts positive boundary values, negative boundary values, zeros,
 
 [source,sql]
 ----
-include::data.cql[lines=6..12]
+include::data.cql[lines=20..26]
 ----
 
 == Collections
@@ -62,7 +62,7 @@ CQL supports three collection types, each of which can be nested inside a `froze
 
 [source,sql]
 ----
-include::schema.cql[lines=35..42]
+include::schema.cql[lines=49..56]
 ----
 
 * `list<text>` -- ordered, allows duplicates
@@ -75,7 +75,7 @@ Collection mutation operations are tested in the data file: append, remove, elem
 
 [source,sql]
 ----
-include::data.cql[lines=141..150]
+include::data.cql[lines=155..164]
 ----
 
 == Primary Keys
@@ -90,7 +90,7 @@ The `composite_pk` table uses a multi-column partition key with clustering colum
 
 [source,sql]
 ----
-include::schema.cql[lines=47..54]
+include::schema.cql[lines=61..68]
 ----
 
 The partition key `(tenant, region)` means all events for one tenant in one region are co-located.
@@ -100,7 +100,7 @@ Queries exercise full partition reads, ordering, and `LIMIT`:
 
 [source,sql]
 ----
-include::queries.cql[lines=38..44]
+include::queries.cql[lines=52..58]
 ----
 
 === Clustering order
@@ -115,7 +115,7 @@ It is set once and applies to every clustering row.
 
 [source,sql]
 ----
-include::schema.cql[lines=59..65]
+include::schema.cql[lines=73..79]
 ----
 
 When `group_name` is set for `group_id = 1`, all items in that group see the same name.
@@ -123,7 +123,7 @@ The `DISTINCT` keyword retrieves only the partition key and static columns, with
 
 [source,sql]
 ----
-include::queries.cql[lines=49..52]
+include::queries.cql[lines=63..66]
 ----
 
 == Write Operations
@@ -134,7 +134,7 @@ Standard inserts with all scalar types, null values, empty strings, and function
 
 [source,sql]
 ----
-include::data.cql[lines=6..12]
+include::data.cql[lines=20..26]
 ----
 
 === UPDATE
@@ -143,7 +143,7 @@ Column updates, arithmetic increments, and collection mutations.
 
 [source,sql]
 ----
-include::data.cql[lines=133..150]
+include::data.cql[lines=147..164]
 ----
 
 === TTL and TIMESTAMP
@@ -153,7 +153,7 @@ include::data.cql[lines=133..150]
 
 [source,sql]
 ----
-include::data.cql[lines=82..89]
+include::data.cql[lines=96..103]
 ----
 
 === BATCH
@@ -163,7 +163,7 @@ Unlogged batches skip the batch log for better performance when atomicity is not
 
 [source,sql]
 ----
-include::data.cql[lines=100..112]
+include::data.cql[lines=114..126]
 ----
 
 === Counter updates
@@ -173,7 +173,7 @@ They cannot be set to an absolute value or mixed with non-counter columns in the
 
 [source,sql]
 ----
-include::data.cql[lines=117..119]
+include::data.cql[lines=131..133]
 ----
 
 === DELETE
@@ -183,7 +183,7 @@ Partition deletes remove all rows in a partition.
 
 [source,sql]
 ----
-include::queries.cql[lines=86..91]
+include::queries.cql[lines=100..105]
 ----
 
 == Lightweight Transactions
@@ -197,7 +197,7 @@ The second insert for the same primary key is a no-op and returns `[applied] = f
 
 [source,sql]
 ----
-include::data.cql[lines=94..95]
+include::data.cql[lines=110..111]
 ----
 
 === UPDATE ... IF condition
@@ -206,7 +206,7 @@ A conditional update that only applies if the current value matches the conditio
 
 [source,sql]
 ----
-include::queries.cql[lines=119..120]
+include::queries.cql[lines=133..134]
 ----
 
 === DELETE ... IF EXISTS
@@ -215,7 +215,7 @@ A conditional delete that only applies if the row exists.
 
 [source,sql]
 ----
-include::queries.cql[lines=125..126]
+include::queries.cql[lines=139..140]
 ----
 
 == Read Operations
@@ -226,7 +226,7 @@ Basic reads with `*`, column subsets, and `WHERE` clauses on partition keys.
 
 [source,sql]
 ----
-include::queries.cql[lines=6..7]
+include::queries.cql[lines=20..21]
 ----
 
 === LIMIT and ORDER BY
@@ -236,7 +236,7 @@ include::queries.cql[lines=6..7]
 
 [source,sql]
 ----
-include::queries.cql[lines=41..44]
+include::queries.cql[lines=55..58]
 ----
 
 === COUNT and aggregation
@@ -245,7 +245,7 @@ include::queries.cql[lines=41..44]
 
 [source,sql]
 ----
-include::queries.cql[lines=96..97]
+include::queries.cql[lines=110..111]
 ----
 
 === DISTINCT
@@ -254,7 +254,7 @@ Returns only unique partition key values, optionally with static columns.
 
 [source,sql]
 ----
-include::queries.cql[lines=52..52]
+include::queries.cql[lines=66..66]
 ----
 
 === Token function
@@ -263,7 +263,7 @@ include::queries.cql[lines=52..52]
 
 [source,sql]
 ----
-include::queries.cql[lines=131..131]
+include::queries.cql[lines=145..145]
 ----
 
 === WRITETIME function
@@ -272,7 +272,7 @@ include::queries.cql[lines=131..131]
 
 [source,sql]
 ----
-include::queries.cql[lines=136..136]
+include::queries.cql[lines=150..150]
 ----
 
 === TTL function
@@ -281,7 +281,7 @@ include::queries.cql[lines=136..136]
 
 [source,sql]
 ----
-include::queries.cql[lines=151..151]
+include::queries.cql[lines=165..165]
 ----
 
 === IN clause
@@ -290,7 +290,7 @@ include::queries.cql[lines=151..151]
 
 [source,sql]
 ----
-include::queries.cql[lines=141..141]
+include::queries.cql[lines=155..155]
 ----
 
 === ALLOW FILTERING
@@ -300,7 +300,7 @@ It signals that the query is intentionally unindexed.
 
 [source,sql]
 ----
-include::queries.cql[lines=146..146]
+include::queries.cql[lines=160..160]
 ----
 
 == Secondary Indexes
@@ -309,14 +309,14 @@ Secondary indexes allow queries on non-primary-key columns without `ALLOW FILTER
 
 [source,sql]
 ----
-include::schema.cql[lines=150..152]
+include::schema.cql[lines=164..166]
 ----
 
 Queries using secondary indexes:
 
 [source,sql]
 ----
-include::queries.cql[lines=102..103]
+include::queries.cql[lines=116..117]
 ----
 
 == User-Defined Types
@@ -326,19 +326,19 @@ They must be wrapped in `frozen<>` when used in a table.
 
 [source,sql]
 ----
-include::schema.cql[lines=114..126]
+include::schema.cql[lines=128..140]
 ----
 
 [source,sql]
 ----
-include::schema.cql[lines=131..136]
+include::schema.cql[lines=145..150]
 ----
 
 Inserting UDT values uses brace-literal syntax:
 
 [source,sql]
 ----
-include::data.cql[lines=155..161]
+include::data.cql[lines=169..177]
 ----
 
 == Tuples
@@ -348,12 +348,12 @@ They must be `frozen<>` and are written with parenthesized syntax.
 
 [source,sql]
 ----
-include::schema.cql[lines=141..145]
+include::schema.cql[lines=155..159]
 ----
 
 [source,sql]
 ----
-include::data.cql[lines=166..169]
+include::data.cql[lines=180..183]
 ----
 
 == Counters
@@ -363,14 +363,14 @@ Non-counter columns (other than the primary key) are not allowed.
 
 [source,sql]
 ----
-include::schema.cql[lines=95..99]
+include::schema.cql[lines=109..113]
 ----
 
 Counters are updated with increment/decrement syntax, not absolute assignment:
 
 [source,sql]
 ----
-include::data.cql[lines=117..119]
+include::data.cql[lines=131..133]
 ----
 
 == What This Covers

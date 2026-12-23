@@ -82,6 +82,13 @@ affected table and generation before retrying an indexed query.
 
 Next · [From a stream number to a statement](../ferrosa-cql/README.md)
 
+## Transactional CREATE recovery
+
+The PostgreSQL recovery test kills and restarts the coordinating process at six commit
+boundaries. Run it with `cargo test -p ferrosa --features full,pg-recovery-test --test
+pg_select_cluster_read_process -- --test-threads=1`. Only the test harness sets the fault
+directory.
+
 ---
 
 Copyright (C) 2026, Ferrosa, Inc.

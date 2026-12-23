@@ -135,6 +135,10 @@ pub struct AccordTransactionCommitter {
     replica_reader: Option<Arc<dyn ReplicaRowReader>>,
 }
 
+// Keep the base64 envelope comfortably below a peer frame.
+pub(super) const CREATE_LIMIT: u64 = 4 * 1024 * 1024;
+mod private_replay;
+
 impl AccordTransactionCommitter {
     pub fn new(
         node_id: u64,
@@ -319,6 +323,15 @@ impl AccordTransactionCommitter {
 
 #[async_trait]
 impl TransactionCommitter for AccordTransactionCommitter {
+    async fn recover_private_create(
+        &self,
+        identity: &[u8],
+        writes: Option<&[u8]>,
+        progress: Option<&dyn ferrosa_storage::accord::transaction_committer::PrivateCreateJournal>,
+    ) -> Result<(), String> {
+        self.replay_create(identity, writes, progress).await
+    }
+
     fn register_postgres_mvcc_observer(
         &self,
         observer: Arc<dyn ferrosa_storage::accord::PostgresMvccApplyObserver>,
@@ -569,6 +582,7 @@ impl TransactionCommitter for AccordTransactionCommitter {
         // ROW conflict keys narrow each partition the commit wrote to its rows (bounded
         // per commit; see `PostgresRowConflictKeys`), so distinct rows of one partition
         // commit concurrently. They route by their partition (`resolve_driven_key`).
+        let journal = writes.private_create.take();
         let row_conflict_keys = writes.take_row_conflict_keys();
         let (staged_keys, payloads) = writes.into_keys_and_payloads();
         let staged_entries: Vec<(String, Vec<u8>, Vec<u8>)> = staged_keys
@@ -584,6 +598,7 @@ impl TransactionCommitter for AccordTransactionCommitter {
         // the resident prefix or the staging memory map, and the driver consumes each one as
         // it arrives.
         let appended = AppendedKeys {
+            journal,
             keyspace,
             read_table_keys,
             read_watermark_keys,
@@ -627,6 +642,7 @@ impl TransactionCommitter for AccordTransactionCommitter {
 /// at a time through [`Self::for_each_key`] and is NEVER collected. Regions 1-3 and 6 are one
 /// entry per TABLE plus two, and region 4 is capped, so they are legitimately resident.
 struct AppendedKeys<'a> {
+    journal: Option<Arc<dyn ferrosa_storage::accord::transaction_committer::PrivateCreateJournal>>,
     keyspace: &'a str,
     read_table_keys: Vec<Vec<u8>>,
     read_watermark_keys: Vec<Vec<u8>>,
@@ -984,7 +1000,10 @@ async fn drive_accord_core(
     let write_set_ns = t_write_set.map(|t| t.elapsed().as_nanos() as u64);
     let write_set_len = write_set_len_hint;
     let t_run = profile.then(std::time::Instant::now);
-    let result = match driver.run_transaction().await {
+    let result = match driver
+        .run_journaled(appended.and_then(|a| a.journal.clone()))
+        .await
+    {
         Ok((timestamp, _)) => Ok(timestamp),
         // A general transaction is unconditional (Always mode), so a condition
         // abort should not arise — map it cleanly if it ever does.
@@ -1852,6 +1871,7 @@ mod tests {
             staged_rows,
         );
         let appended = AppendedKeys {
+            journal: None,
             keyspace: "ks",
             read_table_keys: reads
                 .scan_tables()

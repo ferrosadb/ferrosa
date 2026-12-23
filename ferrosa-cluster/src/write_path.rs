@@ -777,6 +777,26 @@ impl WritePath {
         }
     }
 
+    /// A local index may answer only when this node can serve the entire
+    /// read. Never replace a digest or quorum read with local candidates.
+    pub fn local_ann_eligible(
+        &self,
+        key: &DecoratedKey,
+        cl: ConsistencyLevel,
+        strategy: &ReplicationStrategy,
+    ) -> bool {
+        match self {
+            Self::Direct(_) => true,
+            Self::Cluster(c)
+                if matches!(cl, ConsistencyLevel::One | ConsistencyLevel::LocalOne) =>
+            {
+                c.replica_host_ids_for(key.token.0, strategy)
+                    .contains(&c.peer_manager.local_host_id())
+            }
+            _ => false,
+        }
+    }
+
     fn admission_storage(&self) -> Option<&StorageEngine> {
         match self {
             Self::Direct(engine) => Some(engine.as_ref()),
@@ -2321,11 +2341,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn accord_replicas_for_key_resolves_rf_subset_in_cluster_mode() {
-        // Token-aware: over a 3-node ring with RF=2, a key resolves to exactly
-        // its two owning replicas — a proper subset of the cluster, not "all
-        // live peers". This is what makes the live Accord path RF-correct.
+    fn three_node_path() -> (tempfile::TempDir, WritePath, [uuid::Uuid; 3]) {
         use ferrosa_net::peer::{PeerEventListener, PeerManager};
         use ferrosa_net::rpc::handler::PeerId;
 
@@ -2357,7 +2373,7 @@ mod tests {
             std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(ring)),
             std::sync::Arc::new(PeerManager::new(
                 std::sync::Arc::new(ferrosa_net::config::NetConfig::default()),
-                uuid::Uuid::new_v4(),
+                members[0],
                 std::sync::Arc::new(NoopListener),
             )),
             1,
@@ -2367,6 +2383,40 @@ mod tests {
         );
         let write_path = WritePath::cluster(std::sync::Arc::new(coordinator));
 
+        (dir, write_path, members)
+    }
+
+    #[test]
+    fn scoped_ann_requires_local_ownership_and_single_replica_consistency() {
+        let (_dir, write_path, _members) = three_node_path();
+        let key = DecoratedKey {
+            token: Token(-3_000_000_000_000_000_000),
+            key: PartitionKey::new(vec![1]),
+        };
+        let other = DecoratedKey {
+            token: Token(0),
+            key: PartitionKey::new(vec![2]),
+        };
+        let strategy = ReplicationStrategy::Simple {
+            replication_factor: 1,
+        };
+        assert!(write_path.local_ann_eligible(&key, ConsistencyLevel::One, &strategy));
+        assert!(write_path.local_ann_eligible(&key, ConsistencyLevel::LocalOne, &strategy));
+        assert!(!write_path.local_ann_eligible(&other, ConsistencyLevel::One, &strategy));
+        let all = ReplicationStrategy::Simple {
+            replication_factor: 3,
+        };
+        assert!(!write_path.local_ann_eligible(&key, ConsistencyLevel::Quorum, &all));
+        assert!(!write_path.local_ann_eligible(&key, ConsistencyLevel::LocalQuorum, &all));
+        assert!(!WritePath::Unavailable.local_ann_eligible(&key, ConsistencyLevel::One, &strategy));
+    }
+
+    #[test]
+    fn accord_replicas_for_key_resolves_rf_subset_in_cluster_mode() {
+        // Token-aware: over a 3-node ring with RF=2, a key resolves to exactly
+        // its two owning replicas — a proper subset of the cluster, not "all
+        // live peers". This is what makes the live Accord path RF-correct.
+        let (_dir, write_path, members) = three_node_path();
         let params = simple_replication(2);
         let replicas = write_path
             .accord_replicas_for_key(b"some-partition-key", &params)

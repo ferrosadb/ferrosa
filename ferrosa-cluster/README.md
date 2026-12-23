@@ -91,6 +91,14 @@ positions, two peers can decode identical bytes under different names.
 
 [Cargo manifest](Cargo.toml) · [Source](src/)
 
+## Transactional CREATE recovery
+
+For transactional CREATE, Raft fences cancellation against delivery. A sealed record binds
+the original Accord ID, timestamp, dependencies, replica assignments and mutations. Recovery
+requires every schema member and the original write participants. An unavailable participant
+can keep the table private. Legacy reservations without a recovery record require
+inspection.
+
 ---
 
 Previous · [Why a row needs two keys](../ferrosa-common/README.md)
@@ -114,3 +122,10 @@ limitations under the License.
 Accord apply moves a single decoded row handle into each mutation inline. Multi-row read
 votes preserve row order. Conversion to the CDC event vector moves row handles and leaves
 the immutable cell buffers shared.
+
+## Scoped vector routing
+
+The local ANN path requires direct storage or membership in the partition's
+replica set at ONE or LOCAL_ONE. Higher consistency levels retain normal
+replica coordination and reconciliation. Pair and unavailable states do not
+use this optimization.

@@ -84,3 +84,11 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+## Derived index pages
+
+`projection::Projection` stores immutable pages in an anonymous file using
+the SSTable LZ4 codec, CRC32 checks and the node's native resident cache.
+A miss loads one page through the shared cache. If admission fails, the
+visitor uses a reusable scratch buffer. The file disappears on close and
+does not change the persisted SSTable or vector sidecar formats.

@@ -394,9 +394,8 @@ impl CacheHandle {
         }
         None
     }
-    /// Single-flight load through a closure (tests and the bench probe;
+    /// Single-flight load through a closure (derived index pages;
     /// readers use [`Self::load_from`]).
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn load(
         &self,
         chunk: usize,

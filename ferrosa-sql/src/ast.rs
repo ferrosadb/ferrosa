@@ -65,6 +65,9 @@ pub enum Statement {
     Show { name: String },
     /// `RESET <name>` (`RESET ALL` carries name `ALL`).
     Reset { name: String },
+    /// `DEALLOCATE [PREPARE] { <name> | ALL }`. `None` is `ALL`: every prepared
+    /// statement on this connection.
+    Deallocate { name: Option<String> },
     /// `INSERT INTO t [(cols)] VALUES (...)`. Boxed for size parity with `Select`.
     Insert(Box<InsertStmt>),
     /// `UPDATE t SET ... WHERE ...`. Boxed for size parity with `Select`.
@@ -1163,6 +1166,7 @@ pub enum ScalarExpr {
         expr: Box<ScalarExpr>,
         low: Box<ScalarExpr>,
         high: Box<ScalarExpr>,
+        symmetric: bool,
         negated: bool,
     },
     /// `left <op> ANY(right)`, `right` an array.
@@ -1348,8 +1352,12 @@ impl SelectStmt {
             || self.limit_param.is_some()
             || self.offset_param.is_some()
             || self.from.is_no_relation()
+            || !self.from.column_aliases.is_empty()
             || self.from.rows.is_some()
-            || self.join.as_ref().is_some_and(|j| j.table.rows.is_some())
+            || self
+                .join
+                .as_ref()
+                .is_some_and(|j| !j.table.column_aliases.is_empty() || j.table.rows.is_some())
     }
 }
 
@@ -1558,6 +1566,8 @@ pub struct OrderItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableRef {
+    /// Positional names on a stored relation, as in FROM t AS a(x,y).
+    pub column_aliases: Box<[String]>,
     pub schema: Option<String>,
     pub table: String,
     pub alias: Option<String>,
@@ -1614,6 +1624,7 @@ impl TableRef {
     /// PostgreSQL evaluates `SELECT coalesce($1, 0)`. Names no relation.
     pub fn no_relation() -> Self {
         TableRef {
+            column_aliases: Box::default(),
             schema: None,
             table: String::new(),
             alias: None,

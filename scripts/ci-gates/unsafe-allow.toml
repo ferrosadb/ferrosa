@@ -361,6 +361,30 @@ reason = "Ctx::from_raw reconstructs a borrowed handle from the JSContext kept i
 owner  = "udf"
 since  = "2026-11-04"
 
+[[allow]]
+file   = "ferrosa-udf/src/asc.rs"
+item   = "compile_one"
+kind   = "ffi"
+reason = "TypedArray::as_bytes returns the raw pointer/length into the QuickJS Uint8Array just produced by __ascCompile; rquickjs has no safe borrowed-slice accessor. The bytes are copied with to_vec before any JavaScript runs again, so the slice cannot be detached while it is borrowed."
+owner  = "udf"
+since  = "2026-12-22"
+
+[[allow]]
+file   = "ferrosa-udf/src/asc.rs"
+item   = "install_webassembly"
+kind   = "ffi"
+reason = "WebAssembly.validate: TypedArray::as_bytes borrows the Uint8Array QuickJS passed to the host function; no JavaScript runs while the slice is borrowed and WtModule::new consumes it before the closure returns."
+owner  = "udf"
+since  = "2026-12-22"
+
+[[allow]]
+file   = "ferrosa-udf/src/asc.rs"
+item   = "install_webassembly"
+kind   = "ffi"
+reason = "WebAssembly.instantiate: TypedArray::as_bytes borrows the Uint8Array; the bytes are copied out with to_vec before any JavaScript runs again, so the slice cannot be detached while it is alive."
+owner  = "udf"
+since  = "2026-12-22"
+
 # ── the commit log's disjoint-ranges buffer ─────────────────────────────────────────────────────────
 # `Segment` is written by several threads at once, each owning a disjoint byte range. std has no
 # primitive for that, so `SegmentBuffer` (ferrosa-storage/src/commitlog/segment.rs) supplies one, and

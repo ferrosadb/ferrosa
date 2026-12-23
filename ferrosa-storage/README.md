@@ -106,6 +106,11 @@ during admission. A cache miss falls back to the published SSTable.
 
 [Cargo manifest](Cargo.toml) · [Source](src/)
 
+## Transactional CREATE recovery
+
+The optional private CREATE journal binds the Accord identity before ordering and seals the
+bounded recovery record before replica apply. Ordinary writes use the existing commit path.
+
 ---
 
 Previous · [Peer traffic and timeouts](../ferrosa-net/README.md)
@@ -142,3 +147,24 @@ Struct literals must supply the inline container or convert with `.into()`. The 
 encoding is unchanged. The default skiplist stores the partition lock inside the node.
 Enabling the point index shares the lock through an Arc between both indexes. In both modes
 readers retain immutable partition snapshots.
+
+## Scoped vector reads
+
+The first eligible search streams visible rows into a disposable, compressed
+projection of clustering keys and vectors. The shared SSTable resident cache
+admits individual pages. An evicted page can be reloaded from the anonymous
+file without reading the base partition again. Searches pin one page at a
+time and batch-read the winning keys. There is no partition byte cutoff.
+
+Writes queue changed keys only for the affected partitions. Reads reconcile
+those keys with the table and merge the sorted changes during scoring.
+The delta folds into a fresh compressed stream at 256 KiB. Writers share a
+publication lock until notification completes. Readers validate after fetching
+winners.
+
+A new table view or table deletion invalidates the mapping. Partition and
+range deletions invalidate only the affected partition. Each table tracks
+up to 256 scopes. Over 1,024 queued keys or 256 KiB of queued key metadata
+forces a rebuild of the affected scope. Expiring vectors and flushing
+memtables use ordinary reads. The projections hold no full row payloads or
+SSTable readers and are rebuilt after a restart.

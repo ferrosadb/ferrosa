@@ -1331,6 +1331,26 @@ jobs:
           fi
 
           docker unpause ferrosa-jepsen-node3
+          # A running container can still be electing a leader. Only release
+          # the workload for teardown once all three nodes route cluster DDL.
+          deadline=$((SECONDS + 100))
+          while :; do
+            recovered=true
+            for port in 29090 29091 29092; do
+              if ! curl -fsS --max-time 3 "http://127.0.0.1:$port/api/cluster/status" |
+                jq -e '.mode == "cluster" and .ddl_path == "cluster"' >/dev/null; then
+                recovered=false
+                break
+              fi
+            done
+            if "$recovered"; then break; fi
+            if (( SECONDS >= deadline )); then
+              echo "::error::Raft DDL routing did not recover after unpause"
+              exit 1
+            fi
+            sleep 1
+          done
+          rm -f "$FERROSA_TEST_POSTGRES_FAULT_ACTIVE_FILE"
           if ! wait "$test_pid"; then
             cat /tmp/postgres-jepsen.log
             exit 1
@@ -1419,7 +1439,7 @@ jobs:
     name: Example CQL Scripts
     runs-on: ubuntu-24.04
     needs: build-node-image
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -1430,6 +1450,7 @@ jobs:
           path: /tmp/ferrosa-node-image
 
       - name: Load the node image
+        id: load-example-image
         run: docker load --input /tmp/ferrosa-node-image/ferrosa-node-image.tar.gz
 
       - name: Start single-node Ferrosa with RustFS
@@ -1471,10 +1492,17 @@ jobs:
                 rustfs-init:
                   condition: service_completed_successfully
               ports:
+                - "127.0.0.1:7474:7474"
+                - "127.0.0.1:15432:5432"
+                - "127.0.0.1:8815:8815"
                 - "9042:9042"
                 - "9090:9090"
               environment:
                 # The image ships Flight off; the examples include one for it.
+                FERROSA_GRAPH_BIND: "0.0.0.0:7474"
+                FERROSA_POSTGRES_BIND: "0.0.0.0:5432"
+                FERROSA_SEARCH_ENABLED: "true"
+                FERROSA_FLIGHT_BIND: "0.0.0.0:8815"
                 FERROSA_FLIGHT_ENABLED: "true"
                 FERROSA_HOST_ID: "11111111-1111-1111-1111-111111111111"
                 FERROSA_CQL_BIND: "0.0.0.0:9042"
@@ -1502,8 +1530,13 @@ jobs:
             sleep $((attempt * 10))
           done
 
-      - name: Install cqlsh
-        run: pip install cqlsh
+      - name: Install tutorial clients
+        run: |
+          pip install cqlsh pyarrow
+          if ! command -v psql >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client
+          fi
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
         with:
@@ -1527,57 +1560,7 @@ jobs:
 
       - name: Run example tests
         run: |
-          cd examples
-          pass=0
-          fail=0
-          failed=()
-
-          for dir in $(find . -mindepth 1 -maxdepth 1 -type d | sort); do
-            name=$(basename "$dir")
-            [ "$name" = "theme" ] && continue
-            [ "$name" = "cluster-setup" ] && continue
-            [ "$name" = "cluster-scaling" ] && continue
-            echo ""
-            echo "=== $name ==="
-
-            ok=true
-            for f in schema.cql data.cql queries.cql; do
-              if [ -f "$dir/$f" ]; then
-                echo "  Running $f..."
-                if ! cqlsh localhost 9042 -f "$dir/$f"; then
-                  echo "  FAIL: $dir/$f"
-                  ok=false
-                  break
-                fi
-              fi
-            done
-
-            if [ -x "$dir/smoke-test.sh" ]; then
-              echo "  Running smoke-test.sh..."
-              if ! (cd "$dir" && bash "./smoke-test.sh"); then
-                echo "  FAIL: $dir/smoke-test.sh"
-                ok=false
-              fi
-            fi
-
-            if $ok; then
-              echo "  => $name: PASS"
-              pass=$((pass + 1))
-            else
-              echo "  => $name: FAIL"
-              fail=$((fail + 1))
-              failed+=("$name")
-            fi
-          done
-
-          echo ""
-          echo "=============================="
-          echo "Example tests: $pass passed, $fail failed"
-          if [ ${#failed[@]} -gt 0 ]; then
-            echo "Failed: ${failed[*]}"
-          fi
-          echo "=============================="
-          [ "$fail" -eq 0 ]
+          bash scripts/ci/run-tutorials.sh
 
       - name: Collect logs on failure
         if: failure()
@@ -1586,6 +1569,15 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose -f /tmp/docker-compose.ci.yml down -v 2>/dev/null || true
+
+
+      - name: Run the scaling and three-node setup tutorials
+        if: ${{ !cancelled() && steps.load-example-image.outcome == 'success' }}
+        env:
+          COMPOSE_PROJECT_NAME: tutorial-${{ github.run_id }}-${{ github.run_attempt }}
+          FERROSA_EXAMPLE_IMAGE: ferrosa-test-node:latest
+          FERROSA_RUSTFS_IMAGE: downloads.ferrosa.ai/rustfs@sha256:58c589bedfab28d001fc6176735872ac84323dddc6c5313cc95260600ed1ae8d
+        run: bash examples/cluster-scaling/run-demo.sh
 
   # ── Stage 2c': Install smoke on the tarballs users get ─────────────
   # Both shipped Linux tarballs, staged from the two release builds above,

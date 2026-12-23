@@ -202,6 +202,7 @@ pub(crate) fn statement_permissions(
         | Statement::Rollback
         | Statement::Show { .. }
         | Statement::Set { .. }
+        | Statement::Deallocate { .. }
         | Statement::Reset { .. } => Vec::new(),
     }
 }

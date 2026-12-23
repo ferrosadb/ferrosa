@@ -21,13 +21,16 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use async_trait::async_trait;
 use ferrosa_postgres::advisory_cluster::{
     AdvisoryLockStore, AdvisoryNode, ClusterTiming, Liveness, LockRow, MemoryLockStore, StoreError,
 };
 
+// In-memory tests share the lease clock. A descheduled CI worker must not
+// simulate a partition. Wire tests below still exercise real time and sockets.
 fn timing() -> ClusterTiming {
     // renew 20 ms, fence after 100 ms, take over after 400 ms (F * 3 < L).
     ClusterTiming::new(
@@ -117,7 +120,7 @@ fn unsafe_timing_is_refused() {
     .is_err());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_key_held_on_one_node_excludes_a_session_on_another() {
     let (_store, n1, n2) = two_nodes().await;
     let (mut a, mut b) = (n1.session(), n2.session());
@@ -129,7 +132,7 @@ async fn a_key_held_on_one_node_excludes_a_session_on_another() {
     assert_eq!(b.try_lock(7).await, Ok(true));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn holds_are_reentrant_across_the_cluster_and_same_node_sessions_exclude() {
     let (_store, n1, n2) = two_nodes().await;
     let (mut a, mut a2, mut b) = (n1.session(), n1.session(), n2.session());
@@ -142,7 +145,7 @@ async fn holds_are_reentrant_across_the_cluster_and_same_node_sessions_exclude()
     assert_eq!(b.try_lock(1).await, Ok(true));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dropping_a_session_releases_its_keys_cluster_wide() {
     let (_store, n1, n2) = two_nodes().await;
     let mut a = n1.session();
@@ -159,7 +162,7 @@ async fn dropping_a_session_releases_its_keys_cluster_wide() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_blocking_lock_on_another_node_proceeds_after_release() {
     let (_store, n1, n2) = two_nodes().await;
     let mut a = n1.session();
@@ -178,7 +181,7 @@ async fn a_blocking_lock_on_another_node_proceeds_after_release() {
     assert_eq!(b.unlock(5).await, Ok(true));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_crashed_nodes_keys_are_taken_over_only_after_the_takeover_wait() {
     let (_store, n1, n2) = two_nodes().await;
     let mut a = n1.session();
@@ -204,7 +207,7 @@ async fn a_crashed_nodes_keys_are_taken_over_only_after_the_takeover_wait() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_partitioned_holder_fences_before_another_node_takes_over() {
     let store = Arc::new(MemoryLockStore::default());
     let view1 = Partitionable::new(store.clone());
@@ -242,7 +245,7 @@ async fn a_partitioned_holder_fences_before_another_node_takes_over() {
     assert!(a.try_lock(4).await.is_err(), "a fenced session is finished");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_restarted_node_gets_a_new_incarnation_and_does_not_inherit_old_holds() {
     let store = Arc::new(MemoryLockStore::default());
     let n1 = AdvisoryNode::start(1, store.clone(), timing())

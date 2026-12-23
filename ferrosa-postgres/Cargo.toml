@@ -69,6 +69,7 @@ async-trait = "0.1"
 indexmap = "2"
 
 [features]
+pg-recovery-test = []
 # Opt-in gate for tests that require external infrastructure (a real
 # PostgreSQL container via podman/docker). Default `cargo test` does NOT
 # enable this, so the differential oracle compiles to nothing and needs no
@@ -90,7 +91,7 @@ rcgen.workspace = true
 # `aws_lc_rs`, so `features = ["ring"]` alone ADDS ring to the defaults rather
 # than replacing the provider — and both C libraries end up linked.
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12", "ring"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 tokio-postgres = "0.7"
 tempfile = "3"
 parking_lot = "0.12"

@@ -906,6 +906,45 @@ struct BoundedPartitionReadContext<'a> {
     strategy: &'a ferrosa_cluster::ring::strategy::ReplicationStrategy,
 }
 
+fn ranked_limit(
+    s: &SelectStatement,
+    table_meta: &TableMetadata,
+    count_only_select: bool,
+) -> Option<usize> {
+    s.ann_of
+        .as_ref()
+        .and_then(|_| partition_prefix_limit(s, table_meta, count_only_select))
+        .filter(|_| {
+            !s.distinct
+                && s.geo_predicates.is_empty()
+                && s.geo_nearest.is_none()
+                && !table_meta.clustering_key.is_empty()
+                && !table_meta
+                    .columns
+                    .values()
+                    .any(|c| c.kind == ColumnKind::Static)
+                && s.columns
+                    .iter()
+                    .all(|c| matches!(c, SelectColumn::Column(_) | SelectColumn::Star))
+        })
+}
+
+// Estimate the next replica page from the last reconciled payload. Bound
+// both the number of rows and the working set for wide vector columns.
+fn ann_next_page_rows(rows: usize, bytes: usize) -> usize {
+    let avg = bytes.div_ceil(rows.max(1)).max(1);
+    ((4 * 1024 * 1024) / avg).clamp(1, 1024)
+}
+
+#[test]
+fn ann_pages_adapt_to_payload_instead_of_top_k() {
+    assert_eq!(ann_next_page_rows(128, 128 * 4096), 1024);
+    assert_eq!(ann_next_page_rows(128, 128 * 8192), 512);
+    assert_eq!(ann_next_page_rows(128, 128 * 1024 * 1024), 4);
+    assert_eq!(ann_next_page_rows(1, 0), 1024);
+    assert_eq!(ann_next_page_rows(1, usize::MAX), 1);
+}
+
 // Stable page-wise top-k. A pruning step may discard a row only after
 // comparing its distance. Equal scores retain the original clustering order.
 async fn ranked_partition(
@@ -921,7 +960,7 @@ async fn ranked_partition(
         .ok_or_else(|| CqlError::Invalid("expected ANN ordering".into()))?;
     let mut best = Vec::new();
     let mut after: Option<Vec<u8>> = None;
-    let width = limit.max(128);
+    let mut width = 128;
     loop {
         let page = match &after {
             None => {
@@ -979,6 +1018,20 @@ async fn ranked_partition(
         if partition.rows.len() < width {
             break;
         }
+        let bytes = partition
+            .rows
+            .iter()
+            .map(|row| {
+                row.clustering.len()
+                    + 64
+                    + row
+                        .cells
+                        .iter()
+                        .map(|(_, cell)| 32 + cell.value.as_ref().map_or(0, |v| v.len()))
+                        .sum::<usize>()
+            })
+            .sum();
+        width = ann_next_page_rows(partition.rows.len(), bytes);
         tokio::task::yield_now().await;
     }
     Ok(best)
@@ -7937,12 +7990,38 @@ async fn route_select_user_table(
         .map_err(|e| e.in_table(&format!("{ks}.{}", s.table)))
 }
 
-/// A matched partition's rows that an `fts_match` hit can need: each matched
-/// row by its full primary key, at the request's consistency. The whole
-/// partition is read instead when the table has no clustering columns (the
-/// partition is the row) or when more than [`FTS_ROW_READS_PER_PARTITION`]
-/// rows matched (one read beats that many). The caller keeps only the rows
-/// whose full key matched either way.
+/// A global LIMIT can fill up with other tenants before filtering.
+/// Only push down an exact partition without residual predicates.
+fn exact_fts_scope(
+    state: &SharedState,
+    s: &SelectStatement,
+    table: &TableMetadata,
+    ks: &str,
+    column: &str,
+) -> Result<Option<ferrosa_common::DecoratedKey>, CqlError> {
+    if s.where_clauses.len() != table.partition_key.len() + 1
+        || !has_full_partition_key_equality(s, table)
+        || table.partition_key.iter().any(|pk| pk == column)
+    {
+        return Ok(None);
+    }
+    let values = extract_pk_values(
+        &s.where_clauses,
+        &table.partition_key,
+        table,
+        ks,
+        &state.schema,
+    )?;
+    let types = table
+        .partition_key
+        .iter()
+        .map(|name| resolve_col_type(&table.columns[name].column_type, ks, &state.schema))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(bridge::build_decorated_key(&values, &types)?))
+}
+
+/// Batch local matching clustering keys against one storage view.
+/// Preserve the distributed path for replica reconciliation.
 async fn fts_read_matched_rows(
     state: &SharedState,
     table_id: &ferrosa_storage::TableId,
@@ -7952,23 +8031,40 @@ async fn fts_read_matched_rows(
     strategy: &ferrosa_cluster::ring::strategy::ReplicationStrategy,
 ) -> Result<Option<ferrosa_sstable::types::Partition>, CqlError> {
     let write_path = state.write_path.load();
-    let by_row = !clusterings.is_empty()
-        && clusterings.len() <= FTS_ROW_READS_PER_PARTITION
-        && clusterings.iter().all(|ck| !ck.is_empty());
-    if !by_row {
+    let keyed = !clusterings.is_empty() && clusterings.iter().all(|ck| !ck.is_empty());
+    let local = keyed && write_path.local_ann_eligible(key, consistency, strategy);
+    if !keyed || (!local && clusterings.len() > FTS_ROW_READS_PER_PARTITION) {
         return write_path
             .read(table_id, key)
             .await
             .map_err(|e| CqlError::ServerError(format!("{e}")));
     }
     let mut rows = Vec::with_capacity(clusterings.len());
-    for clustering in clusterings {
-        if let Some(partition) = write_path
-            .pk_read_clustering_row(table_id, key, clustering, consistency, strategy)
-            .await
-            .map_err(|e| CqlError::ServerError(format!("{e}")))?
-        {
+    if local {
+        let engine = state.engine.clone();
+        let table = table_id.clone();
+        let requests: Vec<_> = clusterings
+            .iter()
+            .map(|ck| (key.clone(), ck.to_vec()))
+            .collect();
+        let partitions = tokio::task::spawn_blocking(move || {
+            engine.read_clustering_rows_batch(&table, &requests)
+        })
+        .await
+        .map_err(|e| CqlError::ServerError(e.to_string()))?
+        .map_err(CqlError::from)?;
+        for partition in partitions.into_iter().flatten() {
             rows.extend(partition.rows);
+        }
+    } else {
+        for clustering in clusterings {
+            if let Some(partition) = write_path
+                .pk_read_clustering_row(table_id, key, clustering, consistency, strategy)
+                .await
+                .map_err(|e| CqlError::ServerError(format!("{e}")))?
+            {
+                rows.extend(partition.rows);
+            }
         }
     }
     Ok(
@@ -7981,7 +8077,7 @@ async fn fts_read_matched_rows(
     )
 }
 
-/// Matched rows in one partition above which an `fts_match` reads the
+/// Matched rows in one partition above which a distributed `fts_match` reads the
 /// partition once instead of each row.
 const FTS_ROW_READS_PER_PARTITION: usize = 16;
 
@@ -8139,6 +8235,16 @@ async fn route_select_user_table_inner(
             .as_ref()
             .and_then(|l| l.as_literal())
             .map(|n| n.max(0) as usize);
+        let local_scope = if fts_limit.is_some() {
+            exact_fts_scope(state, s, table_meta, ks, fts_column)?.filter(|key| {
+                state
+                    .write_path
+                    .load()
+                    .local_ann_eligible(key, ctx.consistency, &table_strategy)
+            })
+        } else {
+            None
+        };
         let fts_page_size = ctx
             .paging
             .page_size
@@ -8201,6 +8307,26 @@ async fn route_select_user_table_inner(
                         matched.extend(batch.into_iter().map(|key| (key, 0.0)));
                     }
                     (matched, true)
+                } else if let (Some(scope), Some(limit)) = (&local_scope, fts_limit) {
+                    let engine = state.engine.clone();
+                    let id = table_id.clone();
+                    let pk = scope.key.clone();
+                    let index = index_name.to_owned();
+                    let query = fts_query.to_owned();
+                    let matches = tokio::task::spawn_blocking(move || {
+                        engine.fulltext_partition_top_k(&id, &index, &query, pk.as_bytes(), limit)
+                    })
+                    .await
+                    .map_err(|e| CqlError::ServerError(e.to_string()))?
+                    .map_err(|e| {
+                        if e.is_backpressure() {
+                            CqlError::from(e)
+                        } else {
+                            CqlError::Invalid(format!("fts_match search failed: {e}"))
+                        }
+                    })?;
+                    let complete = matches.len() < limit;
+                    (matches, complete)
                 } else {
                     let matches = state
                         .write_path
@@ -8586,24 +8712,44 @@ async fn route_select_user_table_inner(
                 .map(|values| bridge::build_clustering_key(&values))
         };
         let mut pk_rows = Vec::new();
-        let ranked_limit = s
-            .ann_of
-            .as_ref()
-            .and_then(|_| partition_prefix_limit(s, table_meta, count_only_select))
-            .filter(|_| {
-                !s.distinct
-                    && s.geo_predicates.is_empty()
-                    && s.geo_nearest.is_none()
-                    && !table_meta.clustering_key.is_empty()
-                    && !table_meta
-                        .columns
-                        .values()
-                        .any(|c| c.kind == ColumnKind::Static)
-                    && s.columns
-                        .iter()
-                        .all(|c| matches!(c, SelectColumn::Column(_) | SelectColumn::Star))
-            });
-        let partitions: Vec<ferrosa_sstable::types::Partition> = if let Some(limit) = ranked_limit {
+        let ranked_limit = ranked_limit(s, table_meta, count_only_select);
+        let indexed = match (ann_index, ranked_limit, &s.ann_of) {
+            (Some((name, _)), Some(limit), Some((col, term)))
+                if state.write_path.load().local_ann_eligible(
+                    &decorated_key,
+                    ctx.consistency,
+                    &read_strategy,
+                ) =>
+            {
+                let ty = all_col_names
+                    .iter()
+                    .position(|n| n == col)
+                    .and_then(|i| all_col_types.get(i))
+                    .ok_or_else(|| CqlError::Invalid("unknown ANN column".into()))?;
+                let bits = vector_bits_from_term(term, ty)?;
+                let query = bits.into_iter().map(f32::from_bits).collect::<Vec<_>>();
+                let engine = state.engine.clone();
+                let id = table_id.clone();
+                let key = decorated_key.clone();
+                let index = name.to_owned();
+                let rows = tokio::task::spawn_blocking(move || {
+                    engine.scoped_ann_rows(&id, &key, &index, &query, limit)
+                })
+                .await
+                .map_err(|e| CqlError::ServerError(e.to_string()))?
+                .map_err(ann_search_error)?;
+                if rows.is_some() {
+                    state
+                        .index_usage_tracker
+                        .record(ks, &s.table, name, "VectorAnn");
+                }
+                rows
+            }
+            _ => None,
+        };
+        let partitions: Vec<ferrosa_sstable::types::Partition> = if let Some(rows) = indexed {
+            rows
+        } else if let Some(limit) = ranked_limit {
             let write_path = state.write_path.load();
             pk_rows = ranked_partition(
                 BoundedPartitionReadContext {
@@ -10850,6 +10996,46 @@ fn route_explain(
             state,
         )?
     };
+
+    // Resolve full partition keys before the global vector plan, exactly
+    // as the read router does. The scoped plan can fall back at runtime.
+    if let Some((col, _)) = &s.ann_of {
+        if let Ok(values) = extract_pk_values(
+            &s.where_clauses,
+            &table_meta.partition_key,
+            table_meta,
+            ks,
+            &state.schema,
+        ) {
+            let types = table_meta
+                .partition_key
+                .iter()
+                .map(|n| resolve_col_type(&table_meta.columns[n].column_type, ks, &state.schema))
+                .collect::<Result<Vec<_>, _>>()?;
+            let key = bridge::build_decorated_key(&values, &types)?;
+            let index = vector_index_for_ann_column(&snap, ks, &s.table, col)?;
+            let plan = match index {
+                Some((name, _))
+                    if ranked_limit(&s, table_meta, is_count_only_select(&s.columns)).is_some()
+                        && state.write_path.load().local_ann_eligible(
+                            &key,
+                            ctx.consistency,
+                            &keyspace_strategy(&state.schema, ks),
+                        ) =>
+                {
+                    format!("ScopedVectorAnn({name} on {col}, fallback=PartitionRank)")
+                }
+                _ => "PartitionRank".to_string(),
+            };
+            return Ok(result::encode_rows(
+                &["plan".to_owned()],
+                &[CqlType::Varchar],
+                ks,
+                &s.table,
+                &[vec![Some(CqlValue::Text(plan.into()))]],
+            ));
+        }
+    }
 
     // `ORDER BY col ANN OF [...]` on a vector-indexed column is served by the
     // index consult in `route_select_user_table`, not the WHERE-clause planner,
@@ -31164,6 +31350,49 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn fts_match_scoped_scores_filter_before_limit() {
+        let (state, _dir) = setup();
+        let ctx = RequestContext {
+            auth: &dev_auth(),
+            current_keyspace: &None,
+            consistency: ConsistencyLevel::One,
+            serial_consistency: None,
+            paging: crate::paging::PagingParams::default(),
+            client_address: String::new(),
+            protocol_version: 4,
+        };
+        for cql in [
+            "CREATE KEYSPACE fpk WITH REPLICATION = {'class': 'SimpleStrategy', 'replication_factor': '1'}",
+            "CREATE TABLE fpk.docs (tenant int, sid int, id int, body text, PRIMARY KEY ((tenant, sid), id))",
+            "CREATE INDEX docs_body_fts ON fpk.docs (body) USING 'fulltext'",
+            "INSERT INTO fpk.docs (tenant, sid, id, body) VALUES (1, 1, 1, 'rust distributed database')",
+            "INSERT INTO fpk.docs (tenant, sid, id, body) VALUES (1, 1, 2, 'cassandra storage engine')",
+            "INSERT INTO fpk.docs (tenant, sid, id, body) VALUES (2, 9, 3, 'rust rust rust')",
+        ] {
+            let stmt = crate::parser::parse(cql).unwrap();
+            route(&state, &ctx, stmt)
+                .await
+                .unwrap_or_else(|e| panic!("{cql}: {e:?}"));
+        }
+        state
+            .engine
+            .flush(&ferrosa_storage::TableId::new("fpk", "docs"))
+            .unwrap();
+
+        for (tenant, expected) in [(1, 1), (3, 0)] {
+            FTS_MATCH_ROWS_FETCHED.with(|c| c.set(0));
+            let stmt = crate::parser::parse(&format!(
+                "SELECT id, fts_score(body) AS score FROM fpk.docs WHERE tenant = {tenant} AND sid = 1 AND body = fts_match('rust') LIMIT 1 ALLOW FILTERING"
+            )).unwrap();
+            let RouteResult::Result(bytes) = route(&state, &ctx, stmt).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(extract_row_count(&bytes), expected);
+            FTS_MATCH_ROWS_FETCHED.with(|c| assert_eq!(c.get(), expected as usize));
+        }
+    }
+
     /// TDD repro for the live memory FTS failure: every ferrosa-memory query is
     /// `... WHERE <pk preds> AND <col> = fts_match('...') ... ALLOW FILTERING`.
     /// The end-to-end test above uses fts_match with NO partition-key predicate;
@@ -31466,6 +31695,74 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn scoped_lexical_latency_probe() {
+        // Exercise the full 512-hit batch in debug builds and time a wider partition in release.
+        let rows = if cfg!(debug_assertions) {
+            2_560
+        } else {
+            28_000
+        };
+        let (state, _dir) = setup_with_engine_overrides(
+            ferrosa_storage::index::IndexBackendConfig::Local,
+            |config| {
+                config.commit_log.sync_strategy =
+                    ferrosa_storage::commitlog::SyncStrategyConfig::default()
+            },
+        );
+        let ctx = RequestContext {
+            auth: &dev_auth(),
+            current_keyspace: &None,
+            consistency: ConsistencyLevel::One,
+            serial_consistency: None,
+            paging: crate::paging::PagingParams::default(),
+            client_address: String::new(),
+            protocol_version: 4,
+        };
+        for cql in [
+            "CREATE KEYSPACE fts_wide WITH REPLICATION = {'class': 'SimpleStrategy', 'replication_factor': '1'}".to_string(),
+            "CREATE TABLE fts_wide.docs (tenant int, sid int, id int, body text, payload text, PRIMARY KEY ((tenant, sid), id))".to_string(),
+            "CREATE INDEX docs_fts ON fts_wide.docs (body) USING 'fulltext'".to_string(),
+        ]
+        .into_iter()
+        .chain((1..=rows).map(|id| {
+            let body = if id % 5 == 0 { "the needle entity" } else { "ordinary filler entity" };
+            format!("INSERT INTO fts_wide.docs (tenant, sid, id, body, payload) VALUES (1, 1, {id}, '{body}', '{}')", "x".repeat(3072))
+        })) {
+            let stmt = crate::parser::parse(&cql).unwrap();
+            route(&state, &ctx, stmt)
+                .await
+                .unwrap_or_else(|e| panic!("{cql}: {e:?}"));
+        }
+        state
+            .engine
+            .flush(&ferrosa_storage::TableId::new("fts_wide", "docs"))
+            .unwrap();
+
+        for (scope, limit, scored) in [(1, 4, true), (1, 512, false), (2, 4, true), (2, 512, false)]
+        {
+            let score = if scored {
+                ", fts_score(body) AS score"
+            } else {
+                ""
+            };
+            let query = format!("SELECT id, body{score} FROM fts_wide.docs WHERE tenant = 1 AND sid = {scope} AND body = fts_match('needle') LIMIT {limit} ALLOW FILTERING");
+            let mut samples = vec![];
+            for _ in 0..21 {
+                let start = std::time::Instant::now();
+                let raw = fts_select_raw(&state, &ctx, "fts_wide", &query).await;
+                samples.push(start.elapsed().as_micros());
+                assert_eq!(raw.rows.len(), if scope == 1 { limit } else { 0 });
+            }
+            let first = samples.remove(0);
+            samples.sort_unstable();
+            eprintln!(
+                "lexical scope={scope} k={limit} cold_us={first} median_us={} p95_us={}",
+                samples[9], samples[18]
+            );
+        }
+    }
+
     /// A hit in a wide partition fetches the matched row, not the partition.
     ///
     /// agent_memory's entity_store is partitioned by (tenant_id, session_id),
@@ -31520,6 +31817,16 @@ mod tests {
             fetched, 1,
             "one matching row in a 500-row partition fetched {fetched} rows"
         );
+
+        FTS_MATCH_ROWS_FETCHED.with(|c| c.set(0));
+        let raw = fts_select_raw(
+            &state,
+            &ctx,
+            "fts_wide",
+            "SELECT id FROM fts_wide.docs WHERE tenant = 1 AND sid = 1 AND body = fts_match('ordinary') LIMIT 32 ALLOW FILTERING",
+        ).await;
+        assert_eq!(fts_row_ids(&raw).len(), 32);
+        FTS_MATCH_ROWS_FETCHED.with(|c| assert_eq!(c.get(), 32));
     }
 
     /// Coordinator memory bound for `fts_match` (t_ee98faa0): with a LIMIT, the
@@ -37414,6 +37721,147 @@ mod tests {
     /// own nearest row (id 1), never the closer cross-partition row (id 2) — the
     /// global vector index must not out-rank the in-partition row.
     #[tokio::test]
+    async fn ann_scoped_matches_exhaustive_768() {
+        let (state, _dir) =
+            setup_with_engine_overrides(ferrosa_storage::index::IndexBackendConfig::Local, |cfg| {
+                cfg.commit_log.segment_size = 64 * 1024 * 1024;
+                cfg.commit_log.sync_strategy = SyncStrategyConfig::Periodic {
+                    sync_interval: std::time::Duration::from_millis(10),
+                };
+            });
+        let ctx = RequestContext {
+            auth: &dev_auth(),
+            current_keyspace: &None,
+            consistency: ConsistencyLevel::One,
+            serial_consistency: None,
+            paging: crate::paging::PagingParams::default(),
+            client_address: String::new(),
+            protocol_version: 4,
+        };
+
+        // No CI wall-clock threshold. Measure with --release --nocapture.
+        let n = std::env::var("FERROSA_ANN_BENCH_ROWS")
+            .ok()
+            .map_or(160, |s| s.parse::<i32>().unwrap());
+        for cql in [
+          "CREATE KEYSPACE scbench WITH REPLICATION = {'class': 'SimpleStrategy', 'replication_factor': '1'}",
+          "CREATE TABLE scbench.v (tenant int, session int, id int, v vector<float,768>, PRIMARY KEY ((tenant,session),id))",
+        ] { route(&state,&ctx,crate::parser::parse(cql).unwrap()).await.unwrap(); }
+        let mut terms = Vec::new();
+        let mut winner = String::new();
+        for id in 0..n {
+            let mut seed = id as u32 + 1;
+            let data = (0..768)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((seed >> 20) as f32 / 4096.0).to_string()
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            if id == n - 1 || id == n / 2 {
+                terms.push(format!("SELECT id FROM scbench.v WHERE tenant=4 AND session=8 ORDER BY v ANN OF [{data}] LIMIT 20"));
+            }
+            let q =
+                format!("INSERT INTO scbench.v (tenant,session,id,v) VALUES (4,8,{id},[{data}])");
+            route(&state, &ctx, crate::parser::parse(&q).unwrap())
+                .await
+                .unwrap();
+            if id == n - 1 {
+                winner = q;
+            }
+        }
+        let mut expected = Vec::new();
+        for q in &terms {
+            let start = std::time::Instant::now();
+            let RouteResult::Result(b) = route(&state, &ctx, crate::parser::parse(q).unwrap())
+                .await
+                .unwrap()
+            else {
+                panic!("expected ranked rows")
+            };
+            let ids = extract_int_column_values(&b, "id");
+            assert_eq!(ids.len(), 20);
+            assert_eq!(
+                ids.first(),
+                Some(&if expected.is_empty() { n / 2 } else { n - 1 })
+            );
+            eprintln!("scoped n={n} exhaustive={:?}", start.elapsed());
+            expected.push(ids);
+        }
+        route(
+            &state,
+            &ctx,
+            crate::parser::parse("CREATE INDEX vi ON scbench.v (v) USING 'vector'").unwrap(),
+        )
+        .await
+        .unwrap();
+        for flushed in [false, true] {
+            if flushed {
+                // Index creation can itself rotate the table. Rewrite the last
+                // winner so this flush always publishes a new generation.
+                route(&state, &ctx, crate::parser::parse(&winner).unwrap())
+                    .await
+                    .unwrap();
+                state.engine.flush(&TableId::new("scbench", "v")).unwrap();
+            }
+            let mut samples = Vec::new();
+            for i in 0..=20 {
+                let start = std::time::Instant::now();
+                let RouteResult::Result(b) =
+                    route(&state, &ctx, crate::parser::parse(&terms[i % 2]).unwrap())
+                        .await
+                        .unwrap()
+                else {
+                    panic!("expected indexed rows")
+                };
+                let elapsed = start.elapsed();
+                assert_eq!(extract_int_column_values(&b, "id"), expected[i % 2]);
+                if i == 0 {
+                    eprintln!("scoped n={n} flushed={flushed} cold={elapsed:?}");
+                } else {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort();
+            eprintln!(
+                "scoped n={n} flushed={flushed} p50={:?} p95={:?}",
+                samples[9], samples[18]
+            );
+        }
+        // One agent in another session and one in this session both publish
+        // a turn before each search. Equal vectors must retain key order.
+        let mut samples = Vec::new();
+        let mut ids = expected[1].clone();
+        for id in n..n + 20 {
+            for session in [9, 8] {
+                let insert =
+                    winner.replace(&format!("(4,8,{},", n - 1), &format!("(4,{session},{id},"));
+                route(&state, &ctx, crate::parser::parse(&insert).unwrap())
+                    .await
+                    .unwrap();
+            }
+            ids.insert((id - n + 1) as usize, id);
+            ids.truncate(20);
+            let start = std::time::Instant::now();
+            let RouteResult::Result(b) =
+                route(&state, &ctx, crate::parser::parse(&terms[1]).unwrap())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected refreshed rows")
+            };
+            samples.push(start.elapsed());
+            assert_eq!(extract_int_column_values(&b, "id"), ids);
+        }
+        samples.sort();
+        eprintln!(
+            "scoped n={n} after_writes p50={:?} p95={:?}",
+            samples[9], samples[18]
+        );
+        assert_eq!(state.index_usage_tracker.total_index_hits(), 62);
+    }
+
+    #[tokio::test]
     async fn ann_select_with_full_partition_key_stays_in_partition() {
         let (state, _dir) = setup();
         let ctx = RequestContext {
@@ -37452,6 +37900,11 @@ mod tests {
             vec![1],
             "ANN scoped to tenant-a/session-1 must return its own row (id 1), not the closer \
              cross-partition row (id 2): got {ids:?}"
+        );
+        assert_eq!(
+            state.index_usage_tracker.total_index_hits(),
+            1,
+            "scoped ANN must consult its index"
         );
     }
 
@@ -37497,6 +37950,26 @@ mod tests {
             _ => panic!("expected Result"),
         };
         assert_eq!(ids, vec![135, 3]);
+        // The unindexed exhaustive result above is the oracle for the index.
+        let select="SELECT id FROM annscope.entities WHERE tenant = 'tenant-a' AND session = 'session-1' ORDER BY embedding ANN OF [1.0, 0.0, 0.0] LIMIT 2";
+        assert_eq!(state.index_usage_tracker.total_index_hits(), 0);
+        for (change, expected) in [
+            ("CREATE INDEX scoped_embedding ON annscope.entities (embedding) USING 'vector'",vec![135,3]),
+            ("UPDATE annscope.entities SET embedding = [0.0,0.0,1.0] WHERE tenant='tenant-a' AND session='session-1' AND id=135",vec![3,1]),
+            ("DELETE FROM annscope.entities WHERE tenant='tenant-a' AND session='session-1' AND id=3",vec![1,4]),
+        ] {
+            route(&state,&ctx,crate::parser::parse(change).unwrap()).await.unwrap();
+            for flush in [false,true] {
+                if flush { state.engine.flush(&TableId::new("annscope","entities")).unwrap(); }
+                let result=route(&state,&ctx,crate::parser::parse(select).unwrap()).await.unwrap();
+                let RouteResult::Result(b)=result else {panic!("expected rows")};
+                assert_eq!(extract_int_column_values(&b,"id"),expected,"{change} flush={flush}");
+            }
+        }
+        assert_eq!(state.index_usage_tracker.total_index_hits(), 6);
+        assert_explain_plan(&state, &ctx, select, "ScopedVectorAnn").await;
+        let residual = select.replace(" ORDER BY", " AND id=1 ORDER BY");
+        assert_explain_plan(&state, &ctx, &residual, "PartitionRank").await;
     }
 
     // ── CREATE INDEX … USING 'vector' WITH OPTIONS={'method': …} ──────

@@ -333,6 +333,7 @@ mod tests {
                 .unwrap();
         }
         let ctx = Arc::new(ScanContext {
+            private: false,
             engine,
             table_id: table,
             col_names: vec!["k".into(), "v".into()],

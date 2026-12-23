@@ -128,12 +128,22 @@ fn eval_node(e: &CExpr, env: &Env<'_>) -> R<Value> {
             expr,
             low,
             high,
+            symmetric,
             negated,
         } => {
             let x = eval(expr, env)?;
-            let lo = compare(CmpOp::Ge, &x, &eval(low, env)?)?;
-            let hi = compare(CmpOp::Le, &x, &eval(high, env)?)?;
-            let t = kleene_and(lo, hi);
+            let low = eval(low, env)?;
+            let high = eval(high, env)?;
+            let within = |lo, hi| -> R<Option<bool>> {
+                Ok(kleene_and(
+                    compare(CmpOp::Ge, &x, lo)?,
+                    compare(CmpOp::Le, &x, hi)?,
+                ))
+            };
+            let mut t = within(&low, &high)?;
+            if *symmetric && t != Some(true) {
+                t = kleene_or(t, within(&high, &low)?);
+            }
             Ok(tv(if *negated { t.map(|b| !b) } else { t }))
         }
         CExpr::Any { left, op, right } => any(*op, &eval(left, env)?, &eval(right, env)?),
@@ -436,6 +446,10 @@ fn function(f: Func, args: &[CExpr], env: &Env<'_>) -> R<Value> {
         | Func::Substring
         | Func::Replace
         | Func::Btrim
+        | Func::Ltrim
+        | Func::Rtrim
+        | Func::OctetLength
+        | Func::LikeEscapeMatch
         | Func::Position
         | Func::SplitPart
         | Func::Ceil
@@ -631,23 +645,23 @@ fn negate(v: Value, ty: ColumnType) -> R<Value> {
 
 /// Only the most recent % needs a retry position. Advance by Unicode
 /// scalar, borrowing both inputs without constructing a regex per row.
-fn like(text: &str, pattern: &str) -> R<bool> {
+fn like(text: &str, pattern: &str, escape: Option<char>) -> R<bool> {
     let mut input = text.chars();
     let mut tokens = pattern.chars();
     let mut retry = None;
     loop {
         match tokens.next() {
-            Some('%') => {
+            Some('%') if escape != Some('%') => {
                 if tokens.as_str().is_empty() {
                     return Ok(true);
                 }
                 retry = Some((input.clone(), tokens.clone()));
                 continue;
             }
-            Some('_') if input.next().is_some() => continue,
-            Some('_') => return Ok(false),
+            Some('_') if escape != Some('_') && input.next().is_some() => continue,
+            Some('_') if escape != Some('_') => return Ok(false),
             Some(c) => {
-                let expected = if c == '\\' {
+                let expected = if Some(c) == escape {
                     tokens.next().ok_or_else(|| {
                         ExecError::eval(
                             "22025",
@@ -686,7 +700,7 @@ pub(crate) fn arith(op: BinOp, a: Value, b: Value, ty: ColumnType) -> R<Value> {
     if op == BinOp::Like {
         return match (&a, &b) {
             (Value::Text(text), Value::Text(pattern)) => {
-                like(text.as_str(), pattern.as_str()).map(Value::Bool)
+                like(text.as_str(), pattern.as_str(), Some('\\')).map(Value::Bool)
             }
             _ => Err(no_operator("LIKE", &a, &b)),
         };
@@ -884,7 +898,10 @@ pub(crate) fn cast(v: Value, ty: ColumnType) -> R<Value> {
                 parse_timestamptz(t.as_str()).map(Value::Timestamp)
             }
             Value::Text(t) => parse_timestamp(t.as_str()).map(Value::Timestamp),
-            Value::Date(d) => Ok(Value::Timestamp(i64::from(d) * 86_400_000_000)),
+            Value::Date(d) => i64::from(d)
+                .checked_mul(86_400_000_000)
+                .map(Value::Timestamp)
+                .ok_or_else(|| ExecError::eval("22008", "date out of range for timestamp")),
             other => Err(cannot_cast(&other, ty)),
         },
         ColumnType::Array(elem) => cast_array(v, elem),
@@ -1219,6 +1236,26 @@ pub(crate) fn text_of(v: &Value) -> R<String> {
             .map_err(|e| ExecError::eval("54000", format!("{e:?}")))?
         }
         Value::Timestamp(micros) => timestamp_text(*micros),
+        Value::Date(days) => {
+            let (y, m, d) = civil_from_days(i64::from(*days));
+            format!("{y:04}-{m:02}-{d:02}")
+        }
+        Value::Time(micros) => {
+            let seconds = micros.div_euclid(1_000_000);
+            let mut text = format!(
+                "{:02}:{:02}:{:02}",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            );
+            let fraction = micros.rem_euclid(1_000_000);
+            if fraction != 0 {
+                use std::fmt::Write;
+                write!(&mut text, ".{fraction:06}").expect("write to String");
+                text.truncate(text.trim_end_matches('0').len());
+            }
+            text
+        }
         Value::Interval(iv) => super::interval::format(iv),
         Value::Array(a)
             if a.elem == ArrayElem::Text
@@ -1511,6 +1548,26 @@ fn json_typeof(doc: &ferrosa_jsonb::JsonbValue) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn date_cast_reports_timestamp_overflow() {
+        let date = i32::try_from(parse_date_days("2202020-10-05").unwrap()).unwrap();
+        for ty in [ColumnType::Timestamp, ColumnType::TimestampTz] {
+            for days in [date, -date] {
+                assert!(matches!(
+                    cast(Value::Date(days), ty),
+                    Err(ExecError::Eval {
+                        sqlstate: "22008",
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(
+                cast(Value::Date(-1), ty),
+                Ok(Value::Timestamp(-86_400_000_000))
+            );
+        }
+    }
 
     #[test]
     fn timestamp_text_round_trips_through_parse() {

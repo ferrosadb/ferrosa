@@ -1116,6 +1116,13 @@ impl Parser {
                     "vector requires 1 to 16000 dimensions".into(),
                 )),
             },
+            "float" => match self.optional_length()? {
+                Some(1..=24) => Ok(PgType::Real),
+                None | Some(25..=53) => Ok(PgType::DoublePrecision),
+                Some(_) => Err(ParseError::BadToken(
+                    "FLOAT precision must be between 1 and 53".into(),
+                )),
+            },
             "float8" => Ok(PgType::DoublePrecision),
             "boolean" | "bool" => Ok(PgType::Boolean),
             "text" => Ok(PgType::Text),
@@ -1127,7 +1134,7 @@ impl Parser {
             "timestamptz" => Ok(PgType::TimestampTz),
             "jsonb" => Ok(PgType::Jsonb),
             "json" => Ok(PgType::Json),
-            "numeric" | "decimal" => self.parse_numeric(),
+            "numeric" | "decimal" | "dec" => self.parse_numeric(),
             "serial" | "serial2" | "serial4" | "serial8" | "smallserial" | "bigserial" => {
                 Err(ParseError::UnsupportedClause(UnsupportedClause::Serial))
             }

@@ -166,7 +166,9 @@ impl VectorMemtableIndex {
             })
             .collect();
 
-        scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        // Match CQL ranking before truncating. Stable order breaks equal
+        // distances by insertion (clustering) order.
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0));
         scored.truncate(k);
 
         Ok(scored
@@ -290,6 +292,16 @@ mod tests {
     use super::*;
     use ferrosa_index::vector::RowPosition;
     use ferrosa_index::DistanceMetric;
+
+    #[test]
+    fn scoped_limit_uses_cql_total_distance_order() {
+        let index = VectorMemtableIndex::new(DistanceMetric::L2, 16, 200);
+        for (pos, x) in [(0, f32::NAN), (1, 1.0), (2, 1.0)] {
+            index.insert_with_scope(RowPosition::new(pos), vec![x], Some(Arc::from(&b"k"[..])));
+        }
+        let hits = index.search_with_scope(&[1.0], 1, 20, b"k").unwrap();
+        assert_eq!(hits[0].position.offset, 1);
+    }
 
     #[test]
     fn insert_and_search_l2() {

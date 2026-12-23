@@ -74,13 +74,45 @@ wait_writes_ready() {
     sleep 2
     elapsed=$((elapsed + 2))
     if [ "$elapsed" -ge "$timeout" ]; then
-      echo "  WARNING: write path not ready after ${timeout}s, continuing anyway"
-      return
+      echo "  TIMEOUT: write path not ready after ${timeout}s"
+      exit 1
     fi
   done
   # Clean up probe row
   cqlsh "$HOST" "$port" -e "DELETE FROM app.events WHERE tenant_id = '_probe' AND event_date = '1970-01-01';" >/dev/null 2>&1 || true
   echo "  Write path ready (${elapsed}s)"
+}
+
+# A listening CQL port does not imply that a seed handshake succeeded.
+wait_topology() {
+  local port=$1 expected=$2 status="" deadline=$((SECONDS + 120))
+  while (( SECONDS < deadline )); do
+    if status=$(curl -fsS --max-time 3 "http://$HOST:$port/api/cluster/status" 2>&1); then
+      case "$expected" in
+        cluster)
+          if grep -Fq '"mode":"cluster"' <<< "$status" &&
+             grep -Fq '"ddl_path":"cluster"' <<< "$status"; then return 0; fi ;;
+        primary|secondary)
+          if grep -Fq "\"role\":\"$expected\"" <<< "$status"; then return 0; fi ;;
+      esac
+    fi
+    sleep 1
+  done
+  echo "FAIL: expected $expected on $port. Last status: $status" >&2
+  return 1
+}
+
+wait_pre_transition_events() {
+  local port=$1 result
+  for _ in {1..60}; do
+    if result=$(cqlsh "$HOST" "$port" -e "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'acme' AND event_date = '2026-03-18';" 2>&1) &&
+       grep -Eq '^[[:space:]]*8[[:space:]]*$' <<< "$result"; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "FAIL: node on $port never served the eight pre-transition events. Last response: $result" >&2
+  return 1
 }
 
 run_cql() {
@@ -145,8 +177,15 @@ echo "║  Act 1: Standalone / Development         ║"
 echo "╚══════════════════════════════════════════╝"
 echo ""
 
-echo "Building node1..."
-docker compose build node1
+# CI already built the exact revision under test.
+if [[ -n "${FERROSA_EXAMPLE_IMAGE:-}" ]]; then
+  : "${COMPOSE_PROJECT_NAME:?set a unique Compose project for prebuilt nodes}"
+  for node in node1 node2 node3; do
+    docker tag "$FERROSA_EXAMPLE_IMAGE" "$COMPOSE_PROJECT_NAME-$node:latest"
+  done
+else
+  docker compose build node1
+fi
 
 echo "Starting standalone node1..."
 docker compose up -d
@@ -177,6 +216,8 @@ echo ""
 echo "Adding node2 in pair mode..."
 docker compose $PAIR up -d
 
+wait_topology 9090 primary
+wait_topology 9091 secondary
 wait_cql 9043
 wait_writes_ready
 
@@ -198,21 +239,31 @@ echo "║  Act 3: Raft Cluster / Full Production   ║"
 echo "╚══════════════════════════════════════════╝"
 echo ""
 
+# Wait for the standby to receive the pair writes before changing the ring.
+wait_pre_transition_events 9043
 echo "Adding node3 in Raft cluster mode..."
 docker compose $CLUSTER up -d
 
+for port in 9090 9091 9092; do
+  wait_topology "$port" cluster
+done
 wait_cql 9044
 wait_writes_ready
+
+# Verify the original partition through each coordinator after the transition.
+for port in 9042 9043 9044; do
+  wait_pre_transition_events "$port"
+done
 
 run_cql 05-cluster-writes.cql
 run_cql 06-cluster-ddl.cql
 
-assert_count "acme (cluster)" \
-  "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'acme' AND event_date = '2026-03-18';" \
-  10
-assert_count "initech (cluster)" \
-  "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'initech' AND event_date = '2026-03-18';" \
-  3
+for port in 9042 9043 9044; do
+  assert_count "acme (cluster $port)" \
+    "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'acme' AND event_date = '2026-03-18';" 10 "$port"
+  assert_count "initech (cluster $port)" \
+    "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'initech' AND event_date = '2026-03-18';" 3 "$port"
+done
 
 echo ""
 
@@ -227,11 +278,14 @@ echo "╚═══════════════════════�
 echo ""
 
 run_cql 07-verify.cql
+if [[ -n "${FERROSA_EXAMPLE_IMAGE:-}" ]]; then
+  run_cql ../cluster-setup/setup.cql
+fi
 
 # Confirm background writes survived topology transitions
 bg_count=$(cqlsh "$HOST" "$PORT" -e \
   "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'bg_writer' AND event_date = '2026-03-18';" \
-  2>/dev/null | grep -oP '\d+' | tail -1)
+  2>/dev/null | awk '/^[[:space:]]+[0-9]+[[:space:]]*$/ {print $1}')
 
 if [ "${bg_count:-0}" -gt 0 ]; then
   echo "  ASSERT PASS: bg_writer count = ${bg_count} (>0, writes survived transitions)"

@@ -153,7 +153,13 @@ impl Node {
     /// Wait until the node is ready (`Ok`) or exits first (`Err(status)`).
     fn ready_or_exit(&mut self) -> Result<(), ExitStatus> {
         let started = Instant::now();
-        while !self.log().contains(READY) {
+        // The main task reports ready independently of the PostgreSQL bind task.
+        // Never mistake a refused connection for a rejected credential.
+        loop {
+            let log = self.log();
+            if log.contains(READY) && log.contains("Postgres server listening") {
+                return Ok(());
+            }
             if let Some(status) = self.child.try_wait().expect("try_wait") {
                 return Err(status);
             }
@@ -164,7 +170,6 @@ impl Node {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
-        Ok(())
     }
 
     fn wait_ready(&mut self) {

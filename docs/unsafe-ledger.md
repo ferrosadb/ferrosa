@@ -33,7 +33,7 @@ The rule itself, and the definition of evidence, is `docs/unsafe-policy.md`.
 
 | Scope | Sites |
 | --- | --- |
-| Production code (`src/`, outside `#[cfg(test)]`) | **81** |
+| Production code (`src/`, outside `#[cfg(test)]`) | **84** |
 | `#[cfg(test)]` modules inside `src/` | 65 |
 | `tests/` and `examples/` | 299 |
 | WASM example bindings (`examples/**/src/`) | 58 |
@@ -43,7 +43,7 @@ Production sites by crate:
 | File | Sites | Category | Invariant this site relies on | Status |
 | --- | --- | --- | --- | --- |
 | `ferrosa-storage/src/commitlog/segment.rs` | 17 | `SegmentBuffer`: reservation-scoped slices, manual `Send`/`Sync` | writer w owns `[off, off+len)` because `allocate`'s CAS returned that offset to w alone, so no two writers' views overlap; the length is published `Release` and read `Acquire`; each section's head slot is reserved by allocation and written only under `marker_link`, so no marker is ever patched backwards and the flusher reads a published prefix formed under `file_handle`. Commit log v2 adds three views: `write_v2_entry` (the entry's range came from `allocate_v2`'s one CAS on the packed `(slot, offset)` word, to that writer alone; its bytes are published before its slot), and two in `write_v2_frame_ends` (a section's 38-byte prefix and its trailer, each reserved by a close's CAS with no slot, so no writer holds either, written under `marker_link`, disjoint from each other) | audited (v1); v2 views mechanism-reviewed, tests `v2_concurrent_flush_never_quarantines_acked_writes`, `v2_concurrent_writers_with_background_syncs_replay_every_append` |
-| `ferrosa-udf/src/asc.rs` | 10 | FFI to the JS engine (`rquickjs`) | `CtxPtr`/`SendActive` outlive every use; raw handles come from a live context | queued |
+| `ferrosa-udf/src/asc.rs` | 13 | FFI to the JS engine (`rquickjs`) | `CtxPtr`/`SendActive` outlive every use; raw handles come from a live context | queued |
 | `ferrosa-sstable/src/direct.rs` | 3 | `F_NOCACHE`, `posix_fadvise`, one `ioctl` | the fd is open for the duration of the call; each call is a hint the kernel may ignore | audited |
 | `ferrosa-sstable/src/pump.rs` | 5 | `preadv`/`pwritev` scatter-gather, raw slice | `iov_base`/`iov_len` describe the same allocation for the whole call | queued |
 | `ferrosa/src/main.rs` | 5 | `GlobalAlloc` implementation over jemalloc | every method forwards the layout unchanged; no double free | queued |

@@ -13,7 +13,7 @@ Fraud detection systems need strong durability guarantees -- you cannot afford t
 
 [source,sql]
 ----
-include::schema.cql[lines=4..7]
+include::schema.cql[lines=18..19]
 ----
 
 == Design the schema
@@ -26,7 +26,7 @@ This is your primary data table. Every card swipe, wire transfer, and online pur
 
 [source,sql]
 ----
-include::schema.cql[lines=9..21]
+include::schema.cql[lines=23..36]
 ----
 
 NOTE: *Why include transaction_id in the key?* A customer could have two transactions at the exact same timestamp (think: a split-second double-tap on a payment terminal). Adding `transaction_id` as a tiebreaker guarantees uniqueness in the clustering order.
@@ -37,7 +37,7 @@ This stores each customer's risk baseline: their typical spending patterns, home
 
 [source,sql]
 ----
-include::schema.cql[lines=23..32]
+include::schema.cql[lines=38..47]
 ----
 
 === Alerts table
@@ -46,7 +46,7 @@ When a transaction trips a fraud rule, an alert is created. We partition alerts 
 
 [source,sql]
 ----
-include::schema.cql[lines=34..45]
+include::schema.cql[lines=49..60]
 ----
 
 Here is a quick reference for how these tables work together:
@@ -83,7 +83,7 @@ We will set up three customers with different spending patterns. Pay attention t
 
 [source,sql]
 ----
-include::data.cql[lines=6..25]
+include::data.cql[lines=20..42]
 ----
 
 === Insert normal transactions
@@ -92,7 +92,7 @@ First, some everyday transactions that look completely normal for each account:
 
 [source,sql]
 ----
-include::data.cql[lines=27..51]
+include::data.cql[lines=43..71]
 ----
 
 === Insert suspicious transactions
@@ -101,7 +101,7 @@ Now the interesting part. Let's add some transactions that should trigger fraud 
 
 [source,sql]
 ----
-include::data.cql[lines=53..76]
+include::data.cql[lines=72..95]
 ----
 
 === Create alerts
@@ -110,7 +110,7 @@ These alerts are what a fraud analyst sees in their dashboard. Each one links ba
 
 [source,sql]
 ----
-include::data.cql[lines=78..106]
+include::data.cql[lines=96..127]
 ----
 
 == Query your data
@@ -121,7 +121,7 @@ The first thing a fraud analyst does when reviewing an alert is pull up the cust
 
 [source,sql]
 ----
-include::queries.cql[lines=6..9]
+include::queries.cql[lines=21..24]
 ----
 
 You will see Sarah's transactions in reverse chronological order, with the two suspicious electronics purchases at the top.
@@ -132,7 +132,7 @@ Pull all transactions for a given account that have an elevated risk score. This
 
 [source,sql]
 ----
-include::queries.cql[lines=11..15]
+include::queries.cql[lines=27..31]
 ----
 
 This gives you all of Sarah's transactions from today. In your application code, you would filter for `risk_score > 70` after fetching the results.
@@ -143,7 +143,7 @@ Pull up the fraud analyst's daily queue -- every alert generated today, newest f
 
 [source,sql]
 ----
-include::queries.cql[lines=17..20]
+include::queries.cql[lines=34..36]
 ----
 
 Because we partitioned by `alert_date`, this reads a single partition. Today's queue remains bounded without scanning historical alerts.
@@ -154,7 +154,7 @@ Analysts want to see what still needs attention. Pull today's alerts and filter 
 
 [source,sql]
 ----
-include::queries.cql[lines=22..26]
+include::queries.cql[lines=39..43]
 ----
 
 IMPORTANT: *About ALLOW FILTERING:* In production, you would typically handle this filter in your application layer or create a separate table for unresolved alerts. We use `ALLOW FILTERING` here because the partition is small (one day of alerts). For large partitions, always prefer a dedicated table.
@@ -165,7 +165,7 @@ When investigating an alert, you need the customer's baseline. This is a single-
 
 [source,sql]
 ----
-include::queries.cql[lines=28..31]
+include::queries.cql[lines=46..48]
 ----
 
 You will see that Priya's average transaction is only 45 GBP, her home country is GB, and she is already flagged. The 850 USD transaction from New York is wildly out of pattern.
@@ -176,7 +176,7 @@ To find all of Priya's transactions from outside her home country, query her par
 
 [source,sql]
 ----
-include::queries.cql[lines=33..36]
+include::queries.cql[lines=51..53]
 ----
 
 Looking at the results, you can see the pattern: legitimate UK purchases followed by a burst of US transactions -- classic card-not-present fraud from a stolen card number.
@@ -187,7 +187,7 @@ To zoom in on the suspicious activity window for Sarah's account, use a time-ran
 
 [source,sql]
 ----
-include::queries.cql[lines=38..42]
+include::queries.cql[lines=56..60]
 ----
 
 This narrows the results to just that one-hour window where the suspicious activity occurred. Both high-value transactions will appear, making the rapid-succession pattern obvious.
@@ -198,7 +198,7 @@ A core fraud detection operation is comparing a transaction amount against the c
 
 [source,sql]
 ----
-include::queries.cql[lines=44..47]
+include::queries.cql[lines=63..65]
 ----
 
 Sarah's average is $85.50 and her previous maximum was $450. That $2,899.99 electronics purchase is over 33 times her average and 6 times her previous max. In your application code, you would compute this ratio and assign the risk score accordingly.
@@ -215,14 +215,14 @@ After investigating, the analyst decides to flag Sarah's account while the inves
 
 [source,sql]
 ----
-include::queries.cql[lines=49..51]
+include::queries.cql[lines=68..70]
 ----
 
 Verify the update:
 
 [source,sql]
 ----
-include::queries.cql[lines=53..56]
+include::queries.cql[lines=73..75]
 ----
 
 == What you learned
