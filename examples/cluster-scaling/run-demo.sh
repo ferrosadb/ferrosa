@@ -83,7 +83,25 @@ wait_writes_ready() {
   echo "  Write path ready (${elapsed}s)"
 }
 
-# A listening CQL port alone does not prove the standby has caught up.
+# A listening CQL port does not imply that a seed handshake succeeded.
+wait_topology() {
+  local port=$1 expected=$2 status="" deadline=$((SECONDS + 120))
+  while (( SECONDS < deadline )); do
+    if status=$(curl -fsS --max-time 3 "http://$HOST:$port/api/cluster/status" 2>&1); then
+      case "$expected" in
+        cluster)
+          if grep -Fq '"mode":"cluster"' <<< "$status" &&
+             grep -Fq '"ddl_path":"cluster"' <<< "$status"; then return 0; fi ;;
+        primary|secondary)
+          if grep -Fq "\"role\":\"$expected\"" <<< "$status"; then return 0; fi ;;
+      esac
+    fi
+    sleep 1
+  done
+  echo "FAIL: expected $expected on $port. Last status: $status" >&2
+  return 1
+}
+
 wait_pre_transition_events() {
   local port=$1 result
   for _ in {1..60}; do
@@ -198,6 +216,8 @@ echo ""
 echo "Adding node2 in pair mode..."
 docker compose $PAIR up -d
 
+wait_topology 9090 primary
+wait_topology 9091 secondary
 wait_cql 9043
 wait_writes_ready
 
@@ -224,6 +244,9 @@ wait_pre_transition_events 9043
 echo "Adding node3 in Raft cluster mode..."
 docker compose $CLUSTER up -d
 
+for port in 9090 9091 9092; do
+  wait_topology "$port" cluster
+done
 wait_cql 9044
 wait_writes_ready
 
