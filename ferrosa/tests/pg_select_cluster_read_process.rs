@@ -857,7 +857,26 @@ async fn crash_create(nodes: &mut [Node], cluster: &str, point: &str) {
     }
     for n in nodes.iter() {
         let c = pg_connect(n.ports.pg).await;
-        let rows = c.simple_query(&query).await.unwrap();
+        // The observer can publish before a recovering peer has applied
+        // the schema. There was no successful COMMIT acknowledgement.
+        // Share the original recovery deadline across all nodes and wait
+        // only for the missing relation. Never replay the transaction.
+        let rows = loop {
+            match c.simple_query(&query).await {
+                Ok(rows) => break rows,
+                Err(e)
+                    if e.code().is_some_and(|code| code.code() == "42P01")
+                        && Instant::now() < until =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!(
+                    "{point} on {}: {e:?}{}",
+                    n.host_id,
+                    dump_all_logs(nodes, 14)
+                ),
+            }
+        };
         if published {
             assert_rows(&rows);
         } else {
