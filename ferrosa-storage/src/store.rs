@@ -1142,6 +1142,11 @@ impl<'a> MemtableRows<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FTS_MEM_PARTITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Atomic snapshot of the storage engine's current state.
 ///
 /// Held inside an [`ArcSwap`] so any thread can load a consistent view
@@ -11480,6 +11485,16 @@ impl<F: FlushTarget> TableStore<F> {
         query: &str,
         limit: Option<usize>,
     ) -> ferrosa_common::Result<Vec<(Vec<u8>, f64)>> {
+        self.fulltext_memtable_search_scoped(index_name, query, limit, None)
+    }
+
+    pub(crate) fn fulltext_memtable_search_scoped(
+        &self,
+        index_name: &str,
+        query: &str,
+        limit: Option<usize>,
+        partition: Option<&[u8]>,
+    ) -> ferrosa_common::Result<Vec<(Vec<u8>, f64)>> {
         use ferrosa_index::fulltext::builder::FullTextIndexBuilder;
         use ferrosa_index::fulltext::query::parse_fts_query;
         use ferrosa_index::fulltext::reader::FullTextIndexReader;
@@ -11492,6 +11507,15 @@ impl<F: FlushTarget> TableStore<F> {
         })?;
 
         let guard = self.view.load();
+        // A completed write is visible through this same view. Check for
+        // absence without materializing the partition. With sealed tables or
+        // a possible hit we need the whole overlay for BM25 corpus statistics.
+        if let Some(pk) = partition {
+            let key = DecoratedKey::new(ferrosa_common::PartitionKey::new(pk.to_vec()));
+            if guard.flushing.is_empty() && guard.active.partition_deletion(&key)?.is_none() {
+                return Ok(Vec::new());
+            }
+        }
         // Reserve the term map up front: it is the largest allocation on this
         // path and otherwise rehashes as terms accumulate.
         let estimated_terms = guard
@@ -11505,6 +11529,8 @@ impl<F: FlushTarget> TableStore<F> {
         // a scan of N rows does not allocate N of each.
         let mut scratch = crate::fulltext_scratch::RowScratch::new();
         let mut add_partition = |partition: &Partition| {
+            #[cfg(test)]
+            FTS_MEM_PARTITIONS.with(|v| v.set(v.get() + 1));
             let pk_bytes = partition.key.key.as_bytes();
             // Per-row document keyed by the full primary key (t_da51e20c).
             for row in &partition.rows {

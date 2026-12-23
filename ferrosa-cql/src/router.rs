@@ -7990,12 +7990,38 @@ async fn route_select_user_table(
         .map_err(|e| e.in_table(&format!("{ks}.{}", s.table)))
 }
 
-/// A matched partition's rows that an `fts_match` hit can need: each matched
-/// row by its full primary key, at the request's consistency. The whole
-/// partition is read instead when the table has no clustering columns (the
-/// partition is the row) or when more than [`FTS_ROW_READS_PER_PARTITION`]
-/// rows matched (one read beats that many). The caller keeps only the rows
-/// whose full key matched either way.
+/// A global LIMIT can fill up with other tenants before filtering.
+/// Only push down an exact partition without residual predicates.
+fn exact_fts_scope(
+    state: &SharedState,
+    s: &SelectStatement,
+    table: &TableMetadata,
+    ks: &str,
+    column: &str,
+) -> Result<Option<ferrosa_common::DecoratedKey>, CqlError> {
+    if s.where_clauses.len() != table.partition_key.len() + 1
+        || !has_full_partition_key_equality(s, table)
+        || table.partition_key.iter().any(|pk| pk == column)
+    {
+        return Ok(None);
+    }
+    let values = extract_pk_values(
+        &s.where_clauses,
+        &table.partition_key,
+        table,
+        ks,
+        &state.schema,
+    )?;
+    let types = table
+        .partition_key
+        .iter()
+        .map(|name| resolve_col_type(&table.columns[name].column_type, ks, &state.schema))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(bridge::build_decorated_key(&values, &types)?))
+}
+
+/// Batch local matching clustering keys against one storage view.
+/// Preserve the distributed path for replica reconciliation.
 async fn fts_read_matched_rows(
     state: &SharedState,
     table_id: &ferrosa_storage::TableId,
@@ -8005,23 +8031,40 @@ async fn fts_read_matched_rows(
     strategy: &ferrosa_cluster::ring::strategy::ReplicationStrategy,
 ) -> Result<Option<ferrosa_sstable::types::Partition>, CqlError> {
     let write_path = state.write_path.load();
-    let by_row = !clusterings.is_empty()
-        && clusterings.len() <= FTS_ROW_READS_PER_PARTITION
-        && clusterings.iter().all(|ck| !ck.is_empty());
-    if !by_row {
+    let keyed = !clusterings.is_empty() && clusterings.iter().all(|ck| !ck.is_empty());
+    let local = keyed && write_path.local_ann_eligible(key, consistency, strategy);
+    if !keyed || (!local && clusterings.len() > FTS_ROW_READS_PER_PARTITION) {
         return write_path
             .read(table_id, key)
             .await
             .map_err(|e| CqlError::ServerError(format!("{e}")));
     }
     let mut rows = Vec::with_capacity(clusterings.len());
-    for clustering in clusterings {
-        if let Some(partition) = write_path
-            .pk_read_clustering_row(table_id, key, clustering, consistency, strategy)
-            .await
-            .map_err(|e| CqlError::ServerError(format!("{e}")))?
-        {
+    if local {
+        let engine = state.engine.clone();
+        let table = table_id.clone();
+        let requests: Vec<_> = clusterings
+            .iter()
+            .map(|ck| (key.clone(), ck.to_vec()))
+            .collect();
+        let partitions = tokio::task::spawn_blocking(move || {
+            engine.read_clustering_rows_batch(&table, &requests)
+        })
+        .await
+        .map_err(|e| CqlError::ServerError(e.to_string()))?
+        .map_err(CqlError::from)?;
+        for partition in partitions.into_iter().flatten() {
             rows.extend(partition.rows);
+        }
+    } else {
+        for clustering in clusterings {
+            if let Some(partition) = write_path
+                .pk_read_clustering_row(table_id, key, clustering, consistency, strategy)
+                .await
+                .map_err(|e| CqlError::ServerError(format!("{e}")))?
+            {
+                rows.extend(partition.rows);
+            }
         }
     }
     Ok(
@@ -8034,7 +8077,7 @@ async fn fts_read_matched_rows(
     )
 }
 
-/// Matched rows in one partition above which an `fts_match` reads the
+/// Matched rows in one partition above which a distributed `fts_match` reads the
 /// partition once instead of each row.
 const FTS_ROW_READS_PER_PARTITION: usize = 16;
 
@@ -8192,6 +8235,16 @@ async fn route_select_user_table_inner(
             .as_ref()
             .and_then(|l| l.as_literal())
             .map(|n| n.max(0) as usize);
+        let local_scope = if fts_limit.is_some() {
+            exact_fts_scope(state, s, table_meta, ks, fts_column)?.filter(|key| {
+                state
+                    .write_path
+                    .load()
+                    .local_ann_eligible(key, ctx.consistency, &table_strategy)
+            })
+        } else {
+            None
+        };
         let fts_page_size = ctx
             .paging
             .page_size
@@ -8254,6 +8307,26 @@ async fn route_select_user_table_inner(
                         matched.extend(batch.into_iter().map(|key| (key, 0.0)));
                     }
                     (matched, true)
+                } else if let (Some(scope), Some(limit)) = (&local_scope, fts_limit) {
+                    let engine = state.engine.clone();
+                    let id = table_id.clone();
+                    let pk = scope.key.clone();
+                    let index = index_name.to_owned();
+                    let query = fts_query.to_owned();
+                    let matches = tokio::task::spawn_blocking(move || {
+                        engine.fulltext_partition_top_k(&id, &index, &query, pk.as_bytes(), limit)
+                    })
+                    .await
+                    .map_err(|e| CqlError::ServerError(e.to_string()))?
+                    .map_err(|e| {
+                        if e.is_backpressure() {
+                            CqlError::from(e)
+                        } else {
+                            CqlError::Invalid(format!("fts_match search failed: {e}"))
+                        }
+                    })?;
+                    let complete = matches.len() < limit;
+                    (matches, complete)
                 } else {
                     let matches = state
                         .write_path
@@ -31277,6 +31350,49 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn fts_match_scoped_scores_filter_before_limit() {
+        let (state, _dir) = setup();
+        let ctx = RequestContext {
+            auth: &dev_auth(),
+            current_keyspace: &None,
+            consistency: ConsistencyLevel::One,
+            serial_consistency: None,
+            paging: crate::paging::PagingParams::default(),
+            client_address: String::new(),
+            protocol_version: 4,
+        };
+        for cql in [
+            "CREATE KEYSPACE fpk WITH REPLICATION = {'class': 'SimpleStrategy', 'replication_factor': '1'}",
+            "CREATE TABLE fpk.docs (tenant int, sid int, id int, body text, PRIMARY KEY ((tenant, sid), id))",
+            "CREATE INDEX docs_body_fts ON fpk.docs (body) USING 'fulltext'",
+            "INSERT INTO fpk.docs (tenant, sid, id, body) VALUES (1, 1, 1, 'rust distributed database')",
+            "INSERT INTO fpk.docs (tenant, sid, id, body) VALUES (1, 1, 2, 'cassandra storage engine')",
+            "INSERT INTO fpk.docs (tenant, sid, id, body) VALUES (2, 9, 3, 'rust rust rust')",
+        ] {
+            let stmt = crate::parser::parse(cql).unwrap();
+            route(&state, &ctx, stmt)
+                .await
+                .unwrap_or_else(|e| panic!("{cql}: {e:?}"));
+        }
+        state
+            .engine
+            .flush(&ferrosa_storage::TableId::new("fpk", "docs"))
+            .unwrap();
+
+        for (tenant, expected) in [(1, 1), (3, 0)] {
+            FTS_MATCH_ROWS_FETCHED.with(|c| c.set(0));
+            let stmt = crate::parser::parse(&format!(
+                "SELECT id, fts_score(body) AS score FROM fpk.docs WHERE tenant = {tenant} AND sid = 1 AND body = fts_match('rust') LIMIT 1 ALLOW FILTERING"
+            )).unwrap();
+            let RouteResult::Result(bytes) = route(&state, &ctx, stmt).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(extract_row_count(&bytes), expected);
+            FTS_MATCH_ROWS_FETCHED.with(|c| assert_eq!(c.get(), expected as usize));
+        }
+    }
+
     /// TDD repro for the live memory FTS failure: every ferrosa-memory query is
     /// `... WHERE <pk preds> AND <col> = fts_match('...') ... ALLOW FILTERING`.
     /// The end-to-end test above uses fts_match with NO partition-key predicate;
@@ -31579,6 +31695,69 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    #[ignore = "release timing probe for scoped lexical retrieval"]
+    async fn scoped_lexical_latency_probe() {
+        let (state, _dir) = setup_with_engine_overrides(
+            ferrosa_storage::index::IndexBackendConfig::Local,
+            |config| {
+                config.commit_log.sync_strategy =
+                    ferrosa_storage::commitlog::SyncStrategyConfig::default()
+            },
+        );
+        let ctx = RequestContext {
+            auth: &dev_auth(),
+            current_keyspace: &None,
+            consistency: ConsistencyLevel::One,
+            serial_consistency: None,
+            paging: crate::paging::PagingParams::default(),
+            client_address: String::new(),
+            protocol_version: 4,
+        };
+        for cql in [
+            "CREATE KEYSPACE fts_wide WITH REPLICATION = {'class': 'SimpleStrategy', 'replication_factor': '1'}".to_string(),
+            "CREATE TABLE fts_wide.docs (tenant int, sid int, id int, body text, payload text, PRIMARY KEY ((tenant, sid), id))".to_string(),
+            "CREATE INDEX docs_fts ON fts_wide.docs (body) USING 'fulltext'".to_string(),
+        ]
+        .into_iter()
+        .chain((1..=28_000).map(|id| {
+            let body = if id % 5 == 0 { "the needle entity" } else { "ordinary filler entity" };
+            format!("INSERT INTO fts_wide.docs (tenant, sid, id, body, payload) VALUES (1, 1, {id}, '{body}', '{}')", "x".repeat(3072))
+        })) {
+            let stmt = crate::parser::parse(&cql).unwrap();
+            route(&state, &ctx, stmt)
+                .await
+                .unwrap_or_else(|e| panic!("{cql}: {e:?}"));
+        }
+        state
+            .engine
+            .flush(&ferrosa_storage::TableId::new("fts_wide", "docs"))
+            .unwrap();
+
+        for (scope, limit, scored) in [(1, 4, true), (1, 512, false), (2, 4, true), (2, 512, false)]
+        {
+            let score = if scored {
+                ", fts_score(body) AS score"
+            } else {
+                ""
+            };
+            let query = format!("SELECT id, body{score} FROM fts_wide.docs WHERE tenant = 1 AND sid = {scope} AND body = fts_match('needle') LIMIT {limit} ALLOW FILTERING");
+            let mut samples = vec![];
+            for _ in 0..21 {
+                let start = std::time::Instant::now();
+                let raw = fts_select_raw(&state, &ctx, "fts_wide", &query).await;
+                samples.push(start.elapsed().as_micros());
+                assert_eq!(raw.rows.len(), if scope == 1 { limit } else { 0 });
+            }
+            let first = samples.remove(0);
+            samples.sort_unstable();
+            eprintln!(
+                "lexical scope={scope} k={limit} cold_us={first} median_us={} p95_us={}",
+                samples[9], samples[18]
+            );
+        }
+    }
+
     /// A hit in a wide partition fetches the matched row, not the partition.
     ///
     /// agent_memory's entity_store is partitioned by (tenant_id, session_id),
@@ -31633,6 +31812,16 @@ mod tests {
             fetched, 1,
             "one matching row in a 500-row partition fetched {fetched} rows"
         );
+
+        FTS_MATCH_ROWS_FETCHED.with(|c| c.set(0));
+        let raw = fts_select_raw(
+            &state,
+            &ctx,
+            "fts_wide",
+            "SELECT id FROM fts_wide.docs WHERE tenant = 1 AND sid = 1 AND body = fts_match('ordinary') LIMIT 32 ALLOW FILTERING",
+        ).await;
+        assert_eq!(fts_row_ids(&raw).len(), 32);
+        FTS_MATCH_ROWS_FETCHED.with(|c| assert_eq!(c.get(), 32));
     }
 
     /// Coordinator memory bound for `fts_match` (t_ee98faa0): with a LIMIT, the

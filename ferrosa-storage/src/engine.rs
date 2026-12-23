@@ -12433,6 +12433,59 @@ impl StorageEngine {
         query: &str,
         on_hit: &mut dyn FnMut(Vec<u8>) -> std::ops::ControlFlow<()>,
     ) -> ferrosa_common::Result<()> {
+        self.fulltext_each_scored(table_id, index_name, query, None, &mut |key, _| on_hit(key))
+    }
+
+    /// Filter postings by the complete partition key before ranking. Multiple
+    /// generations can carry the same document. Keep its best score, pruning
+    /// only when k distinct better documents are already known.
+    pub fn fulltext_partition_top_k(
+        &self,
+        table_id: &TableId,
+        index_name: &str,
+        query: &str,
+        partition: &[u8],
+        k: usize,
+    ) -> ferrosa_common::Result<Vec<(Vec<u8>, f64)>> {
+        use std::collections::HashMap;
+        fn trim(best: &mut HashMap<Vec<u8>, f64>, k: usize) {
+            let mut docs: Vec<_> = best.drain().collect();
+            docs.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            best.extend(docs.into_iter().take(k));
+        }
+        let mut best = HashMap::new();
+        self.fulltext_each_scored(
+            table_id,
+            index_name,
+            query,
+            Some(partition),
+            &mut |key, score| {
+                if k > 0
+                    && ferrosa_index::fulltext::keys::doc_key_partition(&key) == Some(partition)
+                {
+                    let prev = best.entry(key).or_insert(score);
+                    *prev = prev.max(score);
+                    if best.len() >= k.saturating_mul(2) {
+                        trim(&mut best, k);
+                    }
+                }
+                std::ops::ControlFlow::Continue(())
+            },
+        )?;
+        let mut docs: Vec<_> = best.into_iter().collect();
+        docs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        docs.truncate(k);
+        Ok(docs)
+    }
+
+    fn fulltext_each_scored(
+        &self,
+        table_id: &TableId,
+        index_name: &str,
+        query: &str,
+        partition: Option<&[u8]>,
+        on_hit: &mut dyn FnMut(Vec<u8>, f64) -> std::ops::ControlFlow<()>,
+    ) -> ferrosa_common::Result<()> {
         use ferrosa_index::fulltext::analyzer::default_analyzer;
         use ferrosa_index::fulltext::query::{analyze_query, parse_fts_query, FtsQuery};
         use std::ops::ControlFlow;
@@ -12471,8 +12524,10 @@ impl StorageEngine {
             // (single caller-facing path). Their memory is bounded by that
             // path's contract, not this one's.
             _ => {
-                for key in self.fulltext_search(table_id, index_name, query, None)? {
-                    if on_hit(key).is_break() {
+                for (key, score) in
+                    self.fulltext_search_scored(table_id, index_name, query, None)?
+                {
+                    if on_hit(key, score).is_break() {
                         return Ok(());
                     }
                 }
@@ -12486,9 +12541,9 @@ impl StorageEngine {
         // Memtable overlay — collect under the lock, forward after release.
         let memtable_hits = state
             .store
-            .fulltext_memtable_search(index_name, query, None)?;
-        for (key, _score) in memtable_hits {
-            if on_hit(key).is_break() {
+            .fulltext_memtable_search_scoped(index_name, query, None, partition)?;
+        for (key, score) in memtable_hits {
+            if on_hit(key, score).is_break() {
                 return Ok(());
             }
         }
@@ -12502,7 +12557,7 @@ impl StorageEngine {
                 StreamShape::Term(term) => {
                     if let Err(e) =
                         ferrosa_index::fulltext::stream::scan_term_each(&fti_path, term, |hit| {
-                            if on_hit(hit.partition_key).is_break() {
+                            if on_hit(hit.partition_key, hit.score).is_break() {
                                 stopped = true;
                                 ControlFlow::Break(())
                             } else {
@@ -12533,7 +12588,7 @@ impl StorageEngine {
                         }
                     };
                     for hit in hits {
-                        if on_hit(hit.partition_key).is_break() {
+                        if on_hit(hit.partition_key, hit.score).is_break() {
                             stopped = true;
                             break;
                         }
@@ -12549,8 +12604,8 @@ impl StorageEngine {
         // The SSTables no sidecar answered for — collected, then forwarded.
         let fallback_hits =
             Self::fulltext_uncovered_hits(&state, index_name, query, &coverage, None)?;
-        for (key, _score) in fallback_hits {
-            if on_hit(key).is_break() {
+        for (key, score) in fallback_hits {
+            if on_hit(key, score).is_break() {
                 return Ok(());
             }
         }
@@ -29897,6 +29952,44 @@ mod tests {
              producer may not hold the engine-wide tables guard across a blocking send"
         );
         runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn fts_scoped_miss_skips_unrelated_live_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine =
+            StorageEngine::new(StorageEngineConfig::test_config(dir.path()), None).unwrap();
+        engine.register_table(test_schema()).unwrap();
+        let tid = table_id();
+        engine.add_fulltext_index(&tid, "idx_body", 0).unwrap();
+        let query = || {
+            engine
+                .fulltext_partition_top_k(&tid, "idx_body", "needle", b"target", 4)
+                .unwrap()
+        };
+        engine
+            .write(
+                &tid,
+                &make_key("other"),
+                Arc::new(make_row(b"needle", 1000)),
+                1000,
+            )
+            .unwrap();
+        crate::store::FTS_MEM_PARTITIONS.with(|v| v.set(0));
+        assert!(query().is_empty());
+        crate::store::FTS_MEM_PARTITIONS.with(|v| assert_eq!(v.get(), 0));
+        engine
+            .write(
+                &tid,
+                &make_key("target"),
+                Arc::new(make_row(b"needle", 1100)),
+                1100,
+            )
+            .unwrap();
+        assert_eq!(query().len(), 1);
+        engine.flush(&tid).unwrap();
+        assert_eq!(query().len(), 1);
         engine.shutdown().unwrap();
     }
 
