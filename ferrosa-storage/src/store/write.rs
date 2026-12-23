@@ -239,7 +239,9 @@ impl<F: FlushTarget> TableStore<F> {
         let ck =
             (!crate::memtable::is_partition_tombstone(&row)).then_some(row.clustering.as_slice());
         self.publish_vector_write(key, ck, || {
-            guard.active.put(key, row.clone(), &guard.indexes.schema)
+            guard
+                .active
+                .put(key, Arc::clone(&row), &guard.indexes.schema)
         })
     }
 }

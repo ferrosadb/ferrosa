@@ -83,6 +83,20 @@ wait_writes_ready() {
   echo "  Write path ready (${elapsed}s)"
 }
 
+# A listening CQL port alone does not prove the standby has caught up.
+wait_pre_transition_events() {
+  local port=$1 result
+  for _ in {1..60}; do
+    if result=$(cqlsh "$HOST" "$port" -e "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'acme' AND event_date = '2026-03-18';" 2>&1) &&
+       grep -Eq '^[[:space:]]*8[[:space:]]*$' <<< "$result"; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "FAIL: node on $port never served the eight pre-transition events. Last response: $result" >&2
+  return 1
+}
+
 run_cql() {
   local file=$1
   local port=${2:-$PORT}
@@ -205,27 +219,17 @@ echo "║  Act 3: Raft Cluster / Full Production   ║"
 echo "╚══════════════════════════════════════════╝"
 echo ""
 
+# Wait for the standby to receive the pair writes before changing the ring.
+wait_pre_transition_events 9043
 echo "Adding node3 in Raft cluster mode..."
 docker compose $CLUSTER up -d
 
 wait_cql 9044
 wait_writes_ready
 
-# A listening CQL socket can still be serving the old pair topology.
-# Require the original partition through every node before the next batch.
+# Verify the original partition through each coordinator after the transition.
 for port in 9042 9043 9044; do
-  ready=false
-  for _ in {1..60}; do
-    if cqlsh "$HOST" "$port" -e "SELECT COUNT(*) FROM app.events WHERE tenant_id = 'acme' AND event_date = '2026-03-18';" 2>/dev/null | grep -Eq '^[[:space:]]*8[[:space:]]*$'; then
-      ready=true
-      break
-    fi
-    sleep 1
-  done
-  if ! $ready; then
-    echo "FAIL: node on $port never served the eight pre-transition events"
-    exit 1
-  fi
+  wait_pre_transition_events "$port"
 done
 
 run_cql 05-cluster-writes.cql

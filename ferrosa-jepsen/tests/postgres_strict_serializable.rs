@@ -1094,7 +1094,19 @@ impl FaultSchedule {
     }
 
     async fn announce_complete(&self) -> Result<()> {
-        write_marker(&self.complete_file).await
+        write_marker(&self.complete_file).await?;
+        // The controller acknowledges recovery by clearing the pause marker.
+        // Do not issue teardown DDL while the voter is still paused. An
+        // unconfirmed DROP cannot safely be retried.
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while tokio::fs::try_exists(&self.active_file).await? {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .context("timed out waiting for PostgreSQL fault recovery")??;
+        Ok(())
     }
 }
 

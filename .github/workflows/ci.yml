@@ -1331,6 +1331,26 @@ jobs:
           fi
 
           docker unpause ferrosa-jepsen-node3
+          # A running container can still be electing a leader. Only release
+          # the workload for teardown once all three nodes route cluster DDL.
+          deadline=$((SECONDS + 100))
+          while :; do
+            recovered=true
+            for port in 29090 29091 29092; do
+              if ! curl -fsS --max-time 3 "http://127.0.0.1:$port/api/cluster/status" |
+                jq -e '.mode == "cluster" and .ddl_path == "cluster"' >/dev/null; then
+                recovered=false
+                break
+              fi
+            done
+            if "$recovered"; then break; fi
+            if (( SECONDS >= deadline )); then
+              echo "::error::Raft DDL routing did not recover after unpause"
+              exit 1
+            fi
+            sleep 1
+          done
+          rm -f "$FERROSA_TEST_POSTGRES_FAULT_ACTIVE_FILE"
           if ! wait "$test_pid"; then
             cat /tmp/postgres-jepsen.log
             exit 1
