@@ -40,7 +40,7 @@ Every time a user watches something, we record it.
 Partitioned by user, clustered by time descending.
 We denormalize the title into this table so we can display the history without joining to the content table.
 
-TIP: In Ferrosa (and Cassandra-style databases), joins are expensive.
+TIP: Design each table around the queries it serves to avoid joins.
 By storing the title in the watch history table, we can display "Continue Watching" lists with a single partition read.
 The small storage cost is worth the massive speed gain.
 
@@ -55,7 +55,7 @@ The full schema (keyspace, tables, and index):
 
 [source,sql]
 ----
-include::schema.cql[]
+include::schema.cql[lines=15..-1]
 ----
 
 == Create User Profiles
@@ -96,7 +96,7 @@ All data (users, content, watch history, and recommendations):
 
 [source,sql]
 ----
-include::data.cql[]
+include::data.cql[lines=15..-1]
 ----
 
 == Power the Personalization Engine
@@ -141,7 +141,7 @@ All queries (selects, updates, and filters):
 
 [source,sql]
 ----
-include::queries.cql[]
+include::queries.cql[lines=15..-1]
 ----
 
 == What You Learned

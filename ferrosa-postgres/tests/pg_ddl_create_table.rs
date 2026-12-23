@@ -2207,3 +2207,47 @@ async fn ivfflat_single_list_is_a_physical_full_precision_index() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn surface_private_table_reads_staged_rows_until_rollback_or_commit() {
+    let fx = start().await;
+    for finish in ["ROLLBACK", "COMMIT"] {
+        fx.client
+            .batch_execute("BEGIN; CREATE TABLE MixedCase (A INT, \"B\" INT)")
+            .await
+            .unwrap();
+        let query = "SELECT A, \"B\" FROM MixedCase";
+        let empty = fx.client.simple_query(query).await.unwrap();
+        assert!(!empty
+            .iter()
+            .any(|x| matches!(x, tokio_postgres::SimpleQueryMessage::Row(_))));
+        fx.client
+            .batch_execute("INSERT INTO MixedCase VALUES (5,9), (8,10); UPDATE MixedCase SET a = 7 WHERE a = 5; DELETE FROM MixedCase WHERE a = 8")
+            .await
+            .unwrap();
+        let rows = fx.client.simple_query(query).await.unwrap();
+        let row = rows
+            .iter()
+            .find_map(|x| match x {
+                tokio_postgres::SimpleQueryMessage::Row(row) => Some(row),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(row.get("a"), Some("7"));
+        assert_eq!(row.get("B"), Some("9"));
+        assert!(!fx
+            .schema
+            .snapshot()
+            .tables
+            .contains_key(&("public".into(), "mixedcase".into())));
+        fx.client.batch_execute(finish).await.unwrap();
+    }
+    let rows = fx
+        .client
+        .simple_query("SELECT a FROM mixedcase")
+        .await
+        .unwrap();
+    assert!(rows.iter().any(
+        |x| matches!(x, tokio_postgres::SimpleQueryMessage::Row(row) if row.get(0)==Some("7"))
+    ));
+}

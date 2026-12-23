@@ -60,12 +60,14 @@ impl<F: FlushTarget> TableStore<F> {
         row: Arc<Row>,
     ) -> Result<()> {
         if crate::range_tombstone::tagged(&row) {
-            return self.range_deletions.write(
-                self.flush_dir(),
-                key,
-                &row,
-                &self.clustering_order(),
-            );
+            let write = || {
+                self.range_deletions
+                    .write(self.flush_dir(), key, &row, &self.clustering_order())
+            };
+            if guard.indexes.catalog.vector_index_configs.is_empty() {
+                return write();
+            }
+            return self.publish_vector_write(key, None, write);
         }
         crate::memtable::validate_legacy_collection_blobs(&row, &guard.indexes.schema)?;
         let catalog = Arc::clone(&guard.indexes.catalog);
@@ -231,6 +233,14 @@ impl<F: FlushTarget> TableStore<F> {
         // The caller holds an admission to this memtable's gate, so the flush
         // that freezes it has not snapshotted it yet: the row lands in the
         // memtable its postings were added for, under that memtable's schema.
-        guard.active.put(key, row, &guard.indexes.schema)
+        if catalog.vector_index_configs.is_empty() {
+            return guard.active.put(key, row, &guard.indexes.schema);
+        }
+        // Own the clustering key so the closure can move `row` into the
+        // memtable instead of cloning it: `ck` as a slice would borrow `row`.
+        let ck = (!crate::memtable::is_partition_tombstone(&row)).then(|| row.clustering.clone());
+        self.publish_vector_write(key, ck.as_deref(), move || {
+            guard.active.put(key, row, &guard.indexes.schema)
+        })
     }
 }

@@ -177,6 +177,11 @@ pub async fn load_settled(
 /// is told its DDL succeeded.
 #[async_trait::async_trait]
 pub trait DdlRelay: Send + Sync {
+    /// Unknown topology cannot certify a single-group transaction.
+    fn has_remote_groups(&self) -> bool {
+        true
+    }
+
     /// Deliver this DDL to every remote DC, at the standard `cl` demands.
     async fn relay_committed_ddl(
         &self,
@@ -226,7 +231,28 @@ pub enum DdlPath {
     Unavailable,
 }
 
+/// Reserved control field on authenticated Raft CREATE commands. Never
+/// accept it from a client DDL operation or publish it in user metadata.
+pub const PRIVATE_CREATE: &str = "\0ferrosa.pg.create";
+
+#[derive(Clone)]
+pub enum CreatePhase {
+    Record(String),
+    Prepare,
+    Publish,
+    Abort,
+}
+
 impl DdlPath {
+    pub fn private_recovery_leader(&self) -> bool {
+        let Self::Cluster { raft, .. } = self else {
+            return false;
+        };
+        let rx = raft.metrics();
+        let state = rx.borrow();
+        state.current_leader == Some(state.id)
+    }
+
     /// Stable lowercase name of the live path, for status endpoints.
     ///
     /// `Cluster` is the only path on which DDL is Raft-replicated. A node
@@ -241,6 +267,87 @@ impl DdlPath {
             Self::Forming { .. } => "forming",
             Self::Unavailable => "unavailable",
         }
+    }
+
+    /// A single Raft group must confirm that every replica has installed
+    /// the private layout before Accord can be asked to write its rows.
+    pub async fn transactional_create(
+        &self,
+        mut table: Box<ferrosa_schema::TableMetadata>,
+        phase: CreatePhase,
+    ) -> std::result::Result<(), String> {
+        let Self::Cluster {
+            raft,
+            peer_manager,
+            node_map,
+            relay,
+        } = self
+        else {
+            return Err("transactional CREATE requires one settled Raft group".into());
+        };
+        if relay
+            .as_ref()
+            .is_some_and(|relay| relay.has_remote_groups())
+        {
+            return Err("transactional CREATE across Raft groups is unsupported".into());
+        }
+        let membership = raft.metrics().borrow().membership_config.clone();
+        let me = raft.metrics().borrow().id;
+        let voters = PeerVoters {
+            peers: peer_manager,
+            node_map,
+        };
+        let resolve = |id: u64| node_map.read().ok()?.get(&id).copied();
+        for (id, _) in membership.membership().nodes() {
+            if *id == me {
+                continue;
+            }
+            let host = resolve(*id).ok_or_else(|| format!("unknown member {id}"))?;
+            let caps = peer_manager
+                .peer_capabilities(host)
+                .await
+                .unwrap_or_default();
+            let needed = ferrosa_net::handshake::CAP_CREATE_RECOVERY
+                | ferrosa_net::handshake::CAP_PRIVATE_CREATE
+                | ferrosa_net::handshake::CAP_SCHEMA_APPLIED;
+            if caps & needed != needed || !voters.reachable(*id).await {
+                return Err(format!(
+                    "member {id} is unavailable or cannot confirm private schema"
+                ));
+            }
+        }
+        let action = match phase {
+            CreatePhase::Prepare => "open".to_owned(),
+            CreatePhase::Record(value) => value,
+            CreatePhase::Publish => "publish".to_owned(),
+            CreatePhase::Abort => "abort".to_owned(),
+        };
+        if table
+            .extensions
+            .insert(PRIVATE_CREATE.into(), action)
+            .is_some()
+        {
+            return Err("reserved schema field".into());
+        }
+        let op = DdlOperation::CreateTable(table);
+        require_members_read_char_width(raft, peer_manager, node_map, &op)
+            .await
+            .map_err(|e| e.to_string())?;
+        let index = match route_ddl(raft, &op, resolve, &voters, AfterCommit::Return)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            DdlRoute::Committed(i) => i,
+            DdlRoute::Forward(host) => {
+                forward_ddl_to_leader(Some((raft, &voters)), peer_manager, host, &op)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+        };
+        if membership != raft.metrics().borrow().membership_config {
+            return Err("membership changed during transactional DDL".into());
+        }
+        ddl_wait::confirm_all_members(&voters, raft, index).await
     }
 
     /// Execute a DDL operation on the current path.
@@ -268,6 +375,11 @@ impl DdlPath {
         op: DdlOperation,
         cl: crate::consistency::ConsistencyLevel,
     ) -> Result<()> {
+        if matches!(&op,DdlOperation::CreateTable(table) if table.extensions.contains_key(PRIVATE_CREATE))
+            || matches!(&op,DdlOperation::AlterTable{updates,..} if updates.extensions.as_ref().is_some_and(|fields|fields.contains_key(PRIVATE_CREATE)))
+        {
+            return Err(ClusterError::Internal("reserved schema field".into()));
+        }
         match self {
             Self::Direct { schema, engine } => {
                 // Reuse DdlCoordinator's local-apply logic by constructing a

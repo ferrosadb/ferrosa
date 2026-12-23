@@ -24,7 +24,6 @@ BASE_URL="http://${FERROSA_GRAPH_HOST}:${FERROSA_GRAPH_PORT}"
 
 PASS=0
 FAIL=0
-SKIP=0
 
 run_query() {
     local label="$1"
@@ -46,11 +45,6 @@ run_query() {
     if [ "${HTTP_CODE}" -eq 200 ]; then
         echo "PASS (${HTTP_CODE})"
         PASS=$((PASS + 1))
-    elif [ "${HTTP_CODE}" -eq 400 ]; then
-        # 400 = unsupported query syntax (not a server error).
-        # Skip rather than fail — advanced Cypher features are deferred.
-        echo "SKIP (${HTTP_CODE})"
-        SKIP=$((SKIP + 1))
     else
         echo "FAIL (${HTTP_CODE})"
         FAIL=$((FAIL + 1))
@@ -102,7 +96,7 @@ run_query "Posts liked by Alice'\''s friends" \
 
 echo ""
 echo "========================================"
-echo "Results: ${PASS} passed, ${SKIP} skipped, ${FAIL} failed"
+echo "Results: ${PASS} passed, ${FAIL} failed"
 echo "========================================"
 
 if [ "${FAIL}" -gt 0 ]; then

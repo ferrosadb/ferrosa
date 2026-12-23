@@ -24,7 +24,6 @@ BASE_URL="http://${FERROSA_GRAPH_HOST}:${FERROSA_GRAPH_PORT}"
 
 PASS=0
 FAIL=0
-SKIP=0
 
 run_query() {
     local label="$1"
@@ -46,9 +45,6 @@ run_query() {
     if [ "${HTTP_CODE}" -eq 200 ]; then
         echo "PASS (${HTTP_CODE})"
         PASS=$((PASS + 1))
-    elif [ "${HTTP_CODE}" -eq 400 ]; then
-        echo "SKIP (${HTTP_CODE})"
-        SKIP=$((SKIP + 1))
     else
         echo "FAIL (${HTTP_CODE})"
         FAIL=$((FAIL + 1))
@@ -143,11 +139,11 @@ run_query "Researcher topics via papers" \
 
 run_query "Cross-institution collaborations" \
     "/graph/query" "POST" \
-    '{"query": "MATCH (r1:Researcher)-[:AFFILIATED_WITH]->(i1:Institution), (r2:Researcher)-[:AFFILIATED_WITH]->(i2:Institution), (r1)-[:COLLABORATES]->(r2) WHERE i1.name <> i2.name RETURN r1.name, i1.name AS inst1, r2.name, i2.name AS inst2", "keyspace": "knowledge"}'
+    '{"query": "MATCH (i1:Institution)<-[:AFFILIATED_WITH]-(r1:Researcher)-[:COLLABORATES]->(r2:Researcher)-[:AFFILIATED_WITH]->(i2:Institution) WHERE i1.name <> i2.name RETURN r1.name, i1.name AS inst1, r2.name, i2.name AS inst2", "keyspace": "knowledge"}'
 
 run_query "Funding chain: funder -> grant -> paper -> topic" \
     "/graph/query" "POST" \
-    '{"query": "MATCH (p:Paper)-[:FUNDED_BY]->(g:Grant), (p)-[:COVERS]->(t:Topic) RETURN g.funder, g.title, p.title, t.name ORDER BY g.funder", "keyspace": "knowledge"}'
+    '{"query": "MATCH (g:Grant)<-[:FUNDED_BY]-(p:Paper)-[:COVERS]->(t:Topic) RETURN g.funder, g.title, p.title, t.name ORDER BY g.funder", "keyspace": "knowledge"}'
 
 run_query "Researcher -> paper -> citation -> coauthor" \
     "/graph/query" "POST" \
@@ -182,7 +178,7 @@ run_query "Average citations per venue" \
 
 run_query "Institution publication count" \
     "/graph/query" "POST" \
-    '{"query": "MATCH (r:Researcher)-[:AFFILIATED_WITH]->(i:Institution), (r)-[:AUTHORED]->(p:Paper) RETURN i.name, COUNT(DISTINCT p) AS papers ORDER BY papers DESC", "keyspace": "knowledge"}'
+    '{"query": "MATCH (i:Institution)<-[:AFFILIATED_WITH]-(r:Researcher)-[:AUTHORED]->(p:Paper) RETURN i.name, COUNT(DISTINCT p) AS papers ORDER BY papers DESC", "keyspace": "knowledge"}'
 
 run_query "Grant impact (papers per grant)" \
     "/graph/query" "POST" \
@@ -197,11 +193,11 @@ echo "--- Path Queries ---"
 
 run_query "Shortest path between Alice and Eva" \
     "/graph/query" "POST" \
-    '{"query": "MATCH path = shortestPath((a:Researcher {name: \"Alice Chen\"})-[*]-(b:Researcher {name: \"Eva Schmidt\"})) RETURN path", "keyspace": "knowledge"}'
+    '{"query": "MATCH path = shortestPath((a:Researcher {name: \"Alice Chen\"})-[*]-(b:Researcher {name: \"Eva Schmidt\"})) RETURN [n IN nodes(path) | n.name] AS chain", "keyspace": "knowledge"}'
 
 run_query "All paths to a paper (max 3 hops)" \
     "/graph/query" "POST" \
-    '{"query": "MATCH path = (r:Researcher)-[*1..3]->(p:Paper {title: \"Attention Is All You Need 2.0: Sparse Transformers at Scale\"}) RETURN path LIMIT 10", "keyspace": "knowledge"}'
+    '{"query": "MATCH path = (r:Researcher)-[*1..3]->(p:Paper {title: \"Attention Is All You Need 2.0: Sparse Transformers at Scale\"}) RETURN [n IN nodes(path) | n.name] AS chain LIMIT 10", "keyspace": "knowledge"}'
 
 run_query "Shortest collaboration path (Alice to Jun)" \
     "/graph/query" "POST" \
@@ -283,7 +279,7 @@ run_query "Unfunded highly-cited papers" \
 
 run_query "Institution collaboration graph" \
     "/graph/query" "POST" \
-    '{"query": "MATCH (r1:Researcher)-[:AFFILIATED_WITH]->(i1:Institution), (r2:Researcher)-[:AFFILIATED_WITH]->(i2:Institution), (r1)-[:COLLABORATES]->(r2) WHERE i1.name < i2.name RETURN i1.name, i2.name, COUNT(*) AS collaboration_count", "keyspace": "knowledge"}'
+    '{"query": "MATCH (i1:Institution)<-[:AFFILIATED_WITH]-(r1:Researcher)-[:COLLABORATES]->(r2:Researcher)-[:AFFILIATED_WITH]->(i2:Institution) WHERE i1.name < i2.name RETURN i1.name, i2.name, COUNT(*) AS collaboration_count", "keyspace": "knowledge"}'
 
 run_query "Topic expertise by institution" \
     "/graph/query" "POST" \
@@ -296,9 +292,9 @@ echo "--- WITH Chaining and Subqueries ---"
 # WITH chaining and subqueries
 # ------------------------------------------------------------------
 
-run_query "Top researcher per institution" \
+run_query "Highest h-index per institution" \
     "/graph/query" "POST" \
-    '{"query": "MATCH (r:Researcher)-[:AFFILIATED_WITH]->(i:Institution) WITH i, r ORDER BY r.h_index DESC WITH i, COLLECT(r)[0] AS top RETURN i.name, top.name, top.h_index", "keyspace": "knowledge"}'
+    '{"query": "MATCH (r:Researcher)-[:AFFILIATED_WITH]->(i:Institution) RETURN i.name, MAX(r.h_index) AS highest_h_index ORDER BY highest_h_index DESC", "keyspace": "knowledge"}'
 
 run_query "Research pipeline: grant -> paper -> topic" \
     "/graph/query" "POST" \
@@ -310,7 +306,7 @@ run_query "Prolific collaborators (>= 2 collabs)" \
 
 echo ""
 echo "========================================"
-echo "Results: ${PASS} passed, ${SKIP} skipped, ${FAIL} failed"
+echo "Results: ${PASS} passed, ${FAIL} failed"
 echo "========================================"
 
 if [ "${FAIL}" -gt 0 ]; then

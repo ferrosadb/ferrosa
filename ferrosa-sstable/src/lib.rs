@@ -54,6 +54,7 @@ pub mod io;
 mod legacy_ns_tests;
 pub mod marshal;
 pub mod partition_index;
+pub mod projection;
 pub mod pump;
 pub mod reader;
 pub mod resident_cache;

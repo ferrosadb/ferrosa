@@ -39,7 +39,7 @@ Correct `avg` and `stddev` cascades require carrying rollup state such as count,
 
 [source,sql]
 ----
-include::schema.cql[]
+include::schema.cql[lines=15..-1]
 ----
 
 The source table stores `vibration_mm_s` and `temperature_c`.
@@ -69,7 +69,7 @@ temperature_c_stddev
 
 [source,sql]
 ----
-include::data.cql[]
+include::data.cql[lines=15..-1]
 ----
 
 As data timestamps cross 5-minute boundaries, the consolidation observer enqueues
@@ -82,21 +82,21 @@ No cron jobs, no external ETL.
 
 [source,sql]
 ----
-include::queries.cql[lines=7..11]
+include::queries.cql[lines=21..25]
 ----
 
 === 5-minute sensor envelope
 
 [source,sql]
 ----
-include::queries.cql[lines=13..25]
+include::queries.cql[lines=27..39]
 ----
 
 === Shift-range volatility
 
 [source,sql]
 ----
-include::queries.cql[lines=27..34]
+include::queries.cql[lines=41..48]
 ----
 
 == WASM Aggregate Status
@@ -135,14 +135,14 @@ The `AS FILE` and `AS URL ... WITH SHA256` forms are admin-only artifact loading
 
 [source,sql]
 ----
-include::custom-wasm-udf.cql[lines=10..32]
+include::custom-wasm-udf.cql[lines=27..52]
 ----
 
 The accepted future table syntax references the function with `wasm:keyspace.function_name`:
 
 [source,sql]
 ----
-include::custom-wasm-udf.cql[lines=34..47]
+include::custom-wasm-udf.cql[lines=54..-1]
 ----
 
 Use `wasm:` functions only for components that declare the `ferrosa:streaming-aggregate:v1` marker and export `init`, `update`, and `finalize`.
@@ -182,7 +182,7 @@ Ferrosa handles late-arriving data with automatic re-aggregation:
 
 [source,sql]
 ----
-include::late-data.cql[lines=14..15]
+include::late-data.cql[lines=27..28]
 ----
 
 When a data point falls into an already-consolidated window:
@@ -202,7 +202,7 @@ Monitor consolidation health, delayed materialization, and runtime ring-memory c
 
 [source,sql]
 ----
-include::queries.cql[lines=46..61]
+include::queries.cql[lines=60..75]
 ----
 
 `consolidation_status` shows per-table rollup counters.

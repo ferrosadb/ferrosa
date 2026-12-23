@@ -56,7 +56,7 @@ The full schema (keyspace and tables):
 
 [source,sql]
 ----
-include::schema.cql[]
+include::schema.cql[lines=15..-1]
 ----
 
 == Register Players
@@ -97,7 +97,7 @@ All data (players, matches, player match stats, and leaderboard):
 
 [source,sql]
 ----
-include::data.cql[]
+include::data.cql[lines=15..-1]
 ----
 
 == Run Game Queries
@@ -142,7 +142,7 @@ All queries (selects and updates):
 
 [source,sql]
 ----
-include::queries.cql[]
+include::queries.cql[lines=15..-1]
 ----
 
 == What You Learned

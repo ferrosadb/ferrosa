@@ -78,6 +78,7 @@ mod index_read;
 #[cfg(test)]
 mod point_read_early_exit_tests;
 mod range_read;
+mod scoped_ann;
 mod write;
 
 /// What a flush did to the table's SSTable set.
@@ -1141,6 +1142,11 @@ impl<'a> MemtableRows<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FTS_MEM_PARTITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Atomic snapshot of the storage engine's current state.
 ///
 /// Held inside an [`ArcSwap`] so any thread can load a consistent view
@@ -1358,6 +1364,8 @@ pub struct TableStore<F: FlushTarget> {
     /// [`TableStore::ann_search_partitions`] enumerate those scoped sidecars and recover the
     /// actual partition keys without a full table scan.
     vector_index_scopes: ArcSwap<VectorIndexScopes>,
+    row_index_build: parking_lot::Mutex<()>,
+    row_indexes: parking_lot::RwLock<std::collections::VecDeque<Arc<scoped_ann::Scope>>>,
     ivfflat_visits: std::sync::atomic::AtomicU64,
     /// SSTable generations the read path has quarantined because a read
     /// exhausted the view-retry bound against them (genuine corruption, not a
@@ -4524,6 +4532,8 @@ impl<F: FlushTarget> TableStore<F> {
             next_gen: std::sync::atomic::AtomicU64::new(1),
             retired: std::sync::atomic::AtomicBool::new(false),
             vector_index_scopes: ArcSwap::from_pointee(VectorIndexScopes::new()),
+            row_index_build: Default::default(),
+            row_indexes: Default::default(),
             ivfflat_visits: Default::default(),
             quarantined_sstables: crate::lockfree::SharedSet::new("quarantined SSTables"),
             index_unavailable_sstables: crate::lockfree::SharedSet::new(
@@ -4799,6 +4809,8 @@ impl<F: FlushTarget> TableStore<F> {
             next_gen: std::sync::atomic::AtomicU64::new(1),
             retired: std::sync::atomic::AtomicBool::new(false),
             vector_index_scopes: ArcSwap::from_pointee(VectorIndexScopes::new()),
+            row_index_build: Default::default(),
+            row_indexes: Default::default(),
             ivfflat_visits: Default::default(),
             quarantined_sstables: crate::lockfree::SharedSet::new("quarantined SSTables"),
             index_unavailable_sstables: crate::lockfree::SharedSet::new(
@@ -4901,6 +4913,8 @@ impl<F: FlushTarget> TableStore<F> {
             next_gen: std::sync::atomic::AtomicU64::new(1),
             retired: std::sync::atomic::AtomicBool::new(false),
             vector_index_scopes: ArcSwap::from_pointee(VectorIndexScopes::new()),
+            row_index_build: Default::default(),
+            row_indexes: Default::default(),
             ivfflat_visits: Default::default(),
             quarantined_sstables: crate::lockfree::SharedSet::new("quarantined SSTables"),
             index_unavailable_sstables: crate::lockfree::SharedSet::new(
@@ -5705,14 +5719,33 @@ impl<F: FlushTarget> TableStore<F> {
         start_clustering: Option<&[u8]>,
         retain_projection_metadata: bool,
     ) -> Result<(Option<Partition>, Option<CorruptSstableId>)> {
-        if !self.range_deletions.contains(key) {
-            return self.read_physical_with_view(
+        // Ordinary reads expose physical page boundaries (including empty
+        // logical pages). Only vector tables need a complete candidate page
+        // for ranking across a deleted prefix.
+        let fill_vectors = !guard.indexes.catalog.vector_index_configs.is_empty()
+            && !retain_projection_metadata
+            && row_limit != 0;
+        let ranges = self.range_deletions.contains(key);
+        if !ranges {
+            let first = self.read_physical_with_view(
                 guard,
                 key,
                 row_limit,
                 start_clustering,
                 retain_projection_metadata,
-            );
+            )?;
+            // A short logical page can hide a later live row when a partition
+            // or table deletion suppressed a physical prefix. Resume using
+            // physical cursors, even when the logical page was empty.
+            if !fill_vectors
+                || first.1.is_some()
+                || !first
+                    .0
+                    .as_ref()
+                    .is_some_and(|p| !p.deletion.is_live() && p.rows.len() < row_limit)
+            {
+                return Ok(first);
+            }
         }
         let order = self.clustering_order();
         let mut cursor = start_clustering.map(<[u8]>::to_vec);
@@ -5723,15 +5756,20 @@ impl<F: FlushTarget> TableStore<F> {
                 key,
                 row_limit,
                 cursor.as_deref(),
-                retain_projection_metadata,
+                fill_vectors || retain_projection_metadata,
             )?;
             let Some(mut part) = part else {
                 return Ok((result, corrupt));
             };
             let physical = part.rows.len();
             let next = part.rows.last().map(|r| r.clustering.clone());
-            self.range_deletions
-                .apply(&mut part, &order, retain_projection_metadata);
+            if fill_vectors {
+                merge::apply_deletions(&mut part);
+            }
+            if ranges {
+                self.range_deletions
+                    .apply(&mut part, &order, retain_projection_metadata);
+            }
             let output = if let Some(existing) = result.as_mut() {
                 existing.rows.extend(part.rows);
                 existing
@@ -11447,6 +11485,16 @@ impl<F: FlushTarget> TableStore<F> {
         query: &str,
         limit: Option<usize>,
     ) -> ferrosa_common::Result<Vec<(Vec<u8>, f64)>> {
+        self.fulltext_memtable_search_scoped(index_name, query, limit, None)
+    }
+
+    pub(crate) fn fulltext_memtable_search_scoped(
+        &self,
+        index_name: &str,
+        query: &str,
+        limit: Option<usize>,
+        partition: Option<&[u8]>,
+    ) -> ferrosa_common::Result<Vec<(Vec<u8>, f64)>> {
         use ferrosa_index::fulltext::builder::FullTextIndexBuilder;
         use ferrosa_index::fulltext::query::parse_fts_query;
         use ferrosa_index::fulltext::reader::FullTextIndexReader;
@@ -11459,6 +11507,15 @@ impl<F: FlushTarget> TableStore<F> {
         })?;
 
         let guard = self.view.load();
+        // A completed write is visible through this same view. Check for
+        // absence without materializing the partition. With sealed tables or
+        // a possible hit we need the whole overlay for BM25 corpus statistics.
+        if let Some(pk) = partition {
+            let key = DecoratedKey::new(ferrosa_common::PartitionKey::new(pk.to_vec()));
+            if guard.flushing.is_empty() && guard.active.partition_deletion(&key)?.is_none() {
+                return Ok(Vec::new());
+            }
+        }
         // Reserve the term map up front: it is the largest allocation on this
         // path and otherwise rehashes as terms accumulate.
         let estimated_terms = guard
@@ -11472,6 +11529,8 @@ impl<F: FlushTarget> TableStore<F> {
         // a scan of N rows does not allocate N of each.
         let mut scratch = crate::fulltext_scratch::RowScratch::new();
         let mut add_partition = |partition: &Partition| {
+            #[cfg(test)]
+            FTS_MEM_PARTITIONS.with(|v| v.set(v.get() + 1));
             let pk_bytes = partition.key.key.as_bytes();
             // Per-row document keyed by the full primary key (t_da51e20c).
             for row in &partition.rows {
@@ -20622,6 +20681,173 @@ mod tests {
             results[0].score <= results[1].score,
             "same-offset cross-generation results must remain deterministically score ordered: {results:?}"
         );
+    }
+
+    #[test]
+    fn scoped_ann_continues_past_deleted_physical_pages() {
+        let flush_target = InMemoryFlushTarget::new();
+        let store: TableStore<InMemoryFlushTarget> = TableStore::new(
+            vector_schema(),
+            flush_target,
+            WriteOptions {
+                compression: None,
+                ..WriteOptions::default()
+            },
+        );
+        let _rotation: FlushOutcome = store
+            .add_vector_index(VectorIndexConfig {
+                index_name: "vec_idx".to_string(),
+                column_position: 0,
+                metric: ferrosa_index::DistanceMetric::L2,
+                m: 8,
+                ef_construction: 50,
+            })
+            .unwrap();
+
+        let scope_a = make_key("tenant-a|session-1");
+
+        for id in 0_u32..1100 {
+            let mut row = make_vector_row(&[id as f32, 0.0, 0.0], 1000);
+            row.clustering = id.to_be_bytes().to_vec();
+            store.write(&scope_a, Arc::new(row)).unwrap();
+        }
+
+        write_table_tombstone(&store, 2000);
+        let mut live = make_vector_row(&[1.0, 0.0, 0.0], 3000);
+        live.clustering = 1200_u32.to_be_bytes().to_vec();
+        store.write(&scope_a, Arc::new(live)).unwrap();
+        let visible = store.read_limited_rows(&scope_a, 128).unwrap().unwrap();
+        assert_eq!(
+            visible
+                .rows
+                .iter()
+                .map(|r| r.clustering.clone())
+                .collect::<Vec<_>>(),
+            vec![1200_u32.to_be_bytes().to_vec()]
+        );
+        let rows = store
+            .scoped_rows(&scope_a, "vec_idx", &[1.0, 0.0, 0.0], 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rows.iter()
+                .flat_map(|p| p.rows.iter().map(|r| r.clustering.clone()))
+                .collect::<Vec<_>>(),
+            vec![1200_u32.to_be_bytes().to_vec()]
+        );
+    }
+
+    #[test]
+    fn scoped_ann_reuses_index_across_agent_writes() {
+        let flush_target = InMemoryFlushTarget::new();
+        let store: TableStore<InMemoryFlushTarget> = TableStore::new(
+            vector_schema(),
+            flush_target,
+            WriteOptions {
+                compression: None,
+                ..WriteOptions::default()
+            },
+        );
+        let _rotation: FlushOutcome = store
+            .add_vector_index(VectorIndexConfig {
+                index_name: "vec_idx".to_string(),
+                column_position: 0,
+                metric: ferrosa_index::DistanceMetric::L2,
+                m: 8,
+                ef_construction: 50,
+            })
+            .unwrap();
+
+        let scope_a = make_key("tenant-a|session-1");
+
+        let put = |key: &DecoratedKey, id: u32, val: f32, ts| {
+            let mut row = make_vector_row(&[val, 0.0, 0.0], ts);
+            row.clustering = id.to_be_bytes().to_vec();
+            store.write(key, Arc::new(row)).unwrap();
+        };
+        let winner = || {
+            let rows = store
+                .scoped_rows(&scope_a, "vec_idx", &[0.0; 3], 1)
+                .unwrap()
+                .unwrap();
+            rows[0].rows[0].clustering.clone()
+        };
+        put(&scope_a, 3, 3.0, 1000);
+        assert_eq!(winner(), 3_u32.to_be_bytes());
+        let original = store.row_indexes.read()[0].clone();
+        let reused = || assert!(Arc::ptr_eq(&original, &store.row_indexes.read()[0]));
+        put(&make_key("tenant-a|session-2"), 1, 0.0, 1000);
+        assert_eq!(winner(), 3_u32.to_be_bytes());
+        reused();
+        put(&scope_a, 4, 2.0, 2000);
+        assert_eq!(winner(), 4_u32.to_be_bytes());
+        reused();
+        put(&scope_a, 2, 2.0, 3000);
+        assert_eq!(winner(), 2_u32.to_be_bytes());
+        put(&scope_a, 2, 9.0, 4000);
+        put(&scope_a, 2, 0.0, 3500);
+        assert_eq!(winner(), 4_u32.to_be_bytes());
+        reused();
+        // Neither a new cold registration nor a final read validation may
+        // slip between the memtable put and the cache notification.
+        store
+            .publish_vector_write(&scope_a, Some(&4_u32.to_be_bytes()), || {
+                assert!(store.row_indexes.try_write().is_none());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(winner(), 4_u32.to_be_bytes());
+        reused();
+        write_table_tombstone(&store, 5000);
+        assert!(store
+            .scoped_rows(&scope_a, "vec_idx", &[0.0; 3], 1)
+            .unwrap()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn concurrent_cold_scoped_ann_retains_one_key_map() {
+        let flush_target = InMemoryFlushTarget::new();
+        let store: TableStore<InMemoryFlushTarget> = TableStore::new(
+            vector_schema(),
+            flush_target,
+            WriteOptions {
+                compression: None,
+                ..WriteOptions::default()
+            },
+        );
+        let _rotation: FlushOutcome = store
+            .add_vector_index(VectorIndexConfig {
+                index_name: "vec_idx".to_string(),
+                column_position: 0,
+                metric: ferrosa_index::DistanceMetric::L2,
+                m: 8,
+                ef_construction: 50,
+            })
+            .unwrap();
+
+        let scope_a = make_key("tenant-a|session-1");
+
+        for id in 0_u32..1100 {
+            let mut row = make_vector_row(&[id as f32, 0.0, 0.0], 1000);
+            row.clustering = id.to_be_bytes().to_vec();
+            store.write(&scope_a, Arc::new(row)).unwrap();
+        }
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    start.wait();
+                    let rows = store
+                        .scoped_rows(&scope_a, "vec_idx", &[1099.0, 0.0, 0.0], 1)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(rows[0].rows[0].clustering, 1099_u32.to_be_bytes());
+                });
+            }
+        });
+        assert_eq!(store.row_indexes.read().len(), 1, "duplicate cold indexes");
     }
 
     #[test]

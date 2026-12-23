@@ -218,7 +218,16 @@ pub(crate) async fn execute_general_dml<O: ReplySink>(
     txn: Option<&mut TxnWriteSet>,
     out: &mut O,
 ) -> std::io::Result<Vec<BackendMessage>> {
-    let snap = run.env.schema.snapshot();
+    let ks = dml
+        .target
+        .schema
+        .as_deref()
+        .unwrap_or(run.env.default_schema);
+    let snap = txn
+        .as_deref()
+        .and_then(|set| set.ddl_batch().private_view(ks, &dml.target.table))
+        .cloned()
+        .unwrap_or_else(|| run.env.schema.snapshot());
     let target = match Target::resolve(&snap, run.env.default_schema, dml) {
         Ok(target) => target,
         Err(error) => return Ok(vec![error]),
@@ -269,7 +278,7 @@ async fn read_and_write(
     let pending = set
         .pending_writes()
         .map_err(|e| error_response("58000", &format!("write-set could not be read back: {e}")))?;
-    let (mut stream, layout) = open_read(run, dml, &spec, &pending).await?;
+    let (mut stream, layout) = open_read(run, dml, &spec, &pending, set.ddl_batch()).await?;
     drop(pending);
     let mut returning = match dml.returning {
         Some(_) => Some(returned_buffer()?),
@@ -327,6 +336,7 @@ async fn open_read(
     dml: &DmlStmt,
     spec: &DmlSpec,
     pending: &[PgWrite],
+    ddl: &crate::ddl_txn::DdlBatch,
 ) -> Result<(ResultStream, DmlLayout), BackendMessage> {
     let env = &run.env;
     let read = dml.read_select();
@@ -340,6 +350,7 @@ async fn open_read(
         Some(pending),
         env.cluster_read.reader(),
         Some((&run.params, env.jsonb_limits)),
+        Some(ddl),
     )
     .await?;
     let layout = ferrosa_sql::describe_dml(dml, spec, &catalog, env.default_schema)

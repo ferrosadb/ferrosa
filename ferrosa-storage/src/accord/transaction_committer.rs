@@ -124,6 +124,7 @@ impl std::error::Error for CommitError {}
 /// - **Fail loud**: reading a payload index that was never staged is an error, never an
 ///   empty mutation the applier silently skips.
 pub struct StagedAccordWriteSet {
+    pub private_create: Option<Arc<dyn PrivateCreateJournal>>,
     /// `(keyspace, partition key)` per ordinary write, in write order. The small resident
     /// routing index; `keys[i]`'s payload is `payloads.entry(i)`.
     keys: Vec<(String, Vec<u8>)>,
@@ -351,12 +352,22 @@ impl StagedAccordWriteSetBuilder {
     /// A flush, reopen, or mmap failure.
     pub fn finish(self) -> ferrosa_common::Result<StagedAccordWriteSet> {
         Ok(StagedAccordWriteSet {
+            private_create: None,
             keys: self.keys,
             payloads: Arc::new(self.payloads.finish()?),
             tombstones: self.tombstones,
             row_conflict_keys: self.row_conflict_keys,
         })
     }
+}
+
+/// Durable handoff for a private CREATE. Bind before the first vote and
+/// seal the exact agreed write set before sending any data Apply.
+#[async_trait]
+pub trait PrivateCreateJournal: Send + Sync {
+    async fn bind(&self, identity: &[u8]) -> Result<(), String>;
+    async fn seal(&self, identity: &[u8], writes: &[u8]) -> Result<(), String>;
+    async fn checkpoint(&self, _point: &str) {}
 }
 
 /// Front-end-facing seam for committing a multi-key SQL transaction.
@@ -367,6 +378,16 @@ impl StagedAccordWriteSetBuilder {
 /// that commits cleanly.
 #[async_trait]
 pub trait TransactionCommitter: Send + Sync {
+    /// Finish the original ordered transaction or a fenced no-write outcome.
+    async fn recover_private_create(
+        &self,
+        _identity: &[u8],
+        _writes: Option<&[u8]>,
+        _progress: Option<&dyn PrivateCreateJournal>,
+    ) -> Result<(), String> {
+        Err("private CREATE recovery unavailable".into())
+    }
+
     /// Commit `writes` as one atomic multi-key transaction.
     async fn commit(&self, writes: Vec<TransactionWrite>) -> Result<CommitOutcome, CommitError>;
 
