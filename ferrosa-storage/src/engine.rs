@@ -19397,14 +19397,47 @@ mod tests {
         );
     }
 
-    /// Return "docker" or "podman" — whichever container runtime is in PATH.
+    /// Engine candidates to probe, in preference order.
+    ///
+    /// `FERROSA_CONTAINER_RUNTIME` pins the engine, as it does for
+    /// `ferrosa-jepsen` and `ferrosa-postgres`. The pin matters on a hosted
+    /// runner, which ships podman *and* docker: `podman info` exits 0 there
+    /// while podman's rootless socket is not listening, so `podman compose`
+    /// cannot reach the engine that is running.
+    #[cfg(feature = "live-infra-tests")]
+    fn candidate_runtimes(requested: Option<&str>) -> Result<&'static [&'static str], String> {
+        match requested {
+            None => Ok(&["podman", "docker"]),
+            Some("podman") => Ok(&["podman"]),
+            Some("docker") => Ok(&["docker"]),
+            Some(other) => Err(format!(
+                "FERROSA_CONTAINER_RUNTIME={other:?} must be \"docker\" or \"podman\""
+            )),
+        }
+    }
+
+    /// A pin restricts the probe to the named engine; a value naming neither
+    /// engine is refused rather than ignored.
+    #[cfg(feature = "live-infra-tests")]
+    #[test]
+    fn container_runtime_pin_restricts_the_probe() {
+        assert_eq!(candidate_runtimes(None), Ok(&["podman", "docker"][..]));
+        assert_eq!(candidate_runtimes(Some("docker")), Ok(&["docker"][..]));
+        assert_eq!(candidate_runtimes(Some("podman")), Ok(&["podman"][..]));
+        assert!(candidate_runtimes(Some("lxc")).is_err());
+    }
+
+    /// Return "docker" or "podman" — whichever container runtime is usable.
     /// Panics if neither is found.
     #[cfg(feature = "live-infra-tests")]
     fn container_runtime() -> &'static str {
         // Use `info` (not `--version`) to confirm the daemon is actually running,
         // not just that the binary is installed. On macOS, Docker Desktop may be
         // installed but not started; Podman Desktop is typically running.
-        for candidate in &["podman", "docker"] {
+        let requested = std::env::var("FERROSA_CONTAINER_RUNTIME").ok();
+        let candidates =
+            candidate_runtimes(requested.as_deref()).unwrap_or_else(|why| panic!("{why}"));
+        for candidate in candidates {
             if std::process::Command::new(candidate)
                 .arg("info")
                 .output()
@@ -19415,8 +19448,8 @@ mod tests {
             }
         }
         panic!(
-            "no container runtime daemon reachable — start Podman Desktop (macOS) or Docker Desktop \
-             before running container-dependent tests"
+            "no container runtime daemon reachable (probed {candidates:?}) — start Podman Desktop \
+             (macOS) or Docker Desktop before running container-dependent tests"
         );
     }
 
