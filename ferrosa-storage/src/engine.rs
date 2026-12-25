@@ -19399,13 +19399,11 @@ mod tests {
 
     /// Engine candidates to probe, in preference order.
     ///
-    /// `FERROSA_CONTAINER_RUNTIME` pins the engine, the same override every
-    /// other harness in this workspace reads (`ferrosa-jepsen`,
-    /// `ferrosa-postgres`, `scripts/ci/pr-test-suite.sh`). The pin matters
-    /// because a hosted runner ships podman *and* docker: `podman info` exits 0
-    /// while podman's rootless socket is not listening, and `podman compose`
-    /// then delegates to the external docker-compose provider over that dead
-    /// socket and cannot reach the engine that is actually running.
+    /// `FERROSA_CONTAINER_RUNTIME` pins the engine, as it does for
+    /// `ferrosa-jepsen` and `ferrosa-postgres`. The pin matters on a hosted
+    /// runner, which ships podman *and* docker: `podman info` exits 0 there
+    /// while podman's rootless socket is not listening, so `podman compose`
+    /// cannot reach the engine that is running.
     #[cfg(feature = "live-infra-tests")]
     fn candidate_runtimes(requested: Option<&str>) -> Result<&'static [&'static str], String> {
         match requested {
@@ -19418,26 +19416,15 @@ mod tests {
         }
     }
 
-    /// A pin restricts the probe to the named engine, and a value that names
-    /// neither engine is refused rather than ignored.
+    /// A pin restricts the probe to the named engine; a value naming neither
+    /// engine is refused rather than ignored.
     #[cfg(feature = "live-infra-tests")]
     #[test]
     fn container_runtime_pin_restricts_the_probe() {
-        assert_eq!(
-            candidate_runtimes(None),
-            Ok(&["podman", "docker"][..]),
-            "unpinned, the macOS-friendly podman-first order is unchanged"
-        );
-        assert_eq!(
-            candidate_runtimes(Some("docker")),
-            Ok(&["docker"][..]),
-            "a docker pin must not fall back to podman"
-        );
+        assert_eq!(candidate_runtimes(None), Ok(&["podman", "docker"][..]));
+        assert_eq!(candidate_runtimes(Some("docker")), Ok(&["docker"][..]));
         assert_eq!(candidate_runtimes(Some("podman")), Ok(&["podman"][..]));
-        assert!(
-            candidate_runtimes(Some("lxc")).is_err(),
-            "a typo must fail loudly, not silently select the other engine"
-        );
+        assert!(candidate_runtimes(Some("lxc")).is_err());
     }
 
     /// Return "docker" or "podman" — whichever container runtime is usable.

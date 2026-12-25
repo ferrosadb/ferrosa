@@ -281,13 +281,8 @@ jobs:
       FERROSA_TEST_CONTAINERS: "1"
       FERROSA_TEST_LOADGEN: "1"
       # Pin the runtime, as `secure-compose` in ci.yml does: ubuntu-24.04
-      # ships podman too, and `podman info` exits 0 there while podman's
-      # rootless socket is not listening. The harness used to probe podman
-      # first, so the compaction tests below ran `podman compose`, which
-      # delegates to the external docker-compose provider over that dead
-      # socket and failed with "Cannot connect to the Docker daemon at
-      # unix:///run/user/1001/podman/podman.sock" even though docker — which
-      # this job uses for its own compose steps — was running.
+      # ships podman too, `podman info` exits 0 there while its rootless
+      # socket is not listening, and `podman compose` then cannot connect.
       FERROSA_CONTAINER_RUNTIME: docker
       FERROSA_CASSANDRA_IMAGE: downloads.ferrosa.ai/cassandra@sha256:8819d1b7877ee6621751a761cc163332e9c3eaf671c8ef672f7c77a7c5bff05f
     steps:
