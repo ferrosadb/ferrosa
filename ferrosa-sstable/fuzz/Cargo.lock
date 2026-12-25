@@ -178,7 +178,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "ferrosa-common"
-version = "0.46.4"
+version = "0.46.5"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-jsonb"
-version = "0.46.4"
+version = "0.46.5"
 dependencies = [
  "bytes",
  "num-bigint",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-sstable"
-version = "0.46.4"
+version = "0.46.5"
 dependencies = [
  "arc-swap",
  "crc32c",
