@@ -36,6 +36,13 @@ produces immutable components and the [upload path](src/upload/) moves data to
 object storage when configured. Losing the process with the log intact and
 losing the disk before upload are different recovery cases.
 
+Schema changes remap index positions through column names. If a column is
+absent from an intermediate schema during recovery, its positional index
+declaration is removed. A later replayed `CREATE INDEX` rebuilds that declaration
+against the restored column's current position. Existing SSTable rows retain
+their write-time layouts; a different target or index type under an already
+registered name is still rejected.
+
 For a wide scan, count the readers and buffered partitions as well as the bytes
 returned. [Reader pooling](src/reader_pool.rs) limits open handles. [Range
 merging](src/range_merger.rs) has to advance overlapping inputs in key order. A
