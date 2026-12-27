@@ -928,13 +928,14 @@ async fn scoped_ann_requires_matching_quorum_over_real_peer_connections() {
         e.add_vector_index(&table(), "vec_idx", 0, 2).unwrap();
     }
     for cl in [ConsistencyLevel::Quorum, ConsistencyLevel::LocalQuorum] {
-        let rows = h
+        let mut rows = h
             .reader
             .quorum_ann_rows(&table(), &key(), ranking(), cl, &strategy)
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].key, key());
+        assert_eq!(rows.next().unwrap().key, key());
+        assert!(rows.next().is_none());
     }
     assert!(!h
         .reader
@@ -954,7 +955,8 @@ async fn scoped_ann_requires_matching_quorum_over_real_peer_connections() {
         )
         .await
         .unwrap();
-    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    drop(empty);
     // Both peers have superseded the coordinator's stale winner.
     for e in &h.engines[..2] {
         let newer = [0f32.to_be_bytes(), 1f32.to_be_bytes()].concat();

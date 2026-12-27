@@ -8765,7 +8765,7 @@ async fn route_select_user_table_inner(
                         {
                             Ok(rows) => {
                                 outcome = AnnPath::Quorum;
-                                Some(rows)
+                                Some(rows.collect())
                             }
                             Err(reason) => {
                                 outcome = reason;

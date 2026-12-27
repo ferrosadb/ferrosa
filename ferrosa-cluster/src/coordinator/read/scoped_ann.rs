@@ -48,6 +48,13 @@ impl Request {
                 })
                 .ok()?;
             let rows = rows?;
+            // Only certify single-row point reads within the requested top-k.
+            // Reject a bad batch before hashing, even on a remote voter.
+            if rows.len() > self.limit as usize
+                || rows.iter().any(|p| p.key != key || p.rows.len() != 1)
+            {
+                return None;
+            }
             let hashes = rows
                 .iter()
                 .map(crate::raft::handlers::compute_partition_digest)
@@ -136,7 +143,7 @@ impl ClusterCoordinator {
         ranking: ScopedAnn<'_>,
         cl: ConsistencyLevel,
         strategy: &ReplicationStrategy,
-    ) -> Result<Vec<Partition>, Path> {
+    ) -> Result<impl ExactSizeIterator<Item = Partition>, Path> {
         let replicas = self.ann_replicas(key, cl, strategy, ranking.limit)?;
         let request = Request {
             table: table.clone(),
@@ -169,7 +176,7 @@ impl ClusterCoordinator {
             if enough(&votes) {
                 return local
                     .await
-                    .map(|(rows, _)| rows)
+                    .map(|(rows, _)| rows.into_iter())
                     .ok_or(Path::LocalUnavailable);
             }
             let (local, first) = tokio::join!(local, pending.next());
@@ -184,7 +191,7 @@ impl ClusterCoordinator {
                 }
                 votes.insert(id);
                 if enough(&votes) {
-                    return Ok(rows);
+                    return Ok(rows.into_iter());
                 }
             }
             Err(Path::InsufficientReplies)
