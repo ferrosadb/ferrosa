@@ -224,7 +224,9 @@ pub enum MsgType {
     FulltextSearchScoredResponse = 0x6D,
     // Keyed secondary-index consult: postings restricted to one partition,
     // routed to that partition's replicas only (t_430c4188)
+    ScopedAnnDigestRequest = 0x85,
     IndexReadInPartitionRequest = 0x66,
+    ScopedAnnDigestResponse = 0x86,
     IndexReadInPartitionResponse = 0x67,
     /// Fetch the next page of a CQL result cursor parked on the receiving
     /// node (ferrosa-cql `result_cursor`). Sent only to a peer that advertised
@@ -416,8 +418,10 @@ impl TryFrom<u8> for MsgType {
             0x61 => Ok(Self::IndexBuildComplete),
             0x64 => Ok(Self::FulltextSearchRequest),
             0x65 => Ok(Self::FulltextSearchResponse),
+            0x85 => Ok(Self::ScopedAnnDigestRequest),
             0x66 => Ok(Self::IndexReadInPartitionRequest),
             0x6A => Ok(Self::IndexReadInPartitionStreamRequest),
+            0x86 => Ok(Self::ScopedAnnDigestResponse),
             0x67 => Ok(Self::IndexReadInPartitionResponse),
             0x6C => Ok(Self::FulltextSearchScoredRequest),
             0x6D => Ok(Self::FulltextSearchScoredResponse),
@@ -1031,6 +1035,33 @@ mod tests {
         assert_eq!(decoded.trace_context.span_id, [2; 8]);
         assert_eq!(decoded.trace_context.flags[0], 0x01);
         assert!(!decoded.trace_context.is_empty());
+    }
+
+    #[test]
+    fn scoped_ann_digest_wire_pair() {
+        use crate::handshake::{CAP_SCOPED_ANN_DIGEST, LOCAL_CAPABILITIES};
+        use crate::message::Message;
+        assert_ne!(LOCAL_CAPABILITIES & CAP_SCOPED_ANN_DIGEST, 0);
+        for (byte, msg) in [
+            (
+                0x85u8,
+                Message::ScopedAnnDigestRequest(bytes::Bytes::from_static(b"request")),
+            ),
+            (
+                0x86,
+                Message::ScopedAnnDigestResponse(bytes::Bytes::from_static(b"digest")),
+            ),
+        ] {
+            let ty = MsgType::try_from(byte).unwrap();
+            assert_eq!(ty, msg.msg_type());
+            assert!(!ty.is_ordered_stream_response());
+            let mut wire = bytes::BytesMut::new();
+            msg.encode(&mut wire).unwrap();
+            let decoded = Message::decode(ty, &mut wire.clone().freeze()).unwrap();
+            let mut roundtrip = bytes::BytesMut::new();
+            decoded.encode(&mut roundtrip).unwrap();
+            assert_eq!(wire, roundtrip);
+        }
     }
 
     /// ADR-020 streaming range-read variants must round-trip through

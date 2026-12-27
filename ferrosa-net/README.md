@@ -78,3 +78,13 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+## Partition vector digests
+
+Peers advertise bit 24 (`CAP_SCOPED_ANN_DIGEST`) during the handshake.
+The cluster coordinator sends request 0x85 on the bulk lane only to a
+supporting replica. The request carries a table, partition key, index,
+vector and limit. Response 0x86 carries ordered row digests and the column
+layout. A zero-byte reply means the replica could not answer. A valid
+empty result encodes the empty list and layout. These messages leave the
+older keyed index request and reply unchanged.

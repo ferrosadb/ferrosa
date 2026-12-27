@@ -127,6 +127,7 @@ fn measured_sizes() -> Vec<(&'static str, usize)> {
         .try_acquire_owned()
         .expect("fresh semaphore has a permit");
     let task = concurrent_request(ConcurrentRequest {
+        read_cancel: None,
         opcode: Opcode::Execute,
         stream_id: 1,
         proto_version: 5,
@@ -187,6 +188,7 @@ async fn reused_worker_returns_permits_and_exits_on_disconnect() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let limit = Arc::new(tokio::sync::Semaphore::new(1));
     let request = |stream_id| ConcurrentRequest {
+        read_cancel: None,
         opcode: Opcode::Execute,
         stream_id,
         proto_version: 5,
@@ -236,6 +238,7 @@ async fn independent_workers_exit_when_idle_responses_are_dropped() {
     let limit = Arc::new(tokio::sync::Semaphore::new(2));
     let spawn = |stream_id| {
         tokio::spawn(concurrent_request(ConcurrentRequest {
+            read_cancel: None,
             opcode: Opcode::Execute,
             stream_id,
             proto_version: 5,

@@ -406,6 +406,7 @@ enum ConnectionPhase {
 /// connection. Pausing reads is the default; clients can opt into rejection.
 #[derive(Debug, Default)]
 struct NegotiatedOptions {
+    cancel_reads: bool,
     native_vector_metadata: bool,
     pending_compression: Option<Compression>,
     throw_on_overload: bool,
@@ -507,6 +508,9 @@ pub(crate) async fn handle_connection<S>(
     // connection's concurrent in-flight requests; transactions are serialized).
     let conn_txn = std::sync::Arc::new(ConnTxnShim::from_env());
     let mut negotiated = NegotiatedOptions::default();
+    let connection_cancel = CancellationToken::new();
+    let _disconnect = connection_cancel.clone().drop_guard();
+    let mut reads = std::collections::HashMap::<i16, CancellationToken>::new();
     let mut client_protocol_version: u8 = 4; // default; updated from STARTUP frame
     let mut response_version: u8 = VERSION_RESPONSE; // default v4 until negotiated
 
@@ -544,7 +548,10 @@ pub(crate) async fn handle_connection<S>(
         // polling the codec prevents an extra request or waiting handler from
         // being materialized at capacity. Response/event handling stays live:
         // responses own the permits that release this pause.
+        // Negotiated cancellation needs the reader even at capacity.
+        // Like THROW_ON_OVERLOAD, reject excess work without queuing it.
         let can_read_input = !matches!(phase, ConnectionPhase::Ready)
+            || negotiated.cancel_reads
             || negotiated.throw_on_overload
             || in_flight.available_permits() > 0;
         let frame_or_push = tokio::select! {
@@ -628,6 +635,7 @@ pub(crate) async fn handle_connection<S>(
                 let mut next = Some(first);
                 loop {
                     while let Some(resp) = next.take() {
+                        reads.remove(&resp.stream_id);
                         idle_workers.push(resp.worker);
                         // Apply any keyspace mutation that the spawned handler
                         // observed (e.g. a `USE` statement). Mutations land here in
@@ -710,6 +718,22 @@ pub(crate) async fn handle_connection<S>(
             }
             FrameOrPush::ClientFrame(maybe_frame) => {
                 let stream_id = maybe_frame.header.stream_id;
+                // Negotiated one-way OPTIONS extension. The original request
+                // still returns its terminal response and releases its permit.
+                if negotiated.cancel_reads
+                    && matches!(phase, ConnectionPhase::Ready)
+                    && stream_id == -2
+                    && maybe_frame.header.opcode == Opcode::Options
+                    && maybe_frame.body.len() == 2
+                {
+                    if let Some(token) = reads.get(&i16::from_be_bytes([
+                        maybe_frame.body[0],
+                        maybe_frame.body[1],
+                    ])) {
+                        token.cancel();
+                    }
+                    continue;
+                }
 
                 if matches!(phase, ConnectionPhase::Ready) {
                     if let Some(err) = consensus_gate_error(
@@ -800,9 +824,23 @@ pub(crate) async fn handle_connection<S>(
                 // immediately read the next frame. This is what turns a
                 // per-connection serial channel into a real stream-id-
                 // multiplexed one (matching CQL native protocol semantics).
-                if was_ready && dispatches_concurrently(maybe_frame.header.opcode) {
+                // Keep ordered QUERY (notably USE and transaction control)
+                // inline. Only independent SELECTs need a concurrent reader.
+                let select = negotiated.cancel_reads
+                    && maybe_frame.header.opcode == Opcode::Query
+                    && !conn_txn.active()
+                    && starts_select(&maybe_frame.body);
+                if was_ready && (select || dispatches_concurrently(maybe_frame.header.opcode)) {
                     let permit = acquired_permit.expect("permit acquired above for request opcode");
+                    let read_cancel = (negotiated.cancel_reads
+                        && (select || maybe_frame.header.opcode == Opcode::Execute))
+                        .then(|| {
+                            let token = connection_cancel.child_token();
+                            reads.insert(stream_id, token.clone());
+                            token
+                        });
                     let request = ConcurrentRequest {
+                        read_cancel,
                         opcode: maybe_frame.header.opcode,
                         stream_id,
                         proto_version: client_protocol_version,
@@ -1360,6 +1398,7 @@ pub(crate) struct SpawnedResponse {
 /// Everything one concurrently dispatched request (QUERY, PREPARE, EXECUTE,
 /// BATCH on a Ready connection) takes from the connection loop.
 pub(crate) struct ConcurrentRequest {
+    read_cancel: Option<CancellationToken>,
     opcode: Opcode,
     stream_id: i16,
     proto_version: u8,
@@ -1424,8 +1463,46 @@ thread_local! {
         const { std::cell::OnceCell::new() };
 }
 
+tokio::task_local! {
+    static READ_CANCEL: Option<CancellationToken>;
+}
+
+fn starts_select(body: &[u8]) -> bool {
+    let Some(prefix) = body.get(..4) else {
+        return false;
+    };
+    let len = u32::from_be_bytes(prefix.try_into().unwrap()) as usize;
+    body[4..]
+        .get(..len)
+        .and_then(|q| std::str::from_utf8(q).ok())
+        .and_then(|q| q.split_whitespace().next())
+        .is_some_and(|word| word.eq_ignore_ascii_case("SELECT"))
+}
+
+// Only race a parsed non-transactional SELECT. An EXECUTE can just as
+// easily be a write, which must run to completion even after client loss.
+async fn read_or_cancel<T>(
+    read: bool,
+    operation: impl std::future::Future<Output = T>,
+) -> Result<T, CqlError> {
+    if let Some(token) = read
+        .then(|| READ_CANCEL.try_with(Clone::clone).ok().flatten())
+        .flatten()
+    {
+        tokio::pin!(operation);
+        tokio::select! {
+            biased;
+            _ = Box::pin(token.cancelled()) => Err(CqlError::ServerError("read cancelled".into())),
+            result = operation => Ok(result),
+        }
+    } else {
+        Ok(operation.await)
+    }
+}
+
 async fn run_request(req: ConcurrentRequest, worker: IdleWorker) {
     let ConcurrentRequest {
+        read_cancel,
         opcode,
         stream_id,
         proto_version,
@@ -1444,62 +1521,63 @@ async fn run_request(req: ConcurrentRequest, worker: IdleWorker) {
     // Dropped before `finish` (the task is aborted, the client goes away)
     // it records the request as cancelled.
     let request_timer = RequestKind::from_opcode(opcode).map(request_metrics::start);
-    let result = (async {
-        match opcode {
-            // QUERY and BATCH parse and route through the general router,
-            // whose future is several KiB; boxed, they do not size the task
-            // spawned for every EXECUTE (t_7cba4b23;
-            // `spawned_request_task_stays_small`).
-            Opcode::Query => {
-                Box::pin(handle_query(
-                    &mut auth_for_handler,
-                    &mut ks_for_handler,
-                    &state,
-                    &body,
-                    peer,
-                    proto_version,
-                    &conn_txn,
-                ))
-                .await
+    let result = READ_CANCEL
+        .scope(read_cancel, async {
+            match opcode {
+                // QUERY and BATCH parse and route through the general router,
+                // whose future is several KiB; boxed, they do not size the task
+                // spawned for every EXECUTE (t_7cba4b23;
+                // `spawned_request_task_stays_small`).
+                Opcode::Query => {
+                    Box::pin(handle_query(
+                        &mut auth_for_handler,
+                        &mut ks_for_handler,
+                        &state,
+                        &body,
+                        peer,
+                        proto_version,
+                        &conn_txn,
+                    ))
+                    .await
+                }
+                Opcode::Prepare => {
+                    handle_prepare(
+                        &mut auth_for_handler,
+                        &mut ks_for_handler,
+                        &state,
+                        &body,
+                        proto_version,
+                    )
+                    .await
+                }
+                Opcode::Execute => {
+                    handle_execute(
+                        &mut auth_for_handler,
+                        &mut ks_for_handler,
+                        &state,
+                        &body,
+                        peer,
+                        proto_version,
+                        &conn_txn,
+                    )
+                    .await
+                }
+                Opcode::Batch => {
+                    Box::pin(handle_batch(
+                        &mut auth_for_handler,
+                        &mut ks_for_handler,
+                        &state,
+                        &body,
+                        peer,
+                        proto_version,
+                    ))
+                    .await
+                }
+                _ => unreachable!("concurrent dispatch only entered for ready request opcodes"),
             }
-            Opcode::Prepare => {
-                handle_prepare(
-                    &mut auth_for_handler,
-                    &mut ks_for_handler,
-                    &state,
-                    &body,
-                    proto_version,
-                )
-                .await
-            }
-            Opcode::Execute => {
-                handle_execute(
-                    &mut auth_for_handler,
-                    &mut ks_for_handler,
-                    &state,
-                    &body,
-                    peer,
-                    proto_version,
-                    &conn_txn,
-                )
-                .await
-            }
-            Opcode::Batch => {
-                Box::pin(handle_batch(
-                    &mut auth_for_handler,
-                    &mut ks_for_handler,
-                    &state,
-                    &body,
-                    peer,
-                    proto_version,
-                ))
-                .await
-            }
-            _ => unreachable!("concurrent dispatch only entered for ready request opcodes"),
-        }
-    })
-    .instrument(request_span)
-    .await;
+        })
+        .instrument(request_span)
+        .await;
     if let Some(timer) = request_timer {
         timer.finish(request_outcome(&result));
     }
@@ -1724,6 +1802,7 @@ fn handle_startup(
         cursor.advance(val_len);
 
         match key {
+            "FERROSA_CANCEL_READ" => negotiated.cancel_reads = val == "1",
             "DRIVER_NAME" => scylla_rust = val == "ScyllaDB Rust Driver",
             "DRIVER_VERSION" => {
                 let mut parts = val.split('.');
@@ -1794,7 +1873,7 @@ fn handle_options() -> HandleResult {
     // Encode a SUPPORTED string-multimap.
     // Format: [short n_keys]([short key_len][bytes key][short n_values]([short val_len][bytes val])*)*
     let mut body = BytesMut::new();
-    body.put_u16(3); // 3 keys
+    body.put_u16(4); // 4 keys
 
     // CQL_VERSION
     let key = b"CQL_VERSION";
@@ -1834,6 +1913,12 @@ fn handle_options() -> HandleResult {
     body.put_u16(val3.len() as u16);
     body.put_slice(val3);
 
+    let key = b"FERROSA_CANCEL_READ";
+    body.put_u16(key.len() as u16);
+    body.put_slice(key);
+    body.put_u16(1);
+    body.put_u16(1);
+    body.put_u8(b'1');
     HandleResult::Reply(Opcode::Supported, body)
 }
 
@@ -2226,7 +2311,13 @@ async fn handle_query(
         };
     }
 
-    match crate::router::route(state, &ctx, stmt).await {
+    match read_or_cancel(
+        matches!(&stmt, crate::ast::Statement::Select(_)),
+        crate::router::route(state, &ctx, stmt),
+    )
+    .await
+    .and_then(std::convert::identity)
+    {
         Ok(RouteResult::Result(body)) => HandleResult::Reply(Opcode::Result, body),
         Ok(RouteResult::SetKeyspace(ks, body)) => {
             *current_keyspace = Some(ks);
@@ -2519,16 +2610,18 @@ async fn handle_execute(
     if let (Some(bound_terms), false, false) = (bound_terms.as_mut(), conn_txn.active(), has_unset)
     {
         let fast_result = match &plan.statement {
-            Statement::Select(select) => {
-                crate::router::route_prepared_select_fast_cached_taking(
+            Statement::Select(select) => read_or_cancel(
+                true,
+                std::pin::pin!(crate::router::route_prepared_select_fast_cached_taking(
                     state,
                     &ctx,
                     select,
                     bound_terms,
                     &id,
-                )
-                .await
-            }
+                )),
+            )
+            .await
+            .unwrap_or_else(|err| Some(Err(err))),
             Statement::Insert(insert) => {
                 crate::router::route_prepared_insert_fast_taking(
                     state,
@@ -2594,7 +2687,13 @@ async fn handle_execute(
     // Boxed: the prepared fast paths above serve the hot EXECUTEs, and the
     // general router's future (8.5 KiB) inline would size the task spawned
     // for every EXECUTE (t_7cba4b23; `spawned_request_task_stays_small`).
-    match Box::pin(crate::router::route(state, &ctx, stmt)).await {
+    match read_or_cancel(
+        matches!(&stmt, crate::ast::Statement::Select(_)),
+        Box::pin(crate::router::route(state, &ctx, stmt)),
+    )
+    .await
+    .and_then(std::convert::identity)
+    {
         Ok(RouteResult::Result(body)) => HandleResult::Reply(Opcode::Result, body),
         Ok(RouteResult::SetKeyspace(ks, body)) => {
             *current_keyspace = Some(ks);
@@ -4939,7 +5038,7 @@ mod tests {
                 // Parse the string-multimap to verify keys and values.
                 let mut cursor = &body[..];
                 let n_keys = cursor.get_u16();
-                assert_eq!(n_keys, 3);
+                assert_eq!(n_keys, 4);
 
                 // First key: CQL_VERSION
                 let key_len = cursor.get_u16() as usize;
@@ -4986,6 +5085,7 @@ mod tests {
                 assert_eq!(val1, "3/v3");
                 assert_eq!(val2, "4/v4");
                 assert_eq!(val3, "5/v5");
+                assert_eq!(cursor, b"\x00\x13FERROSA_CANCEL_READ\x00\x01\x00\x011");
             }
             _ => panic!("expected Reply"),
         }
@@ -6172,4 +6272,23 @@ mod login_refusal_tests {
         let err = login_refusal(&ferrosa_schema::SchemaError::authentication_failed());
         assert_eq!(err.to_string(), "bad credentials");
     }
+}
+
+#[tokio::test]
+async fn negotiated_cancel_read_drops_pending_operation_and_spares_writes() {
+    let token = CancellationToken::new();
+    READ_CANCEL
+        .scope(Some(token.clone()), async {
+            let (held, dropped) = tokio::sync::oneshot::channel::<()>();
+            let mut pending = Box::pin(read_or_cancel(true, async move {
+                let _guard = held;
+                std::future::pending::<()>().await
+            }));
+            assert!(futures::poll!(&mut pending).is_pending());
+            token.cancel();
+            assert!(pending.await.is_err());
+            assert!(dropped.await.is_err());
+            assert_eq!(read_or_cancel(false, async { 42 }).await.unwrap(), 42);
+        })
+        .await;
 }

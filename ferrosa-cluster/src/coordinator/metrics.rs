@@ -261,6 +261,13 @@ pub fn local_read_cpu_to_io_total(reason: ReadRefusal) -> u64 {
     LOCAL_READ_CPU_TO_IO[index].load(Ordering::Relaxed)
 }
 
+static ANN_PARTITION_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+/// A bounded ANN query needed the full partition ranking path.
+pub fn inc_ann_partition_fallback() {
+    ANN_PARTITION_FALLBACK.fetch_add(1, Ordering::Relaxed);
+}
+
 fn render_local_read_paths() -> String {
     let mut out = format!(
         "# HELP ferrosa_coordinator_local_read_inline_total Local replica point reads run inline on the coordinator task.\n\
@@ -270,6 +277,12 @@ fn render_local_read_paths() -> String {
          # TYPE ferrosa_coordinator_local_read_handoffs_total counter\n",
         local_reads_inline_total(),
     );
+    out.push_str(&format!(
+        "# HELP ferrosa_ann_partition_fallback_total Scoped ANN queries requiring paged partition ranking.\n\
+         # TYPE ferrosa_ann_partition_fallback_total counter\n\
+         ferrosa_ann_partition_fallback_total {}\n",
+        ANN_PARTITION_FALLBACK.load(Ordering::Relaxed)
+    ));
     for reason in ReadRefusal::ALL {
         out.push_str(&format!(
             "ferrosa_coordinator_local_read_handoffs_total{{reason=\"{}\"}} {}\n",
@@ -301,6 +314,7 @@ pub fn render_prometheus() -> String {
     let mut out = render_replica_write_counters();
     out.push_str(&render_local_write_paths());
     out.push_str(&render_local_read_paths());
+    out.push_str(&super::ann_metrics::render());
     out.push_str(&crate::row_layout::render_prometheus());
     out
 }
@@ -448,6 +462,20 @@ impl Default for ReadRepairMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ann_fallback_is_exported() {
+        let before = ANN_PARTITION_FALLBACK.load(Ordering::Relaxed);
+        inc_ann_partition_fallback();
+        let value = render_prometheus()
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("ferrosa_ann_partition_fallback_total ")
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .unwrap();
+        assert!(value > before);
+    }
 
     #[test]
     fn metrics_increment_and_render() {
