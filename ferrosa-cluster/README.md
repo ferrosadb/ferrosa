@@ -84,6 +84,12 @@ tests. For a concrete upgrade problem, read CL-110 with [the row
 layout](verification/row-column-layout.md). If an added column changes
 positions, two peers can decode identical bytes under different names.
 
+Recovery may preload a newer storage layout before replaying older ALTER and
+index declarations. The `upgrade_replay_index_layout_preserves_value` regression
+in [the Raft state machine tests](src/raft/state_machine.rs) covers an indexed
+column introduced partway through that replay. It requires both successful
+replay and correct index matches for the original stored row.
+
 ## Workspace connections
 
 - **Direct dependencies** · [ferrosa-cdc](../ferrosa-cdc/README.md), [ferrosa-common](../ferrosa-common/README.md), [ferrosa-index](../ferrosa-index/README.md), [ferrosa-net](../ferrosa-net/README.md), [ferrosa-schema](../ferrosa-schema/README.md), [ferrosa-sstable](../ferrosa-sstable/README.md), [ferrosa-storage](../ferrosa-storage/README.md)

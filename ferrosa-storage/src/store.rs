@@ -1510,10 +1510,14 @@ impl IndexCatalog {
     /// write extracts the indexed value from the WRONG cell, and a
     /// backfilled-Current index then serves false empty results (memory-suite
     /// regression `fixed_phonetic_match`). So every positional declaration is
-    /// remapped through the old schema's column name.
+    /// remapped through the old schema's column name. A declaration whose
+    /// target disappears is removed, rather than keeping an ordinal that may
+    /// name another column. Recovery can subsequently replay the target's
+    /// ALTER ADD and CREATE INDEX against their own current layout.
     fn remapped_onto(&self, old_schema: &TableSchema, new_schema: &TableSchema) -> Self {
         let mut catalog = self.clone();
-        let remap = |index_name: &str, pos: &mut usize| {
+        let mut removed = Vec::new();
+        let mut remap = |index_name: &str, pos: &mut usize| {
             let Some(old_col) = u16::try_from(*pos)
                 .ok()
                 .and_then(|ordinal| old_schema.column_at_ordinal(ordinal))
@@ -1539,12 +1543,14 @@ impl IndexCatalog {
                         *pos = new_pos;
                     }
                 }
-                None => tracing::error!(
-                    index = index_name,
-                    column = %old_col.name,
-                    "indexed column absent from post-ALTER schema — leaving \
-                     ordinal unchanged; index writes may be wrong"
-                ),
+                None => {
+                    tracing::info!(
+                        index = index_name,
+                        column = %old_col.name,
+                        "indexed column absent from post-ALTER schema; removing its positional declaration"
+                    );
+                    removed.push(index_name.to_owned());
+                }
             }
         };
         for (name, pos) in &mut catalog.indexed_columns {
@@ -1560,6 +1566,9 @@ impl IndexCatalog {
             for clause in &mut pred.clauses {
                 remap(name, &mut clause.column_position);
             }
+        }
+        for name in removed {
+            catalog.remove(&name);
         }
         catalog
     }

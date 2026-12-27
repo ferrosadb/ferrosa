@@ -11192,6 +11192,88 @@ pub(crate) mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn upgrade_replay_index_layout_preserves_value() {
+        use ferrosa_common::{cell::CellValue, DecoratedKey, PartitionKey};
+        use ferrosa_sstable::types::{DeletionTime, LivenessInfo, Row};
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        engine.register_system_tables().unwrap();
+        let tid = TableId::new("floor_ks", "kv");
+        let mut table = simple_table("floor_ks", "kv");
+        // The first ALTER predates "value". At CREATE INDEX only "a"
+        // preceded it, but startup loaded the layout after adding "b".
+        let mut latest = table.clone();
+        for name in ["a", "b"] {
+            let mut column = table.columns["value"].clone();
+            column.name = name.into();
+            latest.columns.insert(name.into(), column);
+        }
+        let layout = latest.to_storage_schema();
+        table.columns.shift_remove("value").unwrap();
+        assert_eq!(column_names(&layout), ["a", "b", "value"]);
+        engine
+            .register_table_with_indexes(layout, vec![("idx_value".into(), 2)])
+            .unwrap();
+        let key = DecoratedKey::new(PartitionKey::new(vec![1; 16]));
+        let row = Row {
+            clustering: vec![],
+            cells: vec![
+                (1, CellValue::live(b"neighbor".to_vec(), 1)),
+                (2, CellValue::live(b"target".to_vec(), 1)),
+            ],
+            deletion: DeletionTime::LIVE,
+            primary_key_liveness: LivenessInfo::with_timestamp(1),
+        };
+        engine.write(&tid, &key, Arc::new(row), 1).unwrap();
+
+        let mut sm = FerrosStateMachine::with_side_effects(
+            Arc::new(test_schema_instance()),
+            Arc::clone(&engine),
+        );
+        let index = IndexMetadata {
+            keyspace: "floor_ks".into(),
+            table: "kv".into(),
+            name: "idx_value".into(),
+            index_type: ferrosa_index::IndexType::BTree,
+            target_columns: vec!["value".into()],
+            filter_predicate: None,
+            options: HashMap::new(),
+        };
+        let responses = sm
+            .apply(vec![
+                make_entry(1, 1, RaftOp::CreateKeyspace(simple_keyspace("floor_ks"))),
+                make_entry(1, 2, RaftOp::CreateTable(Box::new(table))),
+                add_column(3, "a"),
+                add_column(4, "value"),
+                make_entry(1, 5, RaftOp::CreateIndex(index)),
+                add_column(6, "b"),
+            ])
+            .await
+            .unwrap();
+        for response in responses {
+            assert!(matches!(response, RaftResponse::Ok), "{response:?}");
+        }
+        let restored = engine.read(&tid, &key).unwrap().unwrap();
+        assert_eq!(restored.rows.len(), 1);
+        for (ordinal, expected) in [(1, b"neighbor".as_slice()), (2, b"target".as_slice())] {
+            let value = restored.rows[0]
+                .cells
+                .iter()
+                .find(|(column, _)| *column == ordinal)
+                .and_then(|(_, cell)| cell.value.as_deref());
+            assert_eq!(value, Some(expected), "restored cell {ordinal}");
+        }
+        let finds = |value: &[u8]| {
+            engine
+                .read_by_index_exists(&tid, "idx_value", value)
+                .unwrap()
+        };
+        assert!(finds(b"target"));
+        assert!(!finds(b"neighbor"));
+    }
+
     /// CREATE, then three ALTERs (entries 3, 4, 5), each moving later columns.
     fn altered_table_log(table: &TableMetadata) -> Vec<Entry<FerrosRaftConfig>> {
         vec![
