@@ -92,3 +92,27 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+`EXPLAIN` can also select `QuorumScopedVectorAnn` on an owning replica.
+Inspect `ferrosa_ann_path_total` by outcome to distinguish local and quorum
+hits from fallback reasons. `ferrosa_ann_partition_fallback_total` counts
+queries that start paged ranking. `ferrosa_ann_paged_rows_total` counts
+rows examined and `ferrosa_ann_paged_ranking_microseconds_total` includes
+decoding and ranking. Divide the change in `ferrosa_ann_replica_microseconds_total`
+by the change in `ferrosa_ann_replica_replies_total` over the same interval
+for mean successful digest reply latency in microseconds.
+
+### Cancelling reads
+
+The v4 server advertises `FERROSA_CANCEL_READ=1` in SUPPORTED. A client
+that echoes this in STARTUP can send a one-way OPTIONS frame on stream
+-2 with a two-byte big-endian target stream ID. This opts into overload
+responses at capacity so control frames stay readable. Keep the target
+ID allocated until its original response arrives. A completed request
+can win the race. Cancellation of a pending SELECT returns one ERROR
+on the original stream. An unknown target has no effect.
+
+Ordinary SELECT queries beginning with the SELECT keyword and prepared
+SELECT executions can be interrupted outside transactions. Writes and
+transaction control continue normally. Closing the connection cancels
+these reads too. Cancellation is cooperative at async boundaries.

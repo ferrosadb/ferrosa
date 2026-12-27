@@ -514,7 +514,12 @@ pub async fn consume_fulltext_key_stream(
     let mut watchdog =
         ferrosa_net::idle_timeout::IdleTimeoutWatchdog::new(receiver, FULLTEXT_STREAM_IDLE_TIMEOUT);
     loop {
-        match watchdog.next().await {
+        let frame = tokio::select! {
+            biased;
+            _ = forward.closed() => return Ok(FulltextConsumeOutcome::EarlyStop),
+            frame = watchdog.next() => frame,
+        };
+        match frame {
             Ok(Some(Message::FulltextSearchStreamChunk(bytes))) => {
                 let chunk: FulltextSearchStreamChunkPayload = bincode::deserialize(&bytes)
                     .map_err(|e| FulltextConsumeError::Decode {
@@ -648,6 +653,9 @@ impl crate::ClusterCoordinator {
                     let mut batch: Vec<Vec<u8>> = Vec::with_capacity(FULLTEXT_STREAM_CHUNK_KEYS);
                     let result =
                         storage.fulltext_search_each(&table_id, &index_name, &query, &mut |key| {
+                            if feeder_tx.is_closed() {
+                                return ControlFlow::Break(());
+                            }
                             batch.push(key);
                             if batch.len() >= FULLTEXT_STREAM_CHUNK_KEYS {
                                 let full = std::mem::take(&mut batch);
@@ -731,6 +739,7 @@ impl crate::ClusterCoordinator {
                 tokio::pin!(consume);
                 let outcome = loop {
                     tokio::select! {
+                        _ = merge_tx.closed() => break Ok(FulltextConsumeOutcome::EarlyStop),
                         out = &mut consume => break out,
                         batch = keys_rx.recv() => {
                             if let Some(batch) = batch {
@@ -774,7 +783,13 @@ impl crate::ClusterCoordinator {
         TaskPool::current("fulltext-stream-merge").spawn(async move {
             let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
             let mut pending = replica_count;
-            while let Some(event) = merge_rx.recv().await {
+            // Release replica consumers even when no more chunks arrive.
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    _ = out_tx.closed() => return,
+                    event = merge_rx.recv() => match event { Some(event) => event, None => break },
+                };
                 match event {
                     ReplicaEvent::Keys(batch) => {
                         let unique: Vec<Vec<u8>> = batch
@@ -1324,6 +1339,21 @@ mod tests {
             err,
             FulltextConsumeError::ChannelClosedBeforeDone { request_id: 5 }
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_read_stops_silent_fulltext_replica() {
+        let (route_tx, route_rx) = tokio::sync::mpsc::channel(1);
+        let (forward, downstream) = tokio::sync::mpsc::channel(1);
+        let mut consume = Box::pin(consume_fulltext_key_stream(route_rx, 7, &forward));
+        assert!(futures::poll!(&mut consume).is_pending());
+        drop(downstream);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), consume)
+            .await
+            .expect("abandoned read waited on a silent replica")
+            .unwrap();
+        assert_eq!(outcome, FulltextConsumeOutcome::EarlyStop);
+        assert!(route_tx.is_closed());
     }
 
     /// A dropped forward receiver = downstream satisfied/abandoned →

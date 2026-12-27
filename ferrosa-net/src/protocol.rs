@@ -2889,7 +2889,9 @@ fn message_family_for_kind(kind: u16) -> MessageFamily {
             | MsgType::FulltextSearchResponse
             | MsgType::FulltextSearchScoredRequest
             | MsgType::FulltextSearchScoredResponse
+            | MsgType::ScopedAnnDigestRequest
             | MsgType::IndexReadInPartitionRequest
+            | MsgType::ScopedAnnDigestResponse
             | MsgType::IndexReadInPartitionResponse,
         ) => MessageFamily::Index,
         Ok(

@@ -291,6 +291,12 @@ impl History {
                 row_reads: row_reads.clone(),
             });
             let registry = Arc::new(HandlerRegistry::new());
+            registry.register(
+                MsgType::ScopedAnnDigestRequest,
+                Arc::new(crate::coordinator::read::scoped_ann::Handler(
+                    storage.clone(),
+                )),
+            );
             for kind in [
                 MsgType::MutationForward,
                 MsgType::IndexReadInPartitionRequest,
@@ -902,4 +908,75 @@ async fn keyed_index_acknowledged_value_change_cannot_leave_a_stale_positive() {
         "verification must use exact clustering reads"
     );
     history.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_ann_requires_matching_quorum_over_real_peer_connections() {
+    let h = History::new().await;
+    let strategy = ReplicationStrategy::Simple {
+        replication_factor: 3,
+    };
+    let ranking = || crate::coordinator::read::ScopedAnn {
+        index: "vec_idx",
+        query: vec![1., 0.],
+        limit: 1,
+    };
+    let v = [1f32.to_be_bytes(), 0f32.to_be_bytes()].concat();
+    for e in &h.engines {
+        e.write(&table(), &key(), Arc::new(row(&v, 20)), 20)
+            .unwrap();
+        e.add_vector_index(&table(), "vec_idx", 0, 2).unwrap();
+    }
+    for cl in [ConsistencyLevel::Quorum, ConsistencyLevel::LocalQuorum] {
+        let mut rows = h
+            .reader
+            .quorum_ann_rows(&table(), &key(), ranking(), cl, &strategy)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.next().unwrap().key, key());
+        assert!(rows.next().is_none());
+    }
+    assert!(!h
+        .reader
+        .quorum_ann_eligible(&key(), ConsistencyLevel::All, &strategy, 1));
+    assert!(!h
+        .reader
+        .quorum_ann_eligible(&key(), ConsistencyLevel::Quorum, &strategy, 1025));
+    let absent = DecoratedKey::new(PartitionKey::new(b"empty".to_vec()));
+    let empty = h
+        .reader
+        .quorum_ann_rows(
+            &table(),
+            &absent,
+            ranking(),
+            ConsistencyLevel::Quorum,
+            &strategy,
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty.len(), 0);
+    drop(empty);
+    // Both peers have superseded the coordinator's stale winner.
+    for e in &h.engines[..2] {
+        let newer = [0f32.to_be_bytes(), 1f32.to_be_bytes()].concat();
+        e.write(&table(), &key(), Arc::new(row(&newer, 30)), 30)
+            .unwrap();
+    }
+    assert!(matches!(
+        h.reader
+            .quorum_ann_rows(
+                &table(),
+                &key(),
+                ranking(),
+                ConsistencyLevel::Quorum,
+                &strategy
+            )
+            .await,
+        Err(crate::coordinator::ann_metrics::Path::Mismatch)
+    ));
+    let text = crate::coordinator::metrics::render_prometheus();
+    assert!(text.contains("ferrosa_ann_replica_microseconds_total "));
+    assert!(text.contains("ferrosa_ann_path_total{outcome=\"mismatch\"}"));
+    h.close().await;
 }

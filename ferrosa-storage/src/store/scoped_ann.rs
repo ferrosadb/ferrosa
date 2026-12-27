@@ -241,6 +241,7 @@ impl Rows {
         limit: usize,
     ) -> Result<Vec<Vec<u8>>> {
         let mut best = std::collections::BinaryHeap::<Winner>::new();
+        let start = std::time::Instant::now();
         let mut ordinal = 0;
         self.visit(order, |key, v| {
             let score = ferrosa_index::vector::distance_le(&self.metric, v, query);
@@ -261,6 +262,7 @@ impl Rows {
             ordinal += 1;
             Ok(())
         })?;
+        crate::metrics::record_scoped_ranking(ordinal as u64, start.elapsed());
         Ok(best.into_sorted_vec().into_iter().map(|w| w.key).collect())
     }
 }

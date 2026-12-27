@@ -230,3 +230,74 @@ async fn connection_backpressure_zero_capacity_is_configuration_error() {
         .expect_err("zero capacity must fail configuration rather than pause forever");
     assert!(error.to_string().contains("max_in_flight_per_connection"));
 }
+
+#[test]
+fn negotiated_cancel_read_retires_only_target_and_allows_stream_reuse() {
+    let workers = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let mut release = WorkerRelease(Some(tx));
+            let (started, wait) = tokio::sync::oneshot::channel();
+            workers.spawn(async move {
+                started.send(()).unwrap();
+                rx.recv().unwrap();
+            });
+            wait.await.unwrap();
+            let (state, _dir) = setup_state();
+            let (mut client, server) = tokio::io::duplex(4096);
+            let connection = tokio::spawn(crate::connection::handle_connection(
+                server,
+                "127.0.0.1:19042".parse().unwrap(),
+                65536,
+                1,
+                true,
+                state,
+                None,
+                TaskPool::runtime("cancel-wire", workers.clone()),
+            ));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut startup = BytesMut::new();
+                startup.put_u16(2);
+                for s in ["CQL_VERSION", "3.0.0", "FERROSA_CANCEL_READ", "1"] {
+                    string(&mut startup, s);
+                }
+                client.write_all(&frame(1, 0, &startup)).await.unwrap();
+                assert_eq!(response(&mut client).await.1, 2);
+                let query = "SELECT cluster_name FROM system.local";
+                let mut body = BytesMut::new();
+                body.put_u32(query.len() as u32);
+                body.extend_from_slice(query.as_bytes());
+                body.put_u16(1);
+                body.put_u8(0);
+                client.write_all(&frame(7, 7, &body)).await.unwrap();
+                client
+                    .write_all(&frame(5, -2, &7i16.to_be_bytes()))
+                    .await
+                    .unwrap();
+                client.write_all(&frame(5, 9, &[])).await.unwrap();
+                let fence = response(&mut client).await;
+                assert_eq!((fence.0, fence.1), (9, 6));
+                release.release();
+                let result = response(&mut client).await;
+                assert_eq!((result.0, result.1), (7, 0));
+                assert!(String::from_utf8_lossy(&result.2).contains("read cancelled"));
+                client.write_all(&frame(7, 7, &body)).await.unwrap();
+                let next = response(&mut client).await;
+                assert_eq!((next.0, next.1), (7, 8));
+            })
+            .await
+            .unwrap();
+            drop(client);
+            connection.await.unwrap();
+        });
+}

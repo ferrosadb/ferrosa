@@ -120,6 +120,9 @@ pub const CAP_FULLTEXT_SCORED: u32 = 1 << 12;
 /// BTI and fails.
 pub const CAP_FNF_READ: u32 = 1 << 13;
 
+/// Can validate an ordered scoped vector result by digest.
+pub const CAP_SCOPED_ANN_DIGEST: u32 = 1 << 24;
+
 /// Every capability this build understands, advertised in its Handshake and
 /// HandshakeAck.
 pub const LOCAL_CAPABILITIES: u32 = CAP_PAIR_AUTHORITY
@@ -142,7 +145,8 @@ pub const LOCAL_CAPABILITIES: u32 = CAP_PAIR_AUTHORITY
     | CAP_ACCORD_DEADLINE
     | CAP_SCHEMA_APPLIED
     | CAP_PRIVATE_CREATE
-    | CAP_CREATE_RECOVERY;
+    | CAP_CREATE_RECOVERY
+    | CAP_SCOPED_ANN_DIGEST;
 
 /// Can apply bounded groups and return one status byte per mutation.
 pub const CAP_MUTATION_GROUP: u32 = 1 << 14;

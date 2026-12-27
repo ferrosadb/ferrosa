@@ -361,7 +361,9 @@ pub enum Message {
     FulltextSearchScoredResponse(Bytes),
 
     // Keyed secondary-index consult, routed to one partition's replicas
+    ScopedAnnDigestRequest(Bytes),
     IndexReadInPartitionRequest(Bytes),
+    ScopedAnnDigestResponse(Bytes),
     IndexReadInPartitionResponse(Bytes),
     /// Streaming keyed secondary-index read; payload is a bincoded
     /// `IndexReadInPartitionStreamRequestPayload` (ferrosa-cluster). Answered
@@ -521,10 +523,12 @@ impl Message {
             Self::FulltextSearchResponse(_) => MsgType::FulltextSearchResponse,
             Self::FulltextSearchScoredRequest(_) => MsgType::FulltextSearchScoredRequest,
             Self::FulltextSearchScoredResponse(_) => MsgType::FulltextSearchScoredResponse,
+            Self::ScopedAnnDigestRequest(_) => MsgType::ScopedAnnDigestRequest,
             Self::IndexReadInPartitionRequest(_) => MsgType::IndexReadInPartitionRequest,
             Self::IndexReadInPartitionStreamRequest(_) => {
                 MsgType::IndexReadInPartitionStreamRequest
             }
+            Self::ScopedAnnDigestResponse(_) => MsgType::ScopedAnnDigestResponse,
             Self::IndexReadInPartitionResponse(_) => MsgType::IndexReadInPartitionResponse,
             Self::ResultCursorPage(_) => MsgType::ResultCursorPage,
             Self::ResultCursorPageReply(_) => MsgType::ResultCursorPageReply,
@@ -741,8 +745,10 @@ impl Message {
             | Self::FulltextSearchResponse(b)
             | Self::FulltextSearchScoredRequest(b)
             | Self::FulltextSearchScoredResponse(b)
+            | Self::ScopedAnnDigestRequest(b)
             | Self::IndexReadInPartitionRequest(b)
             | Self::IndexReadInPartitionStreamRequest(b)
+            | Self::ScopedAnnDigestResponse(b)
             | Self::IndexReadInPartitionResponse(b)
             | Self::ResultCursorPage(b)
             | Self::ResultCursorPageReply(b)
@@ -1069,11 +1075,17 @@ impl Message {
             MsgType::FulltextSearchScoredResponse => {
                 Self::FulltextSearchScoredResponse(body.split_to(body.remaining()))
             }
+            MsgType::ScopedAnnDigestRequest => {
+                Self::ScopedAnnDigestRequest(body.split_to(body.remaining()))
+            }
             MsgType::IndexReadInPartitionRequest => {
                 Self::IndexReadInPartitionRequest(body.split_to(body.remaining()))
             }
             MsgType::IndexReadInPartitionStreamRequest => {
                 Self::IndexReadInPartitionStreamRequest(body.split_to(body.remaining()))
+            }
+            MsgType::ScopedAnnDigestResponse => {
+                Self::ScopedAnnDigestResponse(body.split_to(body.remaining()))
             }
             MsgType::IndexReadInPartitionResponse => {
                 Self::IndexReadInPartitionResponse(body.split_to(body.remaining()))

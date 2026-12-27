@@ -52,8 +52,10 @@
 //! Last revised: 2026-08-24.
 //! Last changed: made keyed index collection consistency-aware (t_2f174c97).
 
+pub(crate) mod scoped_ann;
 use bytes::Bytes;
 use futures::stream::{FuturesUnordered, StreamExt};
+pub use scoped_ann::ScopedAnn;
 
 use ferrosa_common::key::DecoratedKey;
 use ferrosa_net::codec::Lane;

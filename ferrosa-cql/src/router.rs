@@ -997,6 +997,7 @@ async fn ranked_partition(
             ));
         }
         after = Some(last.clustering.clone());
+        let ranking_started = std::time::Instant::now();
         best.extend(decode_keyed_rows(
             &partition,
             &select.columns,
@@ -1015,6 +1016,10 @@ async fn ranked_partition(
             layout.all_col_types,
         )?;
         best.truncate(limit);
+        ferrosa_cluster::coordinator::ann_metrics::page(
+            partition.rows.len(),
+            ranking_started.elapsed(),
+        );
         if partition.rows.len() < width {
             break;
         }
@@ -8713,14 +8718,10 @@ async fn route_select_user_table_inner(
         };
         let mut pk_rows = Vec::new();
         let ranked_limit = ranked_limit(s, table_meta, count_only_select);
+        use ferrosa_cluster::coordinator::ann_metrics::{self, Path as AnnPath};
+        let mut outcome = AnnPath::NoIndex;
         let indexed = match (ann_index, ranked_limit, &s.ann_of) {
-            (Some((name, _)), Some(limit), Some((col, term)))
-                if state.write_path.load().local_ann_eligible(
-                    &decorated_key,
-                    ctx.consistency,
-                    &read_strategy,
-                ) =>
-            {
+            (Some((name, _)), Some(limit), Some((col, term))) => {
                 let ty = all_col_names
                     .iter()
                     .position(|n| n == col)
@@ -8728,16 +8729,53 @@ async fn route_select_user_table_inner(
                     .ok_or_else(|| CqlError::Invalid("unknown ANN column".into()))?;
                 let bits = vector_bits_from_term(term, ty)?;
                 let query = bits.into_iter().map(f32::from_bits).collect::<Vec<_>>();
-                let engine = state.engine.clone();
-                let id = table_id.clone();
-                let key = decorated_key.clone();
-                let index = name.to_owned();
-                let rows = tokio::task::spawn_blocking(move || {
-                    engine.scoped_ann_rows(&id, &key, &index, &query, limit)
-                })
-                .await
-                .map_err(|e| CqlError::ServerError(e.to_string()))?
-                .map_err(ann_search_error)?;
+                let path = state.write_path.load_full();
+                let rows =
+                    if path.local_ann_eligible(&decorated_key, ctx.consistency, &read_strategy) {
+                        let engine = state.engine.clone();
+                        let id = table_id.clone();
+                        let key = decorated_key.clone();
+                        let index = name.to_owned();
+                        let local = tokio::task::spawn_blocking(move || {
+                            engine.scoped_ann_rows(&id, &key, &index, &query, limit)
+                        })
+                        .await
+                        .map_err(|e| CqlError::ServerError(e.to_string()))?
+                        .map_err(ann_search_error)?;
+                        outcome = if local.is_some() {
+                            AnnPath::Local
+                        } else {
+                            AnnPath::LocalUnavailable
+                        };
+                        local
+                    } else if let WritePath::Cluster(coordinator) = path.as_ref() {
+                        let ranking = ferrosa_cluster::coordinator::read::ScopedAnn {
+                            index: name,
+                            query,
+                            limit,
+                        };
+                        match Box::pin(coordinator.quorum_ann_rows(
+                            &table_id,
+                            &decorated_key,
+                            ranking,
+                            ctx.consistency,
+                            &read_strategy,
+                        ))
+                        .await
+                        {
+                            Ok(rows) => {
+                                outcome = AnnPath::Quorum;
+                                Some(rows.collect())
+                            }
+                            Err(reason) => {
+                                outcome = reason;
+                                None
+                            }
+                        }
+                    } else {
+                        outcome = AnnPath::Unsupported;
+                        None
+                    };
                 if rows.is_some() {
                     state
                         .index_usage_tracker
@@ -8747,10 +8785,12 @@ async fn route_select_user_table_inner(
             }
             _ => None,
         };
+        ann_metrics::record(outcome);
         let partitions: Vec<ferrosa_sstable::types::Partition> = if let Some(rows) = indexed {
             rows
         } else if let Some(limit) = ranked_limit {
             let write_path = state.write_path.load();
+            ferrosa_cluster::coordinator::metrics::inc_ann_partition_fallback();
             pk_rows = ranked_partition(
                 BoundedPartitionReadContext {
                     write_path: &write_path,
@@ -11014,16 +11054,18 @@ fn route_explain(
                 .collect::<Result<Vec<_>, _>>()?;
             let key = bridge::build_decorated_key(&values, &types)?;
             let index = vector_index_for_ann_column(&snap, ks, &s.table, col)?;
-            let plan = match index {
-                Some((name, _))
-                    if ranked_limit(&s, table_meta, is_count_only_select(&s.columns)).is_some()
-                        && state.write_path.load().local_ann_eligible(
-                            &key,
-                            ctx.consistency,
-                            &keyspace_strategy(&state.schema, ks),
-                        ) =>
+            let path = state.write_path.load();
+            let strategy = keyspace_strategy(&state.schema, ks);
+            let limit = ranked_limit(&s, table_meta, is_count_only_select(&s.columns));
+            let plan = match (index, limit) {
+                (Some((name, _)), Some(_))
+                    if path.local_ann_eligible(&key, ctx.consistency, &strategy) =>
                 {
                     format!("ScopedVectorAnn({name} on {col}, fallback=PartitionRank)")
+                }
+                (Some((name, _)), Some(k)) if matches!(path.as_ref(), WritePath::Cluster(c) if c.quorum_ann_eligible(&key,ctx.consistency,&strategy,k)) =>
+                {
+                    format!("QuorumScopedVectorAnn({name} on {col}, fallback=PartitionRank)")
                 }
                 _ => "PartitionRank".to_string(),
             };

@@ -175,3 +175,9 @@ up to 256 scopes. Over 1,024 queued keys or 256 KiB of queued key metadata
 forces a rebuild of the affected scope. Expiring vectors and flushing
 memtables use ordinary reads. The projections hold no full row payloads or
 SSTable readers and are rebuilt after a restart.
+
+The scoped row index counts vectors scored in `ferrosa_ann_index_rows_total`
+and time spent selecting winners in `ferrosa_ann_index_ranking_microseconds_total`.
+These include work done for other coordinators. Generation-local HNSW offsets
+do not identify clustering keys. The row index keeps keys paired with vectors
+through reconciliation.

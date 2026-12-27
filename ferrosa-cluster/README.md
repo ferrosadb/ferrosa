@@ -135,3 +135,24 @@ The local ANN path requires direct storage or membership in the partition's
 replica set at ONE or LOCAL_ONE. Higher consistency levels retain normal
 replica coordination and reconciliation. Pair and unavailable states do not
 use this optimization.
+
+For QUORUM and LOCAL_QUORUM, a coordinator that owns the partition can
+[verify the ordered winners](src/coordinator/read/scoped_ann.rs) against
+replicas in parallel. Each vote covers the ordered row digests and column
+layout. The regular keyed read rules determine the eligible replicas and
+the required responses in each datacenter. The coordinator counts each
+replica once. It can return its rows only after a matching quorum, including
+a matching encoding for an empty result.
+
+A divergent reply before quorum triggers paged reconciliation. A missing
+index, an older peer or an unavailable result cannot supply a vote. If the
+coordinator cannot establish agreement within two seconds, it uses the
+ordinary read at the requested consistency. The two seconds bound the
+attempt, not the full query. A blocking index read already running can
+finish after the attempt expires. Requests above 1,024 winners, 65,536
+dimensions or 512 KiB go directly to partition ranking.
+
+Full-text stream cancellation propagates from the output receiver to
+the merge, replica consumers and local walk. A silent replica no longer
+has to emit a chunk before the coordinator can request cancellation.
+The blocking local walk checks for closure at each matching key.

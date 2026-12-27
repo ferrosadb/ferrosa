@@ -2309,6 +2309,12 @@ impl ModeController {
         // Keyed (partition-restricted) secondary-index reads (t_430c4188) —
         // without this, a remote coordinator's keyed index consult would time
         // out and the query would degrade to its partition-scan fallback.
+        self.registry.register(
+            MsgType::ScopedAnnDigestRequest,
+            Arc::new(crate::coordinator::read::scoped_ann::Handler(
+                self.storage.clone(),
+            )),
+        );
         let index_read_in_partition_handler =
             Arc::new(IndexReadInPartitionHandler::new(self.storage.clone()));
         self.registry.register(

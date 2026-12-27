@@ -1429,8 +1429,20 @@ pub fn observe_sstable_rehydration_failure(duration: Duration) {
     update_max_u64(&SSTABLE_REHYDRATION_SECONDS_MICROS_MAX, micros);
 }
 
+static ANN_ROWS: AtomicU64 = AtomicU64::new(0);
+static ANN_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn record_scoped_ranking(rows: u64, time: Duration) {
+    ANN_ROWS.fetch_add(rows, Ordering::Relaxed);
+    ANN_US.fetch_add(time.as_micros() as u64, Ordering::Relaxed);
+}
+
 pub fn render_prometheus() -> String {
-    let mut out = String::new();
+    let mut out = format!(
+        "# TYPE ferrosa_ann_index_rows_total counter\nferrosa_ann_index_rows_total {}\n\
+         # TYPE ferrosa_ann_index_ranking_microseconds_total counter\nferrosa_ann_index_ranking_microseconds_total {}\n",
+        ANN_ROWS.load(Ordering::Relaxed), ANN_US.load(Ordering::Relaxed)
+    );
     out.push_str(
         "# HELP ferrosa_storage_writes_total StorageEngine::write calls completed successfully.\n",
     );
