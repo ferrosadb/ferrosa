@@ -53,8 +53,8 @@ struct RegisterModel {
 }
 
 impl RegisterModel {
-    fn new() -> Self {
-        Self { value: None }
+    fn starting_at(value: Option<i64>) -> Self {
+        Self { value }
     }
 
     /// Try to apply an operation against this model state.
@@ -100,18 +100,28 @@ impl RegisterModel {
     }
 }
 
-/// Maximum number of backtracking nodes before we give up.
+/// Maximum number of placements we retry before we give up. The one placement each operation
+/// needs is not counted, so a long history without a wrong turn is decided whatever its length.
 const SEARCH_LIMIT: u64 = 100_000;
 
-/// Check linearizability of a complete history.
+/// Check linearizability of a complete history over keys that were never written before it.
 ///
 /// Each key is checked independently. Returns one `CheckResult` per key.
 pub fn check_linearizability(history: &History) -> Vec<CheckResult> {
+    check_linearizability_from(history, None)
+}
+
+/// Check linearizability of a history whose keys all held `initial` when it began.
+///
+/// A workload's `setup` writes are not recorded, so a workload that seeds its keys must say
+/// what it wrote ([`crate::workload::Workload::initial_register_value`]). Judged from `None`,
+/// a correct first read of the seed has no linearization.
+pub fn check_linearizability_from(history: &History, initial: Option<i64>) -> Vec<CheckResult> {
     let keys = extract_keys(history);
     keys.into_iter()
         .map(|key| {
             let filtered = history.filter_key(&key);
-            check_key(&key, &filtered.operations)
+            check_key(&key, &filtered.operations, initial)
         })
         .collect()
 }
@@ -141,7 +151,7 @@ fn collect_keys(op: &Op, keys: &mut BTreeSet<String>) {
 }
 
 /// Check a single key's operations for linearizability using backtracking.
-fn check_key(key: &str, ops: &[Operation]) -> CheckResult {
+fn check_key(key: &str, ops: &[Operation], initial: Option<i64>) -> CheckResult {
     let start = Instant::now();
 
     if ops.is_empty() {
@@ -159,21 +169,22 @@ fn check_key(key: &str, ops: &[Operation]) -> CheckResult {
     sorted_ops.sort_by_key(|o| o.invoke_us);
 
     let n = sorted_ops.len();
-    let mut linearized = vec![false; n];
-    let mut model = RegisterModel::new();
-    let mut nodes_visited: u64 = 0;
-
-    let valid = backtrack(
-        &sorted_ops,
-        &mut linearized,
-        &mut model,
-        0,
-        &mut nodes_visited,
-    );
+    let outcome = search(&sorted_ops, RegisterModel::starting_at(initial));
 
     let elapsed = start.elapsed().as_millis() as u64;
 
-    if valid {
+    let failure = match outcome {
+        Search::Linearizable => None,
+        Search::Refuted { placed } => Some(format!(
+            "No valid linearization found for key '{key}': at most {placed} of {n} ops can be ordered"
+        )),
+        Search::GaveUp => Some(format!(
+            "UNDECIDED for key '{key}': gave up after {SEARCH_LIMIT} retried placements ({n} ops); \
+             this is not evidence of a violation"
+        )),
+    };
+
+    if failure.is_none() {
         CheckResult {
             valid: true,
             key: key.to_string(),
@@ -186,89 +197,95 @@ fn check_key(key: &str, ops: &[Operation]) -> CheckResult {
             valid: false,
             key: key.to_string(),
             total_ops: n,
-            counterexample: Some(Counterexample {
+            counterexample: failure.map(|explanation| Counterexample {
                 operations: ops.to_vec(),
-                explanation: format!(
-                    "No valid linearization found for key '{}' after exploring {} nodes ({} ops)",
-                    key, nodes_visited, n
-                ),
+                explanation,
             }),
             check_duration_ms: elapsed,
         }
     }
 }
 
-/// Recursive backtracking search for a valid linearization.
+/// How the search for a linearization ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Search {
+    Linearizable,
+    /// Every order was tried; the longest legal prefix placed this many operations.
+    Refuted {
+        placed: usize,
+    },
+    /// [`SEARCH_LIMIT`] placements were retried without an answer.
+    GaveUp,
+}
+
+/// Backtracking search for a valid linearization of `ops`, sorted by `invoke_us`.
 ///
-/// `linearized_count` tracks how many operations have been placed so far (derived
-/// from the `linearized` bitvec). An operation is eligible to be linearized next
-/// if:
-///   - It has not yet been linearized.
-///   - Its invoke_us is <= the complete_us of every already-linearized operation
-///     that precedes it in real time (i.e., it could have happened at this point).
+/// In the WGL approach we conceptually pick a linearization point inside each operation's
+/// `[invoke_us, complete_us]` interval. An operation may be placed next only if it was invoked
+/// no later than the earliest completion among the operations still unplaced; otherwise that
+/// one finished before it began and must come first.
 ///
-/// In the WGL approach we conceptually pick a linearization point inside each
-/// operation's `[invoke_us, complete_us]` interval. An operation `o` is eligible
-/// if all previously linearized operations could have their linearization points
-/// before `o`'s. The simplest sufficient condition: `o` has been invoked (its
-/// `invoke_us` is at most the latest `complete_us` we have committed so far, or
-/// it is the earliest un-linearized invocation).
-fn backtrack(
-    ops: &[&Operation],
-    linearized: &mut [bool],
-    model: &mut RegisterModel,
-    linearized_count: usize,
-    nodes_visited: &mut u64,
-) -> bool {
-    // All operations linearized — success.
-    if linearized_count == ops.len() {
-        return true;
-    }
+/// The path is an explicit stack, not recursion: it is as deep as the history is long, and a
+/// correct history of a few thousand operations overflowed the thread's stack.
+fn search(ops: &[&Operation], mut model: RegisterModel) -> Search {
+    let mut placed = vec![false; ops.len()];
+    // The operations placed so far, each with the register value before it.
+    let mut path: Vec<(usize, Option<i64>)> = Vec::with_capacity(ops.len());
+    // Every operation below this index is placed.
+    let mut first_unplaced = 0;
+    // Where to look for the next operation; past a rejected one after a step back.
+    let mut from = 0;
+    let mut budget = SEARCH_LIMIT + ops.len() as u64;
+    let mut longest = 0;
 
-    *nodes_visited += 1;
-    if *nodes_visited > SEARCH_LIMIT {
-        return false;
-    }
-
-    // Determine the earliest invoke time among un-linearized operations.
-    // Only operations whose invoke_us <= the minimum un-linearized complete_us
-    // (i.e., they overlap with or precede the earliest pending operation) are
-    // eligible candidates.
-    let min_pending_complete = ops
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !linearized[*i])
-        .map(|(_, o)| o.complete_us)
-        .min()
-        .expect("at least one un-linearized op");
-
-    for i in 0..ops.len() {
-        if linearized[i] {
-            continue;
+    while path.len() < ops.len() {
+        while placed[first_unplaced] {
+            first_unplaced += 1;
         }
-
-        // An operation can only be linearized if it could have happened
-        // before the earliest pending operation completes (they overlap in time).
-        if ops[i].invoke_us > min_pending_complete {
-            continue;
-        }
-
-        let saved = model.snapshot();
-
-        if model.apply(&ops[i].op, &ops[i].result) {
-            linearized[i] = true;
-
-            if backtrack(ops, linearized, model, linearized_count + 1, nodes_visited) {
-                return true;
+        let before = model.snapshot();
+        if let Some(next) = next_candidate(ops, &placed, first_unplaced, from, &mut model) {
+            if budget == 0 {
+                return Search::GaveUp;
             }
-
-            linearized[i] = false;
+            budget -= 1;
+            placed[next] = true;
+            path.push((next, before));
+            longest = longest.max(path.len());
+            from = 0;
+            continue;
         }
-
-        model.restore(saved);
+        let Some((last, value)) = path.pop() else {
+            return Search::Refuted { placed: longest };
+        };
+        placed[last] = false;
+        model.restore(value);
+        first_unplaced = first_unplaced.min(last);
+        from = last + 1;
     }
+    Search::Linearizable
+}
 
-    false
+/// The first unplaced operation at or after `from` that may come next and whose result `model`
+/// accepts; `model` is advanced past it. `None` leaves `model` unchanged.
+fn next_candidate(
+    ops: &[&Operation],
+    placed: &[bool],
+    first_unplaced: usize,
+    from: usize,
+    model: &mut RegisterModel,
+) -> Option<usize> {
+    // Sorted by invocation, so once one starts after the earliest completion, all later ones do.
+    let mut earliest_completion = u64::MAX;
+    for i in (first_unplaced..ops.len()).filter(|&i| !placed[i]) {
+        if ops[i].invoke_us > earliest_completion {
+            break;
+        }
+        earliest_completion = earliest_completion.min(ops[i].complete_us);
+    }
+    let start = from.max(first_unplaced);
+    (start..ops.len())
+        .take_while(|&i| ops[i].invoke_us <= earliest_completion)
+        .find(|&i| !placed[i] && model.apply(&ops[i].op, &ops[i].result))
 }
 
 /// Unified checker that can run Rust-native, Knossos, and Elle checkers.
@@ -463,6 +480,39 @@ mod tests {
             results[0].valid,
             "sequential w(1) -> r(1) should be linearizable"
         );
+    }
+
+    /// A correct history is judged however long it is. The search used to recurse once per
+    /// operation, so the thousands of operations of one smoke run overflowed the stack.
+    #[test]
+    fn a_long_correct_history_is_judged() {
+        let write = |value| Op::Write {
+            key: "x".into(),
+            value,
+        };
+        let mut operations = Vec::new();
+        for i in 0..60_000_u64 {
+            let (at, value) = (i * 100, i as i64);
+            let read = Op::Read { key: "x".into() };
+            operations.push(make_op("c1", at, at + 40, write(value), OpResult::Ok));
+            operations.push(make_op(
+                "c1",
+                at + 50,
+                at + 90,
+                read,
+                OpResult::Value(Some(value)),
+            ));
+        }
+        let mut history = History { operations };
+        assert!(check_linearizability(&history)[0].valid);
+
+        // One stale read at the end is still found, and called a violation, not a timeout.
+        let last = history.operations.last_mut().expect("nonempty");
+        last.result = OpResult::Value(Some(0));
+        let result = check_linearizability(&history).remove(0);
+        assert!(!result.valid);
+        let why = result.counterexample.expect("counterexample").explanation;
+        assert!(why.contains("119999 of 120000"), "{why}");
     }
 
     #[test]

@@ -128,9 +128,17 @@ async fn run_update_if_loop(
     Ok(())
 }
 
-/// Default linearizability check delegation.
+/// The value the register-style patterns (12 and 15) write before their history begins.
+const LWT_SEED: i64 = 0;
+
+/// Default linearizability check delegation, for a workload that seeds no register it reads.
 fn check_linearizability_default(history: &History) -> Result<()> {
-    let results = crate::checker::check_linearizability(history);
+    check_linearizability_seeded(history, None)
+}
+
+/// Linearizability of a history whose registers held `initial` when it began.
+fn check_linearizability_seeded(history: &History, initial: Option<i64>) -> Result<()> {
+    let results = crate::checker::check_linearizability_from(history, initial);
     for r in &results {
         if !r.valid {
             anyhow::bail!(
@@ -893,7 +901,9 @@ impl Workload for LwtWithCounter {
             )
             .await?;
         session
-            .execute("INSERT INTO jepsen.lwt12 (id, val) VALUES ('pk-0', 0)")
+            .execute(&format!(
+                "INSERT INTO jepsen.lwt12 (id, val) VALUES ('pk-0', {LWT_SEED})"
+            ))
             .await?;
         Ok(())
     }
@@ -958,8 +968,12 @@ impl Workload for LwtWithCounter {
         Ok(())
     }
 
+    fn initial_register_value(&self) -> Option<i64> {
+        Some(LWT_SEED)
+    }
+
     fn check_invariant(&self, history: &History) -> Result<()> {
-        check_linearizability_default(history)
+        check_linearizability_seeded(history, self.initial_register_value())
     }
 }
 
@@ -1149,7 +1163,9 @@ impl Workload for LwtSerialRead {
             )
             .await?;
         session
-            .execute("INSERT INTO jepsen.lwt15 (id, val) VALUES ('pk-0', 0)")
+            .execute(&format!(
+                "INSERT INTO jepsen.lwt15 (id, val) VALUES ('pk-0', {LWT_SEED})"
+            ))
             .await?;
         Ok(())
     }
@@ -1161,7 +1177,7 @@ impl Workload for LwtSerialRead {
         duration: Duration,
     ) -> Result<()> {
         let start = Instant::now();
-        let mut counter = 0i64;
+        let mut counter = LWT_SEED;
 
         while start.elapsed() < duration {
             let r: f64 = rand::random();
@@ -1217,8 +1233,12 @@ impl Workload for LwtSerialRead {
         Ok(())
     }
 
+    fn initial_register_value(&self) -> Option<i64> {
+        Some(LWT_SEED)
+    }
+
     fn check_invariant(&self, history: &History) -> Result<()> {
-        check_linearizability_default(history)
+        check_linearizability_seeded(history, self.initial_register_value())
     }
 }
 

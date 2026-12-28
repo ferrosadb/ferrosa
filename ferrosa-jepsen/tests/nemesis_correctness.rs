@@ -227,6 +227,17 @@ async fn register_workload_stays_linearizable_under(nemesis: &str) {
     );
     assert!(result.op_count > 0, "{nemesis}: no operation was recorded");
     assert!(result.passed, "{nemesis}: {result:?}");
+    // Both faults leave a quorum, with the client's coordinator (the first node) in it. The
+    // checkers accept any errored operation, so without this a run that mostly failed passes.
+    let errors = &result.operation_errors;
+    eprintln!("{nemesis}: {} operations, {errors:?}", result.op_count);
+    assert!(
+        errors.count * 10 <= result.op_count,
+        "{nemesis}: {} of {} operations failed with a quorum available; first: {:?}",
+        errors.count,
+        result.op_count,
+        errors.first
+    );
 }
 
 #[cfg(feature = "live-infra-tests")]

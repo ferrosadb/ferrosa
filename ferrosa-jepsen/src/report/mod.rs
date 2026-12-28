@@ -175,6 +175,7 @@ mod tests {
             elle: None,
             duration_secs: 1.0,
             op_count: 10,
+            operation_errors: Default::default(),
             profile: Default::default(),
             // An unset assurance means "not tested", which is the right default in production and
             // the wrong one in a fixture: a fixture has to say what it is an example of.

@@ -85,6 +85,7 @@ mod tests {
             elle: None,
             duration_secs: 1.0,
             op_count: 10,
+            operation_errors: Default::default(),
             profile: Default::default(),
             assurance: Default::default(),
         }
@@ -130,6 +131,7 @@ mod tests {
             elle: None,
             duration_secs: 1.0,
             op_count: 5,
+            operation_errors: Default::default(),
             profile: Default::default(),
             assurance: Default::default(),
         };
