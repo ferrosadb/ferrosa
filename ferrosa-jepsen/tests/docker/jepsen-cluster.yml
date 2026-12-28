@@ -107,6 +107,9 @@ services:
       FERROSA_POSTGRES_BIND: "0.0.0.0:5432"
       FERROSA_WEB_BIND: "0.0.0.0:9090"
       FERROSA_CLUSTER_NAME: "ferrosa-jepsen"
+      # Refuse CQL and answer /health 503 until all three voters are in. Without it a
+      # node serves clients alone as soon as it boots, before the cluster has formed.
+      FERROSA_EXPECTED_CLUSTER_SIZE: "3"
       FERROSA_DATA_DIR: "/var/lib/ferrosa"
       FERROSA_AUTH_DISABLED: "true"
       FERROSA_S3_ENDPOINT: "http://rustfs:9000"
@@ -150,6 +153,7 @@ services:
       FERROSA_POSTGRES_BIND: "0.0.0.0:5432"
       FERROSA_WEB_BIND: "0.0.0.0:9090"
       FERROSA_CLUSTER_NAME: "ferrosa-jepsen"
+      FERROSA_EXPECTED_CLUSTER_SIZE: "3"
       FERROSA_DATA_DIR: "/var/lib/ferrosa"
       FERROSA_AUTH_DISABLED: "true"
       FERROSA_S3_ENDPOINT: "http://rustfs:9000"
@@ -193,6 +197,7 @@ services:
       FERROSA_POSTGRES_BIND: "0.0.0.0:5432"
       FERROSA_WEB_BIND: "0.0.0.0:9090"
       FERROSA_CLUSTER_NAME: "ferrosa-jepsen"
+      FERROSA_EXPECTED_CLUSTER_SIZE: "3"
       FERROSA_DATA_DIR: "/var/lib/ferrosa"
       FERROSA_AUTH_DISABLED: "true"
       FERROSA_S3_ENDPOINT: "http://rustfs:9000"

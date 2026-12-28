@@ -27,6 +27,9 @@ use super::{CqlSession, Workload};
 /// Invariant: the history must be linearizable.
 pub struct RegisterWorkload;
 
+/// The value `setup` writes before the history begins.
+const SEED: i64 = 0;
+
 #[async_trait]
 impl Workload for RegisterWorkload {
     fn name(&self) -> &str {
@@ -47,7 +50,9 @@ impl Workload for RegisterWorkload {
             )
             .await?;
         session
-            .execute("INSERT INTO jepsen.register (id, val) VALUES (0, 0)")
+            .execute(&format!(
+                "INSERT INTO jepsen.register (id, val) VALUES (0, {SEED})"
+            ))
             .await?;
         Ok(())
     }
@@ -59,7 +64,7 @@ impl Workload for RegisterWorkload {
         duration: Duration,
     ) -> Result<()> {
         let start = Instant::now();
-        let mut counter = 1i64;
+        let mut counter = SEED + 1;
 
         while start.elapsed() < duration {
             // Random mix: 50% reads, 30% writes, 20% CAS
@@ -123,8 +128,13 @@ impl Workload for RegisterWorkload {
         Ok(())
     }
 
+    fn initial_register_value(&self) -> Option<i64> {
+        Some(SEED)
+    }
+
     fn check_invariant(&self, history: &History) -> Result<()> {
-        let results = crate::checker::check_linearizability(history);
+        let results =
+            crate::checker::check_linearizability_from(history, self.initial_register_value());
         for r in &results {
             if !r.valid {
                 anyhow::bail!(
@@ -394,6 +404,41 @@ mod tests {
         };
         let wl = RegisterWorkload;
         assert!(wl.check_invariant(&history).is_ok());
+    }
+
+    fn single(op: Op, result: OpResult) -> History {
+        History {
+            operations: vec![make_op("c1", 100, 200, op, result)],
+        }
+    }
+
+    /// `setup` seeds 0, so a history may begin by observing it. A checker that starts from
+    /// "never written" refuted about 70% of the runs of a correct database (ferrosa#789).
+    #[test]
+    fn a_history_may_begin_by_observing_the_seeded_value() {
+        let read = single(Op::Read { key: "0".into() }, OpResult::Value(Some(0)));
+        let cas = Op::Cas {
+            key: "0".into(),
+            expected: 0,
+            value: 1,
+        };
+        assert!(RegisterWorkload.check_invariant(&read).is_ok());
+        assert!(RegisterWorkload
+            .check_invariant(&single(cas, OpResult::Applied(true)))
+            .is_ok());
+    }
+
+    /// The seed is a known value, not a wildcard: losing it or reading another value first
+    /// is still a violation.
+    #[test]
+    fn a_first_read_other_than_the_seeded_value_is_a_violation() {
+        for wrong in [None, Some(7)] {
+            let read = single(Op::Read { key: "0".into() }, OpResult::Value(wrong));
+            assert!(
+                RegisterWorkload.check_invariant(&read).is_err(),
+                "first read of {wrong:?} after seeding 0 must be refuted"
+            );
+        }
     }
 
     /// Register workload with CAS chain: w(0) -> CAS(0->1) -> CAS(1->2) -> r(2).

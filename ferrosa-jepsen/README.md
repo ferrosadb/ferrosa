@@ -30,6 +30,21 @@ The [orchestrator](src/orchestrator.rs) runs a workload and a fault schedule.
 uses unique values to reconstruct transaction order. To reproduce a specific
 ordering without running a cluster, use the [simulator](../ferrosa-sim/README.md).
 
+### What a verdict covers
+
+`setup` runs before the history begins and is not recorded in it. A workload that seeds its
+rows declares the value in `Workload::initial_register_value`, and the register check starts
+from it. Judged from "never written", a correct first read of the seed is a violation.
+
+The checkers accept an operation that errored in any state. Each result therefore carries
+`operation_errors`, the count and the first message; a run in which every operation failed is
+a setup failure, and the smoke test allows none on a healthy cluster. A Docker cluster that
+cannot be started fails the run.
+
+The nodes of `tests/docker/jepsen-cluster.yml` declare `FERROSA_EXPECTED_CLUSTER_SIZE`. They
+refuse CQL until all three voters are in, so a completed CQL handshake means the cluster has
+formed. An undeclared node serves clients alone as soon as it boots.
+
 ## Workspace connections
 
 - **Direct dependencies** · [ferrosa-common](../ferrosa-common/README.md), [ferrosa-sim](../ferrosa-sim/README.md)

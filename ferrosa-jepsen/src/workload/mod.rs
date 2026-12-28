@@ -105,6 +105,13 @@ pub trait Workload: Send + Sync {
         true
     }
 
+    /// The value [`Self::setup`] leaves in every register the history reads, or `None` (the
+    /// default) when it writes none. The register check starts from it: `setup` is not part of
+    /// the history, so a workload that seeds its keys has to declare the seed here.
+    fn initial_register_value(&self) -> Option<i64> {
+        None
+    }
+
     /// Whether this workload's history can only be judged by the transactional checker (Elle).
     ///
     /// `false` (the default) leaves the verdict to linearizability and [`Self::check_invariant`].

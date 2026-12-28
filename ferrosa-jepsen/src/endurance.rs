@@ -177,6 +177,7 @@ pub async fn run_endurance(config: &RunConfig, endurance: &EnduranceConfig) -> R
             elle: None,
             duration_secs: endurance.pattern_duration.as_secs_f64(),
             op_count: history.len(),
+            operation_errors: Default::default(),
             profile: Default::default(),
             assurance: Default::default(),
         });

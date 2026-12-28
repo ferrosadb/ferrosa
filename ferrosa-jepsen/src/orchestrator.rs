@@ -20,12 +20,12 @@ use serde::{Deserialize, Serialize};
 use crate::chaos::{NemesisAction, NemesisContext, NemesisRegistry};
 use crate::checker::elle::{ElleChecker, ElleResult};
 use crate::checker::profile::Assurance;
-use crate::checker::{check_linearizability, CheckResult};
+use crate::checker::{check_linearizability_from, CheckResult};
 use crate::config::{Concurrency, RunConfig, Tier, Topology};
 use crate::cql_session::ScyllaCqlSession;
 use crate::docker_provision::{provision_docker_cluster, teardown_docker_cluster, ClusterInfo};
 use crate::driver::DriverRegistry;
-use crate::history::HistoryRecorder;
+use crate::history::{History, HistoryRecorder, OpResult};
 use crate::report::RunReport;
 use crate::workload::{CqlSession, DurabilityVerdict, MockCqlSession, WorkloadRegistry};
 
@@ -264,6 +264,9 @@ pub struct CombinationResult {
     pub elle: Option<ElleResult>,
     pub duration_secs: f64,
     pub op_count: usize,
+    /// How many of those operations errored; the verdict does not cover them.
+    #[serde(default)]
+    pub operation_errors: OperationErrors,
     /// The consistency configuration these assertions are scoped to. A verdict without it is not a
     /// verdict: the same history is confirmed under QUORUM/QUORUM and inconclusive under ONE/ONE.
     #[serde(default)]
@@ -342,17 +345,12 @@ pub async fn run(config: &RunConfig) -> Result<RunReport> {
                 &contact_points,
             )?)
         } else if std::env::var("FERROSA_TEST_CONTAINERS").is_ok() && topology.node_count() <= 3 {
-            match provision_docker_cluster(*topology).await {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    tracing::error!(
-                        ?topology,
-                        error = %e,
-                        "Docker cluster provisioning failed; skipping topology"
-                    );
-                    continue;
-                }
-            }
+            // A topology that was asked for and could not be started fails the run. Skipping it
+            // left a report with no results, which reads as "nothing failed".
+            let cluster = provision_docker_cluster(*topology)
+                .await
+                .with_context(|| format!("provisioning the Docker cluster for {topology:?}"))?;
+            Some(cluster)
         } else {
             None
         };
@@ -406,6 +404,7 @@ pub async fn run(config: &RunConfig) -> Result<RunReport> {
                                     elle: None,
                                     duration_secs: 0.0,
                                     op_count: 0,
+                                    operation_errors: Default::default(),
                                     profile,
                                     assurance: Default::default(),
                                 });
@@ -575,6 +574,17 @@ async fn run_single_combination(
         )
     });
     let judgement = judge_history(workload, &history, profile, elle, durability.as_ref());
+    let operation_errors = OperationErrors::of(&history);
+    if let Some(first) = &operation_errors.first {
+        tracing::warn!(
+            workload = workload_name,
+            nemesis = nemesis_name,
+            errors = operation_errors.count,
+            operations = history.len(),
+            first,
+            "operations failed during the run; the verdict does not cover them"
+        );
+    }
 
     Ok(CombinationResult {
         workload: workload_name.into(),
@@ -590,6 +600,7 @@ async fn run_single_combination(
         elle: judgement.elle,
         duration_secs: start.elapsed().as_secs_f64(),
         op_count: history.len(),
+        operation_errors,
         profile,
         assurance: judgement.assurance,
     })
@@ -631,7 +642,7 @@ fn judge_history(
     // does not establish strict serializability. An empty result vector is
     // vacuously all-linear.
     let linearizability = if workload.register_linearizable() {
-        check_linearizability(history)
+        check_linearizability_from(history, workload.initial_register_value())
     } else {
         Vec::new()
     };
@@ -642,7 +653,8 @@ fn judge_history(
     let invariant_passed = invariant_result.is_ok();
     let invariant_error = invariant_result.err().map(|e| e.to_string());
 
-    let (elle, setup_error) = transactional_outcome(workload, elle);
+    let (elle, checker_error) = transactional_outcome(workload, elle);
+    let setup_error = checker_error.or_else(|| nothing_succeeded(history));
     let checks = crate::checker::AllCheckResults {
         linearizability,
         knossos: None,
@@ -677,6 +689,48 @@ fn judge_history(
             durability.map(|d| d.assurance),
         ),
     }
+}
+
+/// Operations of one combination that returned an error or timed out.
+///
+/// The checkers accept such an operation in any state, so a verdict says nothing about them:
+/// the count shows how much of the history the verdict really covers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationErrors {
+    pub count: usize,
+    /// The first of them, as the driver reported it.
+    pub first: Option<String>,
+}
+
+impl OperationErrors {
+    fn of(history: &History) -> Self {
+        let mut errors = history.operations.iter().filter_map(|op| match &op.result {
+            OpResult::Err(e) => Some(e.as_str()),
+            OpResult::Timeout => Some("timeout"),
+            _ => None,
+        });
+        let first = errors.next().map(str::to_string);
+        Self {
+            count: usize::from(first.is_some()) + errors.count(),
+            first,
+        }
+    }
+}
+
+/// The setup error of a history in which every operation failed. Such a history satisfies every
+/// checker without having tested anything, so it must not pass.
+fn nothing_succeeded(history: &History) -> Option<String> {
+    let errors = OperationErrors::of(history);
+    if history.is_empty() || errors.count < history.len() {
+        return None;
+    }
+    let message = format!(
+        "all {} operations failed, so nothing was tested; the first error: {}",
+        errors.count,
+        errors.first.unwrap_or_default()
+    );
+    tracing::error!("{message}");
+    Some(message)
 }
 
 /// Split the transactional checker's outcome into a verdict and a setup error. A required
@@ -836,6 +890,7 @@ mod tests {
             elle: None,
             duration_secs: 1.5,
             op_count: 42,
+            operation_errors: Default::default(),
             profile: Default::default(),
             assurance: Default::default(),
         };
@@ -1044,6 +1099,69 @@ mod tests {
             .await
             .expect("nemesis cycle succeeds");
         assert_eq!(*events.lock().unwrap(), ["inject", "heal"]);
+    }
+
+    fn one_op_history(
+        op: crate::history::Op,
+        result: crate::history::OpResult,
+    ) -> crate::history::History {
+        crate::history::History {
+            operations: vec![crate::history::Operation {
+                client_id: "c1".into(),
+                invoke_us: 1,
+                complete_us: 2,
+                op,
+                result,
+            }],
+        }
+    }
+
+    /// Every workload that seeds 0 and records register reads is judged from 0 by the whole
+    /// verdict, not only by its own invariant.
+    #[test]
+    fn seeded_workloads_are_judged_from_the_value_their_setup_wrote() {
+        use crate::history::{Op, OpResult};
+        let registry = WorkloadRegistry::phase1();
+        for (name, key) in [
+            ("register", "0"),
+            ("lwt-12-counter", "pk-0"),
+            ("lwt-15-serial-read", "pk-0"),
+            ("forward-probe", "0"),
+        ] {
+            let workload = registry.get(name).expect(name);
+            let judge = |value| {
+                let read = Op::Read { key: key.into() };
+                let history = one_op_history(read, OpResult::Value(value));
+                judge_history(workload, &history, Default::default(), None, None)
+            };
+            assert!(judge(Some(0)).passed, "{name}: reading the seed is correct");
+            assert!(
+                !judge(None).passed,
+                "{name}: losing the seed is a violation"
+            );
+        }
+    }
+
+    /// The checkers accept an errored operation in any state, so a run in which every
+    /// operation failed is vacuously clean. It judged nothing and must not pass.
+    #[test]
+    fn a_run_in_which_every_operation_failed_does_not_pass() {
+        use crate::history::{Op, OpResult};
+        let registry = WorkloadRegistry::phase1();
+        let history = one_op_history(
+            Op::Read { key: "0".into() },
+            OpResult::Err("LWT requires cluster mode".into()),
+        );
+        let judgement = judge_history(
+            registry.get("register").expect("register"),
+            &history,
+            Default::default(),
+            None,
+            None,
+        );
+        assert!(!judgement.passed);
+        let error = judgement.setup_error.expect("the empty verdict is named");
+        assert!(error.contains("LWT requires cluster mode"), "{error}");
     }
 
     /// A workload whose history only the transactional checker can judge, and which is clean

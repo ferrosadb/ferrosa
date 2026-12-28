@@ -15,13 +15,13 @@
 //! CQL transport for Jepsen workloads with stable coordinator affinity.
 //! Correctness: every transaction statement uses one coordinator selected from
 //! the executing session's own metadata, and CQL results preserve row values.
-//! Last revised: 2026-10-31
-//! Last changed: Per-statement consistency (`execute_at`) and a typed driver error kept in the
-//! chain, so the set workload reads at the profile's level and classifies write outcomes.
+//! Last revised: 2026-12-27
+//! Last changed: Contact points are tried in order, so the coordinator is the first reachable
+//! one instead of a random node when the nodes share an address.
 
 use std::num::NonZeroUsize;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use scylla::client::execution_profile::ExecutionProfile;
 use scylla::client::session::Session;
@@ -68,29 +68,49 @@ impl ScyllaCqlSession {
     /// own cluster metadata. Selecting it from a separate probe session is not
     /// safe: topology discovery can yield different node sets, leaving the
     /// destination policy with an ID it cannot resolve and an empty query plan.
-    /// The full topology stays connected (`known_nodes` + `PoolSize(1)`); the
+    /// The full topology stays connected (`PoolSize(1)` per node); the
     /// pinned node forwards writes as the Accord coordinator, so cross-shard
     /// fan-out still happens.
+    ///
+    /// The contact points are tried **in order**, never as a set. `system.peers` carries no
+    /// port, so the driver dials every peer on the port of its control connection. Where the
+    /// nodes share an address and differ only by port (the Docker cluster), that makes every
+    /// node the one the control connection reached. Given the whole set, the driver picks that
+    /// one at random, and a third of the kill-minority runs talked only to the killed node.
     pub async fn connect(contact_points: &[String]) -> Result<Self> {
         assert!(
             !contact_points.is_empty(),
             "contact_points must not be empty"
         );
 
+        let mut failures = Vec::with_capacity(contact_points.len());
+        for contact_point in contact_points {
+            match Self::connect_through(contact_point).await {
+                Ok(session) => return Ok(session),
+                Err(error) => {
+                    tracing::warn!(contact_point, "CQL contact point failed: {error:#}");
+                    failures.push(format!("{contact_point}: {error:#}"));
+                }
+            }
+        }
+        bail!("failed to connect to CQL cluster: {}", failures.join("; "))
+    }
+
+    /// Connect with one contact point, and pin as [`Self::connect`] describes.
+    async fn connect_through(contact_point: &str) -> Result<Self> {
         // Build with the normal policy so topology discovery can complete, then
         // remap the same session's profile to a coordinator that its metadata
         // can resolve. ExecutionProfileHandle remapping is observed by the
         // session because the builder receives a clone of this handle.
         let mut profile_handle = ExecutionProfile::builder().build().into_handle();
         let session = SessionBuilder::new()
-            .known_nodes(contact_points)
+            .known_node(contact_point)
             .default_execution_profile_handle(profile_handle.clone())
             .pool_size(PoolSize::PerHost(
                 NonZeroUsize::new(1).expect("1 is nonzero"),
             ))
             .build()
-            .await
-            .context("failed to connect to CQL cluster")?;
+            .await?;
         let target_host_id = coordinator_host_id(
             session
                 .get_cluster_state()
@@ -253,6 +273,19 @@ mod tests {
             error.to_string(),
             "cluster reports no known nodes to pin to"
         );
+    }
+
+    /// Every contact point is tried, and the error names each one with its own reason.
+    #[tokio::test]
+    async fn a_failed_connect_names_every_contact_point() {
+        // Port 1 on loopback has no listener, so both are refused at once.
+        let contacts = ["127.0.0.1:1".to_string(), "127.0.0.2:1".to_string()];
+        let Err(error) = ScyllaCqlSession::connect(&contacts).await else {
+            panic!("nothing listens on port 1");
+        };
+        for contact in &contacts {
+            assert!(error.to_string().contains(contact), "{error}");
+        }
     }
 
     /// Verify that ScyllaCqlSession connects to a real cluster and can execute a

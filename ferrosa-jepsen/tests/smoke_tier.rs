@@ -152,13 +152,27 @@ async fn smoke_tier_end_to_end() {
                 "  {}/{}: {}",
                 f.workload,
                 f.nemesis,
-                f.invariant_error
+                f.setup_error
                     .as_deref()
+                    .or(f.invariant_error.as_deref())
                     .unwrap_or("linearizability violation")
             ))
             .collect::<Vec<_>>()
             .join("\n"),
     );
+
+    // No fault was injected into a cluster that reported itself ready, so nothing may fail. The
+    // checkers accept an errored operation in any state and would hide this.
+    for result in &report.results {
+        assert_eq!(
+            result.operation_errors,
+            Default::default(),
+            "{}/{}: operations failed on a healthy cluster ({} ran)",
+            result.workload,
+            result.nemesis,
+            result.op_count
+        );
+    }
 
     // At least one history JSONL file must have been written.
     let history_files: Vec<_> = std::fs::read_dir(dir.path().join(&run_id))

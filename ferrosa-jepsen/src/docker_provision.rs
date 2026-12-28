@@ -324,16 +324,16 @@ pub async fn provision_docker_cluster(topology: Topology) -> Result<ClusterInfo>
         "provisioning Docker cluster"
     );
 
-    // Tear down any previous stack to start from a clean state.
-    let _ = std::process::Command::new(rt)
-        .args([
-            "compose",
-            "-f",
-            compose_file.to_str().unwrap(),
-            "down",
-            "--remove-orphans",
-        ])
-        .status();
+    // Tear down any previous stack, volumes included: a node that finds an earlier run's data
+    // rejoins that cluster instead of forming this one.
+    let status = std::process::Command::new(rt)
+        .args(["compose", "-f", compose_file.to_str().unwrap()])
+        .args(["down", "-v", "--remove-orphans"])
+        .status()
+        .context("failed to run compose down before provisioning")?;
+    if !status.success() {
+        bail!("compose down before provisioning failed with exit status {status}");
+    }
 
     // Start the compose stack in detached mode.
     let status = std::process::Command::new(rt)
@@ -372,6 +372,10 @@ pub async fn provision_docker_cluster(topology: Topology) -> Result<ClusterInfo>
 /// TCP-open let the orchestrator connect before the listener could handshake,
 /// failing every workload with `early eof` on `OPTIONS` (a node-readiness race
 /// that surfaced under slow podman + from-source image builds).
+///
+/// The handshake proves the *cluster* is ready only because the compose file declares
+/// `FERROSA_EXPECTED_CLUSTER_SIZE`: a node then refuses CQL until every declared voter is in,
+/// a leader is elected and cluster DDL is published. An undeclared node serves CQL alone.
 ///
 /// Polls every 500 ms for up to `CLUSTER_READY_TIMEOUT`.
 ///
@@ -595,6 +599,22 @@ services:
                  expected {expected:?}, got {actual:?}"
             );
         }
+    }
+
+    /// A node that is not told the cluster size serves CQL as soon as it boots, alone, and the
+    /// CQL handshake then reports a cluster ready that has not formed. Declaring the size makes
+    /// the node refuse CQL until all of its voters are in, which is what readiness relies on.
+    #[test]
+    fn cluster_yml_nodes_declare_the_size_they_wait_for() {
+        let path = compose_file_path().expect("compose file");
+        let yaml = std::fs::read_to_string(&path).expect("read compose file");
+        let nodes = parse_seeds_from_compose(&yaml).len();
+        let declared = yaml
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("FERROSA_EXPECTED_CLUSTER_SIZE:"))
+            .map(|size| size.trim().trim_matches('"').to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(declared, vec![nodes.to_string(); nodes]);
     }
 
     #[test]

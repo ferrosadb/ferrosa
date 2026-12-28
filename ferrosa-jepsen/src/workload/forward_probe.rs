@@ -48,6 +48,9 @@ use super::{CqlSession, Workload};
 /// Forward-probe workload — see module docs.
 pub struct ForwardProbeWorkload;
 
+/// The value `setup` writes to every row before the history begins.
+const SEED: i64 = 0;
+
 #[async_trait]
 impl Workload for ForwardProbeWorkload {
     fn name(&self) -> &str {
@@ -71,7 +74,7 @@ impl Workload for ForwardProbeWorkload {
         for host_id in ["0", "1", "2"] {
             session
                 .execute(&format!(
-                    "INSERT INTO jepsen.peers (host_id, metadata) VALUES ('{host_id}', 0)"
+                    "INSERT INTO jepsen.peers (host_id, metadata) VALUES ('{host_id}', {SEED})"
                 ))
                 .await?;
         }
@@ -85,7 +88,7 @@ impl Workload for ForwardProbeWorkload {
         duration: Duration,
     ) -> Result<()> {
         let start = Instant::now();
-        let mut counter: i64 = 1;
+        let mut counter = SEED + 1;
         while start.elapsed() < duration {
             let host = format!("{}", counter % 3);
 
@@ -126,6 +129,10 @@ impl Workload for ForwardProbeWorkload {
             counter += 1;
         }
         Ok(())
+    }
+
+    fn initial_register_value(&self) -> Option<i64> {
+        Some(SEED)
     }
 
     /// Workload-specific invariant: for each (host_id) key, every Write that
