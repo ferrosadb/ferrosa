@@ -1788,7 +1788,7 @@ jobs:
         working-directory: scripts/docs
         run: sha256sum --check --strict doc_blocks.sha256
       - name: Check that every block is run and nothing is typed by hand
-        run: python3 scripts/docs/doc_blocks.py check docs/tutorials
+        run: python3 scripts/docs/doc_blocks.py check docs/tutorials --readme README.md
       - name: Render the pages and fail on any warning
         run: |
           gem install --user-install --no-document asciidoctor -v 2.0.20

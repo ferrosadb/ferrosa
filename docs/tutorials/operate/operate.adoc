@@ -193,7 +193,7 @@ include::steps.sh[tag=service-macos]
 
 === Common problems
 
-`Permission denied (os error 13)` when you start `ferrosa` yourself:: The server did not find its settings file and tried to use `/var/lib/ferrosa`. Set `FERROSA_CONFIG`, as in link:getting-started.html#_run_it_in_a_terminal_instead[Run it in a terminal instead].
+`Permission denied (os error 13)` when you start `ferrosa` yourself:: The server did not find its settings file and tried to use `/var/lib/ferrosa`. Set `FERROSA_CONFIG`, as in link:getting-started.html#run[Run it in a terminal instead].
 
 `refusing to start: data directory ... is in use by another ferrosa process`:: The database already runs. Stop the service before you start a second server on the same data.
 

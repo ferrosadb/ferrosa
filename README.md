@@ -3,12 +3,12 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Status: Developer Preview](https://img.shields.io/badge/status-developer%20preview-orange)](#project-status)
 
-```text
+<pre>
 █▀▀ █▀▀ █▀█ █▀█ █▀█ █▀▀ ▄▀▄
 █▀  █▀  █▀▄ █▀▄ █ █ ▀▀█ █▀█
 ▀   ▀▀▀ ▀ ▀ ▀ ▀ ▀▀▀ ▀▀▀ ▀ ▀
       D A T A B A S E
-```
+</pre>
 
 **One database. Keep the clients you already use.**
 
@@ -22,7 +22,61 @@ driver. A monitoring service reads the latest values over CQL. A Python
 notebook pulls a month of readings through Arrow Flight. All three use
 the same table, without an export job or a second database.
 
-[**Quick start**](https://www.ferrosa.ai/productdocs/database/getting-started.html#install) · [Examples](https://www.ferrosa.ai/database/examples/) · [Protocols](#protocols) · [How-to guides](#how-to-guides) · [Internals](#contents) · [Build from source](#build-and-test) · [Discord](https://discord.gg/BTpKMp9HRM) · [Report a bug](#report-a-compatibility-bug)
+[**Quick start**](#quick-start) · [Examples](https://www.ferrosa.ai/database/examples/) · [Protocols](#protocols) · [How-to guides](#how-to-guides) · [Internals](#contents) · [Build from source](#build-and-test) · [Discord](https://discord.gg/BTpKMp9HRM) · [Report a bug](#report-a-compatibility-bug)
+
+## Quick start
+
+You need macOS on Apple silicon, or Linux on x86-64 or arm64 with `systemd`.
+Install the database and start it as a service of your user account:
+
+<!-- step: getting-started#install -->
+```bash
+curl -fsSL https://www.ferrosa.ai/install.sh | bash -s -- --service --no-password
+```
+
+It accepts connections from this computer only. Put its programs on your `PATH`:
+
+<!-- step: getting-started#path -->
+```bash
+export PATH="$HOME/.ferrosa/bin:$PATH"
+```
+
+Wait until it is ready:
+
+<!-- step: getting-started#ready -->
+```bash
+curl -fs --retry 30 --retry-delay 1 --retry-connrefused -w '\n' http://127.0.0.1:9090/readyz
+```
+
+You should see:
+
+<!-- output: getting-started#ready.txt -->
+```text
+{"ready":true}
+```
+
+Ask for its status. A new database has the user `ferrosa_admin` with the password
+`ferrosa_admin`.
+
+<!-- step: getting-started#status -->
+```bash
+printf 'ferrosa_admin\n' | ferrosa-ctl --username ferrosa_admin --password-stdin status
+```
+
+You should see:
+
+<!-- output: getting-started#status.txt -->
+```text
+Ferrosa node at 127.0.0.1:9042
+Status: UP
+Active connections: 1
+```
+
+Next, [create a table and read it from CQL, SQL, Python and Node.js](https://www.ferrosa.ai/productdocs/database/getting-started.html#connect).
+[Look after a node](https://www.ferrosa.ai/productdocs/database/operate.html) covers upgrades, backups, passwords and
+uninstalling. [Settings, ports and commands](https://www.ferrosa.ai/productdocs/database/reference.html) is there to look
+things up. With Homebrew, use `brew install ferrosadb/tap/ferrosa` instead, and
+[start the server yourself](https://www.ferrosa.ai/productdocs/database/getting-started.html#run).
 
 ## Protocols
 
@@ -45,11 +99,11 @@ to enable the interfaces you need.
 
 | Task | Guides |
 | --- | --- |
-| Start a node | [Install Ferrosa](https://www.ferrosa.ai/productdocs/database/getting-started.html#install) · [Run the server](https://www.ferrosa.ai/productdocs/database/getting-started.html#run) · [Configure a node](https://www.ferrosa.ai/productdocs/database/getting-started.html#config) |
+| Start a node | [Install Ferrosa](https://www.ferrosa.ai/productdocs/database/getting-started.html) · [Configure a node](https://www.ferrosa.ai/productdocs/database/reference.html#_change_a_setting) · [Upgrade, back up and restore](https://www.ferrosa.ai/productdocs/database/operate.html) |
 | Connect a client | [CQL drivers](https://www.ferrosa.ai/productdocs/database/getting-started.html#connect) · [SQL clients](https://www.ferrosa.ai/productdocs/database/postgres.html#protocol) |
 | Query data | [CQL](https://www.ferrosa.ai/productdocs/database/cql-compatibility.html#dml) · [SQL](https://www.ferrosa.ai/productdocs/database/postgres.html#select) · [Graph](https://www.ferrosa.ai/productdocs/database/cypher.html#match) · [SPARQL](https://www.ferrosa.ai/productdocs/database/sparql.html) |
 | Search and stream | [Index and search JSON documents](ferrosa-search/README.md#first-request) · [Query a background job](ferrosa-search/README.md#query-a-one-off-task) · [Build a vector index](https://www.ferrosa.ai/productdocs/database/vector-indexes.html#example) · [Subscribe to changes](https://www.ferrosa.ai/productdocs/database/cql-compatibility.html#subscribe) |
-| Deploy a cluster | [Add a replica with ferrosa-ctl](ferrosa-ctl/README.md#add-a-replica-to-an-existing-node) · [Configure S3](https://www.ferrosa.ai/productdocs/database/migration.html#s3) · [Join three nodes](https://www.ferrosa.ai/productdocs/database/clustering.html#formation) · [Verify membership](https://www.ferrosa.ai/productdocs/database/clustering.html#verify) |
+| Deploy a cluster | [Add a replica with ferrosa-ctl](ferrosa-ctl/README.md#add-a-replica-to-an-existing-node) · [Configure S3](https://www.ferrosa.ai/productdocs/database/reference.html#_object_storage) · [Join three nodes](https://www.ferrosa.ai/productdocs/database/clustering.html#formation) · [Verify membership](https://www.ferrosa.ai/productdocs/database/clustering.html#verify) |
 | Migrate from Apache Cassandra | [Check compatibility](https://www.ferrosa.ai/productdocs/database/migration.html#compatibility) · [Move the data](https://www.ferrosa.ai/productdocs/database/migration.html#steps) · [Compare reads](https://www.ferrosa.ai/productdocs/database/migration.html#dual-read) |
 
 ## Document search over HTTP
@@ -152,21 +206,10 @@ bucket alone can therefore miss acknowledged writes.
 
 ## Reading an update after a flush
 
-In the existing `lab` keyspace, sensor `west` reports 21 at tick 7. The
-operator corrects the reading to 22 after the first write has flushed.
-
-```sql
-CREATE TABLE lab.readings (
-    sensor text,
-    tick int,
-    value int,
-    PRIMARY KEY (sensor, tick)
-);
-
-INSERT INTO lab.readings (sensor, tick, value) VALUES ('west', 7, 21);
-UPDATE lab.readings SET value = 22 WHERE sensor = 'west' AND tick = 7;
-SELECT value FROM lab.readings WHERE sensor = 'west' AND tick = 7;
-```
+The table `lab.readings` has the primary key `(sensor, tick)`. An `INSERT` sets
+`value` to 21 for sensor `west` at tick 7. After that write has flushed, the
+operator corrects the reading with an `UPDATE` that sets `value` to 22. A
+`SELECT` of that row must now return 22.
 
 The [CQL handler](ferrosa-cql/README.md) uses the [schema](ferrosa-schema/README.md)
 to separate the partition key, `sensor`, from the row’s position, `tick`.
@@ -256,16 +299,9 @@ older version when it rewrites the file.
 
 ## Build and test
 
-Run from the workspace root. Some [integration tests](scripts/README.md) require external services.
-
-```bash
-cargo build -p ferrosa
-cargo test -p ferrosa-common
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-```
+The [contribution guide](CONTRIBUTING.md) lists the commands that build, test and
+lint the workspace. Some [integration tests](scripts/README.md) require external
+services.
 
 See [profiling](PROFILE.md) for optimized builds and allocator settings.
 The [workspace manifest](Cargo.toml) lists the build targets. The

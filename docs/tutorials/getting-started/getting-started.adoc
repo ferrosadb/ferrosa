@@ -28,6 +28,7 @@ include::steps.sh[tag=tools-linux]
 include::steps.sh[tag=tools-macos]
 ----
 
+[#install]
 == Install the database
 
 The installer finds the right build for your machine, checks its SHA-256 checksum, and puts everything in `~/.ferrosa`. It does not need root.
@@ -86,6 +87,7 @@ IMPORTANT: The default password is public. The database accepts connections only
 
 If either command fails, see link:operate.html#_troubleshooting[Troubleshooting].
 
+[#connect]
 == Create a table with CQL
 
 `cqlsh` is the standard CQL shell. Install it in its own Python environment, so it does not touch the rest of your system.
@@ -183,6 +185,7 @@ include::steps.sh[tag=node]
 include::expected/node.txt[]
 ----
 
+[#config]
 == Know where your files are
 
 [source,bash]
@@ -237,6 +240,7 @@ include::steps.sh[tag=still-there]
 include::expected/still-there.txt[]
 ----
 
+[#run]
 === Run it in a terminal instead
 
 You can run the database without the service, for example to watch its log. First stop the service.
@@ -286,6 +290,7 @@ include::steps.sh[tag=start-macos]
 include::steps.sh[tag=started]
 ----
 
+[#next]
 == What next
 
 * link:operate.html[Upgrade, back up, uninstall and troubleshoot]
@@ -295,4 +300,5 @@ include::steps.sh[tag=started]
 * link:../../database/examples/search.html[Search over HTTP], a set of tutorials for the search API
 * link:clustering.html[Run three nodes]
 
+[#trademarks]
 Apache Cassandra and Cassandra are trademarks of the Apache Software Foundation. PostgreSQL is a registered trademark of the PostgreSQL Community Association of Canada. Neo4j and Cypher are registered trademarks of Neo4j, Inc. Ferrosa is independent of these projects.
