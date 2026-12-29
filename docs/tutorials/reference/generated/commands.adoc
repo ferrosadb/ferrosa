@@ -79,13 +79,13 @@
 | Remove a node after it has handed over its data.
 
 | `cluster status`
-| Show the mode of the cluster and the role of this node.
+| Show the mode of the cluster and the role of this node. In versions after 0.41.10.
 
 | `cluster switchover`
-| In a pair, make the follower the primary.
+| In a pair, make the follower the primary. In versions after 0.41.10.
 
 | `cluster promote`
-| In a pair, make the survivor the primary after the other node has failed.
+| In a pair, make the survivor the primary after the other node has failed. In versions after 0.41.10.
 
 | `cluster downgrade-to-pair`
 | Take a node out of a cluster and back into a pair.

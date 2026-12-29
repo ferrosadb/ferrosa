@@ -27,7 +27,7 @@ FERROSA_FLIGHT_ENABLED | flight.enabled | true | ferrosa/src/main.rs | "FERROSA_
 FERROSA_FLIGHT_BIND | flight.bind | 127.0.0.1:8815 | ferrosa/src/main.rs | DEFAULT_FLIGHT_BIND: &str = "127.0.0.1:8815"
   Address for Arrow Flight clients.
 FERROSA_SEARCH_ENABLED | search.enabled | false | ferrosa/src/main.rs | "FERROSA_SEARCH_ENABLED"
-  Adds the search API to the graph HTTP listener.
+  Adds the search API to the graph HTTP listener. In versions after 0.41.10.
 
 == Access and TLS
 FERROSA_AUTH_ENABLED | cql.auth_enabled | false; the installed file sets true | ferrosa/src/main.rs | "FERROSA_AUTH_ENABLED"

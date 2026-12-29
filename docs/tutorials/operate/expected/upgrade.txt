@@ -1,2 +1,2 @@
-:: resolved stable channel to v0.47.1
-:: ferrosa v0.47.1 is already installed (up to date); use --force to reinstall
+:: resolved stable channel to v0.41.10
+:: ferrosa v0.41.10 is already installed (up to date); use --force to reinstall

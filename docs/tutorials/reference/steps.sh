@@ -7,7 +7,8 @@ export PATH="$HOME/.ferrosa/bin:$PATH"
 # end::terminal[]
 
 # tag::edit[]
-printf '\n[search]\nenabled = true\n' >> ~/.ferrosa/config/ferrosa.toml
+cp ~/.ferrosa/config/ferrosa.toml ~/.ferrosa/config/ferrosa.toml.before
+sed 's/127.0.0.1:8080/127.0.0.1:8081/' ~/.ferrosa/config/ferrosa.toml.before > ~/.ferrosa/config/ferrosa.toml
 # end::edit[]
 
 # tag::restart-linux[]
@@ -22,9 +23,10 @@ launchctl kickstart -k "gui/$(id -u)/com.ferrosadb.ferrosa"
 curl -fs --retry 30 --retry-delay 1 --retry-connrefused -w '\n' http://127.0.0.1:9090/readyz
 # end::ready[]
 
-# tag::search[]
-curl -fsS -u ferrosa_admin -X PUT -w '\n' http://127.0.0.1:7474/notes
-# end::search[]
+# tag::sparql[]
+curl -fsS -u ferrosa_admin -w '\n' -G http://127.0.0.1:8081/sparql \
+  --data-urlencode 'query=ASK { <http://example.org/ana> ?property ?value }'
+# end::sparql[]
 
 # tag::login[]
 export FERROSA_CTL_USERNAME=ferrosa_admin

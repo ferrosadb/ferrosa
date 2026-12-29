@@ -1,0 +1,5 @@
+Expand {
+  anchor: social.people (var: Some("a"))
+  hop[0]: edge_label=Some("FOLLOWS"), direction=Out, var=Some("b")
+  return: 1 item(s)
+}

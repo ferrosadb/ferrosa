@@ -29,7 +29,7 @@ All of these accept connections only from your own machine after a default insta
 
 | 7474
 | HTTP
-| Cypher over HTTP and, if you turn it on, the search API
+| Cypher over HTTP. In versions after 0.41.10 also the search API, if you turn it on
 
 | 7687
 | Bolt
@@ -62,14 +62,14 @@ The settings are in `~/.ferrosa/config/ferrosa.toml`. The file has a section for
 
 A value in the file wins over an environment variable, and an environment variable wins over the default. To use a variable, remove the key from the file. For log rotation it is the other way round: `FERROSA_LOG_MAX_SIZE_MB` and `FERROSA_LOG_MAX_FILES` win over the file.
 
-As an example, turn on the search API. Add its section to the end of the file.
+As an example, move the SPARQL listener from port 8080 to port 8081, because many other programs use 8080. The first line keeps a copy of the file. You can also make the change in an editor.
 
 [source,bash]
 ----
 include::steps.sh[tag=edit]
 ----
 
-A section may appear only once. If the file already has it, edit it instead of adding it again.
+A section may appear only once in the file. To change a setting, edit its line. If the line starts with `#`, remove that character, which turns the setting off.
 
 Restart the database to use the new settings, and wait until it is ready.
 
@@ -90,20 +90,25 @@ include::steps.sh[tag=restart-macos]
 include::steps.sh[tag=ready]
 ----
 
-Create a search index to see that the API is on.
+Ask a question on the new port. The database has no such data, so the answer is `false`.
 
 [source,bash]
 ----
-include::steps.sh[tag=search]
+include::steps.sh[tag=sparql]
 ----
 
 .You should see
 [.output]
 ----
-include::expected/search.txt[]
+include::expected/sparql.txt[]
 ----
 
-The link:../../database/examples/search.html[search tutorials] show what you can do with it. If the database does not start after a change, its link:operate.html#_troubleshooting[log] names the setting that is wrong.
+If the database does not start after a change, its link:operate.html#_troubleshooting[log] names the setting that is wrong. To go back, copy `ferrosa.toml.before` over `ferrosa.toml` and restart.
+
+[#search]
+=== Turn on the search API
+
+Versions after 0.41.10 have a search API on port 7474. `ferrosa --version` shows which version you have. To turn it on, add a section `[search]` with the line `enabled = true` to the file and restart. The link:../../database/examples/search.html[search tutorials] show what you can do with it.
 
 == Settings
 

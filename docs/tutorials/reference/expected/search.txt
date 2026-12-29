@@ -1,1 +1,0 @@
-{"acknowledged":true,"index":"notes","shards_acknowledged":true}

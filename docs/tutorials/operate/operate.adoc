@@ -160,7 +160,7 @@ include::steps.sh[tag=restore-clean]
 
 If the database stores its data in S3 or a compatible store, it can take a snapshot while it runs: `ferrosa-ctl snapshot create NAME`. On a default install, which has no object store, this command fails with `S3 not configured`. The link:reference.html#_object_storage[object storage settings] show how to connect one.
 
-To restore a snapshot, set `FERROSA_RESTORE_SNAPSHOT` to its name and restart the node. The node restores before it accepts connections. It does this once for each name, and moves newer local data into a `pre-restore-...` folder inside the data folder.
+To restore a snapshot, set `FERROSA_RESTORE_SNAPSHOT` to its name and restart the node. The node restores before it accepts connections. It does this once for each name, and moves newer local data into a `+pre-restore-...+` folder inside the data folder.
 
 Set `FERROSA_RESTORE_POINT_IN_TIME` as well, for example to `2026-08-05T12:00:00Z`, to replay writes up to that moment. This needs `FERROSA_ARCHIVE_ENABLED=true` from before the time you want to return to.
 
@@ -195,11 +195,11 @@ include::steps.sh[tag=service-macos]
 
 `Permission denied (os error 13)` when you start `ferrosa` yourself:: The server did not find its settings file and tried to use `/var/lib/ferrosa`. Set `FERROSA_CONFIG`, as in link:getting-started.html#run[Run it in a terminal instead].
 
-`refusing to start: data directory ... is in use by another ferrosa process`:: The database already runs. Stop the service before you start a second server on the same data.
+`+refusing to start: data directory ... is in use by another ferrosa process+`:: The database already runs. Stop the service before you start a second server on the same data.
 
 `Address already in use`:: Another program has one of the link:reference.html#_ports[ports]. On macOS and Linux, `lsof -i :9042` shows which program has port 9042. Stop it, or change the port in `~/.ferrosa/config/ferrosa.toml` and restart.
 
-`error: bad credentials`:: The user name or the password is wrong, or missing. Every client must send a login. If you changed the password, use the new one.
+`error: bad credentials`:: The user name or the password is wrong, or missing. Every client must send a login. If you changed the password, use the new one. After five failed logins the database refuses this user for 15 minutes, *also with the right password*. Often another program keeps trying an old password. Stop that program or correct its settings. Then wait 15 minutes, or restart the database, which ends the wait at once.
 
 `curl` prints nothing for `/readyz`:: The database is not running or not ready. Read the log.
 
@@ -211,7 +211,11 @@ If you cannot solve it, open an issue in the link:https://github.com/ferrosadb/f
 
 A new database has three users, and their passwords are public. `ferrosa_admin` may do everything. `ferrosa_user` and `graph_engine` have fewer rights.
 
+IMPORTANT: First stop every program that uses the old password of `ferrosa_admin`. Close your agents, and stop the server of Ferrosa Memory if you run one. A program that goes on trying the old password locks the user after five tries, and then the new password does not work for 15 minutes either.
+
 Change all three. Each command asks for a new password twice and does not show what you type. Use at least 8 characters, and a different password for each.
+
+If you have changed the password of `ferrosa_admin` before, each command first asks for it with `Admin password:`.
 
 [source,bash,answers="a-password-of-your-own|a-password-of-your-own"]
 ----
@@ -251,7 +255,12 @@ include::steps.sh[tag=password-check]
 include::expected/password-check.txt[]
 ----
 
-Now put the new password into every program that connects as `ferrosa_admin`. With `cqlsh`, leave out `-p` and it asks. If you use Ferrosa Memory, change the password in its settings file and restart it.
+Now put the new password into every program that connects as `ferrosa_admin`, before you start it again. With `cqlsh`, leave out `-p` and it asks.
+
+* *Ferrosa Memory* has it three times in `~/.ferrosa-memory/config/ferrosa-memory.toml`: `password` and `admin_password` under `[ferrosa]`, and `password` under `[graph]`. If you run its HTTP server, change `http.toml` in the same folder too. link:../memory/operate.html#passwords[Change the password of the database] does it for you.
+* *Ferrosa Forge* uses the default password until you give it a login in `~/.config/forge.toml`. link:../forge/task-board.html#_give_forge_its_own_login[Give Forge its own login] shows how.
+
+link:../suite/walkthrough.html#passwords[Set up all of Ferrosa] has the steps for all three programs together.
 
 == Uninstall
 

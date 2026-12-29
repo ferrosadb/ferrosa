@@ -1,0 +1,19 @@
+{
+    "columns": [
+        "a.name",
+        "b.name"
+    ],
+    "rows": [
+        [
+            "ana",
+            "ben"
+        ],
+        [
+            "ben",
+            "caro"
+        ]
+    ],
+    "stats": {
+...
+    }
+}

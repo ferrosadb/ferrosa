@@ -182,7 +182,7 @@ jobs:
           PLATFORM: macos
         run: |
           python3 scripts/docs/doc_blocks.py run docs/tutorials \
-            --page getting-started --page reference --page operate \
+            --page getting-started --page cypher --page reference --page operate \
             --platform "$PLATFORM" --job setup-docs-macos --real-home \
             --prelude /tmp/release-feed/prelude --transcript /tmp/setup-docs.log
       - name: Keep the full log

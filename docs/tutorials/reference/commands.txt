@@ -27,9 +27,9 @@ repair | Compare the copies of a table on all nodes and send the missing rows.
 schema check | Check that all nodes have the same tables.
 add-node | Approve a node that wants to join, and print its ID.
 decommission | Remove a node after it has handed over its data.
-cluster status | Show the mode of the cluster and the role of this node.
-cluster switchover | In a pair, make the follower the primary.
-cluster promote | In a pair, make the survivor the primary after the other node has failed.
+cluster status | Show the mode of the cluster and the role of this node. In versions after 0.41.10.
+cluster switchover | In a pair, make the follower the primary. In versions after 0.41.10.
+cluster promote | In a pair, make the survivor the primary after the other node has failed. In versions after 0.41.10.
 cluster downgrade-to-pair | Take a node out of a cluster and back into a pair.
 cluster bootstrap-dc | Start a new data center.
 cluster add-learner | Add a node that receives all changes but has no vote.

@@ -1,7 +1,7 @@
 = Install Ferrosa Database and run your first queries
 :page-id: getting-started
 
-Ferrosa Database stores tables that you can read and write with CQL, the Apache Cassandra query language, and with SQL over the PostgreSQL protocol. It also answers graph queries in Cypher and SPARQL, and has a search API that you can turn on.
+Ferrosa Database stores tables that you can read and write with CQL, the Apache Cassandra query language, and with SQL over the PostgreSQL protocol. It also answers graph queries in Cypher and SPARQL. Versions after 0.41.10 also have a search API that you can turn on.
 
 This page takes a new machine to a running database. You install it, create a table, and read the same rows from four clients. It takes about ten minutes.
 
@@ -110,7 +110,7 @@ include::steps.sh[tag=create]
 include::expected/create.txt[]
 ----
 
-The first warning is about the password on the command line, which is fine for a test on your own machine. The second is about version numbers: Ferrosa reports a newer Cassandra version than this `cqlsh` knows. `cqlsh` prints both every time. The outputs below show `...` in their place.
+The first warning is about the password on the command line, which is fine for a test on your own machine. The second is about version numbers: Ferrosa reports a newer Cassandra version than this `cqlsh` knows. `cqlsh` prints both every time. The outputs below show `+...+` in their place.
 
 Read the orders of one customer.
 
@@ -295,9 +295,9 @@ include::steps.sh[tag=started]
 
 * link:operate.html[Upgrade, back up, uninstall and troubleshoot]
 * link:reference.html[Ports, settings and `ferrosa-ctl` commands]
-* link:cql-compatibility.html[CQL reference], link:postgres.html[SQL reference] and link:cypher.html[graph reference]
+* link:cql-compatibility.html[CQL reference], link:postgres.html[SQL reference] and link:cypher.html[graph reference], which shows how to query your tables as a graph
 * link:../../database/examples/index.html[Tutorials] with sample data for many kinds of application
-* link:../../database/examples/search.html[Search over HTTP], a set of tutorials for the search API
+* link:../../database/examples/search.html[Search over HTTP], a set of tutorials for the search API in versions after 0.41.10
 * link:clustering.html[Run three nodes]
 
 [#trademarks]
