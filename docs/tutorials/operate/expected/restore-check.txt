@@ -1,0 +1,7 @@
+...
+ item | quantity
+------+----------
+ lamp |        2
+ desk |        1
+
+(2 rows)

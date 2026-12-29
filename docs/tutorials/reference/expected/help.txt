@@ -1,0 +1,7 @@
+Create a new snapshot
+
+Usage: ferrosa-ctl snapshot create [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Name for the new snapshot
+...

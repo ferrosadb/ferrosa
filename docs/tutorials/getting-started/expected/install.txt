@@ -1,0 +1,15 @@
+:: resolved stable channel to v0.47.1
+:: downloading ferrosa-v0.47.1-aarch64-unknown-linux-musl.tar.gz
+:: verifying SHA256
+ferrosa-v0.47.1-aarch64-unknown-linux-musl.tar.gz: OK
+:: installing to /home/you/.ferrosa
+:: wrote default config to /home/you/.ferrosa/config/ferrosa.toml
+...
+
+ferrosa v0.47.1 installed (stable channel).
+
+  binaries: /home/you/.ferrosa/bin
+  config:   /home/you/.ferrosa/config/ferrosa.toml
+  data:     /home/you/.ferrosa/data
+  logs:     /home/you/.ferrosa/logs
+...

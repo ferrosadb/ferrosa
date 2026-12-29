@@ -1,0 +1,288 @@
+= Look after your database
+:page-id: operate
+:requires: getting-started
+
+This page is for a database that you installed with link:getting-started.html[Install Ferrosa Database]. It shows how to upgrade it, back it up and restore it, find out what is wrong, change its passwords and remove it.
+
+Every command here works on the local install in `~/.ferrosa`. The examples use the `shop.orders` table from that page and the default password.
+
+In a new terminal, make `ferrosa-ctl` and `cqlsh` available first.
+
+[source,bash]
+----
+include::steps.sh[tag=terminal]
+----
+
+== Upgrade
+
+See which version you have.
+
+[source,bash]
+----
+include::steps.sh[tag=version]
+----
+
+Run the installer again to get the latest release. It keeps your settings and your data, replaces the programs, and restarts the service if the version changed.
+
+[source,bash]
+----
+include::steps.sh[tag=upgrade]
+----
+
+.You should see
+[.output]
+----
+include::expected/upgrade.txt[]
+----
+
+Here the latest release was already installed, so nothing changed. The link:https://github.com/ferrosadb/ferrosa/releases[release page] says what is new. link:operate.html#_back_up[Back up] first if you cannot afford to lose the data.
+
+With Homebrew, use `brew upgrade ferrosa` instead.
+
+== Back up
+
+A backup is a copy of two things: the settings file and the `data` folder. The files change while the database runs, so stop it first.
+
+.Linux
+[source,bash,role=only,platform=linux,tested-by=setup-docs]
+----
+include::steps.sh[tag=stop-linux]
+----
+
+.macOS
+[source,bash,role=only,platform=macos,tested-by=setup-docs-macos]
+----
+include::steps.sh[tag=stop-macos]
+----
+
+Copy them into one archive. `umask 077` makes the archive readable only by you, because it holds all your tables and the password hashes. The second line reads the archive back from start to end.
+
+[source,bash]
+----
+include::steps.sh[tag=backup]
+----
+
+.You should see
+[.output]
+----
+include::expected/backup.txt[]
+----
+
+Start the database again, and wait until it is ready.
+
+.Linux
+[source,bash,role=only,platform=linux,tested-by=setup-docs]
+----
+include::steps.sh[tag=start-linux]
+----
+
+.macOS
+[source,bash,role=only,platform=macos,tested-by=setup-docs-macos]
+----
+include::steps.sh[tag=start-macos]
+----
+
+[source,bash]
+----
+include::steps.sh[tag=ready]
+----
+
+Keep the archive on another disk or machine.
+
+== Restore
+
+To see that the backup works, lose something first. This deletes the table with all its rows.
+
+[source,bash]
+----
+include::steps.sh[tag=lose]
+----
+
+Stop the database.
+
+.Linux
+[source,bash,role=only,platform=linux,tested-by=setup-docs]
+----
+include::steps.sh[tag=restore-stop-linux]
+----
+
+.macOS
+[source,bash,role=only,platform=macos,tested-by=setup-docs-macos]
+----
+include::steps.sh[tag=restore-stop-macos]
+----
+
+Move the current data aside and unpack the backup in its place.
+
+[source,bash]
+----
+include::steps.sh[tag=restore]
+----
+
+Start it, wait until it is ready, and read the orders again.
+
+.Linux
+[source,bash,role=only,platform=linux,tested-by=setup-docs]
+----
+include::steps.sh[tag=restore-start-linux]
+----
+
+.macOS
+[source,bash,role=only,platform=macos,tested-by=setup-docs-macos]
+----
+include::steps.sh[tag=restore-start-macos]
+----
+
+[source,bash]
+----
+include::steps.sh[tag=restore-ready]
+----
+
+[source,bash]
+----
+include::steps.sh[tag=restore-check]
+----
+
+.You should see
+[.output]
+----
+include::expected/restore-check.txt[]
+----
+
+The rows are back. Everything written after the backup is gone from the restored copy, and still in `data.old`. Delete that folder when you no longer need it.
+
+[source,bash]
+----
+include::steps.sh[tag=restore-clean]
+----
+
+=== Snapshots without stopping the database
+
+If the database stores its data in S3 or a compatible store, it can take a snapshot while it runs: `ferrosa-ctl snapshot create NAME`. On a default install, which has no object store, this command fails with `S3 not configured`. The link:reference.html#_object_storage[object storage settings] show how to connect one.
+
+To restore a snapshot, set `FERROSA_RESTORE_SNAPSHOT` to its name and restart the node. The node restores before it accepts connections. It does this once for each name, and moves newer local data into a `pre-restore-...` folder inside the data folder.
+
+Set `FERROSA_RESTORE_POINT_IN_TIME` as well, for example to `2026-08-05T12:00:00Z`, to replay writes up to that moment. This needs `FERROSA_ARCHIVE_ENABLED=true` from before the time you want to return to.
+
+NOTE: Use these variables, not `ferrosa-ctl restore`. That command checks a request but does not start a restore.
+
+== Troubleshooting
+
+=== Read the log
+
+The server writes its log here. The last lines usually name the problem.
+
+[source,bash]
+----
+include::steps.sh[tag=log]
+----
+
+Ask the system whether the service runs.
+
+.Linux
+[source,bash,role=only,platform=linux,tested-by=setup-docs]
+----
+include::steps.sh[tag=service-linux]
+----
+
+.macOS
+[source,bash,role=only,platform=macos,tested-by=setup-docs-macos]
+----
+include::steps.sh[tag=service-macos]
+----
+
+=== Common problems
+
+`Permission denied (os error 13)` when you start `ferrosa` yourself:: The server did not find its settings file and tried to use `/var/lib/ferrosa`. Set `FERROSA_CONFIG`, as in link:getting-started.html#_run_it_in_a_terminal_instead[Run it in a terminal instead].
+
+`refusing to start: data directory ... is in use by another ferrosa process`:: The database already runs. Stop the service before you start a second server on the same data.
+
+`Address already in use`:: Another program has one of the link:reference.html#_ports[ports]. On macOS and Linux, `lsof -i :9042` shows which program has port 9042. Stop it, or change the port in `~/.ferrosa/config/ferrosa.toml` and restart.
+
+`error: bad credentials`:: The user name or the password is wrong, or missing. Every client must send a login. If you changed the password, use the new one.
+
+`curl` prints nothing for `/readyz`:: The database is not running or not ready. Read the log.
+
+`command not found: ferrosa-ctl`:: Add `~/.ferrosa/bin` to your `PATH`, or write the full path `~/.ferrosa/bin/ferrosa-ctl`.
+
+If you cannot solve it, open an issue in the link:https://github.com/ferrosadb/ferrosa/issues[project repository]. Say which version you use, which system, and what the log says. Remove private data from the log first. Report a security problem in private, as link:https://github.com/ferrosadb/ferrosa/blob/main/SECURITY.md[the security policy] describes.
+
+== Change the default passwords
+
+A new database has three users, and their passwords are public. `ferrosa_admin` may do everything. `ferrosa_user` and `graph_engine` have fewer rights.
+
+Change all three. Each command asks for a new password twice and does not show what you type. Use at least 8 characters, and a different password for each.
+
+[source,bash,answers="a-password-of-your-own|a-password-of-your-own"]
+----
+include::steps.sh[tag=password-user]
+----
+
+The next command asks for the password of `graph_engine`.
+
+[source,bash,answers="a-password-of-your-own|a-password-of-your-own"]
+----
+include::steps.sh[tag=password-graph]
+----
+
+The last one asks for the password of `ferrosa_admin`.
+
+[source,bash,answers="a-password-of-your-own|a-password-of-your-own"]
+----
+include::steps.sh[tag=password-admin]
+----
+
+.You should see
+[.output]
+----
+include::expected/password-admin.txt[]
+----
+
+Check the new login. This command asks for the password that you gave `ferrosa_admin`.
+
+[source,bash,answers="a-password-of-your-own"]
+----
+include::steps.sh[tag=password-check]
+----
+
+.You should see
+[.output]
+----
+include::expected/password-check.txt[]
+----
+
+Now put the new password into every program that connects as `ferrosa_admin`. With `cqlsh`, leave out `-p` and it asks. If you use Ferrosa Memory, change the password in its settings file and restart it.
+
+== Uninstall
+
+First remove the service.
+
+.Linux
+[source,bash,role=only,platform=linux,tested-by=setup-docs]
+----
+include::steps.sh[tag=uninstall-linux]
+----
+
+.macOS
+[source,bash,role=only,platform=macos,tested-by=setup-docs-macos]
+----
+include::steps.sh[tag=uninstall-macos]
+----
+
+Then remove the programs. This keeps your settings and data, so you can install again later and continue.
+
+[source,bash]
+----
+include::steps.sh[tag=uninstall-programs]
+----
+
+WARNING: The next command deletes all your tables for good. Skip it if you want to keep them.
+
+[source,bash]
+----
+include::steps.sh[tag=uninstall-data]
+----
+
+Other Ferrosa programs keep their files in `~/.ferrosa` too, so delete the whole folder only if you use none of them.
+
+On Linux, the installer let your services run while you are logged out. If no other service needs that, turn it off with `loginctl disable-linger`.

@@ -1,0 +1,53 @@
+# The ferrosa-ctl commands shown in reference.adoc, each with a short text.
+# generate.py stops when this list and `ferrosa-ctl --help` name different commands.
+
+== Look at a running node
+status | Show whether the node is up and how many clients are connected.
+connections | List the connected CQL clients.
+queries | List the queries that run now.
+storage | Show the size and the number of files of each table.
+index list | List the secondary indexes and whether each one is complete.
+monitor | Open a live dashboard in the terminal.
+
+== Change a node
+auth set-password | Set the password of a user.
+index rebuild | Build one secondary index again.
+compaction stop | Cancel the compactions that run now. New ones still start later.
+snapshot create | Take a snapshot. Needs an object store or `s3.local_path`.
+snapshot list | List the snapshots.
+snapshot delete | Delete a snapshot.
+restore | Check a restore request. To restore, use the settings in <<_object_storage>>.
+
+== Work with a cluster
+topology | Show the nodes and the tokens that each one owns.
+peers | List the other nodes.
+ring | Show how the tokens are spread over the nodes.
+rebalance | Spread the tokens evenly again.
+repair | Compare the copies of a table on all nodes and send the missing rows.
+schema check | Check that all nodes have the same tables.
+add-node | Approve a node that wants to join, and print its ID.
+decommission | Remove a node after it has handed over its data.
+cluster status | Show the mode of the cluster and the role of this node.
+cluster switchover | In a pair, make the follower the primary.
+cluster promote | In a pair, make the survivor the primary after the other node has failed.
+cluster downgrade-to-pair | Take a node out of a cluster and back into a pair.
+cluster bootstrap-dc | Start a new data center.
+cluster add-learner | Add a node that receives all changes but has no vote.
+cluster promote-to-voter | Give a learner a vote.
+cluster demote-to-learner | Take the vote away from a node.
+raft transfer-leader | Make another node the leader.
+
+== Recover a damaged node
+raft reset | Delete the cluster state of a stopped node, so that it joins again as new.
+raft log-inspect | Read the cluster log of a stopped node and report damage.
+raft log-truncate | Cut damaged entries from the end of that log.
+commitlog set-aside | List writes that could not be replayed at startup, and replay them.
+sstable scan | Check every data file in a table folder.
+sstable inspect | Report on one data file in detail.
+sstable find | Print the rows in the data files that contain a value.
+sstable quarantine | Move damaged data files aside.
+sstable salvage | Count the rows that can be read from damaged data files.
+sstable reingest | Read those rows and write them to the database again.
+sstable s3-clean | Delete damaged data files from the object store.
+sstable mark-evicted | Mark data files that exist only in the object store, so that the next start fetches them.
+sstable reconcile-evicted | Move wrong marks of that kind aside.

@@ -1,0 +1,5 @@
+
+Warning: Using a password on the command line interface can be insecure.
+Recommendation: use the credentials file to securely provide the password.
+
+WARNING: cqlsh was built against 5.0.0, but this server is 5.1.0.  All features may not work!

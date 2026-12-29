@@ -1,0 +1,7 @@
+...
+ order_id | item | quantity
+----------+------+----------
+        1 | lamp |        2
+        2 | desk |        1
+
+(2 rows)
