@@ -2,6 +2,8 @@
 
 The invariant, the permitted reasons, the evidence a site must carry, and the gate that enforces it.
 
+Our tests do not run the commands on this page.
+
 **The invariant:** there is no `unsafe` in Ferrosa except where the platform or the language gives
 no safe alternative, and never for performance.
 

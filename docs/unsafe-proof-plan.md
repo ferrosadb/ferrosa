@@ -1,5 +1,7 @@
 # Proving the unsafe: what the IR can and cannot give us
 
+Our tests do not run the commands on this page.
+
 Companion to [`unsafe-ledger.md`](unsafe-ledger.md). That file says *what we have*; this one says *what
 each item needs to be discharged, and with what*.
 
