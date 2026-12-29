@@ -2,8 +2,10 @@
 #
 # This file is installed to ~/.ferrosa/config/ferrosa.toml on first install.
 # The ferrosa binary reads it via the FERROSA_CONFIG environment variable
-# (set by the launchd plist / systemd unit). Environment variables override
-# every value below — see ferrosa/src/main.rs:config_val for precedence.
+# (set by the launchd plist / systemd unit). A value set in this file wins over
+# the matching FERROSA_* environment variable, which wins over the built-in
+# default. To use a variable, comment the key out here. The one exception is
+# log rotation; see [logging] below.
 #
 # Format: TOML (matches ferrosa/ferrosa.example.toml in the source tree).
 #
@@ -102,17 +104,16 @@ commit_log_segment_size  = 33554432   # 32 MiB
 # ---------------------------------------------------------------------------
 # S3 — DISABLED by default. Single-node installs use local disk only.
 #
-# To enable S3 write-behind for durability beyond the local disk, uncomment
-# the keys below and provide AWS credentials via the standard environment
-# variables (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY) or an instance role.
-# Cassandra-compatible object stores (MinIO, RustFS, Ceph RGW) work too — set
-# `endpoint` to the gateway URL and `allow_http = true` if it's plaintext.
+# An S3-compatible store is set with environment variables, not in this file:
+# FERROSA_S3_ENDPOINT, FERROSA_S3_BUCKET, FERROSA_S3_REGION, FERROSA_S3_PREFIX,
+# FERROSA_S3_ACCESS_KEY_ID, FERROSA_S3_SECRET_ACCESS_KEY, and
+# FERROSA_S3_ALLOW_HTTP=true for a plain-text endpoint such as a local MinIO.
+#
+# Without S3, `local_path` keeps a second, durable copy of every SSTable in a
+# local directory.
 # ---------------------------------------------------------------------------
 [s3]
-# endpoint   = "https://s3.us-east-1.amazonaws.com"
-# bucket     = "ferrosa-data"
-# region     = "us-east-1"
-# allow_http = false
+# local_path = "~/.ferrosa/objectstore"
 
 # ---------------------------------------------------------------------------
 # TLS for the whole node: ONE certificate used by every listener below (CQL,
@@ -131,9 +132,8 @@ commit_log_segment_size  = 33554432   # 32 MiB
 # ---------------------------------------------------------------------------
 # Graph engine (Cypher / Bolt). Enabled by default so the Cypher/Bolt endpoints
 # and the graph visualizer are available out of the box (and so ferrosa-memory
-# works against a fresh install). Set `enabled = false` here OR
-# FERROSA_GRAPH_ENABLED=false to turn it off (env var wins). BUG-006 fixed: this
-# field was previously silently ignored unless the env var was also set.
+# works against a fresh install). Set `enabled = false` here to turn it off.
+# FERROSA_GRAPH_ENABLED counts only when this file does not set the key.
 # ---------------------------------------------------------------------------
 [graph]
 enabled   = true
@@ -145,8 +145,9 @@ bolt_port = 7687                  # Bolt v5 (Neo4j drivers)
 # require_tls = false
 
 # ---------------------------------------------------------------------------
-# SPARQL 1.1 endpoint (RDF). Enabled by default. Set `enabled = false` here OR
-# FERROSA_SPARQL_ENABLED=false to disable it and reduce the attack surface.
+# SPARQL 1.1 endpoint (RDF). Enabled by default. Set `enabled = false` here to
+# disable it and reduce the attack surface. FERROSA_SPARQL_ENABLED counts only
+# when this file does not set the key.
 # ---------------------------------------------------------------------------
 [sparql]
 enabled = true                    # SPARQL HTTP endpoint (8080)
@@ -192,7 +193,7 @@ bind = "127.0.0.1:9090"
 # Auth notes
 # ---------------------------------------------------------------------------
 # Auth is enabled by `cql.auth_enabled = true` above. FERROSA_AUTH_ENABLED
-# may still override it when set by an operator or service unit.
+# counts only when this file does not set the key.
 #
 # Roles and password hashes are stored INSIDE ferrosa, in the system_auth
 # keyspace (Cassandra-compatible) — there is NO external auth.yaml file.
@@ -239,8 +240,8 @@ bind = "127.0.0.1:9090"
 # Logging
 # ---------------------------------------------------------------------------
 # The process maintains its own log files. Rotation is NOT delegated to launchd
-# or systemd: neither configures it by default, which is how node1.out.log
-# reached 1.6 GB and saturated the disk the storage engine needs (t_e94d7d38).
+# or systemd: neither configures it by default, and an unrotated log can fill the
+# disk the storage engine needs.
 [logging]
 # Where to write. Set this and the process owns its log file and rotates it.
 # Leave it unset and the process logs to stdout exactly as before, which is
@@ -262,6 +263,6 @@ bind = "127.0.0.1:9090"
 # operator who never knew the setting existed.
 # enabled = true
 
-# Environment overrides, which win over this file:
-#   FERROSA_LOG_DIR, FERROSA_LOG_MAX_SIZE_MB, FERROSA_LOG_MAX_FILES,
-#   FERROSA_LOG_ROTATION_ENABLED
+# These environment variables win over this file: FERROSA_LOG_MAX_SIZE_MB,
+# FERROSA_LOG_MAX_FILES, FERROSA_LOG_ROTATION_ENABLED. FERROSA_LOG_DIR counts
+# only when `directory` is not set here.
