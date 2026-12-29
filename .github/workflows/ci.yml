@@ -84,6 +84,9 @@ jobs:
           python3 -m unittest -q tests.ci.test_guard_no_pr_target_trigger
       - name: Check Install Smoke script contract
         run: python3 -m unittest tests.ci.test_install_smoke_script
+      # Runs the installer over a running server, as an upgrade does.
+      - name: Check the installer upgrades a running server
+        run: python3 -m unittest -q tests.ci.test_install_script
       - name: Check release binary path resolution
         run: python3 -m unittest tests.ci.test_resolve_release_bin_dir
       - name: Check release workflow contract
