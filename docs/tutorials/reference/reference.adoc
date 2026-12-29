@@ -90,9 +90,9 @@ include::steps.sh[tag=restart-macos]
 include::steps.sh[tag=ready]
 ----
 
-Ask a question on the new port. The database has no such data, so the answer is `false`.
+Ask a question on the new port. The database has no such data, so the answer is `false`. `curl` asks for the password, which is `ferrosa_admin`:
 
-[source,bash]
+[source,bash,answers="ferrosa_admin"]
 ----
 include::steps.sh[tag=sparql]
 ----

@@ -1,3 +1,4 @@
+Enter host password for user 'ferrosa_admin':
 {
     "columns": [
         "a.name",

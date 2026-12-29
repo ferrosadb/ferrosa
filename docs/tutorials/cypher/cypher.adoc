@@ -57,9 +57,9 @@ include::steps.sh[tag=rows]
 [#http-api]
 == Ask over HTTP
 
-Send the query and the keyspace as JSON. The login is the same as for CQL.
+Send the query and the keyspace as JSON. The login is the same as for CQL. `curl` asks for the password, which is `ferrosa_admin`:
 
-[source,bash]
+[source,bash,answers="ferrosa_admin"]
 ----
 include::steps.sh[tag=first-query]
 ----
@@ -297,7 +297,9 @@ include::expected/delete.txt[]
 [#explain]
 == See how a query runs
 
-[source,bash]
+`/graph/explain` shows the plan of a query and does not run it. Type the password `ferrosa_admin` when `curl` asks for it:
+
+[source,bash,answers="ferrosa_admin"]
 ----
 include::steps.sh[tag=explain]
 ----
