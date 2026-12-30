@@ -14,7 +14,7 @@ NOTE: Ferrosa is a developer preview. Interfaces and settings may change between
 * Free local ports: 9042, 5432, 7474, 7687, 8080, 8815, 9090 and 17000. If you already run PostgreSQL on 5432, stop it first or change the port in the link:reference.html[configuration].
 * Python 3.9 or later and `psql`, for the examples on this page. The database itself needs neither.
 
-Install the tools for the examples. On macOS this uses https://brew.sh[Homebrew].
+Install the tools for the examples. On macOS this uses https://brew.sh[Homebrew]. It also installs `libev`, because `pip` has no wheel of the Cassandra driver for the newest Python and builds the driver's `libev` extension from source on that machine.
 
 .Ubuntu and Debian
 [source,bash,role=only,platform=linux,tested-by=setup-docs]
