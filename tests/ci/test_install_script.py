@@ -58,17 +58,21 @@ class InstallScript(unittest.TestCase):
                 archive.add(ROOT / name, name)
         return tarball
 
-    def install(self, *flags):
+    def run_installer(self, *flags, tarball=True):
         env = {
             "HOME": str(self.home),
             "USER": "someone",
             "PATH": f"{self.fakes}:{os.environ['PATH']}",
-            "FERROSA_INSTALL_TARBALL": str(self.tarball),
         }
-        done = subprocess.run(
+        if tarball:
+            env["FERROSA_INSTALL_TARBALL"] = str(self.tarball)
+        return subprocess.run(
             ["bash", str(ROOT / "install/install.sh"), "--no-password", *flags],
             env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL, check=False,
         )
+
+    def install(self, *flags):
+        done = self.run_installer(*flags)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stderr
 
@@ -108,6 +112,42 @@ class InstallScript(unittest.TestCase):
         self.install("--version", "v1.0.0", "--service")
         self.fake("systemctl", "echo no bus >&2; exit 1")
         self.assertIn("WARNING: could not restart ferrosa.service", self.install("--version", "v1.1.0"))
+
+    def fake_github(self, latest="", api_exit=0, api_answer=""):
+        """A curl that knows the "latest release" link and the API, nothing else."""
+        self.fake("curl", f"""echo "curl $*" >> "{self.calls}"
+case "$*" in
+  *api.github.com*) printf '%s\\n' '{api_answer}'; exit {api_exit} ;;
+  */releases/latest*) [ -n "{latest}" ] || exit 7; printf '%s' "{latest}" ;;
+  *) exit 22 ;;
+esac""")
+
+    def test_latest_release_needs_no_api(self):
+        """The API answers 403 after 60 requests an hour from one address."""
+        self.fake_github("https://github.com/ferrosadb/ferrosa/releases/tag/v9.8.7", api_exit=22)
+        done = self.run_installer("--no-service", tarball=False)
+        self.assertIn("resolved stable channel to v9.8.7", done.stderr)
+        self.assertNotIn("api.github.com", self.calls.read_text())
+
+    def test_no_release_and_no_answer_are_told_apart(self):
+        self.fake_github("https://github.com/ferrosadb/ferrosa/releases")
+        done = self.run_installer("--no-service", tarball=False)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("no stable release found", done.stderr)
+        self.fake_github()
+        done = self.run_installer("--no-service", tarball=False)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("cannot reach", done.stderr)
+
+    def test_nightly_reads_the_api_and_reports_its_refusal(self):
+        self.fake_github(api_answer='"tag_name": "v9.9.9-nightly",')
+        done = self.run_installer("--no-service", "--channel", "nightly", tarball=False)
+        self.assertIn("resolved nightly channel to v9.9.9-nightly", done.stderr)
+        self.fake_github(api_exit=22)
+        done = self.run_installer("--no-service", "--channel", "nightly", tarball=False)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("--version", done.stderr)
+        self.assertNotIn("release found", done.stderr)
 
 
 if __name__ == "__main__":

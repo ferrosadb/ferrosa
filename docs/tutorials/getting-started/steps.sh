@@ -4,7 +4,7 @@
 
 # tag::tools-linux[]
 sudo apt-get update
-sudo apt-get install -y curl python3-venv postgresql-client
+sudo apt-get install -y curl postgresql-client
 # end::tools-linux[]
 
 # tag::tools-macos[]
@@ -29,7 +29,8 @@ printf 'ferrosa_admin\n' | ferrosa-ctl --username ferrosa_admin --password-stdin
 # end::status[]
 
 # tag::cqlsh-install[]
-python3 -m venv ~/ferrosa-clients
+curl -LsSf https://astral.sh/uv/install.sh | sh
+~/.local/bin/uv venv --quiet --seed --python 3.14 ~/ferrosa-clients
 source ~/ferrosa-clients/bin/activate
 pip install --quiet --disable-pip-version-check cqlsh
 # end::cqlsh-install[]
@@ -153,7 +154,9 @@ systemctl --user stop ferrosa.service
 # end::stop-linux[]
 
 # tag::stop-macos[]
+database=$(launchctl print "gui/$(id -u)/com.ferrosadb.ferrosa" | awk '$1 == "pid" {print $3}')
 launchctl bootout "gui/$(id -u)/com.ferrosadb.ferrosa"
+caffeinate -w "${database:?the database was not running}"
 # end::stop-macos[]
 
 # tag::foreground[]

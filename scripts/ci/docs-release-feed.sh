@@ -36,7 +36,9 @@ out="$(cd "$2" && pwd)"
 
 cp "$1" "$out/$name"
 cp "$root/install/install.sh" "$out/install.sh"
-printf '{\n  "tag_name": "%s"\n}\n' "$tag" > "$out/latest.json"
+# The installer reads the tag from the address that "latest" redirects to.
+mkdir -p "$out/tag"
+echo "stands in for the page of release $tag" > "$out/tag/$tag"
 if command -v sha256sum > /dev/null; then
   (cd "$out" && sha256sum "$name" > SHA256SUMS)
 else
@@ -45,7 +47,7 @@ fi
 releases="https://github.com/ferrosadb/ferrosa/releases/download/$tag"
 cat > "$out/prelude" <<EOF
 serve https://www.ferrosa.ai/install.sh install.sh
-serve https://api.github.com/repos/ferrosadb/ferrosa/releases/latest latest.json
+serve https://github.com/ferrosadb/ferrosa/releases/latest tag/$tag
 serve $releases/$name $name
 serve $releases/SHA256SUMS SHA256SUMS
 EOF

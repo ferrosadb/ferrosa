@@ -12,7 +12,7 @@ NOTE: Ferrosa is a developer preview. Interfaces and settings may change between
 * A Mac with Apple silicon, or Linux on x86-64 or arm64. Intel Macs are not supported.
 * `curl`. On Linux, also `systemd`, which starts the database for you.
 * Free local ports: 9042, 5432, 7474, 7687, 8080, 8815, 9090 and 17000. If you already run PostgreSQL on 5432, stop it first or change the port in the link:reference.html[configuration].
-* Python 3.9 or later and `psql`, for the examples on this page. The database itself needs neither.
+* `psql`, for the examples on this page. The database itself does not need it.
 
 Install the tools for the examples. On macOS this uses https://brew.sh[Homebrew].
 
@@ -90,7 +90,7 @@ If either command fails, see link:operate.html#_troubleshooting[Troubleshooting]
 [#connect]
 == Create a table with CQL
 
-`cqlsh` is the standard CQL shell. Install it in its own Python environment, so it does not touch the rest of your system.
+`cqlsh` is the standard CQL shell. It is written in Python. https://docs.astral.sh/uv/[uv] sets up a separate Python 3.14 for it, so it does not touch the rest of your system. With Python 3.15, the driver of `cqlsh` needs a C compiler and more.
 
 [source,bash]
 ----
@@ -256,6 +256,8 @@ include::steps.sh[tag=stop-linux]
 ----
 include::steps.sh[tag=stop-macos]
 ----
+
+The last line waits until the database has stopped, because `launchctl` returns earlier.
 
 Open a second terminal and start the server there. `FERROSA_CONFIG` names its settings file. The server keeps running and prints its log.
 

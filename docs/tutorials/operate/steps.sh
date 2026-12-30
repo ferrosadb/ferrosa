@@ -20,7 +20,9 @@ systemctl --user stop ferrosa.service
 # end::stop-linux[]
 
 # tag::stop-macos[]
+database=$(launchctl print "gui/$(id -u)/com.ferrosadb.ferrosa" | awk '$1 == "pid" {print $3}')
 launchctl bootout "gui/$(id -u)/com.ferrosadb.ferrosa"
+caffeinate -w "${database:?the database was not running}"
 # end::stop-macos[]
 
 # tag::backup[]
@@ -51,7 +53,9 @@ systemctl --user stop ferrosa.service
 # end::restore-stop-linux[]
 
 # tag::restore-stop-macos[]
+database=$(launchctl print "gui/$(id -u)/com.ferrosadb.ferrosa" | awk '$1 == "pid" {print $3}')
 launchctl bootout "gui/$(id -u)/com.ferrosadb.ferrosa"
+caffeinate -w "${database:?the database was not running}"
 # end::restore-stop-macos[]
 
 # tag::restore[]
@@ -116,7 +120,9 @@ systemctl --user daemon-reload
 # end::uninstall-linux[]
 
 # tag::uninstall-macos[]
+database=$(launchctl print "gui/$(id -u)/com.ferrosadb.ferrosa" | awk '$1 == "pid" {print $3}')
 launchctl bootout "gui/$(id -u)/com.ferrosadb.ferrosa"
+caffeinate -w "${database:?the database was not running}"
 rm ~/Library/LaunchAgents/com.ferrosadb.ferrosa.plist
 # end::uninstall-macos[]
 
