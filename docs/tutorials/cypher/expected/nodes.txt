@@ -1,0 +1,3 @@
+ben | Lima | 29
+ana | Oslo | 34
+caro | Oslo | 41

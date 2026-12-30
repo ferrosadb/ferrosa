@@ -1,0 +1,4 @@
+...
+ [applied] | customer | order_id | item | quantity
+-----------+----------+----------+------+----------
+     False |      ana |        1 | lamp |        2

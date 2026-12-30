@@ -1,0 +1,20 @@
+Enter host password for user 'ferrosa_admin':
+{
+    "columns": [
+        "a.name",
+        "b.name"
+    ],
+    "rows": [
+        [
+            "ana",
+            "ben"
+        ],
+        [
+            "ben",
+            "caro"
+        ]
+    ],
+    "stats": {
+...
+    }
+}

@@ -1,0 +1,3 @@
+Ferrosa node at 127.0.0.1:9042
+Status: UP
+Active connections: 1

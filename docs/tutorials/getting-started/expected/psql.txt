@@ -1,0 +1,6 @@
+INSERT 0 1
+ customer | items
+----------+-------
+ ana      |     3
+ ben      |     7
+(2 rows)

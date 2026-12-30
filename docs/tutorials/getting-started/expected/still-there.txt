@@ -1,0 +1,7 @@
+...
+ item  | quantity
+-------+----------
+ chair |        4
+ shelf |        3
+
+(2 rows)

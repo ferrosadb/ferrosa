@@ -1,0 +1,265 @@
+=== Listeners
+
+[cols="3,2,3",options="header"]
+|===
+| Setting | Default | What it does
+
+| `+cql.bind+` +
+`+FERROSA_CQL_BIND+`
+| 127.0.0.1:9042
+| Address for CQL clients.
+
+| `+postgres.bind+` +
+`+FERROSA_POSTGRES_BIND+`
+| 127.0.0.1:5432
+| Address for PostgreSQL clients.
+
+| `+web.bind+` +
+`+FERROSA_WEB_BIND+`
+| 127.0.0.1:9090
+| Address for the web console, readiness, metrics and the admin API.
+
+| `+graph.enabled+` +
+`+FERROSA_GRAPH_ENABLED+`
+| true
+| Turns the graph listeners on or off.
+
+| `+graph.bind+` +
+`+FERROSA_GRAPH_BIND+`
+| 127.0.0.1:7474
+| Address for Cypher over HTTP.
+
+| `+graph.bolt_port+` +
+`+FERROSA_BOLT_PORT+`
+| 7687
+| Port for Cypher over Bolt, on the same address as `graph.bind`.
+
+| `+sparql.enabled+` +
+`+FERROSA_SPARQL_ENABLED+`
+| true
+| Turns the SPARQL listener on or off.
+
+| `+sparql.bind+` +
+`+FERROSA_SPARQL_BIND+`
+| 127.0.0.1:8080
+| Address for SPARQL over HTTP.
+
+| `+flight.enabled+` +
+`+FERROSA_FLIGHT_ENABLED+`
+| true
+| Turns the Arrow Flight listener on or off.
+
+| `+flight.bind+` +
+`+FERROSA_FLIGHT_BIND+`
+| 127.0.0.1:8815
+| Address for Arrow Flight clients.
+
+| `+search.enabled+` +
+`+FERROSA_SEARCH_ENABLED+`
+| false
+| Adds the search API to the graph HTTP listener. In versions after 0.41.10.
+|===
+
+=== Access and TLS
+
+[cols="3,2,3",options="header"]
+|===
+| Setting | Default | What it does
+
+| `+cql.auth_enabled+` +
+`+FERROSA_AUTH_ENABLED+`
+| false; the installed file sets true
+| Asks every client for a login.
+
+| `+FERROSA_SEED_ADMIN_PASSWORD+`
+| ferrosa_admin
+| Password for `ferrosa_admin`, used only when a new, empty database creates its users.
+
+| `+FERROSA_MODE+`
+| development
+| `production` refuses to start without logins and TLS on every listener, or with a published default password.
+
+| `+tls.cert+` +
+`+FERROSA_TLS_CERT+`
+| none
+| Certificate file for every listener.
+
+| `+tls.key+` +
+`+FERROSA_TLS_KEY+`
+| none
+| Private key file for that certificate.
+
+| `+tls.ca+` +
+`+FERROSA_TLS_CA+`
+| none
+| Certificate authority that nodes use to check each other.
+
+| `+tls.require+` +
+`+FERROSA_TLS_REQUIRE+`
+| false
+| Refuses connections without TLS.
+
+| `+cql.max_connections+` +
+`+FERROSA_CQL_MAX_CONNECTIONS+`
+| 1024
+| Most CQL connections at one time.
+
+| `+cql.max_connections_per_ip+` +
+`+FERROSA_CQL_MAX_CONNECTIONS_PER_IP+`
+| 64
+| Most CQL connections from one address.
+|===
+
+=== Files and memory
+
+[cols="3,2,3",options="header"]
+|===
+| Setting | Default | What it does
+
+| `+FERROSA_CONFIG+`
+| /etc/ferrosa/ferrosa.toml
+| The settings file to read. The installed service sets it to `~/.ferrosa/config/ferrosa.toml`.
+
+| `+storage.data_dir+` +
+`+FERROSA_DATA_DIR+`
+| /var/lib/ferrosa; the installed file sets ~/.ferrosa/data
+| Folder for all data on this machine.
+
+| `+storage.flush_threshold_bytes+` +
+`+FERROSA_FLUSH_THRESHOLD_BYTES+`
+| 134217728
+| Size at which a table in memory is written to disk.
+
+| `+storage.flush_interval_secs+` +
+`+FERROSA_FLUSH_INTERVAL_SECS+`
+| 30
+| Seconds between background flushes.
+
+| `+storage.cache_max_bytes+` +
+`+FERROSA_CACHE_MAX_BYTES+`
+| 10737418240
+| With an object store, the most local disk to use for cached data files.
+
+| `+logging.directory+` +
+`+FERROSA_LOG_DIR+`
+| none: the log goes to standard output
+| Folder where the server writes and rotates its own log.
+
+| `+logging.max_size_mb+` +
+`+FERROSA_LOG_MAX_SIZE_MB+`
+| 64
+| Size at which a new log file starts, when `logging.directory` is set.
+
+| `+logging.max_files+` +
+`+FERROSA_LOG_MAX_FILES+`
+| 5
+| Number of old log files to keep.
+|===
+
+=== Object storage
+
+[cols="3,2,3",options="header"]
+|===
+| Setting | Default | What it does
+
+| `+FERROSA_S3_BUCKET+`
+| none
+| Bucket for the data files. Set this and the endpoint to use an object store.
+
+| `+FERROSA_S3_ENDPOINT+`
+| none
+| Address of the store, for example `https://s3.us-east-1.amazonaws.com`.
+
+| `+FERROSA_S3_REGION+`
+| us-east-1
+| Region of the bucket.
+
+| `+FERROSA_S3_PREFIX+`
+| empty
+| Folder inside the bucket. Give each database its own.
+
+| `+FERROSA_S3_ACCESS_KEY_ID+`
+| none
+| Access key.
+
+| `+FERROSA_S3_SECRET_ACCESS_KEY+`
+| none
+| Secret key.
+
+| `+FERROSA_S3_ALLOW_HTTP+`
+| false
+| Allows an endpoint without TLS, such as a store on your own machine.
+
+| `+FERROSA_S3_REQUIRED+`
+| false
+| Refuses to start when the object store is not configured correctly. Without it, the server uses the local disk only.
+
+| `+s3.local_path+` +
+`+FERROSA_LOCAL_STORE_PATH+`
+| none
+| A local folder to use in place of an object store. Snapshots work with it too.
+
+| `+FERROSA_ARCHIVE_ENABLED+`
+| false
+| Copies the commit log to the object store, for point-in-time restore.
+
+| `+FERROSA_ARCHIVE_RETENTION_DAYS+`
+| 7
+| Days to keep the archived commit log.
+
+| `+FERROSA_RESTORE_SNAPSHOT+`
+| none
+| Snapshot to restore when the server starts.
+
+| `+FERROSA_RESTORE_POINT_IN_TIME+`
+| the time of the snapshot
+| UTC time to replay to, such as `2026-08-05T12:00:00Z`.
+
+| `+FERROSA_RESTORE_FORCE+`
+| false
+| Accepts a snapshot that another node took.
+|===
+
+=== Clusters
+
+[cols="3,2,3",options="header"]
+|===
+| Setting | Default | What it does
+
+| `+internode.bind+` +
+`+FERROSA_INTERNODE_BIND+`
+| 0.0.0.0:17000; the installed file sets 127.0.0.1:17000
+| Address for other nodes.
+
+| `+internode.broadcast+` +
+`+FERROSA_INTERNODE_BROADCAST+`
+| 127.0.0.1:17000
+| Address that this node tells the others to use.
+
+| `+internode.seed+` +
+`+FERROSA_SEED+`
+| none
+| Addresses of nodes to join, separated by commas.
+
+| `+internode.cluster_name+` +
+`+FERROSA_CLUSTER_NAME+`
+| ferrosa
+| Name of the cluster. Nodes with another name are refused.
+
+| `+internode.psk+` +
+`+FERROSA_INTERNODE_PSK+`
+| none
+| Shared secret that nodes use to accept each other.
+
+| `+FERROSA_DATA_CENTER+`
+| datacenter1
+| Data center name that drivers ask for.
+
+| `+FERROSA_RACK+`
+| rack1
+| Rack name.
+
+| `+FERROSA_NUM_TOKENS+`
+| 256
+| Parts of the token ring that this node owns.
+|===

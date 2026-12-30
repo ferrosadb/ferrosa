@@ -84,6 +84,9 @@ jobs:
           python3 -m unittest -q tests.ci.test_guard_no_pr_target_trigger
       - name: Check Install Smoke script contract
         run: python3 -m unittest tests.ci.test_install_smoke_script
+      # Runs the installer over a running server, as an upgrade does.
+      - name: Check the installer upgrades a running server
+        run: python3 -m unittest -q tests.ci.test_install_script
       - name: Check release binary path resolution
         run: python3 -m unittest tests.ci.test_resolve_release_bin_dir
       - name: Check release workflow contract
@@ -1615,6 +1618,47 @@ jobs:
       - name: Run the user-grade install smoke against it
         run: bash tests/install_smoke.sh --ferrosa-tarball dist/ferrosa-v0.0.0-smoke-${{ matrix.target }}.tar.gz
 
+  # The setup pages in docs/tutorials show only commands and output that this
+  # job ran. It installs this commit's binaries with the published installer,
+  # as a normal user with a systemd user session. See scripts/docs/README.md.
+  setup-docs:
+    name: Setup docs (Linux)
+    needs: [musl]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Download the binaries built earlier in CI
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: ferrosa-musl-static
+          path: /tmp/ferrosa-bin
+      - name: Offer those binaries as the latest release
+        run: |
+          chmod +x /tmp/ferrosa-bin/ferrosa /tmp/ferrosa-bin/ferrosa-ctl
+          GITHUB_REF_NAME=v0.0.0-docs bash .github/scripts/stage-release-tarball.sh x86_64-unknown-linux-musl /tmp/ferrosa-bin
+          bash scripts/ci/docs-release-feed.sh dist/ferrosa-v0.0.0-docs-x86_64-unknown-linux-musl.tar.gz /tmp/release-feed
+      - name: Give this user a systemd session, as a login does
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+      - name: Run the setup pages as a reader does
+        env:
+          PLATFORM: linux
+        run: |
+          python3 scripts/docs/doc_blocks.py run docs/tutorials \
+            --page getting-started --page cypher --page reference --page operate \
+            --platform "$PLATFORM" --job setup-docs --real-home \
+            --prelude /tmp/release-feed/prelude --transcript /tmp/setup-docs.log
+      - name: Keep the full log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: setup-docs-log
+          path: /tmp/setup-docs.log
+          retention-days: 7
+
   # ── Stage 2d: Cluster integration tests (--ignored, Docker) ────────
   integration:
     # Was "Cluster integration tests". The old name still reports through
@@ -1729,6 +1773,26 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: python3 -c 'import json,os,sys; bad={k:v["result"] for k,v in json.loads(os.environ["NEEDS"]).items() if v["result"]!="success"}; print(bad or "all succeeded"); sys.exit(1 if bad else 0)'
+
+  # Checks the setup pages without running them: the format, the lock file, the
+  # checker itself, and a render with no warnings.
+  docs-check:
+    name: Docs check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Check the documentation checker
+        run: python3 scripts/docs/test_doc_blocks.py
+      - name: Check that its recorded checksums are current
+        working-directory: scripts/docs
+        run: sha256sum --check --strict doc_blocks.sha256
+      - name: Check that every block is run and nothing is typed by hand
+        run: python3 scripts/docs/doc_blocks.py check docs/tutorials --readme README.md --docs docs --docs CONTRIBUTING.md
+      - name: Render the pages and fail on any warning
+        run: |
+          gem install --user-install --no-document asciidoctor -v 2.0.20
+          "$(ruby -e 'puts Gem.user_dir')/bin/asciidoctor" -w --failure-level WARN -D /tmp/docs-html docs/tutorials/*/*.adoc
 
   # ── Stage 3: Documentation ─────────────────────────────────────────
   docs:

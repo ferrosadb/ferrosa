@@ -158,6 +158,41 @@ jobs:
           TB="$(ls prebuilt/ferrosa-"$SMOKE_VERSION"-*.tar.gz)"
           bash tests/install_smoke.sh --ferrosa-tarball "$TB"
 
+  # ── Test the prebuilt artifact: the setup pages on macOS ─────────────────
+  # The Linux half is ci.yml's `setup-docs`. This one runs the commands that the
+  # pages mark as macOS, among them the launchd ones.
+  setup-docs-macos:
+    name: Setup docs (macOS)
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
+      - name: Download the prebuilt ferrosa tarball
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: ferrosa-tarball-macos-15
+          path: prebuilt
+      - name: Offer that tarball as the latest release
+        run: bash scripts/ci/docs-release-feed.sh "prebuilt/ferrosa-$SMOKE_VERSION-aarch64-apple-darwin.tar.gz" /tmp/release-feed
+      - name: Run the setup pages as a reader does
+        env:
+          PLATFORM: macos
+        run: |
+          python3 scripts/docs/doc_blocks.py run docs/tutorials \
+            --page getting-started --page cypher --page reference --page operate \
+            --platform "$PLATFORM" --job setup-docs-macos --real-home \
+            --prelude /tmp/release-feed/prelude --transcript /tmp/setup-docs.log
+      - name: Keep the full log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: setup-docs-macos-log
+          path: /tmp/setup-docs.log
+          retention-days: 7
+
   # ── Test the prebuilt artifact: ferrosa + ferrosa-memory integration ─────
   # Reuses the SAME prebuilt ferrosa tarball; only ferrosa-memory is compiled
   # here. Separate from `smoke` so the critical install gate stays robust even if
@@ -265,7 +300,7 @@ jobs:
   # A failed or cancelled scheduled run opens (or comments on) this workflow's
   # `scheduled-failure` issue. See scheduled-failure-alert.yml.
   alert:
-    needs: [build, smoke, memory-smoke]
+    needs: [build, smoke, setup-docs-macos, memory-smoke]
     if: (failure() || cancelled()) && github.event_name == 'schedule'
     permissions:
       contents: read

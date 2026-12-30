@@ -1,0 +1,304 @@
+= Install Ferrosa Database and run your first queries
+:page-id: getting-started
+
+Ferrosa Database stores tables that you can read and write with CQL, the Apache Cassandra query language, and with SQL over the PostgreSQL protocol. It also answers graph queries in Cypher and SPARQL. Versions after 0.41.10 also have a search API that you can turn on.
+
+This page takes a new machine to a running database. You install it, create a table, and read the same rows from four clients. It takes about ten minutes.
+
+NOTE: Ferrosa is a developer preview. Interfaces and settings may change between releases. Test it with your own workload before you rely on it.
+
+== What you need
+
+* A Mac with Apple silicon, or Linux on x86-64 or arm64. Intel Macs are not supported.
+* `curl`. On Linux, also `systemd`, which starts the database for you.
+* Free local ports: 9042, 5432, 7474, 7687, 8080, 8815, 9090 and 17000. If you already run PostgreSQL on 5432, stop it first or change the port in the link:reference.html[configuration].
+* Python 3.9 or later and `psql`, for the examples on this page. The database itself needs neither.
+
+Install the tools for the examples. On macOS this uses https://brew.sh[Homebrew].
+
+.Ubuntu and Debian
+[source,bash,role=only,platform=linux,tested-by=setup-docs]
+----
+include::steps.sh[tag=tools-linux]
+----
+
+.macOS
+[source,bash,role=only,platform=macos,tested-by=setup-docs-macos]
+----
+include::steps.sh[tag=tools-macos]
+----
+
+[#install]
+== Install the database
+
+The installer finds the right build for your machine, checks its SHA-256 checksum, and puts everything in `~/.ferrosa`. It does not need root.
+
+[source,bash]
+----
+include::steps.sh[tag=install]
+----
+
+.You should see
+[.output]
+----
+include::expected/install.txt[]
+----
+
+`--service` starts the database now and again each time you log in: with launchd on macOS, and as a systemd user service on Linux. `--no-password` keeps the default login for now. Without these two options the installer asks about each.
+
+Put the programs on your `PATH`. Add the same line to `~/.zshrc` on macOS or `~/.bashrc` on Linux to keep it for new terminals.
+
+[source,bash]
+----
+include::steps.sh[tag=path]
+----
+
+The link:https://github.com/ferrosadb/ferrosa/releases[release page] also has tarballs and `.deb` packages. On macOS you can use Homebrew instead: `brew install ferrosadb/tap/ferrosa`. The rest of this page assumes the installer.
+
+== Check that it runs
+
+Ask the database whether it is ready. The command waits up to 30 seconds for the first start.
+
+[source,bash]
+----
+include::steps.sh[tag=ready]
+----
+
+.You should see
+[.output]
+----
+include::expected/ready.txt[]
+----
+
+Then ask for its status with `ferrosa-ctl`, the administration tool. The database asks every client for a login. A new install has the user `ferrosa_admin` with the password `ferrosa_admin`.
+
+[source,bash]
+----
+include::steps.sh[tag=status]
+----
+
+.You should see
+[.output]
+----
+include::expected/status.txt[]
+----
+
+IMPORTANT: The default password is public. The database accepts connections only from your own machine until you change its configuration. Before you let anyone else reach it, or if you share this machine, link:operate.html#_change_the_default_passwords[change the default passwords].
+
+If either command fails, see link:operate.html#_troubleshooting[Troubleshooting].
+
+[#connect]
+== Create a table with CQL
+
+`cqlsh` is the standard CQL shell. Install it in its own Python environment, so it does not touch the rest of your system.
+
+[source,bash]
+----
+include::steps.sh[tag=cqlsh-install]
+----
+
+Create a keyspace, which holds tables, then a table of orders, and add three rows. The primary key has two parts: `customer` decides where a row is stored, and `order_id` sorts the orders of one customer.
+
+[source,bash]
+----
+include::steps.sh[tag=create]
+----
+
+.You should see
+[.output]
+----
+include::expected/create.txt[]
+----
+
+The first warning is about the password on the command line, which is fine for a test on your own machine. The second is about version numbers: Ferrosa reports a newer Cassandra version than this `cqlsh` knows. `cqlsh` prints both every time. The outputs below show `+...+` in their place.
+
+Read the orders of one customer.
+
+[source,bash]
+----
+include::steps.sh[tag=select]
+----
+
+.You should see
+[.output]
+----
+include::expected/select.txt[]
+----
+
+An `INSERT` replaces a row with the same key. Add `IF NOT EXISTS` to write only when the key is free. Order 1 already exists, so this changes nothing and shows the row that is there.
+
+[source,bash]
+----
+include::steps.sh[tag=if-not-exists]
+----
+
+.You should see
+[.output]
+----
+include::expected/if-not-exists.txt[]
+----
+
+== Read the same rows with SQL
+
+The database also speaks the PostgreSQL protocol, on port 5432. A CQL keyspace is an SQL schema, so the table is `shop.orders` here too. Add a row and count the items of each customer.
+
+[source,bash]
+----
+include::steps.sh[tag=psql]
+----
+
+.You should see
+[.output]
+----
+include::expected/psql.txt[]
+----
+
+`PGPASSWORD` stays set in this terminal, so `psql` does not ask again. The link:postgres.html[SQL reference] lists the statements that work.
+
+== Connect from Python
+
+Any CQL driver that speaks protocol version 4 can connect. Give it the login and the data center name, `datacenter1`. This program uses the Cassandra driver for Python.
+
+[source,bash]
+----
+include::steps.sh[tag=python]
+----
+
+.You should see
+[.output]
+----
+include::expected/python.txt[]
+----
+
+== Connect from Node.js
+
+This needs Node.js 18 or later. Skip it if you do not use Node.js. The later steps do not depend on it.
+
+[source,bash]
+----
+include::steps.sh[tag=node]
+----
+
+.You should see
+[.output]
+----
+include::expected/node.txt[]
+----
+
+[#config]
+== Know where your files are
+
+[source,bash]
+----
+include::steps.sh[tag=files]
+----
+
+.You should see
+[.output]
+----
+include::expected/files.txt[]
+----
+
+`bin`:: `ferrosa`, the server, and `ferrosa-ctl`.
+`config`:: `ferrosa.toml`, the settings. An upgrade never changes it.
+`data`:: your tables. Do not edit or copy these files while the database runs. link:operate.html#_back_up[Back up] shows how to copy them.
+`logs`:: `ferrosa.out.log` and `ferrosa.err.log`.
+
+Other Ferrosa programs may add folders here.
+
+== Restart, stop and start
+
+After you change `ferrosa.toml`, restart the database.
+
+.Linux
+[source,bash,role=only,platform=linux,tested-by=setup-docs]
+----
+include::steps.sh[tag=restart-linux]
+----
+
+.macOS
+[source,bash,role=only,platform=macos,tested-by=setup-docs-macos]
+----
+include::steps.sh[tag=restart-macos]
+----
+
+Wait until it is ready, then check that your data is still there.
+
+[source,bash]
+----
+include::steps.sh[tag=ready-again]
+----
+
+[source,bash]
+----
+include::steps.sh[tag=still-there]
+----
+
+.You should see
+[.output]
+----
+include::expected/still-there.txt[]
+----
+
+[#run]
+=== Run it in a terminal instead
+
+You can run the database without the service, for example to watch its log. First stop the service.
+
+.Linux
+[source,bash,role=only,platform=linux,tested-by=setup-docs]
+----
+include::steps.sh[tag=stop-linux]
+----
+
+.macOS
+[source,bash,role=only,platform=macos,tested-by=setup-docs-macos]
+----
+include::steps.sh[tag=stop-macos]
+----
+
+Open a second terminal and start the server there. `FERROSA_CONFIG` names its settings file. The server keeps running and prints its log.
+
+[source,bash,role=long-running,terminal=second]
+----
+include::steps.sh[tag=foreground]
+----
+
+In the first terminal, check that it is ready.
+
+[source,bash]
+----
+include::steps.sh[tag=foreground-ready]
+----
+
+Press Ctrl+C in the second terminal to stop the server. Then start the service again and wait until it is ready.
+
+.Linux
+[source,bash,role=only,platform=linux,tested-by=setup-docs,stops=second]
+----
+include::steps.sh[tag=start-linux]
+----
+
+.macOS
+[source,bash,role=only,platform=macos,tested-by=setup-docs-macos,stops=second]
+----
+include::steps.sh[tag=start-macos]
+----
+
+[source,bash]
+----
+include::steps.sh[tag=started]
+----
+
+[#next]
+== What next
+
+* link:operate.html[Upgrade, back up, uninstall and troubleshoot]
+* link:reference.html[Ports, settings and `ferrosa-ctl` commands]
+* link:cql-compatibility.html[CQL reference], link:postgres.html[SQL reference] and link:cypher.html[graph reference], which shows how to query your tables as a graph
+* link:../../database/examples/index.html[Tutorials] with sample data for many kinds of application
+* link:../../database/examples/search.html[Search over HTTP], a set of tutorials for the search API in versions after 0.41.10
+* link:clustering.html[Run three nodes]
+
+[#trademarks]
+Apache Cassandra and Cassandra are trademarks of the Apache Software Foundation. PostgreSQL is a registered trademark of the PostgreSQL Community Association of Canada. Neo4j and Cypher are registered trademarks of Neo4j, Inc. Ferrosa is independent of these projects.

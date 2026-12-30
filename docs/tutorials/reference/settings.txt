@@ -1,0 +1,116 @@
+# The settings shown in reference.adoc. generate.py checks every line against
+# the source and stops when one no longer matches.
+#
+# == Group heading
+# VARIABLE | section.key or - | default shown to the reader | file with the default | text that must be in that file
+#   Description, on the next line.
+
+== Listeners
+FERROSA_CQL_BIND | cql.bind | 127.0.0.1:9042 | ferrosa/src/main.rs | DEFAULT_CQL_BIND: &str = "127.0.0.1:9042"
+  Address for CQL clients.
+FERROSA_POSTGRES_BIND | postgres.bind | 127.0.0.1:5432 | ferrosa/src/main.rs | DEFAULT_POSTGRES_BIND: &str = "127.0.0.1:5432"
+  Address for PostgreSQL clients.
+FERROSA_WEB_BIND | web.bind | 127.0.0.1:9090 | ferrosa/src/main.rs | DEFAULT_WEB_BIND: &str = "127.0.0.1:9090"
+  Address for the web console, readiness, metrics and the admin API.
+FERROSA_GRAPH_ENABLED | graph.enabled | true | ferrosa/src/main.rs | "FERROSA_GRAPH_ENABLED"
+  Turns the graph listeners on or off.
+FERROSA_GRAPH_BIND | graph.bind | 127.0.0.1:7474 | ferrosa/src/main.rs | DEFAULT_GRAPH_HTTP_BIND: &str = "127.0.0.1:7474"
+  Address for Cypher over HTTP.
+FERROSA_BOLT_PORT | graph.bolt_port | 7687 | ferrosa/src/main.rs | DEFAULT_GRAPH_BOLT_PORT: &str = "7687"
+  Port for Cypher over Bolt, on the same address as `graph.bind`.
+FERROSA_SPARQL_ENABLED | sparql.enabled | true | ferrosa/src/main.rs | "FERROSA_SPARQL_ENABLED"
+  Turns the SPARQL listener on or off.
+FERROSA_SPARQL_BIND | sparql.bind | 127.0.0.1:8080 | ferrosa/src/main.rs | DEFAULT_SPARQL_BIND: &str = "127.0.0.1:8080"
+  Address for SPARQL over HTTP.
+FERROSA_FLIGHT_ENABLED | flight.enabled | true | ferrosa/src/main.rs | "FERROSA_FLIGHT_ENABLED"
+  Turns the Arrow Flight listener on or off.
+FERROSA_FLIGHT_BIND | flight.bind | 127.0.0.1:8815 | ferrosa/src/main.rs | DEFAULT_FLIGHT_BIND: &str = "127.0.0.1:8815"
+  Address for Arrow Flight clients.
+FERROSA_SEARCH_ENABLED | search.enabled | false | ferrosa/src/main.rs | "FERROSA_SEARCH_ENABLED"
+  Adds the search API to the graph HTTP listener. In versions after 0.41.10.
+
+== Access and TLS
+FERROSA_AUTH_ENABLED | cql.auth_enabled | false; the installed file sets true | ferrosa/src/main.rs | "FERROSA_AUTH_ENABLED"
+  Asks every client for a login.
+FERROSA_SEED_ADMIN_PASSWORD | - | ferrosa_admin | ferrosa-schema/src/auth/bootstrap.rs | SEED_ADMIN_PASSWORD: &str = "ferrosa_admin"
+  Password for `ferrosa_admin`, used only when a new, empty database creates its users.
+FERROSA_MODE | - | development | ferrosa-schema/src/startup.rs | _ => Self::Development
+  `production` refuses to start without logins and TLS on every listener, or with a published default password.
+FERROSA_TLS_CERT | tls.cert | none | ferrosa/src/listener_tls.rs | "FERROSA_TLS_CERT"
+  Certificate file for every listener.
+FERROSA_TLS_KEY | tls.key | none | ferrosa/src/listener_tls.rs | "FERROSA_TLS_KEY"
+  Private key file for that certificate.
+FERROSA_TLS_CA | tls.ca | none | ferrosa/src/listener_tls.rs | "FERROSA_TLS_CA"
+  Certificate authority that nodes use to check each other.
+FERROSA_TLS_REQUIRE | tls.require | false | ferrosa/src/listener_tls.rs | "FERROSA_TLS_REQUIRE"
+  Refuses connections without TLS.
+FERROSA_CQL_MAX_CONNECTIONS | cql.max_connections | 1024 | ferrosa/src/main.rs | "1024"
+  Most CQL connections at one time.
+FERROSA_CQL_MAX_CONNECTIONS_PER_IP | cql.max_connections_per_ip | 64 | ferrosa/src/main.rs | "64"
+  Most CQL connections from one address.
+
+== Files and memory
+FERROSA_CONFIG | - | /etc/ferrosa/ferrosa.toml | ferrosa/src/main.rs | "/etc/ferrosa/ferrosa.toml"
+  The settings file to read. The installed service sets it to `~/.ferrosa/config/ferrosa.toml`.
+FERROSA_DATA_DIR | storage.data_dir | /var/lib/ferrosa; the installed file sets ~/.ferrosa/data | ferrosa/src/main.rs | "/var/lib/ferrosa"
+  Folder for all data on this machine.
+FERROSA_FLUSH_THRESHOLD_BYTES | storage.flush_threshold_bytes | 134217728 | ferrosa-storage/src/engine.rs | DEFAULT_FLUSH_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024
+  Size at which a table in memory is written to disk.
+FERROSA_FLUSH_INTERVAL_SECS | storage.flush_interval_secs | 30 | ferrosa/src/main.rs | "30"
+  Seconds between background flushes.
+FERROSA_CACHE_MAX_BYTES | storage.cache_max_bytes | 10737418240 | ferrosa-storage/src/engine.rs | DEFAULT_CACHE_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024
+  With an object store, the most local disk to use for cached data files.
+FERROSA_LOG_DIR | logging.directory | none: the log goes to standard output | ferrosa/src/main.rs | "FERROSA_LOG_DIR"
+  Folder where the server writes and rotates its own log.
+FERROSA_LOG_MAX_SIZE_MB | logging.max_size_mb | 64 | ferrosa/src/log_rotation.rs | DEFAULT_MAX_SIZE_MB: u64 = 64
+  Size at which a new log file starts, when `logging.directory` is set.
+FERROSA_LOG_MAX_FILES | logging.max_files | 5 | ferrosa/src/log_rotation.rs | DEFAULT_MAX_FILES: u32 = 5
+  Number of old log files to keep.
+
+== Object storage
+FERROSA_S3_BUCKET | - | none | ferrosa-storage/src/upload/config.rs | "FERROSA_S3_BUCKET"
+  Bucket for the data files. Set this and the endpoint to use an object store.
+FERROSA_S3_ENDPOINT | - | none | ferrosa-storage/src/upload/config.rs | "FERROSA_S3_ENDPOINT"
+  Address of the store, for example `https://s3.us-east-1.amazonaws.com`.
+FERROSA_S3_REGION | - | us-east-1 | ferrosa-storage/src/upload/config.rs | "us-east-1"
+  Region of the bucket.
+FERROSA_S3_PREFIX | - | empty | ferrosa-storage/src/upload/config.rs | "FERROSA_S3_PREFIX"
+  Folder inside the bucket. Give each database its own.
+FERROSA_S3_ACCESS_KEY_ID | - | none | ferrosa-storage/src/upload/config.rs | "FERROSA_S3_ACCESS_KEY_ID"
+  Access key.
+FERROSA_S3_SECRET_ACCESS_KEY | - | none | ferrosa-storage/src/upload/config.rs | "FERROSA_S3_SECRET_ACCESS_KEY"
+  Secret key.
+FERROSA_S3_ALLOW_HTTP | - | false | ferrosa-storage/src/upload/config.rs | "FERROSA_S3_ALLOW_HTTP"
+  Allows an endpoint without TLS, such as a store on your own machine.
+FERROSA_S3_REQUIRED | - | false | ferrosa-storage/src/upload/config.rs | "FERROSA_S3_REQUIRED"
+  Refuses to start when the object store is not configured correctly. Without it, the server uses the local disk only.
+FERROSA_LOCAL_STORE_PATH | s3.local_path | none | ferrosa-storage/src/upload/config.rs | "FERROSA_LOCAL_STORE_PATH"
+  A local folder to use in place of an object store. Snapshots work with it too.
+FERROSA_ARCHIVE_ENABLED | - | false | ferrosa-storage/src/commitlog/config.rs | "FERROSA_ARCHIVE_ENABLED"
+  Copies the commit log to the object store, for point-in-time restore.
+FERROSA_ARCHIVE_RETENTION_DAYS | - | 7 | ferrosa-storage/src/commitlog/config.rs | DEFAULT_ARCHIVE_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600)
+  Days to keep the archived commit log.
+FERROSA_RESTORE_SNAPSHOT | - | none | ferrosa-storage/src/restore/intent.rs | "FERROSA_RESTORE_SNAPSHOT"
+  Snapshot to restore when the server starts.
+FERROSA_RESTORE_POINT_IN_TIME | - | the time of the snapshot | ferrosa-storage/src/restore/intent.rs | "FERROSA_RESTORE_POINT_IN_TIME"
+  UTC time to replay to, such as `2026-08-05T12:00:00Z`.
+FERROSA_RESTORE_FORCE | - | false | ferrosa-storage/src/restore/intent.rs | "FERROSA_RESTORE_FORCE"
+  Accepts a snapshot that another node took.
+
+== Clusters
+FERROSA_INTERNODE_BIND | internode.bind | 0.0.0.0:17000; the installed file sets 127.0.0.1:17000 | ferrosa-net/src/config.rs | bind_addr: "0.0.0.0:17000"
+  Address for other nodes.
+FERROSA_INTERNODE_BROADCAST | internode.broadcast | 127.0.0.1:17000 | ferrosa-net/src/config.rs | broadcast_addr: "127.0.0.1:17000"
+  Address that this node tells the others to use.
+FERROSA_SEED | internode.seed | none | ferrosa/src/main.rs | "FERROSA_SEED"
+  Addresses of nodes to join, separated by commas.
+FERROSA_CLUSTER_NAME | internode.cluster_name | ferrosa | ferrosa-net/src/config.rs | cluster_name: "ferrosa"
+  Name of the cluster. Nodes with another name are refused.
+FERROSA_INTERNODE_PSK | internode.psk | none | ferrosa-net/src/config.rs | "FERROSA_INTERNODE_PSK"
+  Shared secret that nodes use to accept each other.
+FERROSA_DATA_CENTER | - | datacenter1 | ferrosa-cluster/src/config.rs | data_center: "datacenter1"
+  Data center name that drivers ask for.
+FERROSA_RACK | - | rack1 | ferrosa-cluster/src/config.rs | rack: "rack1"
+  Rack name.
+FERROSA_NUM_TOKENS | - | 256 | ferrosa-cluster/src/config.rs | num_tokens: 256
+  Parts of the token ring that this node owns.

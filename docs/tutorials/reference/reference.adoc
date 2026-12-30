@@ -1,0 +1,172 @@
+= Ferrosa Database settings, ports and commands
+:page-id: reference
+:requires: getting-started
+
+Look up a port, a setting or a `ferrosa-ctl` command here. If you have no database yet, start with link:getting-started.html[Install Ferrosa Database].
+
+In a new terminal, make `ferrosa-ctl` available first.
+
+[source,bash]
+----
+include::steps.sh[tag=terminal]
+----
+
+== Ports
+
+All of these accept connections only from your own machine after a default install.
+
+[cols="1,2,3",options="header"]
+|===
+| Port | Protocol | Use it for
+
+| 9042
+| CQL
+| `cqlsh` and Cassandra drivers
+
+| 5432
+| PostgreSQL
+| `psql` and PostgreSQL drivers
+
+| 7474
+| HTTP
+| Cypher over HTTP. In versions after 0.41.10 also the search API, if you turn it on
+
+| 7687
+| Bolt
+| Neo4j drivers
+
+| 8080
+| HTTP
+| SPARQL
+
+| 8815
+| Arrow Flight
+| Large reads into data tools
+
+| 9090
+| HTTP
+| Web console, `/readyz`, `/metrics` and the admin API
+
+| 17000
+| Internode
+| Other Ferrosa nodes
+|===
+
+Every client except `/readyz`, `/health` and `/metrics` must send a login. To accept connections from other machines, first link:operate.html#_change_the_default_passwords[change the default passwords] and set up <<_access_and_tls,TLS>>. Then change the `bind` address of the listener that you need.
+
+The web console is at http://127.0.0.1:9090. It shows the tables, the connected clients and the running queries.
+
+== Change a setting
+
+The settings are in `~/.ferrosa/config/ferrosa.toml`. The file has a section for each part of the server, such as `[cql]`. Comments in it explain each key.
+
+A value in the file wins over an environment variable, and an environment variable wins over the default. To use a variable, remove the key from the file. For log rotation it is the other way round: `FERROSA_LOG_MAX_SIZE_MB` and `FERROSA_LOG_MAX_FILES` win over the file.
+
+As an example, move the SPARQL listener from port 8080 to port 8081, because many other programs use 8080. The first line keeps a copy of the file. You can also make the change in an editor.
+
+[source,bash]
+----
+include::steps.sh[tag=edit]
+----
+
+A section may appear only once in the file. To change a setting, edit its line. If the line starts with `#`, remove that character, which turns the setting off.
+
+Restart the database to use the new settings, and wait until it is ready.
+
+.Linux
+[source,bash,role=only,platform=linux,tested-by=setup-docs]
+----
+include::steps.sh[tag=restart-linux]
+----
+
+.macOS
+[source,bash,role=only,platform=macos,tested-by=setup-docs-macos]
+----
+include::steps.sh[tag=restart-macos]
+----
+
+[source,bash]
+----
+include::steps.sh[tag=ready]
+----
+
+Ask a question on the new port. The database has no such data, so the answer is `false`. `curl` asks for the password, which is `ferrosa_admin`:
+
+[source,bash,answers="ferrosa_admin"]
+----
+include::steps.sh[tag=sparql]
+----
+
+.You should see
+[.output]
+----
+include::expected/sparql.txt[]
+----
+
+If the database does not start after a change, its link:operate.html#_troubleshooting[log] names the setting that is wrong. To go back, copy `ferrosa.toml.before` over `ferrosa.toml` and restart.
+
+[#search]
+=== Turn on the search API
+
+Versions after 0.41.10 have a search API on port 7474. `ferrosa --version` shows which version you have. To turn it on, add a section `[search]` with the line `enabled = true` to the file and restart. The link:../../database/examples/search.html[search tutorials] show what you can do with it.
+
+== Settings
+
+Each entry shows the key in the file, as `section.key`, and the environment variable. Entries without a key can be set only with the variable. This list has the settings that most installs need. The file itself describes more.
+
+To set a variable for the installed service, add an `Environment=` line under `[Service]` with `systemctl --user edit ferrosa.service` on Linux. On macOS, add it to `EnvironmentVariables` in `~/Library/LaunchAgents/com.ferrosadb.ferrosa.plist`, then stop and start the service. Keep secrets out of files that others can read.
+
+include::generated/settings.adoc[]
+
+== ferrosa-ctl
+
+`ferrosa-ctl` talks to the database on this machine. For another node, add `--host ADDRESS:PORT`. Most commands need a login. Without one they fail with `error: bad credentials`.
+
+There are three ways to give it:
+
+* `--username NAME`, and the command asks for the password.
+* `--username NAME --password-stdin`, and the command reads the password from its input. Use this in scripts.
+* The variables `FERROSA_CTL_USERNAME` and `FERROSA_CTL_PASSWORD`, for several commands in one terminal.
+
+[source,bash]
+----
+include::steps.sh[tag=login]
+----
+
+.You should see
+[.output]
+----
+include::expected/login.txt[]
+----
+
+Add `--help` to any command to see its options.
+
+[source,bash]
+----
+include::steps.sh[tag=help]
+----
+
+.You should see
+[.output]
+----
+include::expected/help.txt[]
+----
+
+In the lists below, put `ferrosa-ctl` in front of each name.
+
+include::generated/commands.adoc[]
+
+== Metrics
+
+The database publishes its metrics in the Prometheus format. They need no login, so do not open port 9090 to a network that you do not trust.
+
+[source,bash]
+----
+include::steps.sh[tag=metrics]
+----
+
+.You should see
+[.output]
+----
+include::expected/metrics.txt[]
+----
