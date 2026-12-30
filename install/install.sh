@@ -103,20 +103,32 @@ TARGET=$(detect_target)
 # ---------- resolve the tag to install ----------
 # stable  -> /releases/latest (only non-prerelease, maintainer-promoted)
 # nightly -> /releases (newest published, includes nightly prereleases)
+#
+# Prints nothing if the channel has no release. A server that does not answer
+# is another problem, so it ends the installer with its own message.
 resolve_channel_tag() {
+  local answer
   case "$CHANNEL" in
     stable)
-      curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-        | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1 ;;
+      # This page redirects to .../releases/tag/<tag>. The API would say the same,
+      # but it refuses an address after 60 requests an hour, and an office or a CI
+      # provider shares one address.
+      answer=$(curl -fsSL -o /dev/null -w '%{url_effective}' "${RELEASE_HOST}/latest") \
+        || die "cannot reach ${RELEASE_HOST}/latest. Try again, or name a release with --version <tag>"
+      case "${answer##*/}" in
+        v[0-9]*) printf '%s\n' "${answer##*/}" ;;
+      esac ;;
     nightly)
-      curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=1" \
-        | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1 ;;
+      # Only the API lists prereleases.
+      answer=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=1") \
+        || die "the GitHub API did not list the releases. It allows 60 requests an hour from one address. Try again later, or name a release with --version <tag>"
+      sed -n '/"tag_name"/{s/.*"tag_name": *"\([^"]*\)".*/\1/p;q;}' <<<"$answer" ;;
   esac
 }
 
 if [ -z "$VERSION" ]; then
   [ -z "$LOCAL_TARBALL" ] || die "--tarball requires an explicit --version <label>"
-  VERSION=$(resolve_channel_tag) || true
+  VERSION=$(resolve_channel_tag) || exit 1
   [ -n "$VERSION" ] || die "no ${CHANNEL} release found at ${RELEASE_HOST}"
   say "resolved ${CHANNEL} channel to ${VERSION}"
 fi
