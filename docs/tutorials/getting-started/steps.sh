@@ -10,6 +10,7 @@ sudo apt-get install -y curl postgresql-client
 # tag::tools-macos[]
 brew install libpq
 export PATH="$(brew --prefix libpq)/bin:$PATH"
+brew install libev
 # end::tools-macos[]
 
 # tag::install[]
