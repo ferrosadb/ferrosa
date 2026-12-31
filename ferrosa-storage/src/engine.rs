@@ -36679,18 +36679,27 @@ mod tests {
         engine.register_table(test_schema()).unwrap();
         let tid = table_id();
 
-        // ── 4 flush cycles (each writes 1 partition to its own SSTable) ──
-        for (i, key_suffix) in ["a", "b", "c", "d"].iter().enumerate() {
-            let ts = (i as i64 + 1) * 1000;
-            let value = format!("value-{key_suffix}");
-            engine
-                .write(
-                    &tid,
-                    &make_key(key_suffix),
-                    Arc::new(make_row(value.as_bytes(), ts)),
-                    ts,
-                )
-                .unwrap();
+        // ── 4 flush cycles, each writing a new version of all four partitions ──
+        //
+        // Four SSTables alone do not trigger size-tiered compaction. The planner
+        // compares an overlapping run's DEPTH — the most versions of one token
+        // it holds — with `min_threshold`, so files carrying disjoint tokens are
+        // never selected (compaction/strategy.rs `max_overlap_depth`). Each
+        // flush therefore writes all four fixture partitions, which leaves the
+        // fixture at four SSTables and gives every token four versions.
+        for round in 0..4_i64 {
+            let ts = (round + 1) * 1000;
+            for key_suffix in ["a", "b", "c", "d"] {
+                let value = format!("value-{key_suffix}-{round}");
+                engine
+                    .write(
+                        &tid,
+                        &make_key(key_suffix),
+                        Arc::new(make_row(value.as_bytes(), ts)),
+                        ts,
+                    )
+                    .unwrap();
+            }
             engine.flush(&tid).unwrap();
             // flush() calls maybe_compact(); on the 4th flush STCS will submit a task.
         }
